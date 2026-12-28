@@ -883,6 +883,9 @@ async function main() {
             const ringColor = getComputedStyle(ring).color;
             const arcStroke = getComputedStyle(ring.querySelector('.desktop-update-ring__arc--full')).stroke;
             const arrowStroke = getComputedStyle(upArrow).stroke;
+            const arrowAnim = getComputedStyle(upArrow).animationName;
+            const arrowIter = getComputedStyle(upArrow).animationIterationCount;
+            const svgAnim = getComputedStyle(svg).animationName;
             return {
               hasUpArrow: Boolean(upArrow),
               isLucideArrowUp: upArrow.classList.contains('lucide-arrow-up'),
@@ -892,6 +895,9 @@ async function main() {
               fitsViewport: tabsRect.left >= 0 && tabsRect.right <= window.innerWidth + 1,
               singleRow: Math.abs(ringRect.top - tabsRect.top) < 12,
               colorMatchesUsage: usageColor ? (ringColor === usageColor && arcStroke === usageColor && arrowStroke === usageColor) : true,
+              arrowAnim,
+              arrowIter,
+              svgAnim,
               iconDeltaX: Math.abs((arrowRect.left + arrowRect.width / 2) - (svgRect.left + svgRect.width / 2)),
               iconDeltaY: Math.abs((arrowRect.top + arrowRect.height / 2) - (svgRect.top + svgRect.height / 2)),
               ringUsageDeltaY: lastUsageRect ? Math.abs((svgRect.top + svgRect.height / 2) - (lastUsageRect.top + lastUsageRect.height / 2)) : 0,
@@ -905,13 +911,87 @@ async function main() {
           assert.equal(res.fitsViewport, true);
           assert.equal(res.singleRow, true);
           assert.equal(res.colorMatchesUsage, true, "ready ring and icon must match usage ring color in light and dark");
+          assert.equal(res.arrowAnim, "desktopUpdateArrowUpFloat", "ready upward arrow must float vertically");
+          assert.equal(res.arrowIter, "infinite");
+          assert.equal(res.svgAnim, "none", "progress ring itself must stay stationary");
           assert.ok(res.iconDeltaX <= 0.6, `ready iconDeltaX=${res.iconDeltaX}`);
-          assert.ok(res.iconDeltaY <= 0.6, `ready iconDeltaY=${res.iconDeltaY}`);
+          assert.ok(res.iconDeltaY <= 1.6, `ready iconDeltaY=${res.iconDeltaY}`);
           assert.ok(res.ringUsageDeltaY <= 0.6, `ready ringUsageDeltaY=${res.ringUsageDeltaY}`);
           layoutCases += 1;
         }
       }
     }
+
+    // E2. Sample ready upward-arrow vertical float over time + ring immobility + reduced-motion stop
+    const readyMotion = await exec(`(async () => {
+      const ring = document.querySelector('.desktop-update-ring.is-ready');
+      const svg = ring.querySelector('.desktop-update-ring__svg');
+      const upArrow = ring.querySelector('.desktop-update-ring__arrow--up');
+      const svgTops = [];
+      const svgLefts = [];
+      const arrowCenterXs = [];
+      const arrowCenterYs = [];
+      const ringCenterXs = [];
+      const ringCenterYs = [];
+      for (let i = 0; i < 16; i += 1) {
+        const s = svg.getBoundingClientRect();
+        const a = upArrow.getBoundingClientRect();
+        svgTops.push(s.top);
+        svgLefts.push(s.left);
+        ringCenterXs.push(s.left + s.width / 2);
+        ringCenterYs.push(s.top + s.height / 2);
+        arrowCenterXs.push(a.left + a.width / 2);
+        arrowCenterYs.push(a.top + a.height / 2);
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const span = (arr) => Math.max(...arr) - Math.min(...arr);
+      const avgY = arrowCenterYs.reduce((acc, v) => acc + v, 0) / arrowCenterYs.length;
+      return {
+        svgDriftX: span(svgLefts),
+        svgDriftY: span(svgTops),
+        arrowDriftX: span(arrowCenterXs),
+        arrowFloatSpanY: span(arrowCenterYs),
+        maxDeltaX: Math.max(...arrowCenterXs.map((x, i) => Math.abs(x - ringCenterXs[i]))),
+        avgCenterDeltaY: Math.abs(avgY - ringCenterYs[0]),
+        maxExcursionY: Math.max(...arrowCenterYs.map((y, i) => Math.abs(y - ringCenterYs[i]))),
+      };
+    })()`);
+    assert.equal(readyMotion.svgDriftX, 0, "progress ring must not drift horizontally");
+    assert.equal(readyMotion.svgDriftY, 0, "progress ring must not move vertically");
+    assert.ok(readyMotion.arrowDriftX <= 0.1, `upward arrow must not drift horizontally: ${readyMotion.arrowDriftX}`);
+    assert.ok(readyMotion.maxDeltaX <= 0.6, `upward arrow horizontal center offset: ${readyMotion.maxDeltaX}`);
+    assert.ok(readyMotion.arrowFloatSpanY >= 0.8, `ready upward arrow must visibly float over time: span=${readyMotion.arrowFloatSpanY}`);
+    assert.ok(readyMotion.maxExcursionY <= 1.8, `ready upward arrow excursion stayed subtle: ${readyMotion.maxExcursionY}`);
+
+    win.webContents.debugger.attach("1.3");
+    await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    const readyReduced = await exec(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const ring = document.querySelector('.desktop-update-ring.is-ready');
+      const svg = ring.querySelector('.desktop-update-ring__svg');
+      const upArrow = ring.querySelector('.desktop-update-ring__arrow--up');
+      const y1 = upArrow.getBoundingClientRect().top;
+      await new Promise((r) => setTimeout(r, 200));
+      const y2 = upArrow.getBoundingClientRect().top;
+      const s = svg.getBoundingClientRect();
+      const a = upArrow.getBoundingClientRect();
+      return {
+        anim: getComputedStyle(upArrow).animationName,
+        driftY: Math.abs(y2 - y1),
+        centerDeltaX: Math.abs((a.left + a.width / 2) - (s.left + s.width / 2)),
+        centerDeltaY: Math.abs((a.top + a.height / 2) - (s.top + s.height / 2)),
+      };
+    })()`);
+    assert.equal(readyReduced.anim, "none", "prefers-reduced-motion must disable ready upward-arrow float");
+    assert.equal(readyReduced.driftY, 0, "reduced-motion upward arrow must stay completely static");
+    assert.ok(readyReduced.centerDeltaX <= 0.6);
+    assert.ok(readyReduced.centerDeltaY <= 0.6);
+    await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    win.webContents.debugger.detach();
 
     // F. Triple-click ready button -> invokes safe install interface ONLY ONCE
     const clickInfo = await exec(`(async () => {
@@ -1004,6 +1084,8 @@ async function main() {
                   failureAndRetryRecoveredVersion: "0.6.3",
                 }),
             midDownloadPercentObserved: downloadingCheck.valuenow,
+            readyArrowFloatSpanPx: Number(readyMotion.arrowFloatSpanY.toFixed(2)),
+            readyRingDriftPx: readyMotion.svgDriftX + readyMotion.svgDriftY,
             reducedMotionDisabledAnimation: true,
             installCallsAfterTripleClick: runQuitAndInstallCalls,
             autoInstallOnAppQuit: realUpdater.autoInstallOnAppQuit,

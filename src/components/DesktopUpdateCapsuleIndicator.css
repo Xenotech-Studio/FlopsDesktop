@@ -13,6 +13,18 @@
   }
 }
 
+@keyframes desktopUpdateArrowUpFloat {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  25% {
+    transform: translateY(-1.25px);
+  }
+  75% {
+    transform: translateY(1.25px);
+  }
+}
+
 .desktop-update-ring {
   position: relative;
   display: inline-flex;
@@ -108,10 +120,8 @@
   animation: desktopUpdateArrowDown 1.35s ease-in-out infinite;
 }
 
-.desktop-update-ring.is-ready:not(.is-installing):hover .desktop-update-ring__arrow--up,
-.desktop-update-ring.is-ready:not(.is-installing):focus-visible .desktop-update-ring__arrow--up {
-  transform: translateY(-1px);
-  transition: transform 140ms ease-out;
+.desktop-update-ring.is-ready:not(.is-installing) .desktop-update-ring__arrow--up {
+  animation: desktopUpdateArrowUpFloat 1.6s ease-in-out infinite;
 }
 
 .desktop-update-ring.is-error > .desktop-update-ring__svg {
@@ -134,14 +144,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .desktop-update-ring.is-downloading .desktop-update-ring__arrow--down {
+  .desktop-update-ring.is-downloading .desktop-update-ring__arrow--down,
+  .desktop-update-ring.is-ready:not(.is-installing) .desktop-update-ring__arrow--up {
     animation: none;
-  }
-  .desktop-update-ring__arc,
-  .desktop-update-ring.is-ready:not(.is-installing):hover .desktop-update-ring__arrow--up,
-  .desktop-update-ring.is-ready:not(.is-installing):focus-visible .desktop-update-ring__arrow--up {
-    transition: none;
     transform: none;
+  }
+  .desktop-update-ring__arc {
+    transition: none;
   }
 }
 
