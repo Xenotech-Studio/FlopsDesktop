@@ -44,7 +44,7 @@ function sha512Base64(buf) {
   return crypto.createHash("sha512").update(buf).digest("base64");
 }
 
-function startPythonCoreProcess(upstreamBaseUrl) {
+function startPythonCoreProcess(upstreamBaseUrl, accessToken = "probe-token") {
   const pyCode = `
 import json, sys, urllib.request
 from http.server import ThreadingHTTPServer
@@ -61,7 +61,7 @@ svc = RuntimeService.__new__(RuntimeService)
 session_obj = SimpleNamespace(
     user_id="probe-user",
     server_base_url=sys.argv[1],
-    access_token="probe-token",
+    access_token=sys.argv[2],
     device_id="probe-device",
 )
 svc._load_session_or_raise = lambda: session_obj
@@ -77,7 +77,7 @@ except KeyboardInterrupt:
 finally:
     srv.server_close()
 `;
-  const proc = spawn("python3", ["-u", "-c", pyCode, upstreamBaseUrl], {
+  const proc = spawn("python3", ["-u", "-c", pyCode, upstreamBaseUrl, accessToken], {
     cwd: desktopRoot,
     env: { ...process.env, PYTHONPATH: desktopRoot },
     stdio: ["ignore", "pipe", "pipe"],
@@ -310,10 +310,40 @@ async function main() {
   const currentPlatformKey = resolveDesktopReleasePlatform(process.platform, process.arch);
   assert.equal(currentPlatformKey, "darwin-arm64", "expected Apple Silicon macOS test host");
 
-  // 1. Mock FlopsServer SSE endpoint (/api/conversations/inbox/stream) receiving REAL Core proxy calls.
+  const realServerUrl = (process.env.FLOPS_E2E_REAL_SERVER_URL || "").trim().replace(/\/$/, "");
+  const realUserToken = (process.env.FLOPS_E2E_USER_TOKEN || "").trim();
+  const controlUrl = (process.env.FLOPS_E2E_CONTROL_URL || "").trim().replace(/\/$/, "");
+  const isRealServerMode = Boolean(realServerUrl && realUserToken && controlUrl);
+
+  function callControl(endpoint) {
+    return new Promise((resolve, reject) => {
+      const target = new URL(`${controlUrl}${endpoint}`);
+      const req = http.request(
+        { hostname: target.hostname, port: target.port, path: target.pathname, method: "POST" },
+        (res) => {
+          let body = "";
+          res.on("data", (c) => { body += c.toString("utf8"); });
+          res.on("end", () => {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              reject(new Error(`Control ${endpoint} failed: ${res.statusCode} ${body}`));
+              return;
+            }
+            try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  // 1. In standalone mode, start in-process mock FlopsServer SSE endpoint.
+  //    In real-server mode, Python Core connects directly to the real isolated FlopsServer via SSH tunnel.
   const sseConnections = new Set();
   const sseRequestLog = [];
   let snapshotVersion = "0.6.1";
+  let sseServer = null;
+  let sseUrl = realServerUrl;
 
   const sendSseFrame = (res, eventObj) => {
     try {
@@ -330,81 +360,81 @@ async function main() {
     }
   };
 
-  const sseServer = http.createServer((req, res) => {
-    const parsed = new URL(req.url, "http://127.0.0.1");
-    if (parsed.pathname !== "/api/conversations/inbox/stream") {
-      res.writeHead(404);
-      res.end("not found");
-      return;
-    }
-    sseRequestLog.push({
-      path: parsed.pathname,
-      queryPlatform: parsed.searchParams.get("desktop_platform"),
-      headerPlatform: req.headers["x-flops-desktop-platform"] || null,
-    });
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    });
-    sseConnections.add(res);
-    req.on("close", () => sseConnections.delete(res));
+  if (!isRealServerMode) {
+    sseServer = http.createServer((req, res) => {
+      const parsed = new URL(req.url, "http://127.0.0.1");
+      if (parsed.pathname !== "/api/conversations/inbox/stream") {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      sseRequestLog.push({
+        path: parsed.pathname,
+        queryPlatform: parsed.searchParams.get("desktop_platform"),
+        headerPlatform: req.headers["x-flops-desktop-platform"] || null,
+      });
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      sseConnections.add(res);
+      req.on("close", () => sseConnections.delete(res));
 
-    // Initial connect_snapshot: exact server schema + noise events that MUST be ignored
-    sendSseFrame(res, { type: "inbox_snapshot", running: {}, unread: {} });
-    sendSseFrame(res, {
-      type: "desktop_release_latest",
-      platform: currentPlatformKey,
-      version: snapshotVersion,
-      channel: "stable",
-      release_date: "2026-12-28T02:00:00Z",
-      reason: "connect_snapshot",
-    });
-    if (sseRequestLog.length === 1) {
-      // Malformed / leading-zero / non-stable / wrong-platform events must all be ignored
+      sendSseFrame(res, { type: "inbox_snapshot", running: {}, unread: {} });
       sendSseFrame(res, {
         type: "desktop_release_latest",
         platform: currentPlatformKey,
-        version: "0.06.2",
+        version: snapshotVersion,
         channel: "stable",
         release_date: "2026-12-28T02:00:00Z",
-        reason: "release_published",
+        reason: "connect_snapshot",
       });
-      sendSseFrame(res, {
-        type: "desktop_release_latest",
-        platform: currentPlatformKey,
-        version: "0.9.0",
-        channel: "beta",
-        release_date: "2026-12-28T02:00:00Z",
-        reason: "release_published",
-      });
-      sendSseFrame(res, {
-        type: "desktop_release_latest",
-        platform: "win32",
-        version: "0.9.0",
-        channel: "stable",
-        release_date: "2026-12-28T02:00:00Z",
-        reason: "release_published",
-      });
-      sendSseFrame(res, {
-        type: "desktop_release_latest",
-        platform: "darwin",
-        version: "0.9.0",
-        channel: "stable",
-        release_date: "2026-12-28T02:00:00Z",
-        reason: "release_published",
-      });
-    }
-  });
+      if (sseRequestLog.length === 1) {
+        sendSseFrame(res, {
+          type: "desktop_release_latest",
+          platform: currentPlatformKey,
+          version: "0.06.2",
+          channel: "stable",
+          release_date: "2026-12-28T02:00:00Z",
+          reason: "release_published",
+        });
+        sendSseFrame(res, {
+          type: "desktop_release_latest",
+          platform: currentPlatformKey,
+          version: "0.9.0",
+          channel: "beta",
+          release_date: "2026-12-28T02:00:00Z",
+          reason: "release_published",
+        });
+        sendSseFrame(res, {
+          type: "desktop_release_latest",
+          platform: "win32",
+          version: "0.9.0",
+          channel: "stable",
+          release_date: "2026-12-28T02:00:00Z",
+          reason: "release_published",
+        });
+        sendSseFrame(res, {
+          type: "desktop_release_latest",
+          platform: "darwin",
+          version: "0.9.0",
+          channel: "stable",
+          release_date: "2026-12-28T02:00:00Z",
+          reason: "release_published",
+        });
+      }
+    });
 
-  await new Promise((resolve) => sseServer.listen(0, "127.0.0.1", resolve));
-  const sseUrl = `http://127.0.0.1:${sseServer.address().port}`;
+    await new Promise((resolve) => sseServer.listen(0, "127.0.0.1", resolve));
+    sseUrl = `http://127.0.0.1:${sseServer.address().port}`;
+  }
 
   // 2. Spawn REAL Python Core HTTP server (server.py + RuntimeService + ClientRemote)
-  const core = startPythonCoreProcess(sseUrl);
+  const core = startPythonCoreProcess(sseUrl, isRealServerMode ? realUserToken : "probe-token");
   const coreUrl = await core.ready;
 
-  // 3. Ephemeral local HTTP generic feed for REAL electron-updater
+  // 3. Generic feed: in real-server mode, point directly to REAL FlopsServer's /api/desktop-update!
   const zip062 = createDummyZipBuffer("0.6.2");
   const zip062Sha = sha512Base64(zip062);
   const zip063 = createDummyZipBuffer("0.6.3");
@@ -419,69 +449,73 @@ async function main() {
   });
   const feedRequests = [];
   const zipRequests = [];
+  let feedServer = null;
+  let feedUrl = isRealServerMode ? `${realServerUrl}/api/desktop-update` : "";
 
-  const feedServer = http.createServer((req, res) => {
-    feedRequests.push(req.url);
-    if (feedMode === "fail-500") {
-      res.writeHead(500, { "Content-Type": "text/plain" });
-      res.end("simulated feed failure");
-      return;
-    }
-    const is063 = feedVersion === "0.6.3";
-    const filename = is063
-      ? "FlopsDesktop-0.6.3-arm64-mac.zip"
-      : "FlopsDesktop-0.6.2-arm64-mac.zip";
-    const buf = is063 ? zip063 : zip062;
-    const sha = is063 ? zip063Sha : zip062Sha;
-
-    if (req.url.startsWith("/latest-mac.yml")) {
-      const yml = [
-        `version: ${feedVersion}`,
-        "files:",
-        `  - url: ${filename}`,
-        `    sha512: ${sha}`,
-        `    size: ${buf.length}`,
-        `path: ${filename}`,
-        `sha512: ${sha}`,
-        `releaseDate: '2026-12-28T02:00:00.000Z'`,
-        "",
-      ].join("\n");
-      res.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8" });
-      res.end(yml);
-      return;
-    }
-
-    if (req.url.includes(filename)) {
-      zipRequests.push(req.url);
-      res.writeHead(200, {
-        "Content-Type": "application/zip",
-        "Content-Length": buf.length,
-      });
-      if (feedMode === "paused-mid-download") {
-        const split1 = Math.floor(buf.length * 0.25);
-        const split2 = Math.floor(buf.length * 0.45);
-        res.write(buf.subarray(0, split1));
-        setTimeout(() => {
-          res.write(buf.subarray(split1, split2));
-          setTimeout(() => {
-            midChunkSentResolve();
-          }, 80);
-        }, 1150);
-        releaseSecondHalf = () => {
-          res.end(buf.subarray(split2));
-        };
+  if (!isRealServerMode) {
+    feedServer = http.createServer((req, res) => {
+      feedRequests.push(req.url);
+      if (feedMode === "fail-500") {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end("simulated feed failure");
         return;
       }
-      res.end(buf);
-      return;
-    }
+      const is063 = feedVersion === "0.6.3";
+      const filename = is063
+        ? "FlopsDesktop-0.6.3-arm64-mac.zip"
+        : "FlopsDesktop-0.6.2-arm64-mac.zip";
+      const buf = is063 ? zip063 : zip062;
+      const sha = is063 ? zip063Sha : zip062Sha;
 
-    res.writeHead(404);
-    res.end("not found");
-  });
+      if (req.url.startsWith("/latest-mac.yml")) {
+        const yml = [
+          `version: ${feedVersion}`,
+          "files:",
+          `  - url: ${filename}`,
+          `    sha512: ${sha}`,
+          `    size: ${buf.length}`,
+          `path: ${filename}`,
+          `sha512: ${sha}`,
+          `releaseDate: '2026-12-28T02:00:00.000Z'`,
+          "",
+        ].join("\n");
+        res.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8" });
+        res.end(yml);
+        return;
+      }
 
-  await new Promise((resolve) => feedServer.listen(0, "127.0.0.1", resolve));
-  const feedUrl = `http://127.0.0.1:${feedServer.address().port}`;
+      if (req.url.includes(filename)) {
+        zipRequests.push(req.url);
+        res.writeHead(200, {
+          "Content-Type": "application/zip",
+          "Content-Length": buf.length,
+        });
+        if (feedMode === "paused-mid-download") {
+          const split1 = Math.floor(buf.length * 0.25);
+          const split2 = Math.floor(buf.length * 0.45);
+          res.write(buf.subarray(0, split1));
+          setTimeout(() => {
+            res.write(buf.subarray(split1, split2));
+            setTimeout(() => {
+              midChunkSentResolve();
+            }, 80);
+          }, 1150);
+          releaseSecondHalf = () => {
+            res.end(buf.subarray(split2));
+          };
+          return;
+        }
+        res.end(buf);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise((resolve) => feedServer.listen(0, "127.0.0.1", resolve));
+    feedUrl = `http://127.0.0.1:${feedServer.address().port}`;
+  }
 
   const fakeAdapter = {
     version: "0.6.1",
@@ -604,61 +638,109 @@ async function main() {
     const exec = (js) => win.webContents.executeJavaScript(js, true);
     await waitFor(() => exec("Boolean(window.__probe)"), { label: "probe ready" });
 
-    // A. Verify REAL Core forwarded exact desktop_platform (query + header) to mock FlopsServer SSE
-    await waitFor(() => sseRequestLog.length >= 1, { label: "real Core SSE connection" });
-    assert.equal(sseRequestLog[0].queryPlatform, currentPlatformKey);
-    assert.equal(sseRequestLog[0].headerPlatform, currentPlatformKey);
+    // A. Verify initial connect_snapshot arrived through REAL Core SSE
+    let realConnectSnapshotEvent = null;
+    let realPublishEvent = null;
+    let realReconnectSnapshotEvent = null;
 
-    // Wait for initial connect_snapshot + invalid/leading-zero/beta/wrong-platform events to arrive in renderer
-    await waitFor(
-      () => exec("window.__probe.getSeenEvents().length >= 6"),
-      { label: "initial connect_snapshot and filtered noise events received through real Core" },
-    );
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(feedRequests.length, 0, "same-version / leading-zero / beta / wrong-platform must not fetch feed");
-    assert.equal(await exec("document.querySelector('.desktop-update-ring')"), null);
+    if (isRealServerMode) {
+      realConnectSnapshotEvent = await waitFor(
+        () =>
+          exec(`(() => {
+            const match = window.__probe.getSeenEvents().find(
+              (x) => x.ev && x.ev.type === "desktop_release_latest" && x.ev.reason === "connect_snapshot"
+            );
+            return match ? match.ev : null;
+          })()`),
+        { timeoutMs: 15000, label: "real FlopsServer connect_snapshot via Core SSE" },
+      );
+      assert.equal(realConnectSnapshotEvent.platform, currentPlatformKey);
+      assert.equal(realConnectSnapshotEvent.version, "0.6.1");
+      assert.equal(realConnectSnapshotEvent.channel, "stable");
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(await exec("document.querySelector('.desktop-update-ring')"), null);
 
-    // B. Push live release_published (0.6.2 + hostile URL) through REAL SSE -> REAL Core -> streamInbox.js -> Electron updater!
-    snapshotVersion = "0.6.2";
-    broadcastSse({
-      type: "desktop_release_latest",
-      platform: currentPlatformKey,
-      version: "0.6.2",
-      channel: "stable",
-      release_date: "2026-12-28T02:00:00Z",
-      reason: "release_published",
-      url: "https://untrusted.invalid/hijack.zip",
-      download_url: "https://untrusted.invalid/hijack.zip",
-    });
+      // B. Trigger REAL cross-process official publish on remote FlopsServer sandbox (Redis Pub/Sub -> SSE -> Core -> Electron)!
+      await callControl("/publish-0.6.2");
 
-    await Promise.race([
-      midChunkSent,
-      new Promise((_, rej) =>
-        setTimeout(() => rej(new Error(`midChunkSent timeout; feedRequests=${JSON.stringify(feedRequests)}`)), 10000),
-      ),
-    ]);
+      realPublishEvent = await waitFor(
+        () =>
+          exec(`(() => {
+            const match = window.__probe.getSeenEvents().find(
+              (x) => x.ev && x.ev.type === "desktop_release_latest" && x.ev.reason === "release_published" && x.ev.version === "0.6.2"
+            );
+            return match ? match.ev : null;
+          })()`),
+        { timeoutMs: 15000, label: "real FlopsServer cross-process release_published via Core SSE" },
+      );
+      assert.equal(realPublishEvent.platform, currentPlatformKey);
+      assert.equal(realPublishEvent.channel, "stable");
 
-    await waitFor(
-      () =>
-        exec(`(() => {
-          const el = document.querySelector('.desktop-update-ring.is-downloading');
-          if (!el) return false;
-          const now = Number(el.getAttribute('aria-valuenow'));
-          return now > 0 && now < 100 ? now : false;
-        })()`),
-      { label: "real downloading progress in capsule" },
-    );
+      await waitFor(
+        () =>
+          exec(`(() => {
+            const el = document.querySelector('.desktop-update-ring.is-downloading');
+            if (!el) return false;
+            const now = Number(el.getAttribute('aria-valuenow'));
+            return now > 0 && now < 100 ? now : false;
+          })()`),
+        { timeoutMs: 15000, label: "real downloading progress in capsule from real server feed" },
+      );
+    } else {
+      await waitFor(() => sseRequestLog.length >= 1, { label: "real Core SSE connection" });
+      assert.equal(sseRequestLog[0].queryPlatform, currentPlatformKey);
+      assert.equal(sseRequestLog[0].headerPlatform, currentPlatformKey);
 
-    // C. Drop SSE mid-download -> REAL streamInbox.js auto-reconnects (~2s) -> fresh connect_snapshot (0.6.2) -> ZERO duplicate zip download!
-    dropAllSse();
-    await waitFor(() => sseRequestLog.length >= 2, {
-      timeoutMs: 8000,
-      label: "real streamInbox.js reconnect through Core",
-    });
-    assert.equal(sseRequestLog[1].queryPlatform, currentPlatformKey);
-    assert.equal(sseRequestLog[1].headerPlatform, currentPlatformKey);
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(zipRequests.length, 1, "reconnect connect_snapshot mid-download must not start duplicate zip download");
+      await waitFor(
+        () => exec("window.__probe.getSeenEvents().length >= 6"),
+        { label: "initial connect_snapshot and filtered noise events received through real Core" },
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(feedRequests.length, 0, "same-version / leading-zero / beta / wrong-platform must not fetch feed");
+      assert.equal(await exec("document.querySelector('.desktop-update-ring')"), null);
+
+      // B. Push live release_published (0.6.2 + hostile URL) through REAL SSE -> REAL Core -> streamInbox.js -> Electron updater!
+      snapshotVersion = "0.6.2";
+      broadcastSse({
+        type: "desktop_release_latest",
+        platform: currentPlatformKey,
+        version: "0.6.2",
+        channel: "stable",
+        release_date: "2026-12-28T02:00:00Z",
+        reason: "release_published",
+        url: "https://untrusted.invalid/hijack.zip",
+        download_url: "https://untrusted.invalid/hijack.zip",
+      });
+
+      await Promise.race([
+        midChunkSent,
+        new Promise((_, rej) =>
+          setTimeout(() => rej(new Error(`midChunkSent timeout; feedRequests=${JSON.stringify(feedRequests)}`)), 10000),
+        ),
+      ]);
+
+      await waitFor(
+        () =>
+          exec(`(() => {
+            const el = document.querySelector('.desktop-update-ring.is-downloading');
+            if (!el) return false;
+            const now = Number(el.getAttribute('aria-valuenow'));
+            return now > 0 && now < 100 ? now : false;
+          })()`),
+        { label: "real downloading progress in capsule" },
+      );
+
+      // C. Drop SSE mid-download -> REAL streamInbox.js auto-reconnects (~2s) -> fresh connect_snapshot (0.6.2) -> ZERO duplicate zip download!
+      dropAllSse();
+      await waitFor(() => sseRequestLog.length >= 2, {
+        timeoutMs: 8000,
+        label: "real streamInbox.js reconnect through Core",
+      });
+      assert.equal(sseRequestLog[1].queryPlatform, currentPlatformKey);
+      assert.equal(sseRequestLog[1].headerPlatform, currentPlatformKey);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(zipRequests.length, 1, "reconnect connect_snapshot mid-download must not start duplicate zip download");
+    }
 
     // Verify placement, animation, hover+focus tooltip, Escape dismiss, reduced motion, no install on click while downloading
     const downloadingCheck = await exec(`(async () => {
@@ -717,7 +799,11 @@ async function main() {
     win.webContents.debugger.detach();
 
     // D. Finish real zip download -> real SHA-512 verification -> ready state (NO auto-restart / NO silent install)
-    releaseSecondHalf();
+    if (isRealServerMode) {
+      await callControl("/release-zip");
+    } else {
+      releaseSecondHalf();
+    }
     await waitFor(
       () => exec("Boolean(document.querySelector('.desktop-update-ring.is-ready'))"),
       { label: "ready full ring + upward arrow" },
@@ -732,7 +818,22 @@ async function main() {
       () => exec("Boolean(window.__probe && document.querySelector('.desktop-update-ring.is-ready'))"),
       { label: "hydrated ready state after window reload" },
     );
-    assert.equal(zipRequests.length, 1);
+    if (isRealServerMode) {
+      realReconnectSnapshotEvent = await waitFor(
+        () =>
+          exec(`(() => {
+            const match = window.__probe.getSeenEvents().find(
+              (x) => x.ev && x.ev.type === "desktop_release_latest" && x.ev.reason === "connect_snapshot" && x.ev.version === "0.6.2"
+            );
+            return match ? match.ev : null;
+          })()`),
+        { timeoutMs: 10000, label: "real FlopsServer post-publish connect_snapshot (0.6.2) on reload" },
+      );
+      const stats = await callControl("/stats");
+      assert.equal(stats.zipRequests, 1, "already-downloaded version must not re-download on real server reconnect");
+    } else {
+      assert.equal(zipRequests.length, 1);
+    }
 
     // E. UI layout matrix: light/dark × 400px/1100px × 0/1/3 usage rings
     let layoutCases = 0;
@@ -788,71 +889,84 @@ async function main() {
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(runQuitAndInstallCalls, 1);
 
-    // G. Failure + manual retry flow with real HTTP 500 -> recovery
-    const retryUpdater = new MacUpdater(null, fakeAdapter);
-    retryUpdater.httpExecutor = new ElectronHttpExecutor((authInfo, cb) =>
-      retryUpdater.emit("login", authInfo, cb),
-    );
-    retryUpdater.setFeedURL({ provider: "generic", url: feedUrl });
-    retryUpdater.nativeUpdater = Object.assign(new (require("node:events"))(), {
-      setFeedURL() {},
-      checkForUpdates() {},
-      quitAndInstall() {},
-    });
-    retryUpdater.forceDevUpdateConfig = true;
-    retryUpdater.disableDifferentialDownload = true;
+    // G. Failure + manual retry flow (standalone mode with local fail-500 mock feed)
+    if (!isRealServerMode) {
+      const retryUpdater = new MacUpdater(null, fakeAdapter);
+      retryUpdater.httpExecutor = new ElectronHttpExecutor((authInfo, cb) =>
+        retryUpdater.emit("login", authInfo, cb),
+      );
+      retryUpdater.setFeedURL({ provider: "generic", url: feedUrl });
+      retryUpdater.nativeUpdater = Object.assign(new (require("node:events"))(), {
+        setFeedURL() {},
+        checkForUpdates() {},
+        quitAndInstall() {},
+      });
+      retryUpdater.forceDevUpdateConfig = true;
+      retryUpdater.disableDifferentialDownload = true;
 
-    const retryController = createDesktopUpdaterController({
-      app: { getVersion: () => "0.6.1" },
-      autoUpdater: retryUpdater,
-      getMainWindow: () => win,
-      runQuitAndInstallUpdate: async () => {},
-      businessNetwork: { requireReady: () => {} },
-      configureAutoUpdater: true,
-    });
-    retryController.attach();
+      const retryController = createDesktopUpdaterController({
+        app: { getVersion: () => "0.6.1" },
+        autoUpdater: retryUpdater,
+        getMainWindow: () => win,
+        runQuitAndInstallUpdate: async () => {},
+        businessNetwork: { requireReady: () => {} },
+        configureAutoUpdater: true,
+      });
+      retryController.attach();
 
-    feedVersion = "0.6.3";
-    feedMode = "fail-500";
-    await retryController.handleServerRelease({
-      type: "desktop_release_latest",
-      channel: "stable",
-      reason: "release_published",
-      platform: currentPlatformKey,
-      version: "0.6.3",
-    });
-    await waitFor(() => retryController.getState().status === "error", { label: "HTTP 500 error state" });
-    await waitFor(() => exec("Boolean(document.querySelector('.desktop-update-ring.is-error'))"), {
-      label: "error retry button rendered",
-    });
+      feedVersion = "0.6.3";
+      feedMode = "fail-500";
+      await retryController.handleServerRelease({
+        type: "desktop_release_latest",
+        channel: "stable",
+        reason: "release_published",
+        platform: currentPlatformKey,
+        version: "0.6.3",
+      });
+      await waitFor(() => retryController.getState().status === "error", { label: "HTTP 500 error state" });
+      await waitFor(() => exec("Boolean(document.querySelector('.desktop-update-ring.is-error'))"), {
+        label: "error retry button rendered",
+      });
 
-    feedMode = "fast";
-    await retryController.checkForUpdates({ source: "manual" });
-    await waitFor(() => retryController.getState().status === "downloaded", {
-      label: "recovered retry download of 0.6.3",
-    });
-    assert.equal(retryController.getState().downloadedVersion, "0.6.3");
+      feedMode = "fast";
+      await retryController.checkForUpdates({ source: "manual" });
+      await waitFor(() => retryController.getState().status === "downloaded", {
+        label: "recovered retry download of 0.6.3",
+      });
+      assert.equal(retryController.getState().downloadedVersion, "0.6.3");
 
-    retryController.detach();
-    retryUpdater.closeServerIfExists();
+      retryController.detach();
+      retryUpdater.closeServerIfExists();
+    }
 
+    const finalStats = isRealServerMode ? await callControl("/stats") : null;
     console.log(
       JSON.stringify(
         {
           ok: true,
+          mode: isRealServerMode ? "real-flops-server-e2e" : "standalone-local-core",
           verified: {
             platform: currentPlatformKey,
-            realCoreSseConnections: sseRequestLog.length,
-            allCoreConnectionsCarriedStrictPlatform: sseRequestLog.every(
-              (r) => r.queryPlatform === currentPlatformKey && r.headerPlatform === currentPlatformKey,
-            ),
-            realElectronUpdaterZipDownloads: zipRequests.length,
+            ...(isRealServerMode
+              ? {
+                  realConnectSnapshotEvent,
+                  realPublishEvent,
+                  realReconnectSnapshotEvent,
+                  realZipDownloads: finalStats.zipRequests,
+                }
+              : {
+                  realCoreSseConnections: sseRequestLog.length,
+                  allCoreConnectionsCarriedStrictPlatform: sseRequestLog.every(
+                    (r) => r.queryPlatform === currentPlatformKey && r.headerPlatform === currentPlatformKey,
+                  ),
+                  realElectronUpdaterZipDownloads: zipRequests.length,
+                  failureAndRetryRecoveredVersion: "0.6.3",
+                }),
             midDownloadPercentObserved: downloadingCheck.valuenow,
             reducedMotionDisabledAnimation: true,
             installCallsAfterTripleClick: runQuitAndInstallCalls,
             autoInstallOnAppQuit: realUpdater.autoInstallOnAppQuit,
             layoutMatrixCases: layoutCases,
-            failureAndRetryRecoveredVersion: "0.6.3",
           },
         },
         null,
@@ -864,8 +978,8 @@ async function main() {
     realUpdater.closeServerIfExists();
     if (win && !win.isDestroyed()) win.destroy();
     dropAllSse();
-    sseServer.close();
-    feedServer.close();
+    if (sseServer) sseServer.close();
+    if (feedServer) feedServer.close();
     try {
       core.proc.kill("SIGTERM");
     } catch (_e) {}
