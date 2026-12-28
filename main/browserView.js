@@ -1451,6 +1451,9 @@ function getConv(gkey) {
        *  仅供渲染层对齐「跟随 Agent 本机画面 ↔ 标签选中 ↔ 地址栏」，绝不覆盖跨设备共享选中态。 */
       _presentationSource: "user",
       _presentationSeq: 0,
+      /** 用户侧切换单调序号（按渲染器会话 epoch 隔离）：丢弃弱网/乱序迟到的旧 tab.activate / sharedtab.default。 */
+      _lastUserSwitchEpoch: "",
+      _lastUserSwitchSeq: 0,
       /** agent 命令在飞的计数 + 最后一次结束时刻 —— 给 window.open 做归因用（见 agentJustActed）。 */
       _agentCmdInFlight: 0,
       _agentCmdEndedAt: 0,
@@ -9655,25 +9658,45 @@ function activateVisualRun(conv, runId) {
   conv._agentVisualEpoch = (conv._agentVisualEpoch || 0) + 1;
 }
 
-async function setAgentControlVisual(win, active, point = null, runId = undefined, convKey = undefined) {
+async function setAgentControlVisual(win, active, point = null, runId = undefined, convKey = undefined, opts = {}) {
   if (!win) return { ok: true, cleared: !active };
   if (!active) {
+    const expectedGen = opts?.expectedGen != null ? Number(opts.expectedGen) : null;
+    const expectedRunId = opts?.expectedRunId !== undefined ? String(opts.expectedRunId || '') : null;
+    if (expectedGen !== null && Number(win._agentVisualGen || 0) !== expectedGen) {
+      return { ok: true, cleared: false, superseded: true };
+    }
+    if (expectedRunId !== null && win._agentControlVisual && String(win._agentControlVisual.runId || '') !== expectedRunId) {
+      return { ok: true, cleared: false, superseded: true };
+    }
     const goneBefore = windows.get(win.id) !== win || !win.view?.webContents || win.view.webContents.isDestroyed() || navigationFailure(win.navigation?.snapshot());
     if (goneBefore) {
-      win._agentControlVisual = null;
+      if (expectedGen === null || Number(win._agentVisualGen || 0) === expectedGen) {
+        win._agentControlVisual = null;
+      }
       return { ok: true, cleared: true };
     }
     let removed = false;
     try {
+      const genGuard = expectedGen !== null ? String(expectedGen) : '';
       const res = await jsInWinBounded(win, `(() => {
         const id = ${JSON.stringify(AGENT_VISUAL_ID)};
+        const expectedGen = ${JSON.stringify(genGuard)};
         const root = document.getElementById(id);
-        if (root) root.remove();
+        if (!root) return true;
+        if (expectedGen && root.dataset && root.dataset.visualGen && root.dataset.visualGen !== expectedGen) {
+          return 'superseded';
+        }
+        root.remove();
         return !document.getElementById(id);
       })()`);
+      if (res === 'superseded') return { ok: true, cleared: false, superseded: true };
       removed = res === true;
     } catch (_e) {
       removed = false;
+    }
+    if (expectedGen !== null && Number(win._agentVisualGen || 0) !== expectedGen) {
+      return { ok: true, cleared: false, superseded: true };
     }
     if (!removed) {
       const goneAfter = windows.get(win.id) !== win || !win.view?.webContents || win.view.webContents.isDestroyed() || navigationFailure(win.navigation?.snapshot());
@@ -9695,7 +9718,9 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
   const visualPoint = point || win._agentControlVisual?.point || AGENT_VISUAL_DEFAULT_POINT;
   const nextRunId = runId === undefined ? previousRunId : String(runId || '');
   const nextConvKey = convKey === undefined ? previousConvKey : String(convKey || '');
-  win._agentControlVisual = { point: visualPoint, runId: nextRunId, convKey: nextConvKey };
+  const visualGen = Number(win._agentVisualGen || 0) + 1;
+  win._agentVisualGen = visualGen;
+  win._agentControlVisual = { point: visualPoint, runId: nextRunId, convKey: nextConvKey, gen: visualGen };
   const corners = presentingConvForWindow(win.id)?.corners || null;
   const bottomLeftRadius = Math.max(0, Number(corners?.bl) || 0);
   const bottomRightRadius = Math.max(0, Number(corners?.br) || 0);
@@ -9715,6 +9740,7 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
         cursor.innerHTML = '<svg width="25" height="25" viewBox="0 0 25 25" aria-hidden="true" style="overflow:visible"><path d="M4.13 2.03 L18.03 6.81 Q22.67 8.41 18.68 11.26 L18.26 11.56 Q14.35 14.35 11.56 18.26 L11.26 18.68 Q8.41 22.67 6.81 18.03 L2.03 4.13 Q0.92 0.92 4.13 2.03Z" fill="#4f8cff" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
         (document.body || document.documentElement).appendChild(root);
       }
+      if (root.dataset) root.dataset.visualGen = ${JSON.stringify(String(visualGen))};
       root.querySelector('[data-border]').style.borderRadius =
         '0 0 ${bottomRightRadius}px ${bottomLeftRadius}px';
       const cursor = root.querySelector('[data-cursor]');
@@ -9826,6 +9852,64 @@ async function clearAgentControlVisuals(gkey, runId = '', clearActivity = true, 
   }
   if (clearActivity) clearAgentActivity(gkey, runId);
   return { ok: true, clearedCount, skippedCount, failedWindowIds: [] };
+}
+
+/**
+ * Snapshot currently-drawn agent visuals for a manual tab switch and remove
+ * them asynchronously AFTER `conv.activeWindowId` + `applyBounds()` complete.
+ *
+ * Why: awaiting `jsInWinBounded(..., 3000)` before switching stalls tab changes
+ * for up to 3s whenever the old tab's renderer is busy. Tagging each snapshot
+ * with `(expectedGen, expectedRunId)` guarantees a slow background cleanup can
+ * never clear a newer agent run or new visual overlay.
+ */
+function snapshotAgentVisualsForManualSwitch(gkey) {
+  const key = groupKeyOf(gkey);
+  const conv = convs.get(key);
+  const candidates = new Set();
+  for (const id of (conv?.windowIds || [])) {
+    const w = getWindow(id);
+    if (w) candidates.add(w);
+  }
+  for (const w of windows.values()) {
+    if (w?._agentControlVisual?.convKey === key) candidates.add(w);
+  }
+  const snapshots = [];
+  for (const win of candidates) {
+    if (!win?._agentControlVisual) continue;
+    if (classifyWindowVisualClear(win, key, conv, '') !== 'clear') continue;
+    snapshots.push({
+      win,
+      expectedGen: Number(win._agentVisualGen || 0),
+      expectedRunId: String(win._agentControlVisual.runId || ''),
+    });
+  }
+  return snapshots;
+}
+
+function clearAgentVisualSnapshotsAsync(snapshots) {
+  if (!Array.isArray(snapshots) || !snapshots.length) return;
+  void Promise.all(
+    snapshots.map(({ win, expectedGen, expectedRunId }) =>
+      setAgentControlVisual(win, false, null, undefined, undefined, { expectedGen, expectedRunId }).catch(() => ({ ok: false }))),
+  );
+}
+
+function acceptUserSwitchSeq(conv, args) {
+  const seq = Number(args?.switchSeq);
+  const epoch = String(args?.switchEpoch || '').trim();
+  if (!epoch || !Number.isFinite(seq) || seq <= 0) return { accepted: true, epoch: '', seq: 0 };
+  if (conv._lastUserSwitchEpoch === epoch && seq < Number(conv._lastUserSwitchSeq || 0)) {
+    return { accepted: false, epoch, seq };
+  }
+  conv._lastUserSwitchEpoch = epoch;
+  conv._lastUserSwitchSeq = seq;
+  return { accepted: true, epoch, seq };
+}
+
+function isUserSwitchStillCurrent(conv, ticket) {
+  if (!ticket?.epoch) return true;
+  return conv._lastUserSwitchEpoch === ticket.epoch && Number(conv._lastUserSwitchSeq || 0) === ticket.seq;
 }
 
 const AGENT_MOVE_TIMING = Object.freeze({ mean: 250, sigma: 25, min: 200, max: 300 });
@@ -10897,11 +10981,20 @@ async function runCommand(command, a, gkey, ctx) {
       const tabId = String(a.sharedTabId || "").trim();
       const generation = Number(a.generation || 0);
       if (!tabId || !generation) return { ok: false, error: "sharedtab.default requires identity" };
+      if (!isAgent) {
+        const ticket = acceptUserSwitchSeq(conv, a);
+        if (!ticket.accepted) return { ok: true, stale: true, ...convWindowsPayload(conv) };
+      }
       if (Number(locallyClosedSharedTabs.get(tabId) || 0) === generation) return { ok: false, ignored: true, error: "shared tab is locally closed" };
+      const visualSnapshots = !isAgent ? snapshotAgentVisualsForManualSwitch(gkey) : [];
       const existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
       if (existing) {
+        if (!isAgent && conv._sharedSelection && conv._sharedSelection.shared_tab_id !== tabId) {
+          conv._sharedSelection = null;
+        }
         attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
+        clearAgentVisualSnapshotsAsync(visualSnapshots);
         return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
       }
       // Do not call createDefaultSession(..., true): that helper is the
@@ -10914,8 +11007,12 @@ async function runCommand(command, a, gkey, ctx) {
       win._syncedAt = 0;
       win.sharedTabId = tabId;
       win.sharedGeneration = generation;
+      if (!isAgent && conv._sharedSelection && conv._sharedSelection.shared_tab_id !== tabId) {
+        conv._sharedSelection = null;
+      }
       attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
       broadcastConvState(gkey);
+      clearAgentVisualSnapshotsAsync(visualSnapshots);
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
     case "sharedtab.reap": {
@@ -11066,8 +11163,16 @@ async function runCommand(command, a, gkey, ctx) {
     case "tab.activate": {
       // 同样容忍完整 id：agent 可能拿的是 local_browser_windows 给的那一个（见 normalizeObjectId）。
       const tid = normalizeObjectId(a.id);
+      const switchTicket = !isAgent ? acceptUserSwitchSeq(conv, a) : { accepted: true, epoch: '', seq: 0 };
+      if (!switchTicket.accepted) {
+        return { ok: true, stale: true, ...convWindowsPayload(conv) };
+      }
       if (conv.windowIds.includes(tid) && !conv._closingIds?.has(tid)) {
         const current = getWindow(tid);
+        const expectedSharedTabId = String(a.sharedTabId || "").trim();
+        if (expectedSharedTabId && current?.sharedTabId && current.sharedTabId !== expectedSharedTabId) {
+          return { ok: false, error: `window shared-tab mismatch: ${a.id}`, ...convWindowsPayload(conv) };
+        }
         // A background shared popup briefly exists as an awaiting local chip.
         // The originating native Cmd-click can leak its tail click into that
         // optimistic shell chip after OpenURLFromTab rearranges native views.
@@ -11079,9 +11184,13 @@ async function runCommand(command, a, gkey, ctx) {
           return { ok: true, ignoredBackgroundClaimActivation: true, ...convWindowsPayload(conv) };
         }
         if (current) current._backgroundPopup = false;
+        const visualSnapshots = !isAgent ? snapshotAgentVisualsForManualSwitch(gkey) : [];
         if (!current || (isBlankPage(current.view.webContents.getURL()) && (a.url || current._restoreEligible))) {
           const restored = await restoreSession(a.id, { ownerConvId: a.ownerConversationId || gkey, url: a.url, title: a.title }, gkey);
           if (!restored) return { ok: false, error: 'Window closed during restoration' };
+          if (!isAgent && !isUserSwitchStillCurrent(conv, switchTicket)) {
+            return { ok: true, stale: true, ...convWindowsPayload(conv) };
+          }
         }
         if (isAgent) {
           // **agent 切标签只切它自己的工作指针**，不拽用户视图（跟随开着时由 execCommand 末尾切）。
@@ -11091,11 +11200,19 @@ async function runCommand(command, a, gkey, ctx) {
         } else {
           conv.activeWindowId = tid;
           conv._presentationSource = "user";
+          // Clear any memory-only popup claim selection relay once the user
+          // explicitly activates a different tab so remounts/state snapshots
+          // cannot replay an obsolete popup selection.
+          const targetSharedId = String(a.sharedTabId || current?.sharedTabId || "").trim();
+          if (conv._sharedSelection && (!targetSharedId || conv._sharedSelection.shared_tab_id !== targetSharedId)) {
+            conv._sharedSelection = null;
+          }
           // 人选了哪个标签，agent 的默认目标就跟着走（旧行为）—— 但 agent 正在动手时不动它，
           // 理由同 attachWindowToConv 里那段注释（别把它进行中的操作甩到另一个窗口上）。
           if (!a.preserveAgent && (!agentJustActed(conv) || !conv.agentWindowId)) conv.agentWindowId = tid;
           applyBounds();
           proxyRefresh.activate(getWindow(tid));
+          clearAgentVisualSnapshotsAsync(visualSnapshots);
         }
         broadcastConvState(gkey);
         return { ok: true, ...convWindowsPayload(conv) };
@@ -12147,11 +12264,11 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "env.identify";
 
   if (origin !== "agent" || isControlOrMeta) {
-    if (origin !== "agent" && (command === "tab.activate" || command === "conversation.activate" || command === "navigate")) {
-      // A manual tab switch removes the old tab's border/pointer, but its
-      // display-only activity bubbles stay scoped to that tab and can return
-      // when the user comes back. Run/tool cleanup still clears them normally.
-      await clearAgentControlVisuals(gkey, '', command !== "tab.activate");
+    if (origin !== "agent" && (command === "conversation.activate" || command === "navigate")) {
+      // Manual tab.activate clears old page visuals asynchronously inside its
+      // handler with per-window generation guards so a busy old renderer cannot
+      // stall tab switching by 3s and delayed cleanup cannot touch a new run.
+      await clearAgentControlVisuals(gkey, '', true);
     }
     return runCommand(command, a, gkey, cx);
   }

@@ -17,6 +17,21 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX, Cable, History, Database, ShieldCheck, Settings } from "lucide-react";
 import { dispatchCobrowserReload } from "../utils/cobrowserReload.mjs";
+import {
+  SHARED_RESTORE_TIMEOUT_MS,
+  SHARED_SELECTION_MAX_CONFLICT_RETRIES,
+  SHARED_SELECTION_TIMEOUT_MS,
+  beginPendingSharedSelection,
+  canDispatchRemoteCanvasInput,
+  createRemoteFrameGate,
+  dispatchCobrowserPresentationSwitch,
+  reconcileIncomingSharedSelection,
+  recordSubmittedSelection,
+  resolveDisplaySharedSelection,
+  resolveRemoteSharedSelection,
+  shouldPresentLocalNativeView,
+  shouldRunLegacySelectionRestore,
+} from "../utils/cobrowserTabSwitch.mjs";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 import { closeInternalTab, isSafeHttpUrl, openOrReuseInternalTab, parseInternalTabUrl } from "../lib/cobrowserInternalTabs.mjs";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
@@ -43,6 +58,8 @@ import {
 let relayTimingSequence = 0;
 
 const HOME_URL = "flops://newtab";
+const EMPTY_LIST = Object.freeze([]);
+const EMPTY_SHARED_SELECTION = Object.freeze({ shared_tab_id: "", revision: 0 });
 
 
 /** 关闭墓碑的有效期（见 closedTombstonesRef）。取 120s：实体最迟由执行端 60s 一轮的对账收掉
@@ -280,6 +297,20 @@ function OrdinaryCobrowserPane({
   const browser = api && api.browser ? api.browser : null;
   const myGroupKey = groupKeyOf(conversationId);
   const localDeviceId = String(session?.device_id || "").trim();
+  // Monotonic conversation visit epoch (survives A -> B -> A): computed
+  // synchronously during render so the transition frame of a conversation
+  // switch never exposes the previous conversation's tabs/selection to effects,
+  // and every in-flight async response/timer validates exact visit identity.
+  const convEpochStateRef = useRef({ id: conversationId, epoch: 1 });
+  if (convEpochStateRef.current.id !== conversationId) {
+    convEpochStateRef.current = {
+      id: conversationId,
+      epoch: convEpochStateRef.current.epoch + 1,
+    };
+  }
+  const convEpoch = convEpochStateRef.current.epoch;
+  const conversationEpochRef = useRef(convEpoch);
+  conversationEpochRef.current = convEpoch;
 
   // ── 在线执行端列表 ───────────────────────────────────────────────────────────
   const [devices, setDevices] = useState([]);
@@ -307,29 +338,135 @@ function OrdinaryCobrowserPane({
   // 主进程注册表是本机内存，重启即失忆、跨设备互不可见。服务器上那份是**元数据**镜像：
   // 这个对话在哪些执行端上开过哪些窗口。它同时是下面跨机判定的输入——「窗口在哪台机器」
   // 是客观事实，必须由它来决定「这一列显示哪台机器的浏览器」。
-  const [serverWindows, setServerWindows] = useState([]);
-  useEffect(() => setServerWindows([]), [conversationId]);
+  const [serverWindowsBucket, setServerWindowsBucket] = useState(() => ({ epoch: convEpoch, items: EMPTY_LIST }));
+  const serverWindows = serverWindowsBucket.epoch === convEpoch ? serverWindowsBucket.items : EMPTY_LIST;
+  const setServerWindows = useCallback((updater, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setServerWindowsBucket((prev) => {
+      const cur = prev.epoch === epoch ? prev.items : EMPTY_LIST;
+      const items = typeof updater === "function" ? updater(cur) : updater;
+      return { epoch, items };
+    });
+  }, []);
 
   // v2 shared tabs are intentionally fetched separately from legacy windows.
   // A shared tab can exist with zero local WebContentsViews, so it must not be
   // inferred from `tabs` or from a remote device's current selection.
-  const [sharedTabs, setSharedTabs] = useState([]);
+  const [sharedTabsBucket, setSharedTabsBucket] = useState(() => ({ epoch: convEpoch, items: EMPTY_LIST }));
+  const sharedTabs = sharedTabsBucket.epoch === convEpoch ? sharedTabsBucket.items : EMPTY_LIST;
+  const setSharedTabs = useCallback((updater, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setSharedTabsBucket((prev) => {
+      const cur = prev.epoch === epoch ? prev.items : EMPTY_LIST;
+      const items = typeof updater === "function" ? updater(cur) : updater;
+      return { epoch, items };
+    });
+  }, []);
   const [sharedOrderRevision, setSharedOrderRevision] = useState(0);
-  const sharedOrderRevisionRef = useRef(0);
+  const sharedOrderRevisionRef = useRef({ epoch: convEpoch, value: 0 });
+  if (sharedOrderRevisionRef.current.epoch !== convEpoch) {
+    sharedOrderRevisionRef.current = { epoch: convEpoch, value: 0 };
+  }
   const [pendingSharedOrder, setPendingSharedOrder] = useState(null);
   // An empty array before the first successful shared-list response is unknown,
   // not evidence that this workspace has no v2 identities.
-  const [sharedTabsFetchedFor, setSharedTabsFetchedFor] = useState("");
+  const [sharedTabsFetchedBucket, setSharedTabsFetchedBucket] = useState(() => ({ epoch: convEpoch, cid: "" }));
+  const sharedTabsFetchedFor = sharedTabsFetchedBucket.epoch === convEpoch ? sharedTabsFetchedBucket.cid : "";
+  const setSharedTabsFetchedFor = useCallback((cid, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setSharedTabsFetchedBucket({ epoch, cid: String(cid || "") });
+  }, []);
   const [sharedBootstrapFailure, setSharedBootstrapFailure] = useState("");
-  const [sharedSelection, setSharedSelection] = useState({ shared_tab_id: "", revision: 0 });
-  const sharedSelectionRef = useRef({ shared_tab_id: "", revision: 0 });
-  sharedSelectionRef.current = sharedSelection;
-  const [presentationSource, setPresentationSource] = useState("user");
-  const [presentationSeq, setPresentationSeq] = useState(0);
-  const [dismissedFollowSeq, setDismissedFollowSeq] = useState(0);
-  const presentationSeqRef = useRef(0);
-  presentationSeqRef.current = presentationSeq;
-  const [sharedChoice, setSharedChoice] = useState(null);
+  const [sharedSelectionBucket, setSharedSelectionBucket] = useState(() => ({ epoch: convEpoch, value: EMPTY_SHARED_SELECTION }));
+  const sharedSelection = sharedSelectionBucket.epoch === convEpoch ? sharedSelectionBucket.value : EMPTY_SHARED_SELECTION;
+  const sharedSelectionRef = useRef({ epoch: convEpoch, value: EMPTY_SHARED_SELECTION });
+  if (sharedSelectionRef.current.epoch !== convEpoch) {
+    sharedSelectionRef.current = { epoch: convEpoch, value: EMPTY_SHARED_SELECTION };
+  }
+  const readSharedSelection = useCallback(
+    (epoch = conversationEpochRef.current) => (
+      sharedSelectionRef.current.epoch === epoch ? sharedSelectionRef.current.value : EMPTY_SHARED_SELECTION
+    ),
+    [],
+  );
+  const writeSharedSelection = useCallback((value, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return false;
+    sharedSelectionRef.current = { epoch, value };
+    setSharedSelectionBucket({ epoch, value });
+    return true;
+  }, []);
+  const [pendingSharedSelectionBucket, setPendingSharedSelectionBucket] = useState(() => ({ epoch: convEpoch, value: null }));
+  const pendingSharedSelection = pendingSharedSelectionBucket.epoch === convEpoch ? pendingSharedSelectionBucket.value : null;
+  const pendingSharedSelectionRef = useRef({ epoch: convEpoch, value: null });
+  if (pendingSharedSelectionRef.current.epoch !== convEpoch) {
+    pendingSharedSelectionRef.current = { epoch: convEpoch, value: null };
+  }
+  const readPendingSharedSelection = useCallback(
+    (epoch = conversationEpochRef.current) => (
+      pendingSharedSelectionRef.current.epoch === epoch ? pendingSharedSelectionRef.current.value : null
+    ),
+    [],
+  );
+  const writePendingSharedSelection = useCallback((value, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return false;
+    pendingSharedSelectionRef.current = { epoch, value };
+    setPendingSharedSelectionBucket({ epoch, value });
+    return true;
+  }, []);
+  const sharedSelectionAbortRef = useRef(null);
+  const syncPendingSharedSelectionRef = useRef(null);
+  const switchEpochRef = useRef(typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `sw-${Date.now()}`);
+  const switchSeqRef = useRef(0);
+  const activationInFlightRef = useRef(0);
+  const reconcileMismatchAttemptedRef = useRef("");
+  const [presentationApplyNonce, setPresentationApplyNonce] = useState(0);
+  const [sharedRestoreBucket, setSharedRestoreBucket] = useState(() => ({ epoch: convEpoch, value: null }));
+  const sharedRestoreState = sharedRestoreBucket.epoch === convEpoch ? sharedRestoreBucket.value : null;
+  const setSharedRestoreState = useCallback((updater, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setSharedRestoreBucket((prev) => {
+      const cur = prev.epoch === epoch ? prev.value : null;
+      const value = typeof updater === "function" ? updater(cur) : updater;
+      return { epoch, value };
+    });
+  }, []);
+  const sharedRestoreTimerRef = useRef(null);
+  const [legacyRestoringId, setLegacyRestoringId] = useState("");
+  const remoteFrameGateRef = useRef(createRemoteFrameGate());
+  const clearRemoteCanvasRef = useRef(null);
+  const [remoteSwitching, setRemoteSwitching] = useState(false);
+  const [remoteSwitchError, setRemoteSwitchError] = useState("");
+  const displaySharedSelection = useMemo(
+    () => resolveDisplaySharedSelection(sharedSelection, pendingSharedSelection),
+    [sharedSelection, pendingSharedSelection],
+  );
+  const [presentationBucket, setPresentationBucket] = useState(() => ({
+    epoch: convEpoch,
+    source: "user",
+    seq: 0,
+    dismissedFollowSeq: 0,
+  }));
+  const presentationSource = presentationBucket.epoch === convEpoch ? presentationBucket.source : "user";
+  const presentationSeq = presentationBucket.epoch === convEpoch ? presentationBucket.seq : 0;
+  const dismissedFollowSeq = presentationBucket.epoch === convEpoch ? presentationBucket.dismissedFollowSeq : 0;
+  const presentationSeqRef = useRef({ epoch: convEpoch, value: 0 });
+  if (presentationSeqRef.current.epoch !== convEpoch) {
+    presentationSeqRef.current = { epoch: convEpoch, value: 0 };
+  }
+  const presentationMetaRef = useRef({ epoch: convEpoch, source: "user", seq: 0, dismissedFollowSeq: 0 });
+  if (presentationMetaRef.current.epoch !== convEpoch) {
+    presentationMetaRef.current = { epoch: convEpoch, source: "user", seq: 0, dismissedFollowSeq: 0 };
+  }
+  const [sharedChoiceBucket, setSharedChoiceBucket] = useState(() => ({ epoch: convEpoch, value: null }));
+  const sharedChoice = sharedChoiceBucket.epoch === convEpoch ? sharedChoiceBucket.value : null;
+  const setSharedChoice = useCallback((updater, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setSharedChoiceBucket((prev) => {
+      const cur = prev.epoch === epoch ? prev.value : null;
+      const value = typeof updater === "function" ? updater(cur) : updater;
+      return { epoch, value };
+    });
+  }, []);
   const [sharedPreview, setSharedPreview] = useState("");
   const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
   const [sharedBatchDeleteConfirm, setSharedBatchDeleteConfirm] = useState(null);
@@ -348,141 +485,340 @@ function OrdinaryCobrowserPane({
   // selection application prevents it from replaying tab.activate (and its
   // user-facing side effects) for every poll.
   const appliedSharedSelectionRef = useRef("");
+  const clearSharedRestoreTimer = useCallback(() => {
+    if (sharedRestoreTimerRef.current) {
+      clearTimeout(sharedRestoreTimerRef.current);
+      sharedRestoreTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => () => {
+    clearSharedRestoreTimer();
+    sharedSelectionAbortRef.current?.abort();
+  }, [clearSharedRestoreTimer]);
   useEffect(() => {
     // In-flight requests belong to their original workspace; invalidate them
     // before exposing the next conversation's rail.
     sharedSelectionIntentRef.current += 1;
+    sharedSelectionAbortRef.current?.abort();
+    sharedSelectionAbortRef.current = null;
+    clearSharedRestoreTimer();
+    switchEpochRef.current = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `sw-${Date.now()}-${Math.random()}`;
+    switchSeqRef.current = 0;
+    activationInFlightRef.current = 0;
+    reconcileMismatchAttemptedRef.current = "";
     appliedSharedSelectionRef.current = "";
     locallyClosedSharedTabsRef.current.clear();
     if (sharedDeleteJobRef.current) sharedDeleteJobRef.current.cancelled = true;
-    sharedOrderRevisionRef.current = 0;
-    sharedSelectionRef.current = { shared_tab_id: "", revision: 0 };
-    presentationSeqRef.current = 0;
-    setPresentationSource("user"); setPresentationSeq(0); setDismissedFollowSeq(0);
-    setSharedTabs([]); setSharedOrderRevision(0); setPendingSharedOrder(null); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
-  }, [conversationId]);
-  const dismissFollowPresentation = useCallback(() => {
-    setDismissedFollowSeq((prev) => Math.max(prev, presentationSeqRef.current));
-    appliedSharedSelectionRef.current = "";
-  }, []);
-  const applyPresentationMeta = useCallback((payload) => {
-    if (!payload || typeof payload !== "object") return;
-    if (typeof payload.presentationSource === "string") setPresentationSource(payload.presentationSource);
-    if (typeof payload.presentationSeq === "number" && Number.isFinite(payload.presentationSeq)) {
-      presentationSeqRef.current = payload.presentationSeq;
-      setPresentationSeq(payload.presentationSeq);
+    sharedOrderRevisionRef.current = { epoch: convEpoch, value: 0 };
+    sharedSelectionRef.current = { epoch: convEpoch, value: EMPTY_SHARED_SELECTION };
+    pendingSharedSelectionRef.current = { epoch: convEpoch, value: null };
+    presentationSeqRef.current = { epoch: convEpoch, value: 0 };
+    presentationMetaRef.current = { epoch: convEpoch, source: "user", seq: 0, dismissedFollowSeq: 0 };
+    remoteFrameGateRef.current.reset();
+    setPresentationBucket({ epoch: convEpoch, source: "user", seq: 0, dismissedFollowSeq: 0 });
+    setPendingSharedSelectionBucket({ epoch: convEpoch, value: null });
+    setSharedRestoreBucket({ epoch: convEpoch, value: null });
+    setLegacyRestoringId(""); setRemoteSwitching(false); setRemoteSwitchError("");
+    setServerWindowsBucket({ epoch: convEpoch, items: EMPTY_LIST });
+    setSharedTabsBucket({ epoch: convEpoch, items: EMPTY_LIST });
+    setSharedOrderRevision(0); setPendingSharedOrder(null);
+    setSharedTabsFetchedBucket({ epoch: convEpoch, cid: "" });
+    setSharedSelectionBucket({ epoch: convEpoch, value: EMPTY_SHARED_SELECTION });
+    setSharedChoiceBucket({ epoch: convEpoch, value: null });
+    setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
+  }, [conversationId, convEpoch, clearSharedRestoreTimer]);
+  const dismissFollowPresentation = useCallback((epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    const curSeq = presentationSeqRef.current.epoch === epoch ? presentationSeqRef.current.value : 0;
+    const prevMeta = presentationMetaRef.current.epoch === epoch
+      ? presentationMetaRef.current
+      : { epoch, source: "user", seq: curSeq, dismissedFollowSeq: 0 };
+    const wasFollowing = prevMeta.source === "follow" && curSeq > prevMeta.dismissedFollowSeq;
+    const nextDismissed = Math.max(prevMeta.dismissedFollowSeq, curSeq);
+    presentationMetaRef.current = { ...prevMeta, seq: curSeq, dismissedFollowSeq: nextDismissed };
+    setPresentationBucket((prev) => {
+      const base = prev.epoch === epoch ? prev : { epoch, source: "user", seq: curSeq, dismissedFollowSeq: 0 };
+      const targetDismissed = Math.max(base.dismissedFollowSeq, curSeq);
+      if (base.dismissedFollowSeq === targetDismissed && prev.epoch === epoch) return prev;
+      return { ...base, dismissedFollowSeq: targetDismissed };
+    });
+    if (wasFollowing) {
+      appliedSharedSelectionRef.current = "";
     }
   }, []);
-  const fetchSharedTabs = useCallback(async () => {
+  const applyPresentationMeta = useCallback((payload, epoch = conversationEpochRef.current) => {
+    if (!payload || typeof payload !== "object" || epoch !== conversationEpochRef.current) return;
+    const hasSource = typeof payload.presentationSource === "string";
+    const hasSeq = typeof payload.presentationSeq === "number" && Number.isFinite(payload.presentationSeq);
+    if (!hasSource && !hasSeq) return;
+    if (hasSeq) {
+      presentationSeqRef.current = { epoch, value: payload.presentationSeq };
+    }
+    const prevMeta = presentationMetaRef.current.epoch === epoch
+      ? presentationMetaRef.current
+      : { epoch, source: "user", seq: 0, dismissedFollowSeq: 0 };
+    presentationMetaRef.current = {
+      ...prevMeta,
+      source: hasSource ? payload.presentationSource : prevMeta.source,
+      seq: hasSeq ? payload.presentationSeq : prevMeta.seq,
+    };
+    setPresentationBucket((prev) => {
+      const base = prev.epoch === epoch ? prev : { epoch, source: "user", seq: 0, dismissedFollowSeq: 0 };
+      return {
+        ...base,
+        source: hasSource ? payload.presentationSource : base.source,
+        seq: hasSeq ? payload.presentationSeq : base.seq,
+      };
+    });
+  }, []);
+  const applyIncomingSharedSelection = useCallback((incoming, source = "poll", epoch = conversationEpochRef.current) => {
+    if (!incoming || typeof incoming !== "object" || epoch !== conversationEpochRef.current) return;
+    const outcome = reconcileIncomingSharedSelection({
+      serverSelection: readSharedSelection(epoch),
+      pendingSelection: readPendingSharedSelection(epoch),
+      incoming,
+      source,
+    });
+    if (outcome.cancelInFlightLocal) {
+      // A genuinely newer peer selection (or server convergence) invalidated any
+      // stale in-flight local POST /select so its delayed 409/200 can never
+      // rebase or overwrite the authoritative selection.
+      sharedSelectionIntentRef.current += 1;
+    }
+    writeSharedSelection(outcome.serverSelection, epoch);
+    writePendingSharedSelection(outcome.pendingSelection, epoch);
+    if (outcome.dismissFollow) dismissFollowPresentation(epoch);
+    if (outcome.shouldSyncPending && outcome.pendingSelection && epoch === conversationEpochRef.current) {
+      syncPendingSharedSelectionRef.current?.(
+        outcome.pendingSelection.shared_tab_id,
+        outcome.serverSelection.revision,
+        epoch,
+      );
+    }
+  }, [readSharedSelection, readPendingSharedSelection, writeSharedSelection, writePendingSharedSelection, dismissFollowPresentation]);
+  const fetchSharedTabs = useCallback(async ({ source = "poll" } = {}) => {
+    const capturedEpoch = conversationEpochRef.current;
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const cid = String(conversationId || "").trim();
     if (!base || !tok || !cid) return null;
     try {
-      const res = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`, { headers: { Authorization: `Bearer ${tok}` } });
+      const res = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`, {
+        headers: { Authorization: `Bearer ${tok}` },
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(SHARED_SELECTION_TIMEOUT_MS) : undefined,
+      });
+      if (capturedEpoch !== conversationEpochRef.current) return null;
       if (!res.ok) return null;
       const data = await res.json();
+      if (capturedEpoch !== conversationEpochRef.current) return null;
       const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
       const orderRevision = Number(data?.shared_order_revision || 0);
-      if (orderRevision >= sharedOrderRevisionRef.current) {
-        sharedOrderRevisionRef.current = orderRevision;
-        setSharedTabs(rows);
+      const curOrderRev = sharedOrderRevisionRef.current.epoch === capturedEpoch ? sharedOrderRevisionRef.current.value : 0;
+      if (orderRevision >= curOrderRev) {
+        sharedOrderRevisionRef.current = { epoch: capturedEpoch, value: orderRevision };
+        setSharedTabs(rows, capturedEpoch);
         setSharedOrderRevision(orderRevision);
       }
-      setSharedTabsFetchedFor(cid);
+      setSharedTabsFetchedFor(cid, capturedEpoch);
       if (data?.shared_selection && typeof data.shared_selection === "object") {
-        const prev = sharedSelectionRef.current;
-        const accepted = acceptSharedTabSelection(prev, data.shared_selection);
-        if (Number(prev?.revision || 0) > 0 && Number(accepted?.revision || 0) > Number(prev?.revision || 0)) {
-          dismissFollowPresentation();
-        }
-        sharedSelectionRef.current = accepted;
-        setSharedSelection(accepted);
+        applyIncomingSharedSelection(data.shared_selection, source, capturedEpoch);
       }
       return rows;
     } catch { return null; }
-  }, [session?.server_base_url, session?.access_token, conversationId, dismissFollowPresentation]);
+  }, [session?.server_base_url, session?.access_token, conversationId, setSharedTabs, setSharedTabsFetchedFor, applyIncomingSharedSelection]);
   const canFetchSharedTabs = Boolean(session?.server_base_url && session?.access_token && conversationId);
   useEffect(() => {
     let active = true;
+    const capturedEpoch = convEpoch;
     setSharedBootstrapFailure("");
     if (canFetchSharedTabs) {
-      void fetchSharedTabs().then(rows => {
-        if (active && rows === null) setSharedBootstrapFailure(conversationId);
+      void fetchSharedTabs({ source: "poll" }).then(rows => {
+        if (active && capturedEpoch === conversationEpochRef.current && rows === null) {
+          setSharedBootstrapFailure(conversationId);
+        }
       });
     }
     return () => { active = false; };
-  }, [canFetchSharedTabs, conversationId, fetchSharedTabs]);
+  }, [canFetchSharedTabs, conversationId, convEpoch, fetchSharedTabs]);
 
   // The user-wide inbox SSE is the existing real-time channel for document
   // and code workspace selections. GET is bootstrap/reconnect reconciliation.
   useEffect(() => {
+    const capturedEpoch = convEpoch;
     const onSelection = (event) => {
+      if (capturedEpoch !== conversationEpochRef.current) return;
       const detail = event?.detail || {};
       if (String(detail.conversationId || "") !== String(conversationId || "")) return;
-      const prev = sharedSelectionRef.current;
-      const accepted = acceptSharedTabSelection(prev, detail.selection);
-      if (Number(accepted?.revision || 0) > Number(prev?.revision || 0)) {
-        dismissFollowPresentation();
-      }
-      sharedSelectionRef.current = accepted;
-      setSharedSelection(accepted);
+      applyIncomingSharedSelection(detail.selection, "sse", capturedEpoch);
       // Selection and metadata are separate records, so either inbox ordering
       // must converge without waiting for the normal list refresh.
-      void fetchSharedTabs();
+      void fetchSharedTabs({ source: "poll" });
     };
     const onSharedTabsChanged = (event) => {
-      if (String(event?.detail?.conversationId || "") === String(conversationId || "")) void fetchSharedTabs();
+      if (capturedEpoch !== conversationEpochRef.current) return;
+      if (String(event?.detail?.conversationId || "") === String(conversationId || "")) void fetchSharedTabs({ source: "poll" });
     };
-    const onInboxReconnected = () => { void fetchSharedTabs(); };
+    const onInboxReconnected = () => {
+      if (capturedEpoch !== conversationEpochRef.current) return;
+      void fetchSharedTabs({ source: "reconnect" });
+    };
+    const onBrowserOnline = () => {
+      if (capturedEpoch !== conversationEpochRef.current) return;
+      void fetchSharedTabs({ source: "reconnect" });
+    };
     window.addEventListener("flopsInboxCobrowserSharedSelection", onSelection);
     window.addEventListener("flopsInboxCobrowserSharedTabsChanged", onSharedTabsChanged);
     window.addEventListener("flopsInboxReconnected", onInboxReconnected);
+    window.addEventListener("online", onBrowserOnline);
     return () => {
       window.removeEventListener("flopsInboxCobrowserSharedSelection", onSelection);
       window.removeEventListener("flopsInboxCobrowserSharedTabsChanged", onSharedTabsChanged);
       window.removeEventListener("flopsInboxReconnected", onInboxReconnected);
+      window.removeEventListener("online", onBrowserOnline);
     };
-  }, [conversationId, fetchSharedTabs, dismissFollowPresentation]);
+  }, [conversationId, convEpoch, fetchSharedTabs, applyIncomingSharedSelection]);
 
-  const updateSharedSelection = useCallback((sharedTabId, requestedBaseRevision = sharedSelection.revision) => {
+  const updateSharedSelection = useCallback((sharedTabId, requestedBaseRevision, expectedEpoch = conversationEpochRef.current) => {
+    const capturedEpoch = expectedEpoch;
+    if (capturedEpoch !== conversationEpochRef.current) return;
+    const targetId = String(sharedTabId || "");
+    const currentServer = readSharedSelection(capturedEpoch);
+    const currentPending = readPendingSharedSelection(capturedEpoch);
+    const startRevision = requestedBaseRevision != null
+      ? Number(requestedBaseRevision)
+      : Number(currentServer.revision || 0);
+    const intent = ++sharedSelectionIntentRef.current;
+    sharedSelectionAbortRef.current?.abort();
+    const nextPending = beginPendingSharedSelection({
+      previousPending: currentPending,
+      serverSelection: currentServer,
+      sharedTabId: targetId,
+      intentId: intent,
+      convEpoch: capturedEpoch,
+      submittedBaseRevision: startRevision,
+    });
+    writePendingSharedSelection(nextPending, capturedEpoch);
+
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
-    if (!base || !tok) return;
-    const intent = ++sharedSelectionIntentRef.current;
-    const submit = async (baseRevision, retry = false) => {
+    if (!base || !tok) {
+      const failedPending = { ...nextPending, status: "failed" };
+      writePendingSharedSelection(failedPending, capturedEpoch);
+      return;
+    }
+
+    const submit = async (baseRevision, attempt = 0) => {
+      if (capturedEpoch !== conversationEpochRef.current || intent !== sharedSelectionIntentRef.current) return;
+      if (attempt > 0) {
+        const curPending = readPendingSharedSelection(capturedEpoch);
+        if (curPending && curPending.intentId === intent) {
+          writePendingSharedSelection({
+            ...curPending,
+            baseRevision: Math.max(Number(curPending.baseRevision || 0), Number(baseRevision || 0)),
+            submitted: recordSubmittedSelection(curPending.submitted, {
+              sharedTabId: targetId,
+              baseRevision,
+            }),
+          }, capturedEpoch);
+        }
+      }
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      sharedSelectionAbortRef.current = controller;
+      let timer = null;
+      if (controller) {
+        timer = setTimeout(() => controller.abort(), SHARED_SELECTION_TIMEOUT_MS);
+      }
       try {
         const res = await fetch(`${base}/api/cobrowser/shared_tabs/select`, {
-          method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ conversation_id: conversationId, shared_tab_id: sharedTabId, base_revision: baseRevision }),
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: conversationId, shared_tab_id: targetId, base_revision: baseRevision }),
+          signal: controller?.signal,
         });
+        if (capturedEpoch !== conversationEpochRef.current) return;
         const data = await res.json().catch(() => null);
+        if (capturedEpoch !== conversationEpochRef.current) return;
         if (res.ok && data?.selection) {
-          if (intent === sharedSelectionIntentRef.current) setSharedSelection(data.selection);
+          if (intent === sharedSelectionIntentRef.current) {
+            const accepted = acceptSharedTabSelection(readSharedSelection(capturedEpoch), data.selection);
+            writeSharedSelection(accepted, capturedEpoch);
+            writePendingSharedSelection(null, capturedEpoch);
+            dismissFollowPresentation(capturedEpoch);
+          } else {
+            // Same conversation visit, superseded click's delayed 200: reconcile
+            // through CAS-history so our own echo advances serverSelection for
+            // rebasing without overwriting a newer local click or peer choice.
+            applyIncomingSharedSelection(data.selection, "poll", capturedEpoch);
+          }
           return;
         }
-        // A rapid second click often races the first CAS.  Rebase the latest
-        // local intent once; a superseded click never gets to overwrite it.
-        if (res.status === 409 && !retry && intent === sharedSelectionIntentRef.current) {
-          const fresh = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(conversationId)}`, { headers: { Authorization: `Bearer ${tok}` } });
-          const snapshot = fresh.ok ? await fresh.json() : null;
-          if (snapshot?.shared_selection && intent === sharedSelectionIntentRef.current) {
-            setSharedSelection(snapshot.shared_selection);
-            await submit(Number(snapshot.shared_selection.revision || 0), true);
+        // Rapid clicks or concurrent peer updates can race CAS. Rebase the latest
+        // local intent up to a bounded retry count; superseded or peer-preempted
+        // clicks stop immediately.
+        if (
+          res.status === 409
+          && attempt < SHARED_SELECTION_MAX_CONFLICT_RETRIES
+          && capturedEpoch === conversationEpochRef.current
+          && intent === sharedSelectionIntentRef.current
+        ) {
+          let latestSelection = data?.selection && typeof data.selection === "object" ? data.selection : null;
+          if (!latestSelection) {
+            const fresh = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(conversationId)}`, {
+              headers: { Authorization: `Bearer ${tok}` },
+              signal: controller?.signal,
+            });
+            if (capturedEpoch !== conversationEpochRef.current) return;
+            const snapshot = fresh.ok ? await fresh.json().catch(() => null) : null;
+            if (capturedEpoch !== conversationEpochRef.current) return;
+            latestSelection = snapshot?.shared_selection && typeof snapshot.shared_selection === "object"
+              ? snapshot.shared_selection
+              : null;
+          }
+          if (latestSelection && capturedEpoch === conversationEpochRef.current && intent === sharedSelectionIntentRef.current) {
+            const accepted = acceptSharedTabSelection(readSharedSelection(capturedEpoch), latestSelection);
+            writeSharedSelection(accepted, capturedEpoch);
+            await submit(Number(accepted.revision || 0), attempt + 1);
             return;
           }
         }
-        if (intent === sharedSelectionIntentRef.current) void fetchSharedTabs();
+        if (capturedEpoch === conversationEpochRef.current && intent === sharedSelectionIntentRef.current) {
+          const curPending = readPendingSharedSelection(capturedEpoch);
+          const failedPending = { ...(curPending || nextPending), shared_tab_id: targetId, intentId: intent, status: "failed" };
+          writePendingSharedSelection(failedPending, capturedEpoch);
+          setCmdError("云端标签选中同步失败（弱网或冲突），本机视图已保留；网络恢复后将自动同步。");
+        }
       } catch {
-        if (intent === sharedSelectionIntentRef.current) void fetchSharedTabs();
+        if (capturedEpoch === conversationEpochRef.current && intent === sharedSelectionIntentRef.current) {
+          const curPending = readPendingSharedSelection(capturedEpoch);
+          const failedPending = { ...(curPending || nextPending), shared_tab_id: targetId, intentId: intent, status: "failed" };
+          writePendingSharedSelection(failedPending, capturedEpoch);
+          setCmdError("云端标签选中同步超时或网络不通，本机视图已保留；网络恢复后将自动同步。");
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (sharedSelectionAbortRef.current === controller) sharedSelectionAbortRef.current = null;
       }
     };
-    void submit(requestedBaseRevision);
-  }, [sharedSelection, session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs]);
+    void submit(startRevision, 0);
+  }, [
+    session?.server_base_url,
+    session?.access_token,
+    conversationId,
+    readSharedSelection,
+    readPendingSharedSelection,
+    writeSharedSelection,
+    writePendingSharedSelection,
+    dismissFollowPresentation,
+    applyIncomingSharedSelection,
+  ]);
+  syncPendingSharedSelectionRef.current = updateSharedSelection;
 
   const clearSharedSelection = useCallback(() => {
-    if (sharedSelection.shared_tab_id) updateSharedSelection("");
-  }, [sharedSelection.shared_tab_id, updateSharedSelection]);
+    const epoch = conversationEpochRef.current;
+    if (readSharedSelection(epoch).shared_tab_id || readPendingSharedSelection(epoch)?.shared_tab_id) {
+      updateSharedSelection("", undefined, epoch);
+    }
+  }, [readSharedSelection, readPendingSharedSelection, updateSharedSelection]);
 
   /** 最近一次**成功**拉取的发起时刻。allTabs 用它判定「本地有、服务端没有」的窗口是新开的
    *  还是已经被别处删掉的：拉取必须晚于本地出现和服务端发布 ACK，缺席才构成删除证据。 */
@@ -490,6 +826,7 @@ function OrdinaryCobrowserPane({
   useEffect(() => setServerFetchedAt(0), [conversationId]);
 
   const fetchServerWindows = useCallback(async () => {
+    const capturedEpoch = conversationEpochRef.current;
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const cid = String(conversationId || "").trim();
@@ -499,16 +836,18 @@ function OrdinaryCobrowserPane({
       const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`, {
         headers: { Authorization: `Bearer ${tok}` },
       });
+      if (capturedEpoch !== conversationEpochRef.current) return;
       if (!res.ok) return;
       const data = await res.json();
+      if (capturedEpoch !== conversationEpochRef.current) return;
       if (!Array.isArray(data?.windows)) return;
-      setServerWindows(data.windows);
+      setServerWindows(data.windows, capturedEpoch);
       setServerFetchedAt(startedAt);
       return data.windows;
     } catch {
       /* 离线/抖动：保留上一次结果，下一拍再刷 */
     }
-  }, [session?.server_base_url, session?.access_token, conversationId]);
+  }, [session?.server_base_url, session?.access_token, conversationId, setServerWindows]);
 
   useEffect(() => {
     // 首轮无条件拉（不等 paneActive）：影子标签是「之前开过什么」的唯一来源，面板一挂载就该有。
@@ -563,7 +902,7 @@ function OrdinaryCobrowserPane({
   const frameBufferRef = useRef(null);
   const relayBusyRef = useRef(false);
   const relayStatsRef = useRef(createRelayStats());
-  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null, boxW: 0, boxH: 0 });
+  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null, boxW: 0, boxH: 0, windowId: "" });
 
   // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到**指定** executor 的浏览器（非 LLM 路径）。
   const relayTo = useCallback(
@@ -671,6 +1010,63 @@ function OrdinaryCobrowserPane({
     [sendCmdTo, targetDeviceId],
   );
 
+  /**
+   * 仅限「本机已有实体的呈现切换」（tab.activate / sharedtab.default）的本地 IPC 快通路。
+   * 跨机目标仍走既有服务器中继；导航、开新页、恢复缺失实体等命令绝不走此处。
+   */
+  const switchPresentation = useCallback(
+    async (command, cmdArgs = {}) => {
+      const capturedEpoch = conversationEpochRef.current;
+      const switchSeq = ++switchSeqRef.current;
+      const argsWithOrder = {
+        ...cmdArgs,
+        switchEpoch: switchEpochRef.current,
+        switchSeq,
+      };
+      const isLocalTarget = !!targetDeviceId && !!localDeviceId && targetDeviceId === localDeviceId;
+      if (isLocalTarget && typeof browser?.command === "function") {
+        await restorePresentationRef.current?.("tab-before");
+        if (capturedEpoch !== conversationEpochRef.current) {
+          return { ok: false, stale: true, error: "conversation_changed" };
+        }
+        let raw = null;
+        try {
+          raw = await dispatchCobrowserPresentationSwitch({
+            browser,
+            conversationId,
+            localDeviceId,
+            targetDeviceId,
+            command,
+            args: argsWithOrder,
+            relay: sendCmd,
+          });
+        } catch (error) {
+          raw = { ok: false, error: String(error?.message || error) };
+        }
+        if (capturedEpoch !== conversationEpochRef.current) {
+          return { ok: false, stale: true, error: "conversation_changed" };
+        }
+        const payload = cmdPayload(raw);
+        if (!payload || payload.ok === false) {
+          const why = payload?.error || raw?.error || "本机切换失败";
+          setCmdError(`${COMMAND_CN[command] || command}失败：${why}`);
+          return { ok: false, error: why };
+        }
+        if (!payload.stale) {
+          await restorePresentationRef.current?.("tab-after");
+        }
+        return payload;
+      }
+      const raw = await sendCmd(command, argsWithOrder);
+      if (capturedEpoch !== conversationEpochRef.current) {
+        return { ok: false, stale: true, error: "conversation_changed" };
+      }
+      const payload = cmdPayload(raw);
+      return payload || { ok: false, error: raw?.error || "relay_failed" };
+    },
+    [browser, conversationId, localDeviceId, targetDeviceId, sendCmd],
+  );
+
   // Always read consumption from this machine, even while the pane is viewing a remote page.
   const [localNewtabState, setLocalNewtabState] = useState(null);
   const localNewtabsReady = !browser || localNewtabState?.executorId === localDeviceId;
@@ -694,8 +1090,26 @@ function OrdinaryCobrowserPane({
     return () => { cancelled = true; off?.(); };
   }, [browser, localDeviceId, conversationId]);
 
-  const [tabs, setTabs] = useState([]);
-  const [activeId, setActiveId] = useState(null);
+  const [tabsBucket, setTabsBucket] = useState(() => ({ epoch: convEpoch, items: EMPTY_LIST }));
+  const tabs = tabsBucket.epoch === convEpoch ? tabsBucket.items : EMPTY_LIST;
+  const setTabs = useCallback((updater, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setTabsBucket((prev) => {
+      const cur = prev.epoch === epoch ? prev.items : EMPTY_LIST;
+      const items = typeof updater === "function" ? updater(cur) : updater;
+      return { epoch, items };
+    });
+  }, []);
+  const [activeIdBucket, setActiveIdBucket] = useState(() => ({ epoch: convEpoch, value: null }));
+  const activeId = activeIdBucket.epoch === convEpoch ? activeIdBucket.value : null;
+  const setActiveId = useCallback((updater, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setActiveIdBucket((prev) => {
+      const cur = prev.epoch === epoch ? prev.value : null;
+      const value = typeof updater === "function" ? updater(cur) : updater;
+      return { epoch, value };
+    });
+  }, []);
   // Native broadcasts supersede reads/creation replies already in flight.
   const nativeStateEpochRef = useRef(0);
   /** agent 的工作标签（主进程 conv.agentWindowId）。跟随关掉时它可以不是 activeId ——
@@ -743,7 +1157,7 @@ function OrdinaryCobrowserPane({
       activeTab,
       tabs,
       sharedTabs,
-      sharedSelection,
+      sharedSelection: displaySharedSelection,
       presentationSource,
       presentationSeq,
       dismissedFollowSeq,
@@ -751,7 +1165,7 @@ function OrdinaryCobrowserPane({
       localDeviceId,
       homeUrl: HOME_URL,
     }),
-    [activeInternalTab, activeId, activeTab, tabs, sharedTabs, sharedSelection, presentationSource, presentationSeq, dismissedFollowSeq, sharedChoice, localDeviceId],
+    [activeInternalTab, activeId, activeTab, tabs, sharedTabs, displaySharedSelection, presentationSource, presentationSeq, dismissedFollowSeq, sharedChoice, localDeviceId],
   );
   const followPresenting = effectivePresentation.followPresenting;
   const effectiveSharedSelectionId = effectivePresentation.effectiveSharedSelectionId;
@@ -1113,11 +1527,16 @@ function OrdinaryCobrowserPane({
   hasPrivateTabsRef.current = hasPrivateTabs;
   const initialPageHandledRef = useRef(false);
   const openingPageRef = useRef(false);
-  const [stateReadyFor, setStateReadyFor] = useState("");
+  const [stateReadyBucket, setStateReadyBucket] = useState(() => ({ epoch: convEpoch, key: "" }));
+  const stateReadyFor = stateReadyBucket.epoch === convEpoch ? stateReadyBucket.key : "";
+  const setStateReadyFor = useCallback((key, epoch = conversationEpochRef.current) => {
+    if (epoch !== conversationEpochRef.current) return;
+    setStateReadyBucket({ epoch, key: String(key || "") });
+  }, []);
   useEffect(() => {
     initialPageHandledRef.current = false;
-    setStateReadyFor("");
-  }, [conversationId]);
+    setStateReadyBucket({ epoch: convEpoch, key: "" });
+  }, [conversationId, convEpoch]);
   const [dragTabId, setDragTabId] = useState(null);
   const [dropLeft, setDropLeft] = useState(null);
 
@@ -2000,15 +2419,25 @@ function OrdinaryCobrowserPane({
     [serverWindows, liveGlobalIds, targetDeviceId, localDeviceId, localNewtabsReady, consumedNewtabIds],
   );
 
-  /** 点影子标签：在**当前所选设备**上重开该 URL（同机走 IPC，跨机走中继——sendCmd 已按 isCross 分流）。 */
+  /** 点影子标签：在**当前所选设备**上重开该 URL（恢复缺失实体始终走既有 sendCmd 链路，不走本地呈现切换快路）。 */
   const onGhostClick = useCallback(
     async (g) => {
-      // 带上 object id：主进程据此把新 session **绑回同一个 tab-object**，而不是新建一个。
-      // 不带的话原记录会永远留作影子、旁边再多一个同 URL 的活标签（重复）。
-      await sendCmd("tab.new", { url: g.url, title: g.title, windowId: g.id, ownerConversationId: g.ownerConversationId });
-      void fetchServerWindows();
+      const capturedEpoch = conversationEpochRef.current;
+      const gid = String(g?.id || "");
+      if (!isCross && gid) setLegacyRestoringId(gid);
+      try {
+        // 带上 object id：主进程据此把新 session **绑回同一个 tab-object**，而不是新建一个。
+        // 不带的话原记录会永远留作影子、旁边再多一个同 URL 的活标签（重复）。
+        await sendCmd("tab.new", { url: g.url, title: g.title, windowId: g.id, ownerConversationId: g.ownerConversationId });
+        if (capturedEpoch !== conversationEpochRef.current) return;
+        void fetchServerWindows();
+      } finally {
+        if (capturedEpoch === conversationEpochRef.current) {
+          setLegacyRestoringId((cur) => (cur === gid ? "" : cur));
+        }
+      }
     },
-    [sendCmd, fetchServerWindows],
+    [isCross, sendCmd, fetchServerWindows],
   );
 
   /** 标签条统一点击入口 —— 单行混排的关键，保证「选中态」与「内容区」永远同一台机器。
@@ -2023,6 +2452,8 @@ function OrdinaryCobrowserPane({
   const onTabClick = useCallback(
     (t) => {
       setActiveInternalTabId(null);
+      setSharedRestoreState(null);
+      clearSharedRestoreTimer();
       dismissFollowPresentation();
       clearSharedSelection();
       if (t.special === "newtab" && !localCanHostBrowser) {
@@ -2030,13 +2461,42 @@ function OrdinaryCobrowserPane({
         return;
       }
       if (t.isCurrentDevice) {
-        // 同一台机器：活着就切前台，没活 session 就按原 objectId 恢复（ensureSession 保证 1:1）。
-        if (t.live) sendCmd("tab.activate", { id: t.localId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
-        else void onGhostClick({ id: t.globalId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
+        // 同一台机器：活着就切前台（本机走本地 IPC 快路，远端仍走中继），没活 session 就按原 objectId 恢复。
+        if (t.live) {
+          const capturedEpoch = conversationEpochRef.current;
+          setLegacyRestoringId("");
+          if (isCross) {
+            remoteFrameGateRef.current.beginSwitch({ windowId: t.localId });
+            clearRemoteCanvasRef.current?.();
+            setRemoteSwitchError("");
+            setRemoteSwitching(true);
+            void switchPresentation("tab.activate", { id: t.localId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId })
+              .then((res) => {
+                if (capturedEpoch !== conversationEpochRef.current) return;
+                if (!res || res.ok === false) {
+                  remoteFrameGateRef.current.clearExpected();
+                  setRemoteSwitchError(String(res?.error || "远程标签切换失败（网络异常或远端不可达）"));
+                }
+              })
+              .finally(() => {
+                if (capturedEpoch === conversationEpochRef.current) setRemoteSwitching(false);
+              });
+          } else {
+            setActiveId(t.localId, capturedEpoch);
+            void switchPresentation("tab.activate", { id: t.localId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
+          }
+        } else {
+          void onGhostClick({ id: t.globalId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
+        }
         return;
       }
       const renderDeviceId = t.special === "newtab" ? localDeviceId : t.executorId;
       if (!renderDeviceId) return;
+      if (renderDeviceId !== localDeviceId) {
+        remoteFrameGateRef.current.beginSwitch({ windowId: t.localId });
+        clearRemoteCanvasRef.current?.();
+        setRemoteSwitching(true);
+      }
       setViewTargetOverride(renderDeviceId);
       setPendingFocus({
         executorId: renderDeviceId,
@@ -2046,7 +2506,7 @@ function OrdinaryCobrowserPane({
         ownerConversationId: t.ownerConversationId,
       });
     },
-    [sendCmd, onGhostClick, localDeviceId, localCanHostBrowser, dismissFollowPresentation, clearSharedSelection],
+    [isCross, switchPresentation, onGhostClick, localDeviceId, localCanHostBrowser, dismissFollowPresentation, clearSharedSelection, clearSharedRestoreTimer],
   );
 
   // A remote executor can select its own replica. Viewing that state must not share its input/page.
@@ -2125,27 +2585,50 @@ function OrdinaryCobrowserPane({
     if (!activeTabKey || !paneActive || isCross || !localCanHostBrowser || !localNewtabsReady ||
         targetDeviceId !== localDeviceId || pendingFocus || !serverFetchedAt ||
         selectionRestoreRef.current === activeTabKey) return;
+    // Single selection authority: never let legacy v1 tab restoration compete
+    // with an active shared-tab selection, follow-agent presentation, or a live
+    // local shared WebContentsView (which would ping-pong against shared-tab
+    // reconciliation). Wait for v2 shared metadata before falling back to v1.
+    if (!shouldRunLegacySelectionRestore({
+      canFetchSharedTabs,
+      sharedTabsReady: sharedTabsFetchedFor === conversationId,
+      displaySharedSelectionId: displaySharedSelection.shared_tab_id,
+      selectedSharedTab,
+      followPresenting,
+      tabs,
+      activeId,
+    })) return;
     if (stateReadyFor !== `${conversationId}:${targetDeviceId}`) {
       // The first read may precede core's bridge rebind. Retry as metadata or
       // capability becomes ready instead of permanently waiting on that read.
       void refreshStateRef.current?.();
       return;
     }
-    const target = selectionRestoreTarget(allTabs, activeId, String(lsGet(activeTabKey, "") || ""), justClosed);
+    const target = selectionRestoreTarget(allTabs.filter((t) => !t?.awaitingSharedClaim), activeId, String(lsGet(activeTabKey, "") || ""), justClosed);
     if (!target) return;
+    const restoreEpoch = typeof conversationEpochRef === "object" && conversationEpochRef ? conversationEpochRef.current : 0;
     selectionRestoreRef.current = activeTabKey;
-    void sendCmd(target.live ? 'tab.activate' : 'tab.new', {
-      id: target.localId, windowId: target.globalId, url: target.url,
-      title: target.title, ownerConversationId: target.ownerConversationId,
-    }).then(raw => {
-      if (cmdPayload(raw)?.ok) void refreshStateRef.current?.();
+    const restoreCall = target.live
+      ? switchPresentation('tab.activate', {
+          id: target.localId, windowId: target.globalId, url: target.url,
+          title: target.title, ownerConversationId: target.ownerConversationId,
+        })
+      : sendCmd('tab.new', {
+          id: target.localId, windowId: target.globalId, url: target.url,
+          title: target.title, ownerConversationId: target.ownerConversationId,
+        });
+    void restoreCall.then(raw => {
+      const sameEpoch = typeof conversationEpochRef !== "object" || !conversationEpochRef || restoreEpoch === conversationEpochRef.current;
+      if (sameEpoch && cmdPayload(raw)?.ok) void refreshStateRef.current?.();
     }).catch(() => {}).finally(() => {
       if (selectionRestoreRef.current === activeTabKey) selectionRestoreRef.current = null;
       // A successful native broadcast confirms selection. Failure does not mark
       // restoration complete: the next metadata/readiness update retries it.
     });
-  }, [activeTabKey, paneActive, isCross, localCanHostBrowser, localNewtabsReady, targetDeviceId,
-      localDeviceId, pendingFocus, serverFetchedAt, stateReadyFor, conversationId, allTabs, activeId, justClosed, sendCmd]);
+  }, [activeTabKey, paneActive, convEpoch, isCross, localCanHostBrowser, localNewtabsReady, targetDeviceId,
+      localDeviceId, pendingFocus, serverFetchedAt, stateReadyFor, conversationId, allTabs, tabs, activeId, justClosed,
+      canFetchSharedTabs, sharedTabsFetchedFor, displaySharedSelection.shared_tab_id, selectedSharedTab, followPresenting,
+      sendCmd, switchPresentation]);
 
   /** 标签条统一「叉」入口：**meta 先行**——先让服务端删记录，再给执行端补一条实体回收。
    *
@@ -2391,17 +2874,18 @@ function OrdinaryCobrowserPane({
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
 
   const openSharedTabHere = useCallback(async (shared = null, initialUrl = HOME_URL) => {
+    const capturedEpoch = conversationEpochRef.current;
     setActiveInternalTabId(null);
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     if (!base || !tok || !localDeviceId || !localCanHostSharedTabs) {
       setCmdError("本机浏览器执行端不可用，无法在本机打开。");
-      return;
+      return false;
     }
     const requestKey = shared
       ? `instance:${shared.shared_tab_id}:${shared.generation}`
       : `new:${conversationId}:${initialUrl === HOME_URL ? "home" : initialUrl}`;
-    if (!sharedOpenRequestsRef.current.begin(requestKey)) return;
+    if (!sharedOpenRequestsRef.current.begin(requestKey)) return true;
     try {
       const endpoint = shared ? "/api/cobrowser/shared_tabs/instances/open" : "/api/cobrowser/shared_tabs/open";
       const body = shared
@@ -2410,31 +2894,52 @@ function OrdinaryCobrowserPane({
       const res = await fetch(`${base}${endpoint}`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
         body: JSON.stringify(body),
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
       });
+      if (capturedEpoch !== conversationEpochRef.current) return false;
       const data = await res.json().catch(() => null);
+      if (capturedEpoch !== conversationEpochRef.current) return false;
       if (!res.ok) throw new Error("rejected");
       if (shared?.shared_tab_id) {
-        const nextShared = data?.shared_tab || shared;
         locallyClosedSharedTabsRef.current.delete(shared.shared_tab_id);
-        appliedSharedSelectionRef.current = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${nextShared.canonical_revision || 0}:${nextShared.canonical_url || ""}:restore::`;
       }
-      setSharedChoice(null);
+      setSharedChoice(null, capturedEpoch);
       // Creation is a human selection as well as an instance request.  Apply
       // the server's CAS result immediately; the inbox event carries it to the
       // other device.  Opening an already-owned instance deliberately leaves
       // the conversation-wide selection alone.
-      if (!shared && data?.selection) setSharedSelection((old) => acceptSharedTabSelection(old, data.selection));
-      await fetchSharedTabs();
-    } catch { setCmdError("本机打开共享标签失败。 "); }
+      if (!shared && data?.selection) {
+        const accepted = acceptSharedTabSelection(readSharedSelection(capturedEpoch), data.selection);
+        writeSharedSelection(accepted, capturedEpoch);
+        writePendingSharedSelection(null, capturedEpoch);
+      }
+      await fetchSharedTabs({ source: "poll" });
+      return true;
+    } catch {
+      if (capturedEpoch !== conversationEpochRef.current) return false;
+      setCmdError("本机打开共享标签失败。 ");
+      if (shared?.shared_tab_id) {
+        clearSharedRestoreTimer();
+        setSharedRestoreState((prev) => ({
+          sharedTabId: shared.shared_tab_id,
+          generation: Number(shared.generation || 0),
+          status: "failed",
+          error: "恢复本机网页失败（网络异常或服务器未接受），可点击重试。",
+          attempt: Number(prev?.attempt || 0),
+        }), capturedEpoch);
+      }
+      return false;
+    }
     finally { sharedOpenRequestsRef.current.end(requestKey); }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, sharedSelection.shared_tab_id, sharedSelection.revision, fetchSharedTabs]);
+  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, fetchSharedTabs, clearSharedRestoreTimer, readSharedSelection, writeSharedSelection, writePendingSharedSelection, setSharedChoice, setSharedRestoreState]);
 
   const deleteSharedTabs = useCallback(async (rows, { presentProgress = true } = {}) => {
+    const capturedEpoch = conversationEpochRef.current;
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const batches = sharedDeleteBatches(rows);
     const closingIds = new Set(batches.flat().map((row) => `shared:${row.shared_tab_id}`));
-    const activeSharedId = sharedSelection.shared_tab_id;
+    const activeSharedId = displaySharedSelection.shared_tab_id;
     const fallback = activeSharedId && closingIds.has(`shared:${activeSharedId}`)
       ? visibleCloseFallback(visibleRail, `shared:${activeSharedId}`, closingIds) : null;
     let finalSelection = null;
@@ -2447,30 +2952,40 @@ function OrdinaryCobrowserPane({
       setCmdError("共享标签关闭正在进行，请等待或停止后续关闭。");
       return false;
     }
-    const job = { cancelled: false, total: batches.reduce((n, batch) => n + batch.length, 0), completed: 0, conversationId };
+    const job = { cancelled: false, total: batches.reduce((n, batch) => n + batch.length, 0), completed: 0, conversationId, convEpoch: capturedEpoch };
     sharedDeleteJobRef.current = job;
     if (presentProgress) setSharedDeleteJob({ total: job.total, completed: 0, cancelling: false });
     try {
       for (const targets of batches) {
         if (job.cancelled) break;
+        if (capturedEpoch !== conversationEpochRef.current) { job.cancelled = true; break; }
         const res = await fetch(`${base}/api/cobrowser/shared_tabs/delete_batch`, {
           method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
           body: JSON.stringify({ conversation_id: conversationId, targets }),
         });
+        if (capturedEpoch !== conversationEpochRef.current) { job.cancelled = true; break; }
         const data = await res.json().catch(() => null);
+        if (capturedEpoch !== conversationEpochRef.current) { job.cancelled = true; break; }
         if (!res.ok || data?.ok === false) throw new Error(String(data?.detail || data?.error || `HTTP ${res.status}`));
         job.completed += targets.length;
         const ids = new Set(targets.map((target) => target.shared_tab_id));
-        setSharedTabs((previous) => previous.filter((tab) => !ids.has(tab.shared_tab_id)));
+        setSharedTabs((previous) => previous.filter((tab) => !ids.has(tab.shared_tab_id)), capturedEpoch);
         if (data?.shared_selection && typeof data.shared_selection === "object") {
-          setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
+          const accepted = acceptSharedTabSelection(readSharedSelection(capturedEpoch), data.shared_selection);
+          writeSharedSelection(accepted, capturedEpoch);
+          const curPending = readPendingSharedSelection(capturedEpoch);
+          if (curPending && ids.has(curPending.shared_tab_id)) {
+            writePendingSharedSelection(null, capturedEpoch);
+          }
           finalSelection = data.shared_selection;
         }
         if (presentProgress && !job.cancelled) setSharedDeleteJob({ total: job.total, completed: job.completed, cancelling: false });
       }
+      if (job.cancelled || capturedEpoch !== conversationEpochRef.current) return false;
       const deletedSharedIds = new Set(batches.flat().map((row) => row.shared_tab_id));
-      setSharedChoice(null);
+      setSharedChoice(null, capturedEpoch);
       const refreshedSharedTabs = await fetchSharedTabs();
+      if (job.cancelled || capturedEpoch !== conversationEpochRef.current) return false;
       const remainingSharedTabs = Array.isArray(refreshedSharedTabs)
         ? refreshedSharedTabs
         : sharedTabsRef.current.filter((tab) => !deletedSharedIds.has(tab.shared_tab_id));
@@ -2497,7 +3012,7 @@ function OrdinaryCobrowserPane({
       // the tombstoned identity.
       const serverMovedSelection = !!finalSelection?.shared_tab_id;
       if (!job.cancelled && !serverMovedSelection && fallback?.sharedTabId) {
-        updateSharedSelection(fallback.sharedTabId, Number(finalSelection?.revision || 0));
+        updateSharedSelection(fallback.sharedTabId, Number(finalSelection?.revision || 0), capturedEpoch);
       } else if (!job.cancelled && !serverMovedSelection && fallback) {
         onTabClick(fallback);
       } else if (!job.cancelled && !serverMovedSelection && !remainingSharedTabs.length && !remainingLegacyTabs.length && internalTabsRef.current.length) {
@@ -2505,7 +3020,9 @@ function OrdinaryCobrowserPane({
       }
       return !job.cancelled;
     } catch (error) {
-      setCmdError(`删除共享标签失败：${error instanceof Error ? error.message : "网络或服务器未接受请求"}`);
+      if (capturedEpoch === conversationEpochRef.current) {
+        setCmdError(`删除共享标签失败：${error instanceof Error ? error.message : "网络或服务器未接受请求"}`);
+      }
       return false;
     } finally {
       if (sharedDeleteJobRef.current === job) {
@@ -2513,7 +3030,7 @@ function OrdinaryCobrowserPane({
         if (presentProgress) setSharedDeleteJob(null);
       }
     }
-  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs, sharedSelection.shared_tab_id, visibleRail, updateSharedSelection, onTabClick, onClosePane]);
+  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs, displaySharedSelection.shared_tab_id, visibleRail, updateSharedSelection, onTabClick, onClosePane, setSharedTabs, setSharedChoice, readSharedSelection, writeSharedSelection, readPendingSharedSelection, writePendingSharedSelection]);
 
   const requestSharedTabClose = useCallback((rows) => {
     const targets = (rows || []).filter(Boolean);
@@ -2528,6 +3045,7 @@ function OrdinaryCobrowserPane({
   }, [deleteSharedTabs]);
 
   const closeSharedInstance = useCallback(async (shared, targetDeviceId) => {
+    const capturedEpoch = conversationEpochRef.current;
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const tabId = String(shared?.shared_tab_id || "");
@@ -2546,44 +3064,119 @@ function OrdinaryCobrowserPane({
     const isLocalTarget = deviceId === localDeviceId;
     if (isLocalTarget) {
       locallyClosedSharedTabsRef.current.set(tabId, generation);
-      if (sharedSelection.shared_tab_id === tabId) setSharedChoice(stripLocal(shared));
+      if (displaySharedSelection.shared_tab_id === tabId) setSharedChoice(stripLocal(shared), capturedEpoch);
     }
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs/instances/close`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
         body: JSON.stringify({ shared_tab_id: tabId, generation, device_id: deviceId }),
       });
+      if (capturedEpoch !== conversationEpochRef.current) return;
       const data = await res.json().catch(() => null);
+      if (capturedEpoch !== conversationEpochRef.current) return;
       if (!res.ok) throw new Error("rejected");
       // Reap only the selected instance. This action never calls open/activate.
       await sendCmdTo(deviceId, "sharedtab.reap", { sharedTabId: tabId, generation });
-      if (sharedSelection.shared_tab_id === tabId) {
+      if (capturedEpoch !== conversationEpochRef.current) return;
+      if (displaySharedSelection.shared_tab_id === tabId) {
         const next = data?.shared_tab || { ...shared, instances: (shared.instances || []).filter((row) => row?.device_id !== deviceId) };
-        setSharedChoice(isLocalTarget ? stripLocal(next) : next);
+        setSharedChoice(isLocalTarget ? stripLocal(next) : next, capturedEpoch);
       }
       setTabMenu((prev) => prev?.shared?.shared_tab_id === tabId
         ? { ...prev, shared: data?.shared_tab || { ...prev.shared, instances: (prev.shared.instances || []).filter((row) => row?.device_id !== deviceId) } }
         : prev);
       await fetchSharedTabs();
     } catch {
+      if (capturedEpoch !== conversationEpochRef.current) return;
       if (isLocalTarget) {
         locallyClosedSharedTabsRef.current.delete(tabId);
-        setSharedChoice((prev) => (prev?.shared_tab_id === tabId ? null : prev));
+        setSharedChoice((prev) => (prev?.shared_tab_id === tabId ? null : prev), capturedEpoch);
       }
       setCmdError(`关闭 ${deviceNameOf(deviceId)} 上的网页实体失败。`);
     }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, sharedSelection.shared_tab_id, sendCmdTo, fetchSharedTabs, deviceNameOf]);
+  }, [session?.server_base_url, session?.access_token, localDeviceId, displaySharedSelection.shared_tab_id, sendCmdTo, fetchSharedTabs, deviceNameOf, setSharedChoice]);
 
   const selectSharedTab = useCallback((shared) => {
+    const capturedEpoch = conversationEpochRef.current;
+    if (!shared?.shared_tab_id) return;
     setActiveInternalTabId(null);
-    dismissFollowPresentation();
-    updateSharedSelection(shared.shared_tab_id);
-  }, [dismissFollowPresentation, updateSharedSelection]);
+    setLegacyRestoringId("");
+    const wasFollow = followPresenting;
+    const currentSelectedId = displaySharedSelection.shared_tab_id;
+    const isSameTab = currentSelectedId === shared.shared_tab_id;
+    const needsRestoreRetry =
+      sharedRestoreState?.sharedTabId === shared.shared_tab_id && sharedRestoreState?.status === "failed";
+    const localTab = !isCross
+      ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id &&
+          (String(shared.canonical_url || "").replace(/\/$/, "") === HOME_URL || tab?.special !== "newtab"))
+      : null;
+    const viewMismatch = !!localTab && activeId !== localTab.id;
+    const remoteTab = isCross
+      ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id && tab?.special !== "newtab")
+      : null;
+    const remoteMismatch = !!remoteTab && activeId !== remoteTab.id;
+    const cloudFailed = readPendingSharedSelection(capturedEpoch)?.status === "failed";
+    const cloudDifferent = readSharedSelection(capturedEpoch).shared_tab_id !== shared.shared_tab_id;
+
+    dismissFollowPresentation(capturedEpoch);
+    if (needsRestoreRetry) {
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, capturedEpoch);
+    }
+    if (!isSameTab || wasFollow || needsRestoreRetry || viewMismatch || remoteMismatch) {
+      appliedSharedSelectionRef.current = "";
+      reconcileMismatchAttemptedRef.current = "";
+      setPresentationApplyNonce((n) => n + 1);
+    } else if (!isCross && localTab && activeId === localTab.id) {
+      void restorePresentationRef.current?.("tab-reclick");
+    }
+    if (!isSameTab || cloudFailed || cloudDifferent) {
+      updateSharedSelection(shared.shared_tab_id, undefined, capturedEpoch);
+    }
+  }, [
+    followPresenting,
+    displaySharedSelection.shared_tab_id,
+    sharedRestoreState,
+    isCross,
+    tabs,
+    activeId,
+    readPendingSharedSelection,
+    readSharedSelection,
+    dismissFollowPresentation,
+    clearSharedRestoreTimer,
+    setSharedRestoreState,
+    updateSharedSelection,
+  ]);
+
+  // Clear any pending optimistic selection if the target tab was deleted remotely.
+  useEffect(() => {
+    const pendingId = pendingSharedSelection?.shared_tab_id;
+    if (!pendingId || sharedTabsFetchedFor !== conversationId) return;
+    if (presentedSharedTabs.some((row) => row?.shared_tab_id === pendingId)) return;
+    writePendingSharedSelection(null, convEpoch);
+  }, [pendingSharedSelection?.shared_tab_id, sharedTabsFetchedFor, conversationId, convEpoch, presentedSharedTabs, writePendingSharedSelection]);
+
+  // Clear restore spinner/timer as soon as the local live WebContentsView materializes.
+  useEffect(() => {
+    if (!selectedSharedTab || !selectedSharedLocalTab) return;
+    if (sharedRestoreState?.sharedTabId === selectedSharedTab.shared_tab_id) {
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, convEpoch);
+    }
+  }, [selectedSharedTab, selectedSharedLocalTab, sharedRestoreState?.sharedTabId, clearSharedRestoreTimer, setSharedRestoreState, convEpoch]);
 
   useEffect(() => {
-    if (followPresenting) { setSharedChoice(null); return; }
-    const shared = sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id);
-    if (!shared) { appliedSharedSelectionRef.current = ""; setSharedChoice(null); return; }
+    const effectEpoch = convEpoch;
+    if (!paneActive) return;
+    if (followPresenting) { setSharedChoice(null, effectEpoch); return; }
+    const activeSelectedId = displaySharedSelection.shared_tab_id;
+    const shared = sharedTabs.find((row) => row.shared_tab_id === activeSelectedId);
+    if (!shared) {
+      appliedSharedSelectionRef.current = "";
+      setSharedChoice(null, effectEpoch);
+      clearSharedRestoreTimer();
+      return;
+    }
     // "仅关闭本机" is an explicit presentation choice.  Server snapshots can
     // legitimately arrive out of order (including a queued pre-close instance
     // list or subsequent peer canonical navigation), but none of them may
@@ -2592,6 +3185,8 @@ function OrdinaryCobrowserPane({
     const markedLocallyClosed =
       Number(locallyClosedSharedTabsRef.current.get(shared.shared_tab_id) || 0) === Number(shared.generation || 0);
     if (markedLocallyClosed) {
+      clearSharedRestoreTimer();
+      setSharedRestoreState((prev) => (prev?.sharedTabId === shared.shared_tab_id ? null : prev), effectEpoch);
       const sanitized = {
         ...shared,
         instances: (shared.instances || []).filter((row) => row?.device_id !== localDeviceId),
@@ -2604,12 +3199,12 @@ function OrdinaryCobrowserPane({
           return prev;
         }
         return sanitized;
-      });
+      }, effectEpoch);
       return;
     }
     const selection = sharedTabSelection(shared, localDeviceId, tabs);
-    const viewingRemoteInstance =
-      isCross && (shared.instances || []).some((row) => row?.device_id === crossDeviceId);
+    const remoteSelection = resolveRemoteSharedSelection(shared, { isCross, crossDeviceId, tabs });
+    const viewingRemoteInstance = !!remoteSelection;
     // Selection identity normally stays stable across navigation.  Canonical
     // metadata is a separate stream, so it must participate in the apply key:
     // otherwise a follower that is locally rendering flops://newtab treats the
@@ -2619,23 +3214,111 @@ function OrdinaryCobrowserPane({
     // instance can be selected before /devices reports this executor; treating
     // that first offline-looking pass as applied strands the content pane in
     // its empty state even though the selected chip is already correct.
-    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}:${viewingRemoteInstance ? crossDeviceId : ""}:${localCanHostSharedTabs ? "ready" : "waiting"}`;
+    // Deliberately exclude cloud `revision` so optimistic local activation is
+    // not replayed when the async /shared_tabs/select response or SSE arrives.
+    const applicationKey = `${effectEpoch}:${activeSelectedId}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}:${remoteSelection ? `${remoteSelection.kind}:${remoteSelection.windowId || ""}:${remoteSelection.deviceId}` : ""}:${localCanHostSharedTabs ? "ready" : "waiting"}:${presentationApplyNonce}`;
     if (appliedSharedSelectionRef.current === applicationKey) return;
     appliedSharedSelectionRef.current = applicationKey;
-    if (selection.kind === "activate") {
-      setSharedChoice(null);
+    if (remoteSelection?.kind === "remote-activate") {
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, effectEpoch);
+      setSharedChoice(null, effectEpoch);
+      setRemoteSwitchError("");
+      remoteFrameGateRef.current.beginSwitch({ windowId: remoteSelection.windowId, sharedTabId: shared.shared_tab_id });
+      clearRemoteCanvasRef.current?.();
+      setRemoteSwitching(true);
+      const token = ++activationInFlightRef.current;
+      void switchPresentation("tab.activate", { id: remoteSelection.windowId, sharedTabId: shared.shared_tab_id, preserveAgent: true })
+        .then((res) => {
+          if (effectEpoch !== conversationEpochRef.current) return;
+          if (!res || res.ok === false) {
+            if (appliedSharedSelectionRef.current === applicationKey) appliedSharedSelectionRef.current = "";
+            remoteFrameGateRef.current.clearExpected();
+            setRemoteSwitchError(String(res?.error || "远程标签切换失败（网络异常或远端不可达）"));
+          }
+        })
+        .finally(() => {
+          if (effectEpoch !== conversationEpochRef.current) return;
+          if (activationInFlightRef.current === token) activationInFlightRef.current = 0;
+          setRemoteSwitching(false);
+        });
+    } else if (remoteSelection?.kind === "remote-pending") {
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, effectEpoch);
+      setSharedChoice(null, effectEpoch);
+      setRemoteSwitchError("");
+      remoteFrameGateRef.current.beginSwitch({ sharedTabId: shared.shared_tab_id });
+      clearRemoteCanvasRef.current?.();
+    } else if (isCross && localDeviceId && (selection.kind === "default" || (shared.instances || []).some((row) => row?.device_id === localDeviceId))) {
+      // Returning from remote view to a shared tab that lives on this Mac
+      // (or a device-neutral newtab): switch presentation target back to local.
+      appliedSharedSelectionRef.current = "";
+      setRemoteSwitchError("");
+      setViewTargetOverride(localDeviceId);
+    } else if (selection.kind === "activate") {
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, effectEpoch);
+      setSharedChoice(null, effectEpoch);
+      const token = ++activationInFlightRef.current;
       // Follower presentation must not move the Agent's target/pointer.
-      void sendCmd("tab.activate", { id: selection.windowId, preserveAgent: true });
+      void switchPresentation("tab.activate", { id: selection.windowId, sharedTabId: shared.shared_tab_id, preserveAgent: true })
+        .then((res) => {
+          if (effectEpoch !== conversationEpochRef.current) return;
+          if (!res || res.ok === false) {
+            if (appliedSharedSelectionRef.current === applicationKey) appliedSharedSelectionRef.current = "";
+          }
+        })
+        .finally(() => {
+          if (effectEpoch !== conversationEpochRef.current) return;
+          if (activationInFlightRef.current === token) activationInFlightRef.current = 0;
+        });
     } else if (selection.kind === "default") {
-      setSharedChoice(null);
-      void sendCmd("sharedtab.default", { sharedTabId: shared.shared_tab_id, generation: shared.generation });
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, effectEpoch);
+      setSharedChoice(null, effectEpoch);
+      const token = ++activationInFlightRef.current;
+      void switchPresentation("sharedtab.default", { sharedTabId: shared.shared_tab_id, generation: shared.generation })
+        .then((res) => {
+          if (effectEpoch !== conversationEpochRef.current) return;
+          if (!res || res.ok === false) {
+            if (appliedSharedSelectionRef.current === applicationKey) appliedSharedSelectionRef.current = "";
+          }
+        })
+        .finally(() => {
+          if (effectEpoch !== conversationEpochRef.current) return;
+          if (activationInFlightRef.current === token) activationInFlightRef.current = 0;
+        });
     } else if (selection.kind === "restore") {
       // This device already owns a durable instance. Re-materialize that exact
       // instance after process loss; /instances/open is idempotent per device
       // and never creates an entity on a device that did not own one.
-      setSharedChoice(null);
+      setSharedChoice(null, effectEpoch);
+      if (localCanHostSharedTabs) {
+        clearSharedRestoreTimer();
+        const tabId = shared.shared_tab_id;
+        const generation = Number(shared.generation || 0);
+        setSharedRestoreState({
+          sharedTabId: tabId,
+          generation,
+          status: "restoring",
+          error: "",
+          attempt: presentationApplyNonce,
+        }, effectEpoch);
+        sharedRestoreTimerRef.current = setTimeout(() => {
+          sharedRestoreTimerRef.current = null;
+          if (effectEpoch !== conversationEpochRef.current) return;
+          setSharedRestoreState((prev) =>
+            prev && prev.sharedTabId === tabId && prev.status === "restoring"
+              ? { ...prev, status: "failed", error: "本机网页恢复超时（弱网或执行端未送达），未展示旧画面；可点击重试。" }
+              : prev,
+            effectEpoch,
+          );
+        }, SHARED_RESTORE_TIMEOUT_MS);
+      }
       if (localCanHostSharedTabs) void openSharedTabHere(shared);
     } else {
+      clearSharedRestoreTimer();
+      setSharedRestoreState(null, effectEpoch);
       // Explicit opt-in only: never auto-create a website entity or load a
       // mirror on a peer that has no local instance.  Retire any leftover
       // device-neutral newtab placeholder and show the preview-choice card
@@ -2663,11 +3346,37 @@ function OrdinaryCobrowserPane({
             return prev;
           }
           return sanitized;
-        });
+        }, effectEpoch);
       }
     }
-  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision,
-      localDeviceId, localCanHostSharedTabs, isCross, crossDeviceId, tabs, sendCmd, sendCmdTo, openSharedTabHere, followPresenting]);
+  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, displaySharedSelection.shared_tab_id,
+      paneActive, convEpoch, presentationApplyNonce, localDeviceId, localCanHostSharedTabs, isCross, crossDeviceId, tabs,
+      switchPresentation, sendCmdTo, openSharedTabHere, followPresenting, clearSharedRestoreTimer, setSharedChoice, setSharedRestoreState]);
+
+  // Bounded single-shot self-heal if native activeId drifts away from the
+  // selected local shared entity after an activation settles (never loops).
+  useEffect(() => {
+    const effectEpoch = convEpoch;
+    if (!paneActive || followPresenting || isCross || !selectedSharedTab || !selectedSharedLocalTab || !activeId) return;
+    if (selectedSharedLocalTab.id === activeId) {
+      reconcileMismatchAttemptedRef.current = "";
+      return;
+    }
+    if (activationInFlightRef.current !== 0) return;
+    const mismatchKey = `${effectEpoch}:${selectedSharedTab.shared_tab_id}:${selectedSharedLocalTab.id}:${activeId}`;
+    if (reconcileMismatchAttemptedRef.current === mismatchKey) return;
+    reconcileMismatchAttemptedRef.current = mismatchKey;
+    const token = ++activationInFlightRef.current;
+    void switchPresentation("tab.activate", {
+      id: selectedSharedLocalTab.id,
+      sharedTabId: selectedSharedTab.shared_tab_id,
+      preserveAgent: true,
+    }).finally(() => {
+      if (effectEpoch === conversationEpochRef.current && activationInFlightRef.current === token) {
+        activationInFlightRef.current = 0;
+      }
+    });
+  }, [paneActive, convEpoch, followPresenting, isCross, selectedSharedTab, selectedSharedLocalTab, activeId, switchPresentation]);
 
   // Retire any background device-neutral newtab placeholder once its shared
   // identity has moved to a real website on another device without a local
@@ -2915,8 +3624,19 @@ function OrdinaryCobrowserPane({
     const restore = async (reason) => {
       if (!browser || isCross || !paneActive) return;
       const current = probeAnchor(anchorRef.current);
+      const canPresent = shouldPresentLocalNativeView({
+        paneActive,
+        isCross,
+        onScreen: current.onScreen,
+        showingSharedChoice,
+        selectedSharedTab,
+        selectedSharedLocalTab,
+        followPresenting,
+        legacyRestoring: Boolean(legacyRestoringId),
+        activeInternalTab,
+      });
       const blocked = current.occluded || isBrowserOccluded() || !!pendingDialog || !!showDocCard || externalRefBusy || externalWaitBusy;
-      if (!current.onScreen || blocked) return;
+      if (!canPresent || blocked) return;
       try {
         sendBounds();
         await browser.setVisible(true, conversationId, "pane", reason);
@@ -2926,28 +3646,30 @@ function OrdinaryCobrowserPane({
     };
     restorePresentationRef.current = restore;
     return () => { if (restorePresentationRef.current === restore) restorePresentationRef.current = null; };
-  }, [browser, isCross, paneActive, pendingDialog, showDocCard, externalRefBusy, externalWaitBusy, sendBounds, conversationId]);
+  }, [browser, isCross, paneActive, showingSharedChoice, selectedSharedTab, selectedSharedLocalTab, followPresenting, legacyRestoringId, activeInternalTab, pendingDialog, showDocCard, externalRefBusy, externalWaitBusy, sendBounds, conversationId]);
 
   const refreshState = useCallback(async () => {
     // 与所有命令一样走统一通路：读的永远是「当前查看的那台设备」的状态，本机远端同一套代码。
+    const capturedEpoch = conversationEpochRef.current;
     const epoch = nativeStateEpochRef.current;
     try {
       const r = cmdPayload(await sendCmd("get_state"));
+      if (capturedEpoch !== conversationEpochRef.current) return;
       if (r && r.ok !== false && epoch === nativeStateEpochRef.current) {
-        setStateReadyFor(`${conversationId}:${targetDeviceId}`);
-        setTabs(previous => mergeNavigationTabs(previous, r.tabs || []));
-        setActiveId(r.activeId || null);
+        setStateReadyFor(`${conversationId}:${targetDeviceId}`, capturedEpoch);
+        setTabs(previous => mergeNavigationTabs(previous, r.tabs || []), capturedEpoch);
+        setActiveId(r.activeId || null, capturedEpoch);
         if (r.sharedSelection && typeof r.sharedSelection === "object") {
-          setSharedSelection((old) => acceptSharedTabSelection(old, r.sharedSelection));
+          applyIncomingSharedSelection(r.sharedSelection, "state", capturedEpoch);
         }
         setAgentActiveId(r.agentActiveId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
         if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
-        applyPresentationMeta(r);
+        applyPresentationMeta(r, capturedEpoch);
         // 导航态不在这里写：它由 activeTab 派生（见上面的声明），r.tabs 一落地就跟着更新了。
       }
     } catch (_e) {}
-  }, [sendCmd, conversationId, targetDeviceId, applyPresentationMeta]);
+  }, [sendCmd, conversationId, targetDeviceId, setStateReadyFor, setTabs, setActiveId, applyPresentationMeta, applyIncomingSharedSelection]);
 
   // ref 镜像：closeTabs 声明在 refreshState 之前（关标签后要主动收敛一次视图态），
   // 依赖数组在渲染期求值，直接引用会撞 TDZ；且 refreshState 的身份每轮都变，进依赖数组会
@@ -2961,24 +3683,26 @@ function OrdinaryCobrowserPane({
   // 表现为「切到远端后选中项跳回本地标签」。
   useEffect(() => {
     if (!browser || isCross) return undefined;
+    const effectEpoch = convEpoch;
     const off = browser.onState((data) => {
+      if (effectEpoch !== conversationEpochRef.current) return;
       if (!data || data.groupKey !== myGroupKey) return;
       nativeStateEpochRef.current += 1;
-      setStateReadyFor(`${conversationId}:${targetDeviceId}`);
-      setTabs(previous => mergeNavigationTabs(previous, data.tabs || []));
-      setActiveId(data.activeId || null);
+      setStateReadyFor(`${conversationId}:${targetDeviceId}`, effectEpoch);
+      setTabs(previous => mergeNavigationTabs(previous, data.tabs || []), effectEpoch);
+      setActiveId(data.activeId || null, effectEpoch);
       if (data.sharedSelection && typeof data.sharedSelection === "object") {
-        setSharedSelection((old) => acceptSharedTabSelection(old, data.sharedSelection));
+        applyIncomingSharedSelection(data.sharedSelection, "state", effectEpoch);
       }
       const syncError = data.tabs?.find(t => t.metaSyncError)?.metaSyncError;
       if (syncError) setCmdError(syncError);
       setAgentActiveId(data.agentActiveId || null);
       if (typeof data.controlHolder === "string") setControlHolder(data.controlHolder);
       if (typeof data.followAgent === "boolean") setFollowAgentState(data.followAgent);
-      applyPresentationMeta(data);
+      applyPresentationMeta(data, effectEpoch);
     });
     return off;
-  }, [browser, myGroupKey, isCross, conversationId, targetDeviceId, applyPresentationMeta]);
+  }, [browser, myGroupKey, isCross, conversationId, convEpoch, targetDeviceId, setStateReadyFor, setTabs, setActiveId, applyPresentationMeta, applyIncomingSharedSelection]);
 
   // Opt-in local diagnostics only. The preload omits this capability unless
   // the main process was explicitly started with the diagnostics switch.
@@ -3003,13 +3727,12 @@ function OrdinaryCobrowserPane({
   // 用新设备前缀去套旧 id，把两台机器的 object 张冠李戴。
   useEffect(() => {
     nativeStateEpochRef.current += 1;
-    setTabs([]);
-    setActiveId(null);
+    setTabs(EMPTY_LIST, convEpoch);
+    setActiveId(null, convEpoch);
     setAgentActiveId(null);
-    presentationSeqRef.current = 0;
-    setPresentationSource("user");
-    setPresentationSeq(0);
-    setDismissedFollowSeq(0);
+    presentationSeqRef.current = { epoch: convEpoch, value: 0 };
+    presentationMetaRef.current = { epoch: convEpoch, source: "user", seq: 0, dismissedFollowSeq: 0 };
+    setPresentationBucket({ epoch: convEpoch, source: "user", seq: 0, dismissedFollowSeq: 0 });
     setRemoteEmpty(false);
     // followAgent **刻意不清**：它是 per-对话的偏好，不属于某台执行端的标签快照。清成默认值
     // 只会让开关在切设备时闪一下（关 → 跟随 → 关），而紧随其后的 get_state 本就会把真值带回来。
@@ -3113,28 +3836,38 @@ function OrdinaryCobrowserPane({
   //
   // （这一段曾经因为相反的理由被删掉过：那时覆盖层还有 native 分支，本机弹的是 Electron 原生
   // 模态，人本来就看得见、点得动，再把画面藏起来只会平白多一层。现在没有原生框了，前提反转。）
+  // Derive primitive visibility inputs outside the effect so routine `setTabs`
+  // updates (which replace `selectedSharedLocalTab` object identities) never
+  // re-trigger `setVisible` -> `rAF` -> `refreshState` in an infinite loop.
+  const yieldLocalViewport = !!stillReason && viewportStill !== undefined;
+  const presentingLocalNativeView = shouldPresentLocalNativeView({
+    paneActive,
+    isCross,
+    onScreen: presence.onScreen,
+    showingSharedChoice,
+    selectedSharedTab: Boolean(selectedSharedTab),
+    selectedSharedLocalTab: Boolean(selectedSharedLocalTab),
+    followPresenting,
+    legacyRestoring: Boolean(legacyRestoringId),
+    activeInternalTab: Boolean(activeInternalTab),
+  });
+  const wantLocalNativeVisible = presentingLocalNativeView && !yieldLocalViewport;
+  const localNativeVisibilityReason = presentingLocalNativeView && yieldLocalViewport ? `yield:${stillReason}` : "presence";
   useEffect(() => {
     if (!browser) return undefined;
-    // 等 viewportStill 落定（不再是 undefined）才让位：先挪开再等图会闪一帧空白。
-    const yieldViewport = !!stillReason && viewportStill !== undefined;
-    // **presence.onScreen 是这里的单一事实源**。以前只判 paneActive（＝「是不是当前对话」），
-    // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
-    // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
-    // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
-    const presenting = !!paneActive && !isCross && presence.onScreen && !showingSharedChoice && !activeInternalTab;
-    const wantVisible = presenting && !yieldViewport;
-    browser.setVisible(wantVisible, conversationId, "pane", presenting && yieldViewport ? `yield:${stillReason}` : "presence");
+    browser.setVisible(wantLocalNativeVisible, conversationId, "pane", localNativeVisibilityReason);
     let frame = 0;
-    if (wantVisible) {
+    if (wantLocalNativeVisible) {
       frame = requestAnimationFrame(() => {
         sendBounds();
-        refreshState();
+        void refreshStateRef.current?.();
       });
     }
     return () => cancelAnimationFrame(frame);
     // Selection is applied by the main process before its broadcast. Renewing
-    // this lease on activeId would hide that freshly selected page for a frame.
-  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, showingSharedChoice, activeInternalTab, sendBounds, refreshState]);
+    // this lease on activeId or fresh tab object references would re-enter
+    // refreshState() every animation frame.
+  }, [browser, conversationId, wantLocalNativeVisible, localNativeVisibilityReason, sendBounds]);
 
   useEffect(() => () => {
     if (browser) void browser.setVisible(false, conversationId, "pane", "effect-cleanup").catch(() => {});
@@ -3296,7 +4029,7 @@ function OrdinaryCobrowserPane({
     f.boxH = rect.height;
   }, []);
 
-  const presentRemoteFrame = useCallback((source, rawFrameW, rawFrameH, rawCssW, rawCssH) => {
+  const presentRemoteFrame = useCallback((source, rawFrameW, rawFrameH, rawCssW, rawCssH, windowId = "") => {
     const frameW = Math.round(Number(rawFrameW) || 0);
     const frameH = Math.round(Number(rawFrameH) || 0);
     if (!source || frameW < 1 || frameH < 1) return;
@@ -3320,12 +4053,13 @@ function OrdinaryCobrowserPane({
       content: null,
       boxW: 0,
       boxH: 0,
+      windowId: String(windowId || ""),
     };
     renderRemoteFrame();
   }, [renderRemoteFrame]);
 
   const clearRemoteCanvas = useCallback(() => {
-    lastFrameRef.current = { cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null, boxW: 0, boxH: 0 };
+    lastFrameRef.current = { cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null, boxW: 0, boxH: 0, windowId: "" };
     if (frameBufferRef.current) {
       frameBufferRef.current.width = 0;
       frameBufferRef.current.height = 0;
@@ -3341,6 +4075,7 @@ function OrdinaryCobrowserPane({
       } catch (_e) {}
     }
   }, []);
+  clearRemoteCanvasRef.current = clearRemoteCanvas;
 
   const remoteCanvasActive = isCross && !showingSharedChoice;
 
@@ -3395,8 +4130,11 @@ function OrdinaryCobrowserPane({
           // Independent control plane: a hung/unavailable compositor must not
           // prevent the viewer receiving DNS/TLS/crash/slow-navigation state.
           if (Array.isArray(result.tabs)) {
+            const expectedWin = remoteFrameGateRef.current.expectedWindowId;
             setTabs(previous => mergeNavigationTabs(previous, result.tabs));
-            setActiveId(result.activeId || null);
+            if (!expectedWin || !result.activeId || result.activeId === expectedWin) {
+              setActiveId(result.activeId || null);
+            }
             setAgentActiveId(result.agentActiveId || null);
             applyPresentationMeta(result);
             const active = result.tabs.find(t => t.id === result.activeId);
@@ -3423,18 +4161,19 @@ function OrdinaryCobrowserPane({
     let pageUnavailable = false;
     const video = createRelayVideoDecoder((frame, packet, decodeMs) => {
       if (stopped || pageUnavailable || !canvasRef.current) return;
+      const expectedWin = remoteFrameGateRef.current.expectedWindowId;
+      if (expectedWin && packet.id && packet.id !== expectedWin) return;
       presentRemoteFrame(
         frame,
         frame.displayWidth || frame.codedWidth,
         frame.displayHeight || frame.codedHeight,
         packet.cssW,
         packet.cssH,
+        packet.id || "",
       );
       stats.frames++;
       stats.decodeMs = decodeMs;
     });
-    /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
-    let drawnSeq = 0;
     const receivedNavigation = new Map();
     let pixelEpoch = 0;
     /** 上一帧的 transportMs = 往返耗时 − 执行端自报的等待耗时（waitMs）。
@@ -3442,9 +4181,27 @@ function OrdinaryCobrowserPane({
      *  "页面没动"会被当成"网络慢"，画质白白掉档。执行端拿它自校准往返下限并升降档
      *  （见 browserView.js 的 overheadFrom / adaptFrameLadder）。 */
     let pendingTransport = -1;
-    /** 画一帧 + 同步随帧回来的标签条/接管态。seq 只在推流路径上有（轮询路径恒为 0，不参与排序）。 */
+    /** 画一帧 + 同步随帧回来的标签条/接管态。按窗口 ID 重置 seq，并拒绝切标签在途的旧窗口残帧。 */
     const applyResult = (r, seq) => {
-      const incomingNavigation = r.navigation || r.tabs?.find(t => t.id === r.id)?.navigation;
+      const activeRemoteTab = Array.isArray(r.tabs) ? r.tabs.find(t => t.id === r.id) : null;
+      const frameGate = remoteFrameGateRef.current.evaluateFrame({
+        windowId: r.id || "",
+        sharedTabId: activeRemoteTab?.sharedTabId || "",
+        seq,
+        codec: r.codec || "jpeg",
+        hasPixels: Boolean(r.base64),
+      });
+      if (frameGate.staleTarget) {
+        if (Array.isArray(r.tabs)) setTabs(previous => mergeNavigationTabs(previous, r.tabs));
+        return;
+      }
+      if (frameGate.windowChanged) {
+        pixelEpoch++;
+        video.reset();
+        requestKeyframe = true;
+        clearRemoteCanvas();
+      }
+      const incomingNavigation = r.navigation || activeRemoteTab?.navigation;
       if (r.id && olderNavigation(receivedNavigation.get(r.id), incomingNavigation)) return;
       if (r.id && incomingNavigation) receivedNavigation.set(r.id, incomingNavigation);
       pageUnavailable = !!r.pageUnavailable || !!r.empty;
@@ -3460,13 +4217,15 @@ function OrdinaryCobrowserPane({
       // 清掉画布，避免停留在上一台设备的残帧上。
       setRemoteEmpty(!!r.empty);
       if (r.empty || r.pageUnavailable) clearRemoteCanvas();
-      if (r.codec !== "vp9" && r.base64 && canvasRef.current && seq >= drawnSeq) {
+      if (r.codec !== "vp9" && r.base64 && canvasRef.current && frameGate.accept) {
         const decodeStarted = performance.now();
-        drawnSeq = seq;
+        const frameWindowId = String(r.id || "");
         const img = new Image();
         img.onload = () => {
-          // 解码是异步的：等到这里时可能已经有更新的帧画过了，别用旧帧盖掉新帧。
-          if (stopped || seq < drawnSeq || epoch !== pixelEpoch) return;
+          // 解码是异步的：等到这里时可能已经切到其他窗口或有更新的帧画过了，别用旧帧盖掉新帧。
+          if (stopped || epoch !== pixelEpoch) return;
+          if (frameWindowId && remoteFrameGateRef.current.currentWindowId && frameWindowId !== remoteFrameGateRef.current.currentWindowId) return;
+          if (seq < remoteFrameGateRef.current.drawnSeq) return;
           try {
             presentRemoteFrame(
               img,
@@ -3474,6 +4233,7 @@ function OrdinaryCobrowserPane({
               img.naturalHeight || img.height,
               r.cssW,
               r.cssH,
+              frameWindowId,
             );
             stats.frames += 1;
             stats.decodeMs = performance.now() - decodeStarted;
@@ -3489,7 +4249,7 @@ function OrdinaryCobrowserPane({
         setActiveId(r.activeId || null);
         setAgentActiveId(r.agentActiveId || null);
       }
-      if (r.base64 && r.codec === "vp9") return video.decode(r);
+      if (r.base64 && r.codec === "vp9" && frameGate.accept) return video.decode(r);
     };
 
     // ── 回落路径：老执行端不认 frame.*，照旧 180ms 轮询 frame.grab ──
@@ -3588,6 +4348,7 @@ function OrdinaryCobrowserPane({
       if (timer) clearTimeout(timer);
       if (rttTimer) clearTimeout(rttTimer);
       video.reset();
+      remoteFrameGateRef.current.reset();
       clearRemoteCanvas();
       // 退订：面板关掉/切走/换设备后执行端不该再为我们保持合成与编码。不等结果（fire-and-forget）。
       // 即便这条没送到，执行端的 idle 看门狗也会在 6s 后自行停流。
@@ -3603,13 +4364,19 @@ function OrdinaryCobrowserPane({
   }, []);
   const onCanvasClick = useCallback(
     (e) => {
-      if (remoteDefaultPage || pendingFocus || !activeId) return;
+      if (!canDispatchRemoteCanvasInput({
+        remoteDefaultPage,
+        pendingFocus,
+        activeId,
+        frameWindowId: lastFrameRef.current.windowId,
+        switching: remoteSwitching,
+      })) return;
       const point = canvasToPage(e);
       if (!point) return;
       const { x, y } = point;
       relay("input.click", { windowId: activeId, x, y, clickCount: e.detail || 1, button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left" });
     },
-    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId],
+    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId, remoteSwitching],
   );
   const onCanvasWheel = useCallback(
     (e) => {
@@ -3618,13 +4385,19 @@ function OrdinaryCobrowserPane({
         if (e.deltaY) stepZoom(e.deltaY < 0 ? 1 : -1);
         return;
       }
-      if (remoteDefaultPage || pendingFocus || !activeId) return;
+      if (!canDispatchRemoteCanvasInput({
+        remoteDefaultPage,
+        pendingFocus,
+        activeId,
+        frameWindowId: lastFrameRef.current.windowId,
+        switching: remoteSwitching,
+      })) return;
       const point = canvasToPage(e);
       if (!point) return;
       const { x, y } = point;
       relay("input.scroll", { windowId: activeId, x, y, dx: e.deltaX, dy: e.deltaY });
     },
-    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId, stepZoom],
+    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId, remoteSwitching, stepZoom],
   );
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -3635,7 +4408,13 @@ function OrdinaryCobrowserPane({
   const onCanvasKeyDown = useCallback(
     (e) => {
       e.preventDefault();
-      if (remoteDefaultPage || pendingFocus || !activeId) return;
+      if (!canDispatchRemoteCanvasInput({
+        remoteDefaultPage,
+        pendingFocus,
+        activeId,
+        frameWindowId: lastFrameRef.current.windowId,
+        switching: remoteSwitching,
+      })) return;
       if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
         relay("input.type", { windowId: activeId, text: e.key });
       } else {
@@ -3643,7 +4422,7 @@ function OrdinaryCobrowserPane({
         relay("input.key", { windowId: activeId, type: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode });
       }
     },
-    [relay, remoteDefaultPage, pendingFocus, activeId],
+    [relay, remoteDefaultPage, pendingFocus, activeId, remoteSwitching],
   );
 
   const openExternalUrlInOrdinaryTab = useCallback(
@@ -4791,6 +5570,23 @@ function OrdinaryCobrowserPane({
             ) : hasNavigationStatus(activeTab?.navigation) ? null : relayError && relayConnected ? (
               <div className="cobrowser-remote-empty" role="status"><p>网站状态可达，但画面暂时不可用</p>
                 <p className="cobrowser-remote-empty-hint">投屏暂时无法提供画面，正在重试。这不等于网站加载失败。</p></div>
+            ) : remoteSwitchError ? (
+              <div className="cobrowser-remote-empty" role="status">
+                <MonitorOff size={22} strokeWidth={1.5} aria-hidden />
+                <p>远程标签页切换失败</p>
+                <p className="cobrowser-remote-empty-hint">{remoteSwitchError}</p>
+                {selectedSharedTab ? (
+                  <div className="cobrowser-shared-choice__actions">
+                    <button type="button" onClick={() => selectSharedTab(selectedSharedTab)}>重试切换</button>
+                  </div>
+                ) : null}
+              </div>
+            ) : remoteSwitching ? (
+              <div className="cobrowser-remote-empty" role="status">
+                <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
+                <p>正在切换「{crossDeviceName}」的标签页…</p>
+                <p className="cobrowser-remote-empty-hint">等待目标页面首帧到达，当前不会展示旧标签画面。</p>
+              </div>
             ) : !relayConnected ? (
               <div className="cobrowser-remote-empty">
                 <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
@@ -4825,17 +5621,41 @@ function OrdinaryCobrowserPane({
             <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />
             {/* 没有活标签：显示空态而不是自动开一个页面（UI 不创建资源）。
                 虚线标签＝服务端有记录但当前无活 session，点它就地恢复。 */}
-            {selectedSharedTab && !selectedSharedLocalTab ? (
+            {selectedSharedTab && !selectedSharedLocalTab ? (() => {
+              const restoreFailed =
+                sharedRestoreState?.sharedTabId === selectedSharedTab.shared_tab_id &&
+                sharedRestoreState?.status === "failed";
+              return (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="shared-pending" role="status">
-                {localCanHostSharedTabs ? <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden /> : <MonitorOff size={22} strokeWidth={1.5} aria-hidden />}
-                <p>{selectedSharedHasLocalInstance
-                  ? (localCanHostSharedTabs ? "正在恢复上次选中的标签页…" : "上次选中的标签页正在等待本机浏览器执行端")
-                  : "此共享标签尚未在本机打开"}</p>
-                <p className="cobrowser-remote-empty-hint">{selectedSharedHasLocalInstance
-                  ? (localCanHostSharedTabs
-                      ? "正在恢复这台设备已有的网页实体；不会新建标签或改变云端选中项。"
-                      : "顶部标签和云端选中项仍然有效；本机执行端上线后会恢复这台设备已有的网页实体。")
-                  : "这里只同步标签身份、网址和预览；未明确在本机打开前，不会加载网站或发送网页请求。"}</p>
+                {restoreFailed
+                  ? <MonitorOff size={22} strokeWidth={1.5} aria-hidden />
+                  : localCanHostSharedTabs
+                    ? <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
+                    : <MonitorOff size={22} strokeWidth={1.5} aria-hidden />}
+                <p>{restoreFailed
+                  ? "本机网页恢复未完成"
+                  : selectedSharedHasLocalInstance
+                    ? (localCanHostSharedTabs ? "正在恢复上次选中的标签页…" : "上次选中的标签页正在等待本机浏览器执行端")
+                    : "此共享标签尚未在本机打开"}</p>
+                <p className="cobrowser-remote-empty-hint">{restoreFailed
+                  ? (sharedRestoreState.error || "网络较慢或恢复超时，当前不会展示旧页面。")
+                  : selectedSharedHasLocalInstance
+                    ? (localCanHostSharedTabs
+                        ? "正在恢复这台设备已有的网页实体；不会新建标签或改变云端选中项。"
+                        : "顶部标签和云端选中项仍然有效；本机执行端上线后会恢复这台设备已有的网页实体。")
+                    : "这里只同步标签身份、网址和预览；未明确在本机打开前，不会加载网站或发送网页请求。"}</p>
+                {restoreFailed && localCanHostSharedTabs ? (
+                  <div className="cobrowser-shared-choice__actions">
+                    <button type="button" onClick={() => selectSharedTab(selectedSharedTab)}>重试恢复</button>
+                  </div>
+                ) : null}
+              </div>
+              );
+            })() : legacyRestoringId ? (
+              <div className="cobrowser-remote-empty" data-native-viewport-surface="legacy-restoring" role="status">
+                <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
+                <p>正在恢复标签页…</p>
+                <p className="cobrowser-remote-empty-hint">正在等待本机网页实体恢复，当前不会继续展示旧标签画面。</p>
               </div>
             ) : tabs.length === 0 && sharedTabs.length === 0 && canFetchSharedTabs &&
                 sharedTabsFetchedFor !== conversationId && sharedBootstrapFailure === conversationId ? (
