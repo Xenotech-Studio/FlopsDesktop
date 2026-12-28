@@ -11,6 +11,7 @@ const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 const { createDownloadManager } = require("./downloadManager");
 const portForwardControl = require("./portForwardControl");
 const { uninstallLocalSkillViaTrash } = require("./localSkillUninstall");
+const { createDesktopUpdaterController } = require("./desktopUpdater");
 
 function registerIpcHandlers(opts) {
   const {
@@ -26,6 +27,7 @@ function registerIpcHandlers(opts) {
     getDestroyWindowOnClose,
     setDestroyWindowOnClose,
     autoUpdater,
+    desktopUpdater: injectedDesktopUpdater,
     runQuitAndInstallUpdate,
     relaunchApp,
     updateBaseUrl,
@@ -1184,20 +1186,41 @@ function registerIpcHandlers(opts) {
     }
     return { ok: false, error: lastErr || "bundled-manifest.json not found" };
   });
-  ipcMain.handle("app:checkForUpdates", () => {
-    businessNetwork.requireReady();
-    autoUpdater.checkForUpdates().catch((err) => {
-      const mainWindow = getMainWindow();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("app:update-error", { message: err?.message || "检查更新失败" });
-      }
+  const desktopUpdater =
+    injectedDesktopUpdater ||
+    createDesktopUpdaterController({
+      app,
+      autoUpdater,
+      getMainWindow,
+      runQuitAndInstallUpdate,
+      businessNetwork,
+      // When main.js has not yet wired opts.desktopUpdater directly, leave legacy
+      // app:update-* emission to main.js's existing setupAutoUpdater() to avoid duplicates.
+      emitLegacyEvents: false,
+      configureAutoUpdater: false,
     });
-    return { ok: true };
-  });
-  ipcMain.handle("app:quitAndInstall", () => {
-    if (autoUpdater && typeof runQuitAndInstallUpdate === "function") {
-      return runQuitAndInstallUpdate();
+  if (!injectedDesktopUpdater && desktopUpdater && typeof desktopUpdater.attach === "function") {
+    desktopUpdater.attach();
+  }
+
+  ipcMain.handle("app:getUpdateState", () => desktopUpdater.getState());
+  ipcMain.handle("app:reportServerRelease", (event, payload) => {
+    if (!trustedMainFrame(event)) {
+      return { ok: false, accepted: false, reason: "forbidden" };
     }
+    return desktopUpdater.handleServerRelease(payload);
+  });
+  ipcMain.handle("app:checkForUpdates", (event) => {
+    if (!trustedMainFrame(event)) {
+      return { ok: false, reason: "forbidden" };
+    }
+    return desktopUpdater.checkForUpdates({ source: "manual" });
+  });
+  ipcMain.handle("app:quitAndInstall", (event) => {
+    if (!trustedMainFrame(event)) {
+      return { ok: false, reason: "forbidden" };
+    }
+    return desktopUpdater.quitAndInstall();
   });
   // 重启应用。目前唯一调用方是内建浏览器设置里的「安全上下文白名单」——那个开关是启动参数，
   // Chromium 只在启动时解析一次，改完非重启不可（详见 main.js 的 relaunchApp 注释）。

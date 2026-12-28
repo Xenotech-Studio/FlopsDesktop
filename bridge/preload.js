@@ -117,6 +117,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   },
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
+  arch: process.arch,
   systemVolume: {
     setEnabled: (enabled) => ipcRenderer.invoke('system-volume:set-enabled', { enabled }),
     start: (session) => ipcRenderer.invoke('system-volume:start', { session }),
@@ -468,6 +469,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return () => ipcRenderer.removeListener("computer-use:activity", handler);
     },
   },
+  getUpdateState: () => ipcRenderer.invoke("app:getUpdateState"),
+  reportServerRelease: (payload) => ipcRenderer.invoke("app:reportServerRelease", payload),
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   /** 关闭并重新打开应用（退出后自动起新实例）。启动参数类设置改完要靠它生效。 */
@@ -500,6 +503,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("app:version-download-progress", handler);
     return () => ipcRenderer.removeListener("app:version-download-progress", handler);
+  },
+  onUpdateState: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:update-state", handler);
+    return () => ipcRenderer.removeListener("app:update-state", handler);
   },
   onUpdateAvailable: (cb) => {
     const handler = (_e, data) => cb(data);

@@ -250,12 +250,12 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
   if (!doc || typeof doc.querySelector !== "function") return [];
   const stops = [];
 
-  // 1. Top bar center pill (Chat, Settings, SubscriptionUsageRing OR Project/Docs pill controls)
+  // 1. Top bar center pill (Chat, Settings, SubscriptionUsageRing, DesktopUpdateCapsuleIndicator OR Project/Docs pill controls)
   const topBarCenter = doc.querySelector(".app-top-bar__center");
   if (topBarCenter && isElementVisibleAndEnabled(topBarCenter)) {
     const pillItems = uniqueRovingCandidates(
       topBarCenter.querySelectorAll(
-        ".main-mode-bar .tabs button.tab-button, .main-mode-bar .tabs .subscription-usage-ring, .tabs--project button.project-nav-chip-trigger, .tabs--project button.project-nav-chip-close, .tabs--project .project-nav-tabs button.tab-button, .tabs--project button.project-nav-chat-toggle",
+        ".main-mode-bar .tabs button.tab-button, .main-mode-bar .tabs .subscription-usage-ring, .main-mode-bar .tabs .desktop-update-ring, .tabs--project button.project-nav-chip-trigger, .tabs--project button.project-nav-chip-close, .tabs--project .project-nav-tabs button.tab-button, .tabs--project button.project-nav-chat-toggle",
       ),
     );
     if (pillItems.length > 0) {

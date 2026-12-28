@@ -40,6 +40,7 @@ test('actual global tabs + ring + polling hook: position, remaining/unknown, too
     return module.exports;
   }
   const Ring = load(path.join(base, 'src/components/SubscriptionUsageRing.jsx')).default;
+  const UpdateIndicator = load(path.join(base, 'src/components/DesktopUpdateCapsuleIndicator.jsx')).default;
   const source = fs.readFileSync(path.join(base, 'src/index.js'), 'utf8');
   let tabs;
   babel.traverse(babel.parseSync(source, { babelrc: false, configFile: false, parserOpts: { plugins: ['jsx'] } }), {
@@ -51,7 +52,17 @@ test('actual global tabs + ring + polling hook: position, remaining/unknown, too
     babelrc: false, configFile: false, presets: [['@babel/preset-react', { runtime: 'classic' }]],
   }).code;
   const auth = s => ({ 'X-Flops-Device-Id': s.device_id, 'test-user': s.user_id });
-  const Tabs = vm.runInNewContext(compiled + '\nTabs', { React, SubscriptionUsageRing: Ring, buildAuthHeaders: auth, selectMainTab() {}, activeTab: 'chat' });
+  const Tabs = vm.runInNewContext(compiled + '\nTabs', {
+    React,
+    SubscriptionUsageRing: Ring,
+    DesktopUpdateCapsuleIndicator: UpdateIndicator,
+    desktopUpdateState: { status: 'idle' },
+    handleQuitAndInstall() {},
+    handleCheckForUpdates() {},
+    buildAuthHeaders: auth,
+    selectMainTab() {},
+    activeTab: 'chat',
+  });
   const root = createRoot(document.getElementById('root'));
   const render = () => act(async () => { root.render(React.createElement(Tabs, { session, modelContextConfig: key })); });
   const refresh = async () => { key = {}; await render(); };

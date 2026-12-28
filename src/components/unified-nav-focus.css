@@ -102,6 +102,7 @@ html[data-theme="dark"] {
 :is(
   .app-top-bar__center .main-mode-bar .tabs > .tab-button,
   .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+  .app-top-bar__center .main-mode-bar .tabs .desktop-update-ring,
   .app-top-bar__center .tabs--project .project-nav-chip-trigger,
   .app-top-bar__center .tabs--project .project-nav-chip-close,
   .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
@@ -150,6 +151,7 @@ html[data-theme="dark"] {
 :is(
   .app-top-bar__center .main-mode-bar .tabs > .tab-button,
   .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+  .app-top-bar__center .main-mode-bar .tabs .desktop-update-ring,
   .app-top-bar__center .tabs--project .project-nav-chip-trigger,
   .app-top-bar__center .tabs--project .project-nav-chip-close,
   .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
@@ -181,6 +183,7 @@ html[data-theme="dark"] {
 :is(
   .app-top-bar__center .main-mode-bar .tabs > .tab-button,
   .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+  .app-top-bar__center .main-mode-bar .tabs .desktop-update-ring,
   .app-top-bar__center .tabs--project .project-nav-chip-trigger,
   .app-top-bar__center .tabs--project .project-nav-chip-close,
   .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
@@ -313,7 +316,8 @@ html[data-theme="dark"] .conversation-status-capsules button.conversation-status
 }
 
 /* Ensure circular / compact icon triggers have balanced hit boxes & radii with zero layout shift */
-.app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring {
+.app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+.app-top-bar__center .main-mode-bar .tabs .desktop-update-ring {
   border-radius: 999px;
 }
 

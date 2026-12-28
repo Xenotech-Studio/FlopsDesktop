@@ -1,6 +1,8 @@
 import { resetResumeInbox } from "./lib/conversationResumeInbox.js";
 import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
+import DesktopUpdateCapsuleIndicator from "./components/DesktopUpdateCapsuleIndicator.jsx";
+import { createDesktopUpdateRealtimeBridge } from "./lib/desktopReleaseRealtimeAdapter.mjs";
 import { reduceInboxBackgroundTasks } from './lib/inboxBackgroundTasks.js';
 import {
   mergeAwaitingUserFromConversations,
@@ -537,10 +539,21 @@ function App() {
   const [executorConfigSaveError, setExecutorConfigSaveError] = useState("");
   /** 应用更新：当前版本、检查状态、新版本号、下载进度、是否已下载完成、错误信息 */
   const [appVersion, setAppVersion] = useState("");
-  const [updateStatus, setUpdateStatus] = useState("idle"); // idle | checking | available | downloading | downloaded | error
+  const [updateStatus, setUpdateStatus] = useState("idle"); // idle | checking | available | downloading | downloaded | up-to-date | error
   const [updateNewVersion, setUpdateNewVersion] = useState("");
   const [updateProgress, setUpdateProgress] = useState(0);
   const [updateError, setUpdateError] = useState("");
+  const [desktopUpdateState, setDesktopUpdateState] = useState({
+    status: "idle",
+    availableVersion: "",
+    downloadedVersion: "",
+    targetVersion: "",
+    progress: { percent: 0, bytesPerSecond: 0, transferred: 0, total: 0 },
+    error: "",
+    installing: false,
+    canRetry: false,
+  });
+  const updateInstallInFlightRef = useRef(false);
   /** 服务器返回 426：当前 Desktop 版本已被网关拒绝。null 表示未命中。 */
   const [clientOutdated, setClientOutdated] = useState(null);
   const [versionHistory, setVersionHistory] = useState([]);
@@ -1727,10 +1740,12 @@ function App() {
     invalidateResumeInbox();
     window.addEventListener("flopsInboxDisconnected", invalidateResumeInbox);
     window.addEventListener("offline", invalidateResumeInbox);
+    const desktopUpdateBridge = createDesktopUpdateRealtimeBridge({ coreApi });
     const onInbox = (ev, meta) => {
       if (!ev || typeof ev !== "object") return;
       if (sessionAccountKeyRef.current !== account) return;
       dispatchInboxHistoryEvent(ev, account);
+      desktopUpdateBridge.handleInboxEvent(ev, meta);
       if (ev.type === "inbox_snapshot") {
         if (ev.running && typeof ev.running === "object") {
           void runStateRef.current.inbox(ev);
@@ -2384,31 +2399,132 @@ function App() {
   }, [appVersion]);
 
   useEffect(() => {
-    if (!coreApi?.onUpdateAvailable || typeof coreApi.onUpdateAvailable !== "function") return;
+    if (!coreApi) return undefined;
+    let disposed = false;
+
+    const applyUpdateSnapshot = (snap) => {
+      if (disposed || !snap || typeof snap !== "object") return;
+      const status = String(snap.status || "idle");
+      const version = String(
+        snap.downloadedVersion || snap.availableVersion || snap.targetVersion || "",
+      ).trim();
+      const rawPercent = snap.progress && typeof snap.progress === "object" ? snap.progress.percent : 0;
+      const percent = typeof rawPercent === "number" && Number.isFinite(rawPercent) ? rawPercent : 0;
+      const installing = snap.installing === true;
+      updateInstallInFlightRef.current = installing;
+      setDesktopUpdateState({
+        status,
+        availableVersion: String(snap.availableVersion || ""),
+        downloadedVersion: String(snap.downloadedVersion || ""),
+        targetVersion: String(snap.targetVersion || ""),
+        progress: {
+          percent,
+          bytesPerSecond: Number(snap.progress?.bytesPerSecond) || 0,
+          transferred: Number(snap.progress?.transferred) || 0,
+          total: Number(snap.progress?.total) || 0,
+        },
+        error: String(snap.error || ""),
+        installing,
+        canRetry: snap.canRetry === true,
+      });
+      setUpdateStatus(status);
+      setUpdateNewVersion(version);
+      setUpdateProgress(percent);
+      setUpdateError(String(snap.error || ""));
+    };
+
+    if (typeof coreApi.onUpdateState === "function") {
+      const unState = coreApi.onUpdateState(applyUpdateSnapshot);
+      if (typeof coreApi.getUpdateState === "function") {
+        coreApi
+          .getUpdateState()
+          .then(applyUpdateSnapshot)
+          .catch(() => {});
+      }
+      return () => {
+        disposed = true;
+        if (typeof unState === "function") unState();
+      };
+    }
+
+    if (!coreApi.onUpdateAvailable || typeof coreApi.onUpdateAvailable !== "function") return undefined;
     const unAvail = coreApi.onUpdateAvailable((data) => {
-      setUpdateNewVersion(data?.version || "");
+      const version = data?.version || "";
+      setUpdateNewVersion(version);
       setUpdateStatus("available");
       setUpdateError("");
+      setDesktopUpdateState((prev) => ({
+        ...prev,
+        status: "available",
+        availableVersion: version,
+        targetVersion: version || prev.targetVersion,
+        progress: { percent: 0, bytesPerSecond: 0, transferred: 0, total: 0 },
+        error: "",
+        canRetry: false,
+      }));
     });
     const unNotAvail = coreApi.onUpdateNotAvailable(() => {
       setUpdateStatus("up-to-date");
       setUpdateNewVersion("");
       setUpdateError("");
+      setDesktopUpdateState((prev) => ({
+        ...prev,
+        status: "up-to-date",
+        availableVersion: "",
+        targetVersion: "",
+        progress: { percent: 0, bytesPerSecond: 0, transferred: 0, total: 0 },
+        error: "",
+        canRetry: false,
+      }));
     });
     const unProgress = coreApi.onUpdateDownloadProgress((data) => {
+      const p = typeof data?.percent === "number" && Number.isFinite(data.percent) ? data.percent : 0;
       setUpdateStatus("downloading");
-      const p = data?.percent ?? 0;
-      setUpdateProgress(typeof p === "number" ? p : 0);
+      setUpdateProgress(p);
+      setDesktopUpdateState((prev) => ({
+        ...prev,
+        status: "downloading",
+        progress: {
+          percent: p,
+          bytesPerSecond: Number(data?.bytesPerSecond) || 0,
+          transferred: Number(data?.transferred) || 0,
+          total: Number(data?.total) || 0,
+        },
+        error: "",
+        canRetry: false,
+      }));
     });
-    const unDownloaded = coreApi.onUpdateDownloaded(() => {
+    const unDownloaded = coreApi.onUpdateDownloaded((data) => {
       setUpdateStatus("downloaded");
       setUpdateProgress(100);
+      setDesktopUpdateState((prev) => {
+        const version = String(data?.version || prev.availableVersion || prev.targetVersion || "");
+        return {
+          ...prev,
+          status: "downloaded",
+          availableVersion: version || prev.availableVersion,
+          downloadedVersion: version,
+          targetVersion: version || prev.targetVersion,
+          progress: { ...prev.progress, percent: 100 },
+          error: "",
+          canRetry: false,
+        };
+      });
     });
     const unError = coreApi.onUpdateError((data) => {
+      const message = data?.message || "检查更新失败";
       setUpdateStatus("error");
-      setUpdateError(data?.message || "检查更新失败");
+      setUpdateError(message);
+      setDesktopUpdateState((prev) => ({
+        ...prev,
+        status: "error",
+        downloadedVersion: "",
+        error: message,
+        canRetry: true,
+      }));
     });
     return () => {
+      disposed = true;
       [unAvail, unNotAvail, unProgress, unDownloaded, unError].forEach((fn) => typeof fn === "function" && fn());
     };
   }, [coreApi]);
@@ -2946,15 +3062,31 @@ function App() {
 
   function handleCheckForUpdates() {
     if (!coreApi || typeof coreApi.checkForUpdates !== "function") return;
-    setUpdateStatus("checking");
-    setUpdateError("");
-    setUpdateNewVersion("");
-    coreApi.checkForUpdates();
+    if (typeof coreApi.onUpdateState !== "function") {
+      setUpdateStatus("checking");
+      setUpdateError("");
+      setUpdateNewVersion("");
+    }
+    Promise.resolve(coreApi.checkForUpdates()).catch(() => {});
   }
 
   function handleQuitAndInstall() {
     if (!coreApi || typeof coreApi.quitAndInstall !== "function") return;
-    coreApi.quitAndInstall();
+    if (updateInstallInFlightRef.current) return;
+    if (desktopUpdateState.status !== "downloaded" && updateStatus !== "downloaded") return;
+    updateInstallInFlightRef.current = true;
+    setDesktopUpdateState((prev) => ({ ...prev, installing: true }));
+    Promise.resolve(coreApi.quitAndInstall())
+      .then((res) => {
+        if (res && res.ok === false) {
+          updateInstallInFlightRef.current = false;
+          setDesktopUpdateState((prev) => ({ ...prev, installing: false }));
+        }
+      })
+      .catch(() => {
+        updateInstallInFlightRef.current = false;
+        setDesktopUpdateState((prev) => ({ ...prev, installing: false }));
+      });
   }
 
   async function handleLoadVersionHistory() {
@@ -3616,6 +3748,11 @@ function App() {
                     设置
                   </button>
                   <SubscriptionUsageRing session={session} getAuthHeaders={buildAuthHeaders} refreshKey={modelContextConfig} />
+                  <DesktopUpdateCapsuleIndicator
+                    updateState={desktopUpdateState}
+                    onInstallUpdate={handleQuitAndInstall}
+                    onRetryUpdate={handleCheckForUpdates}
+                  />
                 </div>
               </div>
             )}

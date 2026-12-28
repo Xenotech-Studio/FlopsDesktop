@@ -11323,6 +11323,11 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
 }
 /* At narrow widths, keep the switch below native window controls instead of overlapping them. */
 @media (max-width: 480px) {
+  .main-mode-bar > .tabs:has(.desktop-update-ring) > .tab-button {
+    width: auto;
+    min-width: 72px;
+    padding-inline: 12px;
+  }
   html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
   html.electron-frameless-win .app-content > .main-mode-bar,
   html.electron-macos-inset-titlebar .app-content > .app-top-bar,
