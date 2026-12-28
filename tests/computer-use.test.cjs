@@ -1076,3 +1076,107 @@ test("Windows daemon backend handles NDJSON commands, drag, and unsolicited user
     winBackend.destroy();
   }
 });
+
+test("Round-3 P1-new1 & P2-new1 race regressions: macOS serialized start/stop ordering & Windows synchronous spawn failure never latches daemonStartPromise", async () => {
+  const { EventEmitter } = require("node:events");
+
+  // 1. P1-new1: macOS rapid stopMonitor -> startMonitor (and start -> stop -> start) must never let a superseded stop kill the newer monitor
+  const nativeOrder = [];
+  let releaseFirstStart = null;
+  let holdFirstStart = true;
+  const macBackend = createMacosComputerUseBackend({
+    loadAddon: () => ({
+      abiVersion: 2,
+      setEventCallback: () => ({ ok: true }),
+      getStatus: () => ({
+        ok: true,
+        abiVersion: 2,
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        listenerHealthy: true,
+        faultListenerLost: false,
+      }),
+      startMonitor: async (explicitReset) => {
+        nativeOrder.push(`start:${explicitReset ? "reset" : "normal"}`);
+        if (holdFirstStart) {
+          holdFirstStart = false;
+          await new Promise((r) => { releaseFirstStart = r; });
+        }
+        return { ok: true, listenerHealthy: true, faultListenerLost: false };
+      },
+      stopMonitor: async () => {
+        nativeOrder.push("stop");
+        return { ok: true, listenerHealthy: false };
+      },
+    }),
+  });
+
+  // Trigger initial slow start, let it enter native await, then queue stop followed immediately by re-start
+  const pInit = macBackend.startMonitor({ explicitReset: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(typeof releaseFirstStart, "function", "initial startMonitor should be in flight");
+  const pStop = macBackend.stopMonitor();
+  const pRestart = macBackend.startMonitor({ explicitReset: true });
+  releaseFirstStart();
+
+  const [rInit, rStop, rRestart] = await Promise.all([pInit, pStop, pRestart]);
+  assert.equal(rInit.ok, true);
+  assert.equal(rStop.ok, true);
+  assert.equal(rStop.superseded, true, "superseded stopMonitor must skip tearing down newer monitor");
+  assert.equal(rRestart.ok, true);
+  assert.deepEqual(nativeOrder, ["start:reset", "start:reset"], "superseded stop must not invoke addon.stopMonitor after re-start");
+
+  // 2. P2-new1: Windows synchronous throw in spawnImpl MUST NOT permanently latch daemonStartPromise
+  let spawnAttempts = 0;
+  class RecoveryProc extends EventEmitter {
+    constructor() {
+      super();
+      this.killed = false;
+      this.stdout = new EventEmitter();
+      this.stdin = {
+        destroyed: false,
+        write: (s) => {
+          const parts = s.trim().split("\t");
+          if (parts[1] === "status") {
+            setImmediate(() => {
+              this.stdout.emit("data", `${JSON.stringify({ id: parts[0], result: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1 } })}\n`);
+            });
+          }
+        },
+        end: () => { this.stdin.destroyed = true; },
+      };
+      setImmediate(() => {
+        this.stdout.emit("data", `${JSON.stringify({ event: "ready", status: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1 } })}\n`);
+      });
+    }
+    kill() { this.killed = true; }
+  }
+
+  const winBackend = createWindowsComputerUseBackend({
+    fsImpl: { existsSync: () => true },
+    useDaemon: true,
+    spawnImpl: () => {
+      spawnAttempts += 1;
+      if (spawnAttempts === 1) {
+        throw new Error("ENOENT synchronous spawn failure");
+      }
+      return new RecoveryProc();
+    },
+  });
+
+  try {
+    const firstTry = await winBackend.startMonitor({ explicitReset: true });
+    assert.equal(firstTry.ok, false);
+    assert.equal(firstTry.errorCode, "helper_exec_failed");
+    assert.equal(spawnAttempts, 1);
+
+    // Retry WITHOUT calling stopMonitor() -> must NOT reuse latched failed promise!
+    const secondTry = await winBackend.startMonitor({ explicitReset: true });
+    assert.equal(secondTry.ok, true);
+    assert.equal(secondTry.listenerHealthy, true);
+    assert.equal(spawnAttempts, 2);
+  } finally {
+    winBackend.destroy();
+  }
+});

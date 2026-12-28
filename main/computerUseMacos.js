@@ -37,6 +37,8 @@ function createMacosComputerUseBackend(deps = {}) {
   let addon = null;
   let addonError = null;
   let eventCallbackRegistered = false;
+  let monitorOpSeq = 0;
+  let monitorOpChain = Promise.resolve();
 
   function ensureAddon() {
     if (addon) return { ok: true, addon };
@@ -187,14 +189,14 @@ function createMacosComputerUseBackend(deps = {}) {
     };
   }
 
-  async function startMonitor(options = {}) {
+  function startMonitor(options = {}) {
     const loaded = ensureAddon();
     if (!loaded.ok) {
-      return {
+      return Promise.resolve({
         ...loaded,
         listenerHealthy: false,
         faultListenerLost: true,
-      };
+      });
     }
     const loadedAbi = Number.isFinite(Number(loaded.addon.abiVersion)) ? Number(loaded.addon.abiVersion) : 0;
     if (
@@ -203,35 +205,60 @@ function createMacosComputerUseBackend(deps = {}) {
       typeof loaded.addon.setEventCallback !== "function"
     ) {
       // Strict fail-closed: outdated synchronous addon cannot protect physical user control or non-blocking cancel
-      return {
+      return Promise.resolve({
         ok: false,
         listenerHealthy: false,
         faultListenerLost: true,
         errorCode: "native_abi_mismatch",
         error: `Loaded macOS computer_use.node ABI (${loadedAbi}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION}); rebuild native addon (fail-closed).`,
-      };
+      });
     }
-    try {
-      const explicitReset = Boolean(options && options.explicitReset === true);
-      return await loaded.addon.startMonitor(explicitReset);
-    } catch (error) {
-      return {
-        ok: false,
-        listenerHealthy: false,
-        faultListenerLost: true,
-        errorCode: "input_listener_unavailable",
-        error: error?.message || String(error),
-      };
-    }
+    const mySeq = ++monitorOpSeq;
+    const explicitReset = Boolean(options && options.explicitReset === true);
+    const run = async () => {
+      if (monitorOpSeq !== mySeq) {
+        return {
+          ok: false,
+          listenerHealthy: false,
+          errorCode: "cancelled",
+          error: "macOS startMonitor superseded by a newer lifecycle request.",
+        };
+      }
+      try {
+        return await loaded.addon.startMonitor(explicitReset);
+      } catch (error) {
+        return {
+          ok: false,
+          listenerHealthy: false,
+          faultListenerLost: true,
+          errorCode: "input_listener_unavailable",
+          error: error?.message || String(error),
+        };
+      }
+    };
+    const next = monitorOpChain.then(run, run);
+    monitorOpChain = next.catch(() => {});
+    return next;
   }
 
   function stopMonitor() {
     if (!addon || typeof addon.stopMonitor !== "function") return Promise.resolve({ ok: true });
-    try {
-      return Promise.resolve(addon.stopMonitor()).catch(() => ({ ok: true }));
-    } catch (_e) {
-      return Promise.resolve({ ok: true });
-    }
+    const mySeq = ++monitorOpSeq;
+    const targetAddon = addon;
+    const run = async () => {
+      if (monitorOpSeq !== mySeq) {
+        // Superseded by a newer startMonitor/stopMonitor; never tear down a newer monitor!
+        return { ok: true, superseded: true };
+      }
+      try {
+        return await targetAddon.stopMonitor();
+      } catch (_e) {
+        return { ok: true };
+      }
+    };
+    const next = monitorOpChain.then(run, run);
+    monitorOpChain = next.catch(() => {});
+    return next;
   }
 
   function getForegroundWindow() {

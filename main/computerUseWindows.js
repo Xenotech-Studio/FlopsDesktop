@@ -216,8 +216,8 @@ function createWindowsComputerUseBackend(deps = {}) {
     }
 
     let myStartPromise = null;
+    let settled = false;
     myStartPromise = new Promise((resolve) => {
-      let settled = false;
       const finish = (res) => {
         if (settled) return;
         settled = true;
@@ -342,7 +342,9 @@ function createWindowsComputerUseBackend(deps = {}) {
       });
     });
 
-    daemonStartPromise = myStartPromise;
+    if (!settled) {
+      daemonStartPromise = myStartPromise;
+    }
     return myStartPromise;
   }
 

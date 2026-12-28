@@ -82,6 +82,7 @@ CFRunLoopTimerRef gHeartbeatTimer = nullptr;
 
 std::atomic<bool> gMonitorRunning{false};
 std::atomic<bool> gStopMonitorRequested{false};
+std::atomic<uint64_t> gMonitorOpSeq{0};
 std::atomic<bool> gTapEnabled{false};
 std::atomic<bool> gTapHealthy{false};
 std::atomic<bool> gFaultListenerLost{false};
@@ -632,8 +633,12 @@ void HeartbeatTimerCallback(CFRunLoopTimerRef /*timer*/, void* /*info*/) {
   }
 }
 
-void StopMonitorInternal() {
+bool StopMonitorInternal(uint64_t expectedOpSeq = 0) {
   std::lock_guard<std::mutex> lk(gMonitorLifecycleMutex);
+  if (expectedOpSeq != 0 && gMonitorOpSeq.load(std::memory_order_acquire) != expectedOpSeq) {
+    // Superseded by a newer StartMonitor/StopMonitor queued on the main thread; do NOT tear down newer monitor.
+    return false;
+  }
   gStopMonitorRequested.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> tlk(gTapStateMutex);
@@ -651,6 +656,7 @@ void StopMonitorInternal() {
   gMonitorRunning.store(false, std::memory_order_release);
   gTapEnabled.store(false, std::memory_order_release);
   gTapHealthy.store(false, std::memory_order_release);
+  return true;
 }
 
 struct MonitorInitState {
@@ -669,8 +675,13 @@ bool IsMonitorHealthyNow() {
   return true;
 }
 
-bool EnsureMonitorRunningInternal(bool explicitReset) {
+bool EnsureMonitorRunningInternal(bool explicitReset, uint64_t expectedOpSeq = 0, bool* outSuperseded = nullptr) {
   std::lock_guard<std::mutex> lk(gMonitorLifecycleMutex);
+
+  if (expectedOpSeq != 0 && gMonitorOpSeq.load(std::memory_order_acquire) != expectedOpSeq) {
+    if (outSuperseded) *outSuperseded = true;
+    return false;
+  }
 
   // Do NOT silently clear a listener fault on routine AI input calls;
   // require an explicit user/controller recovery (explicitReset == true).
@@ -696,6 +707,10 @@ bool EnsureMonitorRunningInternal(bool explicitReset) {
   }
   if (gMonitorThread.joinable()) {
     gMonitorThread.join();
+  }
+  if (expectedOpSeq != 0 && gMonitorOpSeq.load(std::memory_order_acquire) != expectedOpSeq) {
+    if (outSuperseded) *outSuperseded = true;
+    return false;
   }
   gStopMonitorRequested.store(false, std::memory_order_release);
 
@@ -946,7 +961,11 @@ WorkerResult MakeWorkerAbort(uint64_t myEpoch, std::vector<std::string> released
   return r;
 }
 
-bool PreflightWorker(WorkerResult* outErr) {
+bool PreflightWorker(WorkerResult* outErr, uint64_t expectedCancelSeq) {
+  if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+    *outErr = MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
+    return false;
+  }
   if (!AXIsProcessTrusted()) {
     *outErr = MakeWorkerError(
         "accessibility_denied",
@@ -1470,31 +1489,39 @@ napi_value StartMonitor(napi_env env, napi_callback_info info) {
     }
   }
 
-  return ScheduleAsyncWork(env, "computer_use_start_monitor", [explicitReset](uint64_t) -> WorkerResult {
-    const bool ok = EnsureMonitorRunningInternal(explicitReset);
+  const uint64_t myOpSeq = gMonitorOpSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  return ScheduleAsyncWork(env, "computer_use_start_monitor", [explicitReset, myOpSeq](uint64_t) -> WorkerResult {
+    bool superseded = false;
+    const bool ok = EnsureMonitorRunningInternal(explicitReset, myOpSeq, &superseded);
     WorkerResult r;
     r.ok = ok;
     r.hasMonitorFields = true;
     r.listenerHealthy = IsMonitorHealthyNow();
     r.faultListenerLost = gFaultListenerLost.load(std::memory_order_acquire);
     if (!ok) {
-      const bool listenGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
-      r.errorCode = "input_listener_unavailable";
-      r.error = listenGranted
-                    ? "Failed to start macOS CGEventTap input monitor (or listener previously faulted without explicit recovery)."
-                    : "无法启动 macOS 物理输入监听（CGEventTap）；如已授予辅助功能，请在「系统设置 → 隐私与安全性 → 输入监控」中勾选当前应用后重新开启开关。";
+      if (superseded) {
+        r.errorCode = "cancelled";
+        r.error = "macOS StartMonitor superseded by a newer monitor lifecycle request.";
+      } else {
+        const bool listenGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
+        r.errorCode = "input_listener_unavailable";
+        r.error = listenGranted
+                      ? "Failed to start macOS CGEventTap input monitor (or listener previously faulted without explicit recovery)."
+                      : "无法启动 macOS 物理输入监听（CGEventTap）；如已授予辅助功能，请在「系统设置 → 隐私与安全性 → 输入监控」中勾选当前应用后重新开启开关。";
+      }
     }
     return r;
   });
 }
 
 napi_value StopMonitor(napi_env env, napi_callback_info /*info*/) {
-  return ScheduleAsyncWork(env, "computer_use_stop_monitor", [](uint64_t) -> WorkerResult {
-    StopMonitorInternal();
+  const uint64_t myOpSeq = gMonitorOpSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  return ScheduleAsyncWork(env, "computer_use_stop_monitor", [myOpSeq](uint64_t) -> WorkerResult {
+    StopMonitorInternal(myOpSeq);
     WorkerResult r;
     r.ok = true;
     r.hasMonitorFields = true;
-    r.listenerHealthy = false;
+    r.listenerHealthy = IsMonitorHealthyNow();
     r.faultListenerLost = gFaultListenerLost.load(std::memory_order_acquire);
     return r;
   });
@@ -1562,7 +1589,7 @@ napi_value MoveMouse(napi_env env, napi_callback_info info) {
 
   return ScheduleAsyncWork(env, "computer_use_move_mouse", [x, y](uint64_t expectedCancelSeq) -> WorkerResult {
     WorkerResult preErr;
-    if (!PreflightWorker(&preErr)) return preErr;
+    if (!PreflightWorker(&preErr, expectedCancelSeq)) return preErr;
 
     std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
     if (!lock.owns_lock()) {
@@ -1636,7 +1663,7 @@ napi_value ClickMouse(napi_env env, napi_callback_info info) {
       "computer_use_click_mouse",
       [x, y, buttonIndex, clickCount, modifierMask, restoreCursor](uint64_t expectedCancelSeq) -> WorkerResult {
         WorkerResult preErr;
-        if (!PreflightWorker(&preErr)) return preErr;
+        if (!PreflightWorker(&preErr, expectedCancelSeq)) return preErr;
 
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -1811,7 +1838,7 @@ napi_value DragMouse(napi_env env, napi_callback_info info) {
       "computer_use_drag_mouse",
       [fromX, fromY, toX, toY, buttonIndex, steps, stepMs, modifierMask, restoreCursor](uint64_t expectedCancelSeq) -> WorkerResult {
         WorkerResult preErr;
-        if (!PreflightWorker(&preErr)) return preErr;
+        if (!PreflightWorker(&preErr, expectedCancelSeq)) return preErr;
 
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -2017,7 +2044,7 @@ napi_value ScrollMouse(napi_env env, napi_callback_info info) {
       "computer_use_scroll_mouse",
       [x, y, deltaX, deltaY, restoreCursor](uint64_t expectedCancelSeq) -> WorkerResult {
         WorkerResult preErr;
-        if (!PreflightWorker(&preErr)) return preErr;
+        if (!PreflightWorker(&preErr, expectedCancelSeq)) return preErr;
 
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -2130,7 +2157,7 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
       "computer_use_type_text",
       [chars = std::move(chars)](uint64_t expectedCancelSeq) -> WorkerResult {
         WorkerResult preErr;
-        if (!PreflightWorker(&preErr)) return preErr;
+        if (!PreflightWorker(&preErr, expectedCancelSeq)) return preErr;
 
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -2317,7 +2344,7 @@ napi_value PressKey(napi_env env, napi_callback_info info) {
       "computer_use_press_key",
       [keyCode, modifierMask](uint64_t expectedCancelSeq) -> WorkerResult {
         WorkerResult preErr;
-        if (!PreflightWorker(&preErr)) return preErr;
+        if (!PreflightWorker(&preErr, expectedCancelSeq)) return preErr;
 
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -2381,7 +2408,8 @@ void CleanupAtExit(void* /*arg*/) {
     tsfn = gEventTsfn;
     gEventTsfn = nullptr;
   }
-  StopMonitorInternal();
+  gMonitorOpSeq.fetch_add(1, std::memory_order_acq_rel);
+  StopMonitorInternal(0);
   if (tsfn) {
     napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
   }
