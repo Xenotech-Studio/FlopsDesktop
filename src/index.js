@@ -57,6 +57,13 @@ import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { buildRendererLoginDiagnostic, unwrapLoginResult } from "./utils/loginDiagnostic.js";
+import {
+  applyTopBarLayoutToElement,
+  computeTopBarLayout,
+  estimateMacTrafficLightSafeLeft,
+  measureTopBarEndContentWidth,
+  measureTopBarNaturalCapsuleWidth,
+} from "./utils/desktopViewportCenterLayout.mjs";
 import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
@@ -659,6 +666,122 @@ function App() {
 
   const showMacCaptionDrag =
     typeof window !== "undefined" && window.flopsCore && window.flopsCore.platform === "darwin";
+
+  const appTopBarRef = useRef(null);
+  const appTopBarCenterRef = useRef(null);
+  const appTopBarEndRef = useRef(null);
+
+  useLayoutEffect(() => {
+    if (!session || typeof window === "undefined") return undefined;
+    const topBarEl = appTopBarRef.current;
+    const centerEl = appTopBarCenterRef.current;
+    const endEl = appTopBarEndRef.current;
+    if (!topBarEl || !centerEl) return undefined;
+
+    const resolvePlatform = () => {
+      const root = document.documentElement;
+      if (root.classList.contains("electron-frameless-win")) return "win32";
+      if (root.classList.contains("electron-macos-inset-titlebar")) return "darwin";
+      return window.flopsCore?.platform || "other";
+    };
+
+    const syncTopBarLayout = () => {
+      const platform = resolvePlatform();
+      const viewportWidth =
+        document.documentElement.clientWidth ||
+        topBarEl.getBoundingClientRect().width ||
+        0;
+      if (viewportWidth <= 0) return;
+
+      const capsuleNaturalWidth = measureTopBarNaturalCapsuleWidth(centerEl);
+      const endContentWidth = measureTopBarEndContentWidth(endEl);
+      const captionControlsEl =
+        platform === "win32"
+          ? document.querySelector(".window-caption-controls")
+          : null;
+      const captionControlsWidth = captionControlsEl
+        ? captionControlsEl.getBoundingClientRect().width
+        : 0;
+      const macSafeLeft =
+        platform === "darwin"
+          ? estimateMacTrafficLightSafeLeft({
+              outerWidth: window.outerWidth,
+              innerWidth: window.innerWidth,
+              outerHeight: window.outerHeight,
+              innerHeight: window.innerHeight,
+            })
+          : 0;
+
+      const layout = computeTopBarLayout({
+        viewportWidth,
+        capsuleNaturalWidth,
+        endContentWidth,
+        platform,
+        captionControlsWidth,
+        macSafeLeft,
+      });
+      applyTopBarLayoutToElement(topBarEl, layout);
+    };
+
+    syncTopBarLayout();
+
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        syncTopBarLayout();
+      });
+    };
+
+    const ro =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(() => {
+            syncTopBarLayout();
+          })
+        : null;
+    if (ro) {
+      ro.observe(topBarEl);
+      ro.observe(centerEl);
+      if (centerEl.firstElementChild) ro.observe(centerEl.firstElementChild);
+      if (endEl) {
+        ro.observe(endEl);
+        if (endEl.firstElementChild) ro.observe(endEl.firstElementChild);
+      }
+      const captionControlsEl = document.querySelector(".window-caption-controls");
+      if (captionControlsEl) ro.observe(captionControlsEl);
+    }
+
+    const mo =
+      typeof MutationObserver === "function"
+        ? new MutationObserver(() => {
+            if (ro) {
+              if (centerEl.firstElementChild) ro.observe(centerEl.firstElementChild);
+              if (endEl?.firstElementChild) ro.observe(endEl.firstElementChild);
+            }
+            syncTopBarLayout();
+            scheduleSync();
+          })
+        : null;
+    if (mo) {
+      mo.observe(centerEl, { childList: true, subtree: true, attributes: true });
+      if (endEl) {
+        mo.observe(endEl, { childList: true, subtree: true, attributes: true });
+      }
+      mo.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    }
+
+    window.addEventListener("resize", syncTopBarLayout);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener("resize", syncTopBarLayout);
+    };
+  }, [session, activeTab, selectedProject, docsOpen]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -3588,9 +3711,9 @@ function App() {
         {showMacCaptionDrag ? <div className="window-macos-drag-strip" aria-hidden="true" /> : null}
         <div className={`app-content${session ? "" : " app-content--prelogin"}`}>
           {session ? (
-            <div className="app-top-bar">
+            <div className="app-top-bar" ref={appTopBarRef}>
               <div className="app-top-bar__start" aria-hidden="true" />
-              <div className="app-top-bar__center">
+              <div className="app-top-bar__center" ref={appTopBarCenterRef}>
                 {selectedProject && activeTab === "chat" ? (
               // 选中项目时：全局顶栏替换为「项目名胶囊 + 关闭叉 | 项目子 tab」
               <div className="tabs tabs--project">
@@ -3759,7 +3882,7 @@ function App() {
               </div>
             )}
               </div>
-              <div className="app-top-bar__end">
+              <div className="app-top-bar__end" ref={appTopBarEndRef}>
                 <TopBarWidgets slot="top-right" onPopoverOpenChange={setTopBarWidgetPopoverOpen} />
               </div>
             </div>

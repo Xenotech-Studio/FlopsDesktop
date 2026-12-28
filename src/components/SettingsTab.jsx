@@ -22,7 +22,7 @@ import {
   isTextEditableElement,
   resolveSettingsTabShortcut,
 } from '../lib/settingsShortcuts.mjs';
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AppWindow,
   ArrowUpDown,
@@ -73,6 +73,10 @@ import { backdropDismiss } from "../utils/backdropDismiss.js";
 import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
 import AccountSecurityModal from "./userAuth/AccountSecurityModal.jsx";
 import { CLEARABLE_NAMESPACES } from "../lib/localSettings.js";
+import {
+  applySettingsBodyLayoutToElement,
+  computeSettingsBodyLayout,
+} from "../utils/desktopViewportCenterLayout.mjs";
 import {
   DEFAULT_MID_GEN_SEND_MODE,
   MID_GEN_SEND_MODE_ENTER_QUEUE,
@@ -852,8 +856,71 @@ export default function SettingsTab({
   ]);
 
   const [oauthProvider, setOAuthProvider] = useState("");
+  const settingsPageRef = useRef(null);
   const settingsSidebarRef = useRef(null);
   const settingsMainRef = useRef(null);
+  const settingsMainInnerRef = useRef(null);
+  useLayoutEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const pageEl = settingsPageRef.current;
+    const sidebarEl = settingsSidebarRef.current;
+    const mainEl = settingsMainRef.current;
+    const innerEl = settingsMainInnerRef.current;
+    if (!pageEl || !mainEl || !innerEl) return undefined;
+
+    const syncSettingsBodyCenter = () => {
+      const viewportWidth =
+        document.documentElement.clientWidth ||
+        pageEl.getBoundingClientRect().width ||
+        0;
+      const mainRect = mainEl.getBoundingClientRect();
+      const mainClientWidth = mainEl.clientWidth || mainRect.width || 0;
+      if (viewportWidth <= 0 || mainClientWidth <= 0) return;
+
+      const mainStyle = window.getComputedStyle(mainEl);
+      const innerStyle = window.getComputedStyle(innerEl);
+      const rawMaxWidth = innerStyle.maxWidth;
+      if (!rawMaxWidth) return;
+
+      let maxWidth = null;
+      if (rawMaxWidth !== "none") {
+        const parsed = parseFloat(rawMaxWidth);
+        if (!Number.isFinite(parsed) || parsed <= 0) return;
+        maxWidth = parsed;
+      }
+
+      const layout = computeSettingsBodyLayout({
+        viewportWidth,
+        mainLeft: mainRect.left,
+        mainClientWidth,
+        padLeft: parseFloat(mainStyle.paddingLeft) || 0,
+        padRight: parseFloat(mainStyle.paddingRight) || 0,
+        maxWidth,
+      });
+      applySettingsBodyLayoutToElement(mainEl, layout);
+    };
+
+    syncSettingsBodyCenter();
+
+    const ro =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(() => {
+            syncSettingsBodyCenter();
+          })
+        : null;
+    if (ro) {
+      ro.observe(pageEl);
+      if (sidebarEl) ro.observe(sidebarEl);
+      ro.observe(mainEl);
+      ro.observe(innerEl);
+    }
+
+    window.addEventListener("resize", syncSettingsBodyCenter);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncSettingsBodyCenter);
+    };
+  }, [activeSection]);
   useEffect(() => {
     if (settingsMainRef.current) {
       settingsMainRef.current.scrollTop = 0;
@@ -977,7 +1044,7 @@ export default function SettingsTab({
   );
 
   return (
-    <div className="settings-page">
+    <div className="settings-page" ref={settingsPageRef}>
       {oauthProvider ? <OAuthProviderModal key={JSON.stringify([oauthProvider, session?.user_id, session?.server_base_url])}
         provider={oauthProvider} coreApi={coreApi} onClose={() => setOAuthProvider("")} onChanged={onOAuthModelsChanged} /> : null}
       <nav className="settings-sidebar" ref={settingsSidebarRef} aria-label="设置分区">
@@ -1048,7 +1115,7 @@ export default function SettingsTab({
         className={`settings-main settings-main--section-${activeSection}${activeSection === "agents" ? " settings-main--agents" : ""}${activeSection === "devices" ? " settings-main--devices" : ""}`}
         data-settings-section={activeSection}
       >
-        <div className="settings-main-inner">
+        <div className="settings-main-inner" ref={settingsMainInnerRef}>
         {activeSectionLabel ? (
           <>
             <div className={`settings-main-heading-row${activeSectionSubtitle ? " has-subtitle" : ""}`}>

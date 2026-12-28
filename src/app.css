@@ -103,6 +103,8 @@ input {
   box-sizing: border-box;
 }
 .window-caption-controls {
+  position: relative;
+  z-index: 3;
   flex: 0 0 auto;
   display: flex;
   flex-direction: row;
@@ -403,25 +405,47 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   border-radius: 999px;
 }
 
-/* Electron：顶栏（中间灵动岛 + 右上角小组件槽位）上移叠在顶栏拖拽区上 */
+/* Electron：顶栏（中间灵动岛 + 右上角小组件槽位）上移叠在顶栏拖拽区上
+ * 水平方向始终保持左右对称外内边距（12px），平台标题栏控件安全区通过左右轨道的最小宽度与
+ * 右侧槽位内边距预留，因此在窗口足够宽时左右 1fr 相等、完整外胶囊 (.tabs) 严格居中于视口中线；
+ * 窄窗时由 desktopViewportCenterLayout 基于真实容器尺寸放宽居中、换行小组件或退至标题栏下方。 */
 .app-top-bar {
+  --app-top-bar-gap: 8px;
+  --app-top-bar-edge-pad: 12px;
+  --app-top-bar-start-min: 0px;
+  --app-top-bar-end-min: 0px;
+  --app-top-bar-end-pad-right: 0px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns:
+    minmax(var(--app-top-bar-start-min), 1fr)
+    auto
+    minmax(var(--app-top-bar-end-min), 1fr);
   align-items: center;
-  gap: 8px;
+  column-gap: var(--app-top-bar-gap);
+  row-gap: 0;
   width: 100%;
   box-sizing: border-box;
-  padding: 0 12px;
+  padding: 0 var(--app-top-bar-edge-pad);
   flex-shrink: 0;
+  pointer-events: none;
+}
+.app-top-bar[data-top-bar-widgets-wrapped="true"] {
+  row-gap: 4px;
 }
 .app-top-bar__start {
   min-width: 0;
+  pointer-events: none;
 }
 .app-top-bar__center {
   display: flex;
   align-items: center;
   justify-content: center;
   min-width: 0;
+  max-width: 100%;
+  pointer-events: none;
+}
+.app-top-bar__center > * {
+  pointer-events: auto;
 }
 .app-top-bar__end {
   display: flex;
@@ -430,6 +454,12 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
+  box-sizing: border-box;
+  padding-right: var(--app-top-bar-end-pad-right);
+  pointer-events: none;
+}
+.app-top-bar__end > * {
+  pointer-events: auto;
 }
 
 html.electron-frameless-win .app-content > .tabs,
@@ -445,10 +475,10 @@ html.electron-frameless-win .app-content > .tabs,
 html.electron-frameless-win .app-content > .main-mode-bar,
 html.electron-macos-inset-titlebar .app-content > .tabs,
 html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
-html.electron-frameless-win .app-top-bar__center,
-html.electron-macos-inset-titlebar .app-top-bar__center,
-html.electron-frameless-win .app-top-bar__end,
-html.electron-macos-inset-titlebar .app-top-bar__end {
+html.electron-frameless-win .app-top-bar__center > *,
+html.electron-macos-inset-titlebar .app-top-bar__center > *,
+html.electron-frameless-win .app-top-bar__end > *,
+html.electron-macos-inset-titlebar .app-top-bar__end > * {
   -webkit-app-region: no-drag;
 }
 html.electron-frameless-win .app-content > .tabs,
@@ -457,8 +487,10 @@ html.electron-frameless-win .app-content > .app-top-bar {
   margin-top: -20px;
 }
 html.electron-frameless-win .app-content > .app-top-bar {
-  /* 避让右侧 3 × 46px 无边框窗口按钮，避免右上角小组件与最小化/最大化/关闭重叠 */
-  padding-right: 146px;
+  /* 避让右侧 3 × 46px 无边框窗口按钮（138px + 8px 间距 = 146px）：
+     由右侧轨道最小宽度与 __end 右内边距承接，不破坏 .app-top-bar 对称居中。 */
+  --app-top-bar-end-min: 126px;
+  --app-top-bar-end-pad-right: 134px;
 }
 html.electron-macos-inset-titlebar .app-content > .tabs,
 html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
@@ -466,8 +498,50 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   margin-top: -25px;
 }
 html.electron-macos-inset-titlebar .app-content > .app-top-bar {
-  /* 左侧预留 macOS 交通灯安全区 */
-  padding-left: 76px;
+  /* 左侧预留 macOS 交通灯安全区（12px 边距 + 56px 轨道 + 8px 间距 = 76px），
+     由左侧轨道最小宽度承接，宽窗时左右 1fr 相等。 */
+  --app-top-bar-start-min: 56px;
+}
+html.electron-frameless-win .app-content > .app-top-bar[data-top-bar-below-controls="true"],
+html.electron-macos-inset-titlebar .app-content > .app-top-bar[data-top-bar-below-controls="true"] {
+  margin-top: 2px;
+}
+.app-top-bar[data-top-bar-widgets-wrapped="true"] > .app-top-bar__end {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  width: 100%;
+  padding-right: 0;
+  justify-content: flex-end;
+}
+.app-top-bar[data-top-bar-single-column="true"] {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+}
+.app-top-bar[data-top-bar-single-column="true"] > .app-top-bar__start {
+  display: none;
+}
+.app-top-bar[data-top-bar-single-column="true"] > .app-top-bar__end {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  width: 100%;
+  padding-right: 0;
+  justify-content: flex-end;
+}
+.app-top-bar[data-top-bar-compact="true"] .main-mode-bar,
+.app-top-bar[data-top-bar-compact="true"] .main-mode-bar > .tabs,
+.app-top-bar[data-top-bar-compact="true"] .tabs--project {
+  max-width: 100%;
+}
+.app-top-bar[data-top-bar-compact="true"] .main-mode-bar > .tabs {
+  gap: 4px;
+}
+.app-top-bar[data-top-bar-compact="true"] .main-mode-bar > .tabs > .tab-button,
+.app-top-bar[data-top-bar-compact="true"] .tabs--project .tab-button {
+  width: auto;
+  min-width: 0;
+  flex: 0 1 auto;
+  padding-inline: 10px;
+  white-space: nowrap;
 }
 
 .tab-button {
@@ -950,11 +1024,13 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   box-sizing: border-box;
 }
 
-/* 设置页右侧统一内容容器：大宽度主区占满，各分区在此容器内按自身内容形态居中限宽或铺满 */
+/* 设置页右侧统一内容容器：限宽分区按整窗水平中线对齐（宽窗忽略侧栏占宽，窄窗避让侧栏不重叠），
+   铺满分区（身份与记忆 / 设备管理）占满右侧主区域 */
 .settings-main-inner {
   width: 100%;
   max-width: var(--settings-content-max-width, 640px);
-  margin-inline: auto;
+  margin-left: var(--settings-main-inner-margin-left, auto);
+  margin-right: var(--settings-main-inner-margin-right, auto);
   min-width: 0;
   box-sizing: border-box;
 }
@@ -11308,29 +11384,35 @@ html[data-theme="dark"] .cobrowser-settings-restart {
 .subscription-usage-unknown { position: absolute; bottom: 2px; right: 2px; font-size: 9px; line-height: 11px; }
 html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
 @media (max-width: 360px) {
-  .tabs > .tab-button { width: auto; min-width: 72px; padding-inline: 12px; }
+  .app-top-bar:not([data-top-bar-managed="true"]) .tabs > .tab-button {
+    width: auto;
+    min-width: 72px;
+    padding-inline: 12px;
+  }
 }
 @media (max-width: 680px) {
-  .app-top-bar {
+  .app-top-bar:not([data-top-bar-managed="true"]) {
     grid-template-columns: 1fr;
     justify-items: center;
     row-gap: 4px;
   }
-  .app-top-bar__start { display: none; }
-  .app-top-bar__end { width: 100%; justify-content: flex-end; }
-  html.electron-frameless-win .app-content > .app-top-bar { padding-right: 12px; }
-  html.electron-macos-inset-titlebar .app-content > .app-top-bar { padding-left: 12px; }
+  .app-top-bar:not([data-top-bar-managed="true"]) .app-top-bar__start { display: none; }
+  .app-top-bar:not([data-top-bar-managed="true"]) .app-top-bar__end {
+    width: 100%;
+    padding-right: 0;
+    justify-content: flex-end;
+  }
 }
-/* At narrow widths, keep the switch below native window controls instead of overlapping them. */
+/* At narrow widths, keep unmanaged switch below native window controls instead of overlapping them. */
 @media (max-width: 480px) {
-  .main-mode-bar > .tabs:has(.desktop-update-ring) > .tab-button {
+  .app-top-bar:not([data-top-bar-managed="true"]) .main-mode-bar > .tabs:has(.desktop-update-ring) > .tab-button {
     width: auto;
     min-width: 72px;
     padding-inline: 12px;
   }
   html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
   html.electron-frameless-win .app-content > .main-mode-bar,
-  html.electron-macos-inset-titlebar .app-content > .app-top-bar,
-  html.electron-frameless-win .app-content > .app-top-bar { margin-top: 2px; }
+  html.electron-macos-inset-titlebar .app-content > .app-top-bar:not([data-top-bar-managed="true"]),
+  html.electron-frameless-win .app-content > .app-top-bar:not([data-top-bar-managed="true"]) { margin-top: 2px; }
 }
 .cobrowser-instance-close-row{display:flex;align-items:center;gap:8px;width:100%;min-width:0;height:32px;padding:0 7px 0 10px;border-radius:5px;box-sizing:border-box;color:var(--text-primary);font-size:12px}.cobrowser-instance-close-row>span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cobrowser-instance-close-row:hover{background:var(--color-bg-muted,rgba(127,127,127,.1))}.cobrowser-instance-close-row__button{display:grid;place-items:center;flex:0 0 24px;width:24px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--text-secondary);cursor:pointer}.cobrowser-instance-close-row__button:hover,.cobrowser-instance-close-row__button:focus-visible{background:var(--color-bg-hover,rgba(127,127,127,.18));color:var(--text-primary);outline:none}.cobrowser-port-forward-indicator{margin-right:0}
