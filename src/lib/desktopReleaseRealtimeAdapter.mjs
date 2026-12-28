@@ -52,13 +52,14 @@ export const DESKTOP_RELEASE_REALTIME_CONTRACT = Object.freeze({
 });
 
 /**
- * Validate strict official semver (`x.y.z`). Prereleases, build metadata, leading `v`,
- * and malformed strings are rejected fail-closed.
+ * Validate strict official semver (`x.y.z`, no leading zeroes on numeric segments,
+ * matching FlopsServer & `electron-updater`'s SemVer 2.0.0 parser). Prereleases,
+ * build metadata, leading `v`, leading zeroes, and malformed strings fail closed.
  */
 export function normalizeOfficialReleaseVersion(raw) {
   if (typeof raw !== "string") return null;
   const text = raw.trim();
-  const match = /^(\d+\.\d+\.\d+)$/.exec(text);
+  const match = /^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(text);
   return match ? match[1] : null;
 }
 

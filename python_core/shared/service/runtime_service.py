@@ -9953,14 +9953,19 @@ class RuntimeService:
             # 失败退化为不发 k_agent_wire（server 会 400，但比崩进程好定位）
             return None
 
-    def prepare_inbox_stream(self) -> Generator[Dict[str, Any], None, None]:
+    def prepare_inbox_stream(
+        self,
+        *,
+        desktop_platform: Optional[str] = None,
+    ) -> Generator[Dict[str, Any], None, None]:
         """常驻 inbox SSE：代理 flops /api/conversations/inbox/stream，供 UI 实时感知
-        别端发消息 / 后台任务起 run / 未读 / 结构变化（与 FlopsWeb 侧栏 inbox 同源）。"""
+        别端发消息 / 桌面版发布推送 / 后台任务起 run / 未读 / 结构变化（与 FlopsWeb 侧栏 inbox 同源）。"""
         session = self._load_session_or_raise()
         upstream = self.client_remote.iter_inbox_events(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
+            desktop_platform=desktop_platform,
         )
 
         def _events() -> Generator[Dict[str, Any], None, None]:

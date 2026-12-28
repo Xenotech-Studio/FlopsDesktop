@@ -237,3 +237,91 @@ def test_core_server_stays_compatible_with_legacy_no_arg_prepare_inbox_stream() 
     parsed = urllib.parse.urlparse("/core/chat/inbox/stream?desktop_platform=darwin-x64")
     assert _extract_inbox_desktop_platform({}, parsed, {}) == "darwin-x64"
     assert _extract_inbox_desktop_platform({"X-Flops-Desktop-Platform": "darwin"}, urllib.parse.urlparse("/core/chat/inbox/stream"), {}) is None
+
+
+def test_real_runtime_service_prepare_inbox_stream_forwards_desktop_platform(monkeypatch) -> None:
+    """End-to-end Core test using real RuntimeService.prepare_inbox_stream + build_handler + ClientRemote."""
+    from types import SimpleNamespace
+    from python_core.shared.service.runtime_service import RuntimeService
+
+    monkeypatch.setattr(
+        remote_mod,
+        "open_business",
+        lambda req, timeout=120: _DIRECT_OPENER.open(req, timeout=timeout),
+    )
+
+    sample_events = [
+        {"type": "inbox_snapshot", "running": {}, "unread": {}},
+        {
+            "type": "desktop_release_latest",
+            "platform": "darwin-arm64",
+            "version": "0.6.2",
+            "channel": "stable",
+            "release_date": "2026-12-28T02:00:00Z",
+            "reason": "connect_snapshot",
+        },
+        {
+            "type": "desktop_release_latest",
+            "platform": "darwin-arm64",
+            "version": "0.6.3",
+            "channel": "stable",
+            "release_date": "2026-12-28T03:00:00Z",
+            "reason": "release_published",
+        },
+    ]
+    upstream, upstream_url, recorded = _start_mock_upstream_inbox(sample_events)
+
+    svc = RuntimeService.__new__(RuntimeService)
+    session = SimpleNamespace(
+        user_id="test-user",
+        server_base_url=upstream_url,
+        access_token="tok-real-svc",
+        device_id="dev-real-svc",
+    )
+    svc._load_session_or_raise = lambda: session
+    svc.client_remote = ClientRemote()
+
+    core_server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(svc))
+    core_thread = threading.Thread(target=core_server.serve_forever, daemon=True)
+    core_thread.start()
+    chost, cport = core_server.server_address
+    core_base = f"http://{chost}:{cport}"
+
+    try:
+        req = urllib.request.Request(
+            url=f"{core_base}/core/chat/inbox/stream?desktop_platform=darwin-arm64",
+            headers={
+                "Content-Type": "application/json",
+                "X-Flops-Desktop-Platform": "darwin-arm64",
+            },
+            data=json.dumps({"desktop_platform": "darwin-arm64"}).encode("utf-8"),
+            method="POST",
+        )
+        with _DIRECT_OPENER.open(req, timeout=5) as resp:
+            raw = resp.read().decode("utf-8")
+        frames = [
+            json.loads(line[5:].strip())
+            for line in raw.splitlines()
+            if line.startswith("data:")
+        ]
+        assert frames == sample_events
+        assert recorded[0]["path"] == "/api/conversations/inbox/stream"
+        assert recorded[0]["query"] == {"desktop_platform": ["darwin-arm64"]}
+        assert recorded[0]["header_platform"] == "darwin-arm64"
+
+        # Non-desktop client calling real RuntimeService omits desktop_platform cleanly
+        req_plain = urllib.request.Request(
+            url=f"{core_base}/core/chat/inbox/stream",
+            headers={"Content-Type": "application/json"},
+            data=b"{}",
+            method="POST",
+        )
+        with _DIRECT_OPENER.open(req_plain, timeout=5) as resp:
+            resp.read()
+        assert recorded[1]["query"] == {}
+        assert recorded[1]["header_platform"] is None
+    finally:
+        core_server.shutdown()
+        core_server.server_close()
+        upstream.shutdown()
+        upstream.server_close()

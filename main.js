@@ -28,6 +28,7 @@ const path = require("path");
 const businessNetwork = require('./main/businessNetwork');
 const trayMenuHelper = require("./main/trayMenu");
 const autoUpdater = require("electron-updater").autoUpdater;
+const { createDesktopUpdaterController } = require("./main/desktopUpdater");
 
 const { registerSystemVolume } = require("./main/systemVolume");
 
@@ -165,6 +166,7 @@ const quickOpenDispatch = require("./main/quickOpenDispatch").createQuickOpenDis
 });
 let tray = null;
 let trayMenu = null;
+let desktopUpdater = null;
 let isQuitting = false;
 let isForceQuitRequested = false;
 let destroyWindowOnClose = true;
@@ -536,7 +538,9 @@ function setupMainMenu() {
         {
           label: "检查更新",
           click: () => {
-            if (autoUpdater && businessNetwork.status().gui_effective !== null) autoUpdater.checkForUpdates().catch(() => {});
+            if (desktopUpdater && businessNetwork.status().gui_effective !== null) {
+              void desktopUpdater.checkForUpdates({ source: "menu" });
+            }
           },
         },
         ...(process.platform === "darwin"
@@ -1350,47 +1354,19 @@ function createWindow(options = {}) {
   });
 }
 
-function setupAutoUpdater() {
-  if (!autoUpdater) return;
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
-
-  autoUpdater.on("update-available", (info) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("app:update-available", { version: info.version });
-    }
+function ensureDesktopUpdater() {
+  if (desktopUpdater) return desktopUpdater;
+  desktopUpdater = createDesktopUpdaterController({
+    app,
+    autoUpdater,
+    getMainWindow,
+    runQuitAndInstallUpdate,
+    businessNetwork,
+    emitLegacyEvents: true,
+    configureAutoUpdater: true,
   });
-  autoUpdater.on("update-not-available", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("app:update-not-available");
-    }
-  });
-  autoUpdater.on("download-progress", (progress) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("app:update-download-progress", progress);
-    }
-  });
-  autoUpdater.on("update-downloaded", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("app:update-downloaded");
-    }
-    dialog
-      .showMessageBox({
-        type: "info",
-        title: "更新已就绪",
-        message: "新版本已下载完成，退出 Flops 后将自动安装更新。",
-        buttons: ["退出并安装", "稍后"],
-      })
-      .then(async ({ response }) => {
-        if (response === 0) await runQuitAndInstallUpdate();
-      })
-      .catch(() => {});
-  });
-  autoUpdater.on("error", (err) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("app:update-error", { message: err.message });
-    }
-  });
+  desktopUpdater.attach();
+  return desktopUpdater;
 }
 
 /**
@@ -1485,6 +1461,8 @@ app.whenReady().then(async () => {
     appRoot: __dirname,
   });
 
+  const updater = ensureDesktopUpdater();
+
   if (IS_TRAY_STARTUP_MODE) {
     await runtime.ensureServiceProcess().catch(error => console.error("Core startup:", error.message));
     await businessNetwork.initialize();
@@ -1507,6 +1485,7 @@ app.whenReady().then(async () => {
         destroyWindowOnClose = v;
       },
       autoUpdater,
+      desktopUpdater: updater,
       runQuitAndInstallUpdate,
       relaunchApp,
       restartForNetwork,
@@ -1550,6 +1529,7 @@ app.whenReady().then(async () => {
       destroyWindowOnClose = v;
     },
     autoUpdater,
+    desktopUpdater: updater,
     runQuitAndInstallUpdate,
     relaunchApp,
     restartForNetwork,
@@ -1569,7 +1549,6 @@ app.whenReady().then(async () => {
   setupSystemResumeBroadcast();
   createWindow();
   if (businessNetwork.status().gui_effective !== null) floatBall.showIfEnabled();
-  setupAutoUpdater();
   registerGlobalQuickOpenShortcut();
 });
 

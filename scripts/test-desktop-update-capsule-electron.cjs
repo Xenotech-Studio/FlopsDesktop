@@ -1,17 +1,23 @@
-// Isolated real Electron + real electron-updater + real React capsule end-to-end verification.
-// Runs directly under `./node_modules/.bin/electron scripts/test-desktop-update-capsule-electron.cjs`
-// with its own temporary `--user-data-dir` and ephemeral localhost HTTP feed server.
-// NEVER modifies, downloads into, restarts, or closes any running desktop app instance.
+// Isolated real Core + real SSE (streamInbox.js) + real Electron + real electron-updater
+// end-to-end verification.
+//
+// Runs directly under:
+//   ./node_modules/.bin/electron scripts/test-desktop-update-capsule-electron.cjs --user-data-dir=/tmp/flops-probe-<uuid>
+//
+// Uses ephemeral localhost ports, temporary userData/cache, a single spawned Python Core
+// child process (running real RuntimeService.prepare_inbox_stream + server.py + ClientRemote),
+// and intercepts Squirrel nativeUpdater so it NEVER touches, downloads into, restarts, or
+// closes any running desktop instance or real user data.
 
 const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
 
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, BrowserWindow, ipcMain, session } = require("electron");
 const webpack = require("webpack");
 const { MacUpdater } = require("electron-updater");
 const { ElectronHttpExecutor } = require("electron-updater/out/electronHttpExecutor");
@@ -28,7 +34,6 @@ app.setPath("userData", path.join(probeDir, "userData"));
 app.setPath("cache", path.join(probeDir, "cache"));
 
 function createDummyZipBuffer(version) {
-  // Valid minimal ZIP-header payload (~240 KB) so streaming emits multiple real progress chunks.
   const header = Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array(18).fill(0)]);
   const body = crypto.randomBytes(240 * 1024);
   const tag = Buffer.from(`FLOPS-TEST-${version}`, "utf8");
@@ -37,6 +42,72 @@ function createDummyZipBuffer(version) {
 
 function sha512Base64(buf) {
   return crypto.createHash("sha512").update(buf).digest("base64");
+}
+
+function startPythonCoreProcess(upstreamBaseUrl) {
+  const pyCode = `
+import json, sys, urllib.request
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from python_core.client import remote as remote_mod
+from python_core.client.remote import ClientRemote
+from python_core.shared.service.runtime_service import RuntimeService
+from python_core.shared.service.server import build_handler
+
+direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+remote_mod.open_business = lambda req, timeout=120: direct_opener.open(req, timeout=timeout)
+
+svc = RuntimeService.__new__(RuntimeService)
+session_obj = SimpleNamespace(
+    user_id="probe-user",
+    server_base_url=sys.argv[1],
+    access_token="probe-token",
+    device_id="probe-device",
+)
+svc._load_session_or_raise = lambda: session_obj
+svc.client_remote = ClientRemote()
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(svc))
+host, port = srv.server_address
+print(f"CORE_READY http://{host}:{port}", flush=True)
+try:
+    srv.serve_forever()
+except KeyboardInterrupt:
+    pass
+finally:
+    srv.server_close()
+`;
+  const proc = spawn("python3", ["-u", "-c", pyCode, upstreamBaseUrl], {
+    cwd: desktopRoot,
+    env: { ...process.env, PYTHONPATH: desktopRoot },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const ready = new Promise((resolve, reject) => {
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    const timer = setTimeout(() => {
+      reject(new Error(`Python Core startup timeout. stderr=${stderrBuf}`));
+    }, 10000);
+
+    proc.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString("utf8");
+      const m = /CORE_READY (http:\/\/[^\s]+)/.exec(stdoutBuf);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    });
+    proc.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    proc.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Python Core exited early (${code}). stderr=${stderrBuf}`));
+    });
+  });
+
+  return { proc, ready };
 }
 
 function buildRendererBundle(outDir) {
@@ -53,6 +124,7 @@ import ${JSON.stringify(path.join(desktopRoot, "src/theme-desktop.css"))};
 import ${JSON.stringify(path.join(desktopRoot, "src/components/unified-nav-focus.css"))};
 import DesktopUpdateCapsuleIndicator from ${JSON.stringify(path.join(desktopRoot, "src/components/DesktopUpdateCapsuleIndicator.jsx"))};
 import { createDesktopUpdateRealtimeBridge } from ${JSON.stringify(path.join(desktopRoot, "src/lib/desktopReleaseRealtimeAdapter.mjs"))};
+import { runInboxStreamLoop } from ${JSON.stringify(path.join(desktopRoot, "src/lib/streamInbox.js"))};
 import { collectGlobalTabStops } from ${JSON.stringify(path.join(desktopRoot, "src/lib/globalTabFocusNav.mjs"))};
 
 function MockUsageRing({ label, percent }) {
@@ -72,31 +144,48 @@ function ProbeApp() {
   const [usageCount, setUsageCount] = useState(1);
   const [updateState, setUpdateState] = useState({ status: "idle", progress: { percent: 0 } });
   const installLockRef = useRef(false);
-  const bridgeRef = useRef(null);
+  const seenEventsRef = useRef([]);
 
   useEffect(() => {
-    bridgeRef.current = createDesktopUpdateRealtimeBridge({ coreApi: window.flopsCore });
+    const coreUrl = new URLSearchParams(window.location.search).get("coreUrl") || "";
+    const bridge = createDesktopUpdateRealtimeBridge({ coreApi: window.flopsCore });
+
     const apply = (snap) => {
       if (!snap || typeof snap !== "object") return;
       installLockRef.current = snap.installing === true;
       setUpdateState(snap);
     };
-    const unsub = window.flopsCore.onUpdateState(apply);
+    const unsubState = window.flopsCore.onUpdateState(apply);
     window.flopsCore.getUpdateState().then(apply).catch(() => {});
+
+    const stopInbox = coreUrl
+      ? runInboxStreamLoop(
+          coreUrl,
+          (ev, meta) => {
+            seenEventsRef.current.push({ ev, meta });
+            bridge.handleInboxEvent(ev, meta);
+          },
+          { desktopPlatform: bridge.platformKey },
+        )
+      : () => {};
+
     window.__probe = {
       setUsageCount,
       setTheme: (theme) => {
         document.documentElement.setAttribute("data-theme", theme);
       },
-      sendInboxEvent: (ev, meta) => bridgeRef.current.handleInboxEvent(ev, meta),
-      getUpdateState: () => updateState,
+      getSeenEvents: () => seenEventsRef.current,
+      getPlatformKey: () => bridge.platformKey,
       getTopPillStops: () => {
         const stops = collectGlobalTabStops(document);
         const top = stops.find((s) => s.id === "top-pill");
         return top ? top.items.map((el) => el.className + ":" + (el.textContent || "").trim()) : [];
       },
     };
-    return () => { if (typeof unsub === "function") unsub(); };
+    return () => {
+      if (typeof unsubState === "function") unsubState();
+      if (typeof stopInbox === "function") stopInbox();
+    };
   }, []);
 
   const handleInstall = () => {
@@ -211,18 +300,118 @@ async function waitFor(fn, { timeoutMs = 15000, intervalMs = 50, label = "condit
 async function main() {
   const htmlPath = await buildRendererBundle(probeDir);
   await app.whenReady();
+  await session.defaultSession.setProxy({ mode: "direct" });
+  await session.fromPartition("electron-updater", { cache: false }).setProxy({ mode: "direct" });
+
   ipcMain.on("native-scroll:available", (e) => { e.returnValue = false; });
   ipcMain.on("scroll-perf:available", (e) => { e.returnValue = false; });
   ipcMain.on("browser:presentation-diagnostics-available", (e) => { e.returnValue = false; });
 
-  // Ephemeral local HTTP server acting as a real electron-updater generic feed.
+  const currentPlatformKey = resolveDesktopReleasePlatform(process.platform, process.arch);
+  assert.equal(currentPlatformKey, "darwin-arm64", "expected Apple Silicon macOS test host");
+
+  // 1. Mock FlopsServer SSE endpoint (/api/conversations/inbox/stream) receiving REAL Core proxy calls.
+  const sseConnections = new Set();
+  const sseRequestLog = [];
+  let snapshotVersion = "0.6.1";
+
+  const sendSseFrame = (res, eventObj) => {
+    try {
+      res.write(`data: ${JSON.stringify(eventObj)}\n\n`);
+    } catch (_e) {}
+  };
+  const broadcastSse = (eventObj) => {
+    for (const res of sseConnections) sendSseFrame(res, eventObj);
+  };
+  const dropAllSse = () => {
+    for (const res of [...sseConnections]) {
+      try { res.end(); } catch (_e) {}
+      sseConnections.delete(res);
+    }
+  };
+
+  const sseServer = http.createServer((req, res) => {
+    const parsed = new URL(req.url, "http://127.0.0.1");
+    if (parsed.pathname !== "/api/conversations/inbox/stream") {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    sseRequestLog.push({
+      path: parsed.pathname,
+      queryPlatform: parsed.searchParams.get("desktop_platform"),
+      headerPlatform: req.headers["x-flops-desktop-platform"] || null,
+    });
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    sseConnections.add(res);
+    req.on("close", () => sseConnections.delete(res));
+
+    // Initial connect_snapshot: exact server schema + noise events that MUST be ignored
+    sendSseFrame(res, { type: "inbox_snapshot", running: {}, unread: {} });
+    sendSseFrame(res, {
+      type: "desktop_release_latest",
+      platform: currentPlatformKey,
+      version: snapshotVersion,
+      channel: "stable",
+      release_date: "2026-12-28T02:00:00Z",
+      reason: "connect_snapshot",
+    });
+    if (sseRequestLog.length === 1) {
+      // Malformed / leading-zero / non-stable / wrong-platform events must all be ignored
+      sendSseFrame(res, {
+        type: "desktop_release_latest",
+        platform: currentPlatformKey,
+        version: "0.06.2",
+        channel: "stable",
+        release_date: "2026-12-28T02:00:00Z",
+        reason: "release_published",
+      });
+      sendSseFrame(res, {
+        type: "desktop_release_latest",
+        platform: currentPlatformKey,
+        version: "0.9.0",
+        channel: "beta",
+        release_date: "2026-12-28T02:00:00Z",
+        reason: "release_published",
+      });
+      sendSseFrame(res, {
+        type: "desktop_release_latest",
+        platform: "win32",
+        version: "0.9.0",
+        channel: "stable",
+        release_date: "2026-12-28T02:00:00Z",
+        reason: "release_published",
+      });
+      sendSseFrame(res, {
+        type: "desktop_release_latest",
+        platform: "darwin",
+        version: "0.9.0",
+        channel: "stable",
+        release_date: "2026-12-28T02:00:00Z",
+        reason: "release_published",
+      });
+    }
+  });
+
+  await new Promise((resolve) => sseServer.listen(0, "127.0.0.1", resolve));
+  const sseUrl = `http://127.0.0.1:${sseServer.address().port}`;
+
+  // 2. Spawn REAL Python Core HTTP server (server.py + RuntimeService + ClientRemote)
+  const core = startPythonCoreProcess(sseUrl);
+  const coreUrl = await core.ready;
+
+  // 3. Ephemeral local HTTP generic feed for REAL electron-updater
   const zip062 = createDummyZipBuffer("0.6.2");
   const zip062Sha = sha512Base64(zip062);
   const zip063 = createDummyZipBuffer("0.6.3");
   const zip063Sha = sha512Base64(zip063);
 
   let feedVersion = "0.6.2";
-  let feedMode = "paused-mid-download"; // paused-mid-download | fast | fail-500
+  let feedMode = "paused-mid-download";
   let releaseSecondHalf = null;
   let midChunkSentResolve = null;
   const midChunkSent = new Promise((r) => {
@@ -231,7 +420,7 @@ async function main() {
   const feedRequests = [];
   const zipRequests = [];
 
-  const server = http.createServer((req, res) => {
+  const feedServer = http.createServer((req, res) => {
     feedRequests.push(req.url);
     if (feedMode === "fail-500") {
       res.writeHead(500, { "Content-Type": "text/plain" });
@@ -272,7 +461,6 @@ async function main() {
         const split1 = Math.floor(buf.length * 0.25);
         const split2 = Math.floor(buf.length * 0.45);
         res.write(buf.subarray(0, split1));
-        // builder-util-runtime's ProgressCallbackTransform emits on the first chunk >= 1000ms after start.
         setTimeout(() => {
           res.write(buf.subarray(split1, split2));
           setTimeout(() => {
@@ -292,11 +480,9 @@ async function main() {
     res.end("not found");
   });
 
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  const feedUrl = `http://127.0.0.1:${port}`;
+  await new Promise((resolve) => feedServer.listen(0, "127.0.0.1", resolve));
+  const feedUrl = `http://127.0.0.1:${feedServer.address().port}`;
 
-  // Instantiate a REAL electron-updater MacUpdater isolated to our temp cache & mock app version.
   const fakeAdapter = {
     version: "0.6.1",
     name: "FlopsDesktopProbe",
@@ -319,7 +505,6 @@ async function main() {
     realUpdater.emit("login", authInfo, cb),
   );
   realUpdater.setFeedURL({ provider: "generic", url: feedUrl });
-  // Intercept Squirrel nativeUpdater so Electron NEVER tries to replace/quit the host binary.
   let nativeCheckCalls = 0;
   let nativeQuitCalls = 0;
   realUpdater.nativeUpdater = Object.assign(new (require("node:events"))(), {
@@ -343,7 +528,6 @@ async function main() {
     getMainWindow: () => win,
     runQuitAndInstallUpdate: async () => {
       runQuitAndInstallCalls += 1;
-      // Do NOT actually quit or restart the Electron probe process!
       return { ok: true, simulatedInstall: true };
     },
     businessNetwork: { requireReady: () => {} },
@@ -352,10 +536,9 @@ async function main() {
   });
   desktopUpdater.attach();
 
-  assert.equal(realUpdater.autoDownload, true, "autoDownload must be enabled");
-  assert.equal(realUpdater.autoInstallOnAppQuit, false, "autoInstallOnAppQuit must be disabled (no silent install)");
+  assert.equal(realUpdater.autoDownload, true);
+  assert.equal(realUpdater.autoInstallOnAppQuit, false);
 
-  // Register real ipcHandlers with our controller
   const runtimeStub = {
     requestRuntimeWithAutoStart: async () => ({ ok: true }),
     requestRuntimeStatusOnly: async () => ({ ok: true }),
@@ -404,289 +587,290 @@ async function main() {
     reregisterGlobalQuickOpenShortcut: () => {},
   });
 
-  win = new BrowserWindow({
-    width: 1100,
-    height: 400,
-    show: false,
-    webPreferences: {
-      preload: path.join(desktopRoot, "bridge", "preload.js"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      backgroundThrottling: false,
-    },
-  });
+  try {
+    win = new BrowserWindow({
+      width: 1100,
+      height: 400,
+      show: false,
+      webPreferences: {
+        preload: path.join(desktopRoot, "bridge", "preload.js"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false,
+      },
+    });
 
-  await win.loadFile(htmlPath);
-  const exec = (js) => win.webContents.executeJavaScript(js, true);
-  await waitFor(() => exec("Boolean(window.__probe)"), { label: "probe ready" });
+    await win.loadFile(htmlPath, { query: { coreUrl } });
+    const exec = (js) => win.webContents.executeJavaScript(js, true);
+    await waitFor(() => exec("Boolean(window.__probe)"), { label: "probe ready" });
 
-  const currentPlatformKey = resolveDesktopReleasePlatform(process.platform, process.arch);
-  assert.equal(currentPlatformKey, "darwin-arm64", "expected Apple Silicon macOS test host");
+    // A. Verify REAL Core forwarded exact desktop_platform (query + header) to mock FlopsServer SSE
+    await waitFor(() => sseRequestLog.length >= 1, { label: "real Core SSE connection" });
+    assert.equal(sseRequestLog[0].queryPlatform, currentPlatformKey);
+    assert.equal(sseRequestLog[0].headerPlatform, currentPlatformKey);
 
-  // 1. Same version / older version / wrong platform / non-stable channel -> zero updater requests, indicator hidden
-  await exec(`(async () => {
-    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.1", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "connect_snapshot" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.0", channel: "stable", release_date: "2026-12-27T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.9.0", channel: "beta", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "win32", version: "0.9.0", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "darwin-x64", version: "0.9.0", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "darwin", version: "0.9.0", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
-  })()`);
-  assert.equal(feedRequests.length, 0, "same/older/non-stable/other-platform messages must not trigger feed fetch");
-  assert.equal(await exec("document.querySelector('.desktop-update-ring')"), null);
+    // Wait for initial connect_snapshot + invalid/leading-zero/beta/wrong-platform events to arrive in renderer
+    await waitFor(
+      () => exec("window.__probe.getSeenEvents().length >= 6"),
+      { label: "initial connect_snapshot and filtered noise events received through real Core" },
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(feedRequests.length, 0, "same-version / leading-zero / beta / wrong-platform must not fetch feed");
+    assert.equal(await exec("document.querySelector('.desktop-update-ring')"), null);
 
-  // 2. Live release push (with hostile URL that must be ignored) -> triggers real electron-updater download from trusted feed!
-  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.2", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published", url: "https://untrusted.invalid/evil.zip", download_url: "https://untrusted.invalid/evil.zip" }, { connectionId: 2 })`);
-  await Promise.race([
-    midChunkSent,
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`midChunkSent timeout; feedRequests=${JSON.stringify(feedRequests)} zipRequests=${JSON.stringify(zipRequests)} state=${JSON.stringify(desktopUpdater.getState())}`)), 10000)),
-  ]);
+    // B. Push live release_published (0.6.2 + hostile URL) through REAL SSE -> REAL Core -> streamInbox.js -> Electron updater!
+    snapshotVersion = "0.6.2";
+    broadcastSse({
+      type: "desktop_release_latest",
+      platform: currentPlatformKey,
+      version: "0.6.2",
+      channel: "stable",
+      release_date: "2026-12-28T02:00:00Z",
+      reason: "release_published",
+      url: "https://untrusted.invalid/hijack.zip",
+      download_url: "https://untrusted.invalid/hijack.zip",
+    });
 
-  await waitFor(
-    () => exec(`(() => {
-      const el = document.querySelector('.desktop-update-ring.is-downloading');
-      if (!el) return false;
-      const now = Number(el.getAttribute('aria-valuenow'));
-      return now > 0 && now < 100 ? now : false;
-    })()`),
-    { label: "real downloading progress in capsule" },
-  );
+    await Promise.race([
+      midChunkSent,
+      new Promise((_, rej) =>
+        setTimeout(() => rej(new Error(`midChunkSent timeout; feedRequests=${JSON.stringify(feedRequests)}`)), 10000),
+      ),
+    ]);
 
-  // Duplicate reconnect snapshot while downloading must NOT start a second zip download
-  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.2", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "connect_snapshot" }, { connectionId: 3 })`);
-  assert.equal(zipRequests.length, 1, "must not start duplicate parallel zip downloads");
+    await waitFor(
+      () =>
+        exec(`(() => {
+          const el = document.querySelector('.desktop-update-ring.is-downloading');
+          if (!el) return false;
+          const now = Number(el.getAttribute('aria-valuenow'));
+          return now > 0 && now < 100 ? now : false;
+        })()`),
+      { label: "real downloading progress in capsule" },
+    );
 
-  // Verify DOM placement (right of usage ring), animation, tooltip (hover + keyboard focus + Escape), reduced motion, and non-clickable install
-  const downloadingCheck = await exec(`(async () => {
-    const tabs = document.querySelector('.main-mode-bar > .tabs');
-    const usage = tabs.querySelector('.subscription-usage-ring');
-    const ring = tabs.querySelector('.desktop-update-ring.is-downloading');
-    const arrow = ring.querySelector('.desktop-update-ring__arrow--down');
-    const arc = ring.querySelector('.desktop-update-ring__arc');
-    const usageRect = usage.getBoundingClientRect();
-    const ringRect = ring.getBoundingClientRect();
-    ring.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const hoverTipText = document.querySelector('[role="tooltip"]')?.textContent || '';
-    ring.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    ring.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const focusTipText = document.querySelector('[role="tooltip"]')?.textContent || '';
-    ring.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const tipAfterEsc = document.querySelector('[role="tooltip"]');
-    ring.click();
-    return {
-      isLastChild: tabs.lastElementChild === ring,
-      rightOfUsage: ringRect.left >= usageRect.right - 1,
-      role: ring.getAttribute('role'),
-      valuenow: Number(ring.getAttribute('aria-valuenow')),
-      animationName: getComputedStyle(arrow).animationName,
-      dashArray: arc.getAttribute('stroke-dasharray'),
-      hoverTipText,
-      focusTipText,
-      tipDismissedByEsc: tipAfterEsc === null,
-      stops: window.__probe.getTopPillStops(),
-    };
-  })()`);
-  assert.equal(downloadingCheck.isLastChild, true);
-  assert.equal(downloadingCheck.rightOfUsage, true);
-  assert.equal(downloadingCheck.role, "progressbar");
-  assert.ok(downloadingCheck.valuenow > 0 && downloadingCheck.valuenow < 100);
-  assert.equal(downloadingCheck.animationName, "desktopUpdateArrowDown");
-  assert.match(downloadingCheck.hoverTipText, /正在下载更新 v0\.6\.2/);
-  assert.match(downloadingCheck.focusTipText, /正在下载更新 v0\.6\.2/);
-  assert.equal(downloadingCheck.tipDismissedByEsc, true);
-  assert.equal(runQuitAndInstallCalls, 0, "clicking while downloading must never trigger install");
-  assert.equal(downloadingCheck.stops.length, 4, "top pill tab stops should include Chat, Settings, Usage, Update");
+    // C. Drop SSE mid-download -> REAL streamInbox.js auto-reconnects (~2s) -> fresh connect_snapshot (0.6.2) -> ZERO duplicate zip download!
+    dropAllSse();
+    await waitFor(() => sseRequestLog.length >= 2, {
+      timeoutMs: 8000,
+      label: "real streamInbox.js reconnect through Core",
+    });
+    assert.equal(sseRequestLog[1].queryPlatform, currentPlatformKey);
+    assert.equal(sseRequestLog[1].headerPlatform, currentPlatformKey);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(zipRequests.length, 1, "reconnect connect_snapshot mid-download must not start duplicate zip download");
 
-  const screenshotDir = process.env.PROBE_SCREENSHOT_DIR || "";
-  const maybeCapture = async (name) => {
-    if (!screenshotDir) return;
-    fs.mkdirSync(screenshotDir, { recursive: true });
-    const img = await win.webContents.capturePage();
-    fs.writeFileSync(path.join(screenshotDir, `${name}.png`), img.toPNG());
-  };
+    // Verify placement, animation, hover+focus tooltip, Escape dismiss, reduced motion, no install on click while downloading
+    const downloadingCheck = await exec(`(async () => {
+      const tabs = document.querySelector('.main-mode-bar > .tabs');
+      const usage = tabs.querySelector('.subscription-usage-ring');
+      const ring = tabs.querySelector('.desktop-update-ring.is-downloading');
+      const arrow = ring.querySelector('.desktop-update-ring__arrow--down');
+      const usageRect = usage.getBoundingClientRect();
+      const ringRect = ring.getBoundingClientRect();
+      ring.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const hoverTipText = document.querySelector('[role="tooltip"]')?.textContent || '';
+      ring.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      ring.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const focusTipText = document.querySelector('[role="tooltip"]')?.textContent || '';
+      ring.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const tipAfterEsc = document.querySelector('[role="tooltip"]');
+      ring.click();
+      return {
+        isLastChild: tabs.lastElementChild === ring,
+        rightOfUsage: ringRect.left >= usageRect.right - 1,
+        role: ring.getAttribute('role'),
+        valuenow: Number(ring.getAttribute('aria-valuenow')),
+        animationName: getComputedStyle(arrow).animationName,
+        hoverTipText,
+        focusTipText,
+        tipDismissedByEsc: tipAfterEsc === null,
+        stops: window.__probe.getTopPillStops(),
+      };
+    })()`);
+    assert.equal(downloadingCheck.isLastChild, true);
+    assert.equal(downloadingCheck.rightOfUsage, true);
+    assert.equal(downloadingCheck.role, "progressbar");
+    assert.ok(downloadingCheck.valuenow > 0 && downloadingCheck.valuenow < 100);
+    assert.equal(downloadingCheck.animationName, "desktopUpdateArrowDown");
+    assert.match(downloadingCheck.hoverTipText, /正在下载更新 v0\.6\.2/);
+    assert.match(downloadingCheck.focusTipText, /正在下载更新 v0\.6\.2/);
+    assert.equal(downloadingCheck.tipDismissedByEsc, true);
+    assert.equal(runQuitAndInstallCalls, 0);
+    assert.equal(downloadingCheck.stops.length, 4);
 
-  // Verify prefers-reduced-motion disables arrow animation via CDP Emulation
-  await maybeCapture("downloading-light-wide");
-  win.webContents.debugger.attach("1.3");
-  await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-  });
-  const reducedAnim = await exec(`getComputedStyle(document.querySelector('.desktop-update-ring__arrow--down')).animationName`);
-  assert.equal(reducedAnim, "none", "prefers-reduced-motion: reduce must disable arrow animation");
-  await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
-  });
-  win.webContents.debugger.detach();
+    win.webContents.debugger.attach("1.3");
+    await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    const reducedAnim = await exec(
+      "getComputedStyle(document.querySelector('.desktop-update-ring__arrow--down')).animationName",
+    );
+    assert.equal(reducedAnim, "none");
+    await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    win.webContents.debugger.detach();
 
-  // 3. Finish real zip download -> real SHA-512 verification -> real update-downloaded!
-  releaseSecondHalf();
-  await waitFor(
-    () => exec(`Boolean(document.querySelector('.desktop-update-ring.is-ready'))`),
-    { label: "ready full ring + upward arrow" },
-  );
+    // D. Finish real zip download -> real SHA-512 verification -> ready state (NO auto-restart / NO silent install)
+    releaseSecondHalf();
+    await waitFor(
+      () => exec("Boolean(document.querySelector('.desktop-update-ring.is-ready'))"),
+      { label: "ready full ring + upward arrow" },
+    );
+    assert.equal(runQuitAndInstallCalls, 0);
+    assert.equal(nativeCheckCalls, 0);
+    assert.equal(nativeQuitCalls, 0);
 
-  // Confirm NO automatic restart or silent install happened!
-  assert.equal(runQuitAndInstallCalls, 0, "download completion must NOT auto-restart");
-  assert.equal(nativeCheckCalls, 0, "autoInstallOnAppQuit=false must NOT auto-stage Squirrel install on download");
-  assert.equal(nativeQuitCalls, 0);
+    // Reload renderer -> real window reload hydrates downloaded state & reconnects Core SSE without re-downloading
+    await win.webContents.reload();
+    await waitFor(
+      () => exec("Boolean(window.__probe && document.querySelector('.desktop-update-ring.is-ready'))"),
+      { label: "hydrated ready state after window reload" },
+    );
+    assert.equal(zipRequests.length, 1);
 
-  // Reconnect snapshot after download completes must NOT re-download
-  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.2", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "connect_snapshot" }, { connectionId: 4 })`);
-  assert.equal(zipRequests.length, 1, "already-downloaded version must not re-download on reconnect");
-
-  // Reload renderer window -> verify state hydrates directly into ready state!
-  await win.webContents.reload();
-  await waitFor(() => exec("Boolean(window.__probe && document.querySelector('.desktop-update-ring.is-ready'))"), {
-    label: "hydrated ready state after window reload",
-  });
-
-  // 4. Verify UI layout matrix: 0 usage / 1 usage / 3 usages, narrow (400px) & wide (1100px), light & dark!
-  const matrixResults = [];
-  for (const theme of ["light", "dark"]) {
-    for (const width of [400, 1100]) {
-      win.setContentSize(width, 320);
-      await new Promise((r) => setTimeout(r, 80));
-      for (const usageCount of [0, 1, 3]) {
-        const res = await exec(`(async () => {
-          window.__probe.setTheme(${JSON.stringify(theme)});
-          window.__probe.setUsageCount(${usageCount});
-          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-          const tabs = document.querySelector('.main-mode-bar > .tabs');
-          const usages = [...tabs.querySelectorAll('.subscription-usage-ring')];
-          const ring = tabs.querySelector('.desktop-update-ring.is-ready');
-          const upArrow = ring.querySelector('.desktop-update-ring__arrow--up');
-          const fullArc = ring.querySelector('.desktop-update-ring__arc--full');
-          const tabsRect = tabs.getBoundingClientRect();
-          const ringRect = ring.getBoundingClientRect();
-          const lastUsageRect = usages.length ? usages[usages.length - 1].getBoundingClientRect() : null;
-          return {
-            theme: ${JSON.stringify(theme)},
-            width: ${width},
-            usageCount: ${usageCount},
-            hasUpArrow: Boolean(upArrow),
-            hasFullArc: Boolean(fullArc),
-            isLastChild: tabs.lastElementChild === ring,
-            rightOfAllUsage: lastUsageRect ? ringRect.left >= lastUsageRect.right - 1 : true,
-            fitsViewport: tabsRect.left >= 0 && tabsRect.right <= window.innerWidth + 1,
-            singleRow: Math.abs(ringRect.top - tabsRect.top) < 12,
-            color: getComputedStyle(ring).color,
-          };
-        })()`);
-        assert.equal(res.hasUpArrow, true);
-        assert.equal(res.hasFullArc, true);
-        assert.equal(res.isLastChild, true);
-        assert.equal(res.rightOfAllUsage, true, `ring must be right of all usage rings (${JSON.stringify(res)})`);
-        assert.equal(res.fitsViewport, true, `capsule must fit viewport without overflow (${JSON.stringify(res)})`);
-        assert.equal(res.singleRow, true, `capsule items must stay on one row (${JSON.stringify(res)})`);
-        if (theme === "light" && width === 1100 && usageCount === 1) {
-          await maybeCapture("ready-light-wide-1usage");
+    // E. UI layout matrix: light/dark × 400px/1100px × 0/1/3 usage rings
+    let layoutCases = 0;
+    for (const theme of ["light", "dark"]) {
+      for (const width of [400, 1100]) {
+        win.setContentSize(width, 320);
+        await new Promise((r) => setTimeout(r, 80));
+        for (const usageCount of [0, 1, 3]) {
+          const res = await exec(`(async () => {
+            window.__probe.setTheme(${JSON.stringify(theme)});
+            window.__probe.setUsageCount(${usageCount});
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const tabs = document.querySelector('.main-mode-bar > .tabs');
+            const usages = [...tabs.querySelectorAll('.subscription-usage-ring')];
+            const ring = tabs.querySelector('.desktop-update-ring.is-ready');
+            const tabsRect = tabs.getBoundingClientRect();
+            const ringRect = ring.getBoundingClientRect();
+            const lastUsageRect = usages.length ? usages[usages.length - 1].getBoundingClientRect() : null;
+            return {
+              hasUpArrow: Boolean(ring.querySelector('.desktop-update-ring__arrow--up')),
+              hasFullArc: Boolean(ring.querySelector('.desktop-update-ring__arc--full')),
+              isLastChild: tabs.lastElementChild === ring,
+              rightOfAllUsage: lastUsageRect ? ringRect.left >= lastUsageRect.right - 1 : true,
+              fitsViewport: tabsRect.left >= 0 && tabsRect.right <= window.innerWidth + 1,
+              singleRow: Math.abs(ringRect.top - tabsRect.top) < 12,
+            };
+          })()`);
+          assert.equal(res.hasUpArrow, true);
+          assert.equal(res.hasFullArc, true);
+          assert.equal(res.isLastChild, true);
+          assert.equal(res.rightOfAllUsage, true);
+          assert.equal(res.fitsViewport, true);
+          assert.equal(res.singleRow, true);
+          layoutCases += 1;
         }
-        if (theme === "dark" && width === 400 && usageCount === 3) {
-          await maybeCapture("ready-dark-narrow-3usage");
-        }
-        matrixResults.push(res);
       }
     }
-  }
 
-  // 5. Click ready button 3 times rapidly -> triggers runQuitAndInstallUpdate ONLY ONCE!
-  const clickInfo = await exec(`(async () => {
-    const btn = document.querySelector('.desktop-update-ring.is-ready');
-    btn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const tipText = document.querySelector('[role="tooltip"]')?.textContent || '';
-    btn.click();
-    btn.click();
-    btn.click();
-    return { tipText };
-  })()`);
-  assert.match(clickInfo.tipText, /新版本 v0\.6\.2 已下载完成/);
-  assert.match(clickInfo.tipText, /点击重启并升级/);
-  await waitFor(() => runQuitAndInstallCalls === 1, { label: "install triggered once" });
-  await new Promise((r) => setTimeout(r, 120));
-  assert.equal(runQuitAndInstallCalls, 1, "repeated clicks must invoke safe install interface ONLY ONCE");
+    // F. Triple-click ready button -> invokes safe install interface ONLY ONCE
+    const clickInfo = await exec(`(async () => {
+      const btn = document.querySelector('.desktop-update-ring.is-ready');
+      btn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const tipText = document.querySelector('[role="tooltip"]')?.textContent || '';
+      btn.click();
+      btn.click();
+      btn.click();
+      return { tipText };
+    })()`);
+    assert.match(clickInfo.tipText, /新版本 v0\.6\.2 已下载完成/);
+    assert.match(clickInfo.tipText, /点击重启并升级/);
+    await waitFor(() => runQuitAndInstallCalls === 1, { label: "install triggered once" });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(runQuitAndInstallCalls, 1);
 
-  // 6. Verify failure + retry flow on a separate fresh updater controller with real HTTP 500 -> recovery
-  const retryUpdater = new MacUpdater(null, fakeAdapter);
-  retryUpdater.httpExecutor = new ElectronHttpExecutor((authInfo, cb) =>
-    retryUpdater.emit("login", authInfo, cb),
-  );
-  retryUpdater.setFeedURL({ provider: "generic", url: feedUrl });
-  retryUpdater.nativeUpdater = Object.assign(new (require("node:events"))(), {
-    setFeedURL() {},
-    checkForUpdates() {},
-    quitAndInstall() {},
-  });
-  retryUpdater.forceDevUpdateConfig = true;
-  retryUpdater.disableDifferentialDownload = true;
+    // G. Failure + manual retry flow with real HTTP 500 -> recovery
+    const retryUpdater = new MacUpdater(null, fakeAdapter);
+    retryUpdater.httpExecutor = new ElectronHttpExecutor((authInfo, cb) =>
+      retryUpdater.emit("login", authInfo, cb),
+    );
+    retryUpdater.setFeedURL({ provider: "generic", url: feedUrl });
+    retryUpdater.nativeUpdater = Object.assign(new (require("node:events"))(), {
+      setFeedURL() {},
+      checkForUpdates() {},
+      quitAndInstall() {},
+    });
+    retryUpdater.forceDevUpdateConfig = true;
+    retryUpdater.disableDifferentialDownload = true;
 
-  const retryController = createDesktopUpdaterController({
-    app: { getVersion: () => "0.6.1" },
-    autoUpdater: retryUpdater,
-    getMainWindow: () => win,
-    runQuitAndInstallUpdate: async () => {},
-    businessNetwork: { requireReady: () => {} },
-    configureAutoUpdater: true,
-  });
-  retryController.attach();
+    const retryController = createDesktopUpdaterController({
+      app: { getVersion: () => "0.6.1" },
+      autoUpdater: retryUpdater,
+      getMainWindow: () => win,
+      runQuitAndInstallUpdate: async () => {},
+      businessNetwork: { requireReady: () => {} },
+      configureAutoUpdater: true,
+    });
+    retryController.attach();
 
-  feedVersion = "0.6.3";
-  feedMode = "fail-500";
-  await retryController.handleServerRelease({
-    type: "desktop_release_latest",
-    channel: "stable",
-    reason: "release_published",
-    platform: currentPlatformKey,
-    version: "0.6.3",
-  });
-  await waitFor(() => retryController.getState().status === "error", { label: "real HTTP 500 error state" });
-  assert.equal(retryController.getState().canRetry, true);
+    feedVersion = "0.6.3";
+    feedMode = "fail-500";
+    await retryController.handleServerRelease({
+      type: "desktop_release_latest",
+      channel: "stable",
+      reason: "release_published",
+      platform: currentPlatformKey,
+      version: "0.6.3",
+    });
+    await waitFor(() => retryController.getState().status === "error", { label: "HTTP 500 error state" });
+    await waitFor(() => exec("Boolean(document.querySelector('.desktop-update-ring.is-error'))"), {
+      label: "error retry button rendered",
+    });
 
-  // Verify error state renders retry button in UI when broadcast
-  await waitFor(
-    () => exec(`Boolean(document.querySelector('.desktop-update-ring.is-error'))`),
-    { label: "error retry button rendered in capsule" },
-  );
+    feedMode = "fast";
+    await retryController.checkForUpdates({ source: "manual" });
+    await waitFor(() => retryController.getState().status === "downloaded", {
+      label: "recovered retry download of 0.6.3",
+    });
+    assert.equal(retryController.getState().downloadedVersion, "0.6.3");
 
-  // Recover feed and manually retry -> downloads 0.6.3 cleanly
-  feedMode = "fast";
-  await retryController.checkForUpdates({ source: "manual" });
-  await waitFor(() => retryController.getState().status === "downloaded", {
-    label: "recovered retry download of 0.6.3",
-  });
-  assert.equal(retryController.getState().downloadedVersion, "0.6.3");
+    retryController.detach();
+    retryUpdater.closeServerIfExists();
 
-  retryController.detach();
-  desktopUpdater.detach();
-  realUpdater.closeServerIfExists();
-  retryUpdater.closeServerIfExists();
-  win.destroy();
-  server.close();
-  fs.rmSync(probeDir, { recursive: true, force: true });
-
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        verified: {
-          platform: currentPlatformKey,
-          realElectronUpdaterZipDownloads: zipRequests.length,
-          midDownloadPercentObserved: downloadingCheck.valuenow,
-          reducedMotionDisabledAnimation: true,
-          installCallsAfterTripleClick: runQuitAndInstallCalls,
-          autoInstallOnAppQuit: realUpdater.autoInstallOnAppQuit,
-          layoutMatrixCases: matrixResults.length,
-          failureAndRetryRecoveredVersion: "0.6.3",
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          verified: {
+            platform: currentPlatformKey,
+            realCoreSseConnections: sseRequestLog.length,
+            allCoreConnectionsCarriedStrictPlatform: sseRequestLog.every(
+              (r) => r.queryPlatform === currentPlatformKey && r.headerPlatform === currentPlatformKey,
+            ),
+            realElectronUpdaterZipDownloads: zipRequests.length,
+            midDownloadPercentObserved: downloadingCheck.valuenow,
+            reducedMotionDisabledAnimation: true,
+            installCallsAfterTripleClick: runQuitAndInstallCalls,
+            autoInstallOnAppQuit: realUpdater.autoInstallOnAppQuit,
+            layoutMatrixCases: layoutCases,
+            failureAndRetryRecoveredVersion: "0.6.3",
+          },
         },
-      },
-      null,
-      2,
-    ),
-  );
+        null,
+        2,
+      ),
+    );
+  } finally {
+    desktopUpdater.detach();
+    realUpdater.closeServerIfExists();
+    if (win && !win.isDestroyed()) win.destroy();
+    dropAllSse();
+    sseServer.close();
+    feedServer.close();
+    try {
+      core.proc.kill("SIGTERM");
+    } catch (_e) {}
+    fs.rmSync(probeDir, { recursive: true, force: true });
+  }
   app.exit(0);
 }
 

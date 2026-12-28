@@ -12,9 +12,10 @@ const INITIAL_RETRY_BACKOFF_MS = 30 * 1000;
 const MAX_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
 /**
- * Parse an official desktop release version (`x.y.z`).
- * Prerelease / build-metadata / leading-v / malformed strings are rejected
- * fail-closed so non-official builds never trigger automatic downloads.
+ * Parse an official desktop release version (`x.y.z`, no leading zeroes on numeric
+ * segments, matching FlopsServer & `electron-updater`'s SemVer 2.0.0 parser).
+ * Prerelease / build-metadata / leading-v / leading-zero / malformed strings are
+ * rejected fail-closed so non-official builds never trigger automatic downloads.
  *
  * @param {unknown} raw
  * @returns {string | null}
@@ -22,7 +23,7 @@ const MAX_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 function normalizeOfficialVersion(raw) {
   if (typeof raw !== "string") return null;
   const text = raw.trim();
-  const match = /^(\d+\.\d+\.\d+)$/.exec(text);
+  const match = /^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(text);
   return match ? match[1] : null;
 }
 

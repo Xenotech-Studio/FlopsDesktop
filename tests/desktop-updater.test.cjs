@@ -74,21 +74,52 @@ function releaseEvent(patch = {}) {
   };
 }
 
-test("version normalization and strict official semver comparison", () => {
-  assert.equal(normalizeOfficialVersion("0.6.2"), "0.6.2");
+test("version normalization matches electron-updater semver (strict 3-segment, no leading zeroes)", async () => {
+  const semver = require("semver");
+  const adapterUrl = pathToFileURL(
+    path.join(__dirname, "../src/lib/desktopReleaseRealtimeAdapter.mjs"),
+  ).href;
+  const { normalizeOfficialReleaseVersion } = await import(adapterUrl);
+
+  const validVersions = ["0.0.0", "0.6.2", "0.6.10", "1.2.3", "10.0.20"];
+  for (const v of validVersions) {
+    assert.equal(normalizeOfficialVersion(v), v);
+    assert.equal(normalizeOfficialReleaseVersion(v), v);
+    assert.equal(semver.parse(v)?.version, v);
+  }
   assert.equal(normalizeOfficialVersion(" 1.2.3 "), "1.2.3");
-  assert.equal(normalizeOfficialVersion("v0.6.2"), null);
-  assert.equal(normalizeOfficialVersion("0.6.2-beta.1"), null);
-  assert.equal(normalizeOfficialVersion("0.6.2+build.1"), null);
-  assert.equal(normalizeOfficialVersion("0.6"), null);
-  assert.equal(normalizeOfficialVersion("latest"), null);
-  assert.equal(normalizeOfficialVersion(""), null);
-  assert.equal(normalizeOfficialVersion(null), null);
+  assert.equal(normalizeOfficialReleaseVersion(" 1.2.3 "), "1.2.3");
+
+  // Leading zeroes, prereleases, build metadata, v-prefix, wrong segment counts all rejected fail-closed
+  const invalidVersions = [
+    "01.2.3",
+    "0.06.2",
+    "0.6.02",
+    "00.0.1",
+    "v0.6.2",
+    "0.6.2-beta.1",
+    "0.6.2-rc.1",
+    "0.6.2+build.1",
+    "0.6",
+    "0.6.2.1",
+    "latest",
+    "",
+    null,
+  ];
+  for (const bad of invalidVersions) {
+    assert.equal(normalizeOfficialVersion(bad), null, `controller must reject ${String(bad)}`);
+    assert.equal(normalizeOfficialReleaseVersion(bad), null, `adapter must reject ${String(bad)}`);
+    if (typeof bad === "string" && /^\d+\.\d+\.\d+$/.test(bad)) {
+      // Confirm electron-updater's semver.parse also rejects leading-zero numeric segments
+      assert.equal(semver.parse(bad), null, `semver.parse must also reject leading-zero ${bad}`);
+    }
+  }
 
   assert.equal(compareOfficialVersions("0.6.2", "0.6.1"), 1);
   assert.equal(compareOfficialVersions("0.6.1", "0.6.1"), 0);
   assert.equal(compareOfficialVersions("0.6.0", "0.6.1"), -1);
   assert.equal(compareOfficialVersions("0.6.10", "0.6.2"), 1);
+  assert.equal(compareOfficialVersions("0.06.2", "0.6.1"), null);
   assert.equal(compareOfficialVersions("0.6.2-rc.1", "0.6.1"), null);
 });
 
@@ -455,4 +486,24 @@ test("desktopUpdater queues newer release mid-download, enforces failure backoff
   assert.equal(installCalls, 1);
 
   controller.detach();
+});
+
+test("main.js wires a single desktopUpdater controller across tray/normal IPC and menu without legacy silent-install or modal dialog", () => {
+  const fs = require("node:fs");
+  const mainSrc = fs.readFileSync(path.join(__dirname, "../main.js"), "utf8");
+
+  assert.equal(mainSrc.includes("setupAutoUpdater"), false, "legacy setupAutoUpdater must be removed");
+  assert.equal(mainSrc.includes("autoInstallOnAppQuit = true"), false, "autoInstallOnAppQuit=true must be removed");
+  assert.equal(mainSrc.includes("退出 Flops 后将自动安装更新"), false, "legacy update-downloaded dialog must be removed");
+
+  const ensureMatches = mainSrc.match(/function ensureDesktopUpdater\(/g) || [];
+  assert.equal(ensureMatches.length, 1, "ensureDesktopUpdater must be defined once");
+  const createMatches = mainSrc.match(/createDesktopUpdaterController\(/g) || [];
+  assert.equal(createMatches.length, 1, "only one desktopUpdater controller factory call in main.js");
+  assert.match(mainSrc, /configureAutoUpdater:\s*true/);
+  assert.match(mainSrc, /emitLegacyEvents:\s*true/);
+
+  const ipcPassMatches = mainSrc.match(/desktopUpdater:\s*updater/g) || [];
+  assert.equal(ipcPassMatches.length, 2, "both tray-startup and normal registerIpcHandlers must receive the shared controller");
+  assert.match(mainSrc, /desktopUpdater\.checkForUpdates\(\{\s*source:\s*"menu"\s*\}\)/);
 });
