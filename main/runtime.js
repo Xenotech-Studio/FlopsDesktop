@@ -445,6 +445,7 @@ async function startPythonRuntimeInner(options = {}) {
   if (!ready) {
     return { ok: false, mode: "failed_to_start" };
   }
+  require("./businessNetwork").invalidateGateway();
   return { ok: true, mode: "started_new" };
 }
 
@@ -537,6 +538,7 @@ async function requestRuntimeShutdownBestEffort(waitMs = 6000) {
 async function stopCoreServiceFromUi() {
   // 先立闸门：协作式关停要等几秒，这期间任何一个后台 IPC 失败都会把 core 拉回来。
   coreStoppedByUser = true;
+  require("./businessNetwork").invalidateGateway();
 
   const targets = await resolveCoreTargets();
   const described = targets.map((t) => coreProcess.describeCoreTarget(t));
@@ -685,6 +687,7 @@ async function requestRuntimeStatusOnly() {
 }
 
 async function stopRuntimeGracefully() {
+  require("./businessNetwork").invalidateGateway();
   await reportExecutorOfflineBestEffort();
   const shutdown = await requestRuntimeShutdownBestEffort();
   if (shutdown.ok) {

@@ -94,9 +94,10 @@ function registerIpcHandlers(opts) {
     );
     return reply.ok ? reply.result : null;
   });
-  ipcMain.handle("core:desktop-network:gateway", event => {
+  ipcMain.handle("core:desktop-network:gateway", (event, options) => {
     if (!trustedAppPage(event)) throw new Error("Desktop gateway requires the main app");
-    return businessNetwork.desktopGateway();
+    const refresh = Boolean(options && typeof options === "object" && options.refresh === true);
+    return businessNetwork.desktopGateway({ refresh });
   });
   const agyLogin = require("./agyLogin").createAgyLogin({
     request: codingAgentRequest, getHost: getMainWindow,

@@ -10,7 +10,27 @@ let gated = false;
 let applyError = null;
 let loadGateway;
 let gatewayRequest;
+let gatewayCached = null;
+let gatewayGen = 0;
 const GATEWAY_PATH = /^\/api\/(?:conversations(?:\/[^?#]*)?|cobrowser\/(?:(?:waits|windows|shared_tabs)(?:\/[^?#]*)?|executor_windows))$/;
+
+function isValidGateway(value) {
+  return Boolean(
+    value?.enabled &&
+    /^[A-Za-z0-9_-]{43}$/.test(value.ticket || '') &&
+    [value.httpPort, value.wsPort].every(port => Number.isInteger(port) && port > 0 && port < 65536)
+  );
+}
+
+function gatewayKey(value) {
+  return isValidGateway(value) ? `${value.httpPort}:${value.wsPort}:${value.ticket}` : '';
+}
+
+function invalidateGateway() {
+  gatewayGen += 1;
+  gatewayCached = null;
+  gatewayRequest = undefined;
+}
 
 function installStartupGate() {
   if (gated) return;
@@ -79,27 +99,41 @@ async function save(forceDirect) {
 }
 function configureGateway(loader) {
   loadGateway = loader;
-  gatewayRequest = undefined;
+  invalidateGateway();
 }
 
-async function desktopGateway() {
+async function desktopGateway({ refresh = false } = {}) {
   requireReady();
   if (!effective) return { enabled: false };
   if (!loadGateway) return { enabled: true };
+  if (refresh) {
+    invalidateGateway();
+  }
+  if (gatewayCached) return gatewayCached;
   if (!gatewayRequest) {
+    const gen = gatewayGen;
     gatewayRequest = Promise.resolve().then(loadGateway).then(value => {
-      if (value?.enabled && /^[A-Za-z0-9_-]{43}$/.test(value.ticket || '') &&
-          [value.httpPort, value.wsPort].every(port => Number.isInteger(port) && port > 0 && port < 65536)) {
-        return value;
+      if (gatewayGen !== gen) {
+        return isValidGateway(value) ? value : { enabled: true };
       }
       gatewayRequest = undefined;
+      if (isValidGateway(value)) {
+        gatewayCached = value;
+        return value;
+      }
       return { enabled: true };
     }, () => {
-      gatewayRequest = undefined;
+      if (gatewayGen === gen) gatewayRequest = undefined;
       return { enabled: true };
     });
   }
   return gatewayRequest;
+}
+
+function canRetryBody(body) {
+  if (body == null) return true;
+  if (typeof ReadableStream === 'function' && body instanceof ReadableStream) return false;
+  return true;
 }
 
 async function businessFetch(url, options) {
@@ -113,14 +147,30 @@ async function businessFetch(url, options) {
   }
   const gateway = await desktopGateway();
   if (!gateway.ticket) throw new Error('Flops Desktop gateway is unavailable in this Core version');
-  const headers = new Headers(options?.headers);
-  headers.set('X-Flops-Desktop-Gateway', gateway.ticket);
-  return directSession.fetch(`http://127.0.0.1:${gateway.httpPort}${target.pathname}${target.search}`, {
-    ...directOptions, headers, redirect: 'error',
-  });
+  const sendThroughGateway = gw => {
+    const headers = new Headers(options?.headers);
+    headers.set('X-Flops-Desktop-Gateway', gw.ticket);
+    return directSession.fetch(`http://127.0.0.1:${gw.httpPort}${target.pathname}${target.search}`, {
+      ...directOptions, headers, redirect: 'error',
+    });
+  };
+  const firstKey = gatewayKey(gateway);
+  const retryable = canRetryBody(options?.body);
+  try {
+    const res = await sendThroughGateway(gateway);
+    if (res.status !== 403 || !retryable || options?.signal?.aborted) return res;
+    const next = await desktopGateway({ refresh: true });
+    if (!next.ticket || gatewayKey(next) === firstKey) return res;
+    return sendThroughGateway(next);
+  } catch (err) {
+    if (!retryable || options?.signal?.aborted) throw err;
+    const next = await desktopGateway({ refresh: true });
+    if (!next.ticket || gatewayKey(next) === firstKey) throw err;
+    return sendThroughGateway(next);
+  }
 }
 function requestOptions() {
   requireReady();
   return effective ? { agent: false } : {};
 }
-module.exports = { installStartupGate, initialize, status, save, requireReady, businessFetch, requestOptions, configureGateway, desktopGateway };
+module.exports = { installStartupGate, initialize, status, save, requireReady, businessFetch, requestOptions, configureGateway, desktopGateway, invalidateGateway };
