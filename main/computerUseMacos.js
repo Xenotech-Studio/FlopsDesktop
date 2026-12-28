@@ -87,6 +87,13 @@ function createMacosComputerUseBackend(deps = {}) {
       screenStatus = screenRecordingGranted ? "granted" : "not-granted";
     }
 
+    const listenerHealthy = typeof nativeStatus?.listenerHealthy === "boolean"
+      ? nativeStatus.listenerHealthy
+      : true;
+    const faultListenerLost = Boolean(nativeStatus?.faultListenerLost);
+    const secureInputActive = Boolean(nativeStatus?.secureInputActive);
+    const sessionLocked = Boolean(nativeStatus?.sessionLocked);
+
     return {
       nativeAvailable: loaded.ok,
       nativeError: loaded.ok ? null : loaded.error,
@@ -98,6 +105,24 @@ function createMacosComputerUseBackend(deps = {}) {
         granted: screenRecordingGranted,
         status: screenStatus,
       },
+      listenAccessGranted: typeof nativeStatus?.listenAccessGranted === "boolean"
+        ? nativeStatus.listenAccessGranted
+        : accessibilityGranted,
+      monitorRunning: Boolean(nativeStatus?.monitorRunning),
+      listenerHealthy,
+      faultListenerLost,
+      secureInputActive,
+      sessionLocked,
+      controlEpoch: Number.isFinite(Number(nativeStatus?.controlEpoch)) ? Number(nativeStatus.controlEpoch) : 1,
+      cooldownRemainingMs: Number.isFinite(Number(nativeStatus?.cooldownRemainingMs))
+        ? Math.max(0, Number(nativeStatus.cooldownRemainingMs))
+        : 0,
+      lastPreemptAtMs: Number.isFinite(Number(nativeStatus?.lastPreemptAtMs))
+        ? Number(nativeStatus.lastPreemptAtMs)
+        : 0,
+      lastPreemptKind: typeof nativeStatus?.lastPreemptKind === "string" ? nativeStatus.lastPreemptKind : "none",
+      ownEchoCount: Number.isFinite(Number(nativeStatus?.ownEchoCount)) ? Number(nativeStatus.ownEchoCount) : 0,
+      foregroundWindow: nativeStatus?.foregroundWindow || null,
       responsibleIdentity: nativeStatus
         ? {
             pid: nativeStatus.pid,
@@ -111,10 +136,74 @@ function createMacosComputerUseBackend(deps = {}) {
             responsiblePid: null,
             responsiblePath: "",
           },
-      cursor: nativeStatus
+      cursor: nativeStatus && Number.isFinite(nativeStatus.cursorX) && Number.isFinite(nativeStatus.cursorY)
         ? { x: nativeStatus.cursorX, y: nativeStatus.cursorY }
         : null,
     };
+  }
+
+  function startMonitor() {
+    const loaded = ensureAddon();
+    if (!loaded.ok) return loaded;
+    if (typeof loaded.addon.startMonitor !== "function") {
+      return { ok: true, listenerHealthy: true };
+    }
+    try {
+      return loaded.addon.startMonitor();
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: "input_listener_unavailable",
+        error: error?.message || String(error),
+      };
+    }
+  }
+
+  function stopMonitor() {
+    if (!addon || typeof addon.stopMonitor !== "function") return { ok: true };
+    try {
+      return addon.stopMonitor();
+    } catch (_e) {
+      return { ok: true };
+    }
+  }
+
+  function getForegroundWindow() {
+    const loaded = ensureAddon();
+    if (!loaded.ok) return null;
+    if (typeof loaded.addon.getForegroundWindow === "function") {
+      try {
+        const res = loaded.addon.getForegroundWindow();
+        return res?.foregroundWindow || null;
+      } catch (_e) {
+        return null;
+      }
+    }
+    return readPermissionsReadOnly().foregroundWindow || null;
+  }
+
+  function cancelActive(reason = "cancelled") {
+    if (!addon || typeof addon.cancelActive !== "function") {
+      return { ok: true, releasedInputs: [], reason };
+    }
+    try {
+      const res = addon.cancelActive();
+      return { ok: true, ...res, reason };
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error), releasedInputs: [] };
+    }
+  }
+
+  function emergencyRelease(reason = "emergency_stop") {
+    if (!addon || typeof addon.emergencyRelease !== "function") {
+      return { ok: true, releasedInputs: [], reason };
+    }
+    try {
+      const res = addon.emergencyRelease();
+      return { ok: true, ...res, reason };
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error), releasedInputs: [] };
+    }
   }
 
   async function captureDisplay(display) {
@@ -124,6 +213,14 @@ function createMacosComputerUseBackend(deps = {}) {
         ok: false,
         errorCode: "screen_recording_denied",
         error: "macOS 屏幕录制权限未授予当前进程责任实体。请在 FlopsDesktop 设置 → 权限引导中完成「屏幕录制」授权后重启应用。",
+        permissions: perms,
+      };
+    }
+    if (perms.sessionLocked) {
+      return {
+        ok: false,
+        errorCode: "session_locked",
+        error: "macOS 当前处于锁屏或非活动控制台会话，无法截屏。",
         permissions: perms,
       };
     }
@@ -201,6 +298,20 @@ function createMacosComputerUseBackend(deps = {}) {
         permissions: perms,
       };
     }
+    if (perms.sessionLocked) {
+      return {
+        ok: false,
+        errorCode: "session_locked",
+        error: "macOS 桌面会话当前处于锁屏或后台用户状态，已拒绝输入注入。",
+      };
+    }
+    if (perms.secureInputActive) {
+      return {
+        ok: false,
+        errorCode: "secure_input_active",
+        error: "macOS 当前处于安全输入模式（如密码框或系统认证弹窗），已拒绝输入注入。",
+      };
+    }
     return { ok: true, addon: loaded.addon };
   }
 
@@ -210,16 +321,50 @@ function createMacosComputerUseBackend(deps = {}) {
     return ready.addon.moveMouse(point.globalLogicalX, point.globalLogicalY);
   }
 
-  function clickMouse(point, { buttonIndex, clickCount, modifierMask }) {
+  function clickMouse(point, { buttonIndex, clickCount, modifierMask, restoreCursor = false }) {
     const ready = requireInputReady();
     if (!ready.ok) return ready;
-    return ready.addon.clickMouse(point.globalLogicalX, point.globalLogicalY, buttonIndex, clickCount, modifierMask);
+    return ready.addon.clickMouse(
+      point.globalLogicalX,
+      point.globalLogicalY,
+      buttonIndex,
+      clickCount,
+      modifierMask,
+      Boolean(restoreCursor),
+    );
   }
 
-  function scrollMouse(point, { deltaX, deltaY }) {
+  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask }) {
     const ready = requireInputReady();
     if (!ready.ok) return ready;
-    return ready.addon.scrollMouse(point.globalLogicalX, point.globalLogicalY, deltaX, deltaY);
+    if (typeof ready.addon.dragMouse !== "function") {
+      return {
+        ok: false,
+        errorCode: "unsupported_operation",
+        error: "Loaded macOS computer_use.node does not support dragMouse; rebuild native addon.",
+      };
+    }
+    return ready.addon.dragMouse(
+      fromPoint.globalLogicalX,
+      fromPoint.globalLogicalY,
+      toPoint.globalLogicalX,
+      toPoint.globalLogicalY,
+      buttonIndex,
+      durationMs,
+      modifierMask,
+    );
+  }
+
+  function scrollMouse(point, { deltaX, deltaY, restoreCursor = false }) {
+    const ready = requireInputReady();
+    if (!ready.ok) return ready;
+    return ready.addon.scrollMouse(
+      point.globalLogicalX,
+      point.globalLogicalY,
+      deltaX,
+      deltaY,
+      Boolean(restoreCursor),
+    );
   }
 
   function typeText(text) {
@@ -234,15 +379,27 @@ function createMacosComputerUseBackend(deps = {}) {
     return ready.addon.pressKey(keyCode, modifierMask);
   }
 
+  function destroy() {
+    emergencyRelease("destroy");
+    stopMonitor();
+  }
+
   return {
     platform: "darwin",
     getStatus: readPermissionsReadOnly,
+    startMonitor,
+    stopMonitor,
+    getForegroundWindow,
+    cancelActive,
+    emergencyRelease,
     captureDisplay,
     moveMouse,
     clickMouse,
+    dragMouse,
     scrollMouse,
     typeText,
     pressKey,
+    destroy,
   };
 }
 

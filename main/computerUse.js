@@ -12,7 +12,9 @@ const {
   normalizeClickCount,
   normalizeScrollDeltas,
   normalizeTypeText,
+  normalizeDragDuration,
   collectDisplays,
+  computeDisplayTopologyHash,
   resolveDisplay,
   resolveDisplayPoint,
   describeActionForHud,
@@ -20,9 +22,10 @@ const {
 const { createMacosComputerUseBackend } = require("./computerUseMacos");
 const { createWindowsComputerUseBackend } = require("./computerUseWindows");
 
-const HUD_WIDTH = 420;
+const HUD_WIDTH = 440;
 const HUD_HEIGHT = 44;
 const HUD_AUTO_HIDE_MS = 3500;
+const CURSOR_AUTO_HIDE_MS = 3500;
 
 function createComputerUseController(deps = {}) {
   const {
@@ -40,10 +43,56 @@ function createComputerUseController(deps = {}) {
     appRoot = path.resolve(__dirname, ".."),
     backendOverride = null,
     hudAutoHideMs = HUD_AUTO_HIDE_MS,
+    cursorAutoHideMs = CURSOR_AUTO_HIDE_MS,
     now = () => Date.now(),
   } = deps;
 
   const supported = isSupportedPlatform(platform);
+  const sessionNonce = crypto.randomBytes(4).toString("hex");
+
+  let bridgeServer = null;
+  let bridgeInfo = null;
+  let hudWindow = null;
+  let hudHideTimer = null;
+  let lastHudPayload = null;
+  let cursorWindow = null;
+  let cursorDisplayId = null;
+  let cursorHideTimer = null;
+  let lastCursorPayload = null;
+  let lastActivity = null;
+  let destroyed = false;
+
+  // Dual generations: frame_generation tracks display/topology/preemption validity;
+  // control_epoch tracks native preemption/cancellation epoch.
+  let frameSeq = 1;
+  let lastTopologyHash = "";
+  let lastObservedNativeEpoch = 1;
+  let activeInputTask = null; // { taskId, command, startedAt }
+  let screenListenersBound = false;
+
+  const handleBackendEvent = (ev) => {
+    if (destroyed || !ev || typeof ev !== "object") return;
+    if (ev.event === "user_preempted") {
+      bumpFrameGeneration("user_preempted");
+      hideAiCursor();
+      const primary = resolveDisplay(screen, null);
+      recordActivity("user_preempted", {}, primary.ok ? primary.display : null, {
+        phase: "interrupted",
+        preemptKind: ev.preemptKind || "unknown",
+        retryAfterMs: ev.retryAfterMs || 0,
+      });
+      broadcastState();
+    } else if (ev.event === "listener_fault") {
+      bumpFrameGeneration("listener_fault");
+      hideAiCursor();
+      const primary = resolveDisplay(screen, null);
+      recordActivity("listener_fault", {}, primary.ok ? primary.display : null, {
+        phase: "fault",
+        errorCode: ev.errorCode || "input_listener_unavailable",
+      });
+      broadcastState();
+    }
+  };
 
   const backend = backendOverride || (
     platform === "darwin"
@@ -55,17 +104,55 @@ function createComputerUseController(deps = {}) {
             resourcesPath: process.resourcesPath || "",
             isPackaged: Boolean(app?.isPackaged),
             arch,
+            onDaemonEvent: handleBackendEvent,
           })
         : null
   );
 
-  let bridgeServer = null;
-  let bridgeInfo = null;
-  let hudWindow = null;
-  let hudHideTimer = null;
-  let lastHudPayload = null;
-  let lastActivity = null;
-  let destroyed = false;
+  function getFrameGeneration() {
+    return `${sessionNonce}:${frameSeq}`;
+  }
+
+  function bumpFrameGeneration(_reason = "") {
+    frameSeq += 1;
+    return getFrameGeneration();
+  }
+
+  function refreshTopologyFence() {
+    const { displays } = supported && screen ? collectDisplays(screen) : { displays: [] };
+    const hash = computeDisplayTopologyHash(displays);
+    if (lastTopologyHash && hash !== lastTopologyHash) {
+      bumpFrameGeneration("display_topology_changed");
+    }
+    lastTopologyHash = hash;
+    return { displays, topologyHash: hash };
+  }
+
+  const onDisplayChanged = () => {
+    if (destroyed) return;
+    bumpFrameGeneration("display_changed");
+    refreshTopologyFence();
+    hideAiCursor();
+    broadcastState();
+  };
+
+  function bindScreenListeners() {
+    if (screenListenersBound || !screen || typeof screen.on !== "function") return;
+    screen.on("display-added", onDisplayChanged);
+    screen.on("display-removed", onDisplayChanged);
+    screen.on("display-metrics-changed", onDisplayChanged);
+    screenListenersBound = true;
+  }
+
+  function unbindScreenListeners() {
+    if (!screenListenersBound || !screen || typeof screen.removeListener !== "function") return;
+    screen.removeListener("display-added", onDisplayChanged);
+    screen.removeListener("display-removed", onDisplayChanged);
+    screen.removeListener("display-metrics-changed", onDisplayChanged);
+    screenListenersBound = false;
+  }
+
+  bindScreenListeners();
 
   function readEnabledSetting() {
     if (!supported) return false;
@@ -85,8 +172,26 @@ function createComputerUseController(deps = {}) {
     } catch (_e) {
       /* ignore */
     }
+    bumpFrameGeneration(next ? "enabled" : "disabled");
     if (!next) {
+      try {
+        void backend?.emergencyRelease?.("disabled");
+      } catch (_e) {
+        /* ignore */
+      }
+      try {
+        backend?.stopMonitor?.();
+      } catch (_e) {
+        /* ignore */
+      }
       hideHud();
+      hideAiCursor();
+    } else {
+      try {
+        void Promise.resolve(backend?.startMonitor?.()).catch(() => {});
+      } catch (_e) {
+        /* ignore */
+      }
     }
     broadcastState();
     return next;
@@ -111,23 +216,62 @@ function createComputerUseController(deps = {}) {
         nativeError: `Computer Use is not supported on platform '${platform}'.`,
       };
     }
-    return backend.getStatus();
+    const status = backend.getStatus();
+    if (status && Number.isFinite(Number(status.controlEpoch))) {
+      const ep = Number(status.controlEpoch);
+      if (ep > lastObservedNativeEpoch) {
+        lastObservedNativeEpoch = ep;
+        if (Number(status.cooldownRemainingMs) > 0) {
+          bumpFrameGeneration("native_preemption_observed");
+        }
+      }
+    }
+    return status;
+  }
+
+  function computeControlState({ enabled, backendStatus }) {
+    if (!supported || !enabled) return "disabled";
+    if (backendStatus?.faultListenerLost || backendStatus?.listenerHealthy === false) {
+      return "fault_listener_lost";
+    }
+    if (Number(backendStatus?.cooldownRemainingMs) > 0) {
+      return "user_preempted_cooldown";
+    }
+    if (activeInputTask) return "injecting";
+    return "armed_idle";
   }
 
   function getStateSnapshot() {
     const enabled = readEnabledSetting();
     const backendStatus = getBackendStatus();
-    const { displays } = supported && screen ? collectDisplays(screen) : { displays: [] };
+    const { displays, topologyHash } = refreshTopologyFence();
+    const listenerHealthy = backendStatus?.listenerHealthy !== false && !backendStatus?.faultListenerLost;
+    const cooldownRemainingMs = Number.isFinite(Number(backendStatus?.cooldownRemainingMs))
+      ? Math.max(0, Number(backendStatus.cooldownRemainingMs))
+      : 0;
+    const controlState = computeControlState({ enabled, backendStatus });
 
     let readyForScreenshot = false;
     let readyForInput = false;
     if (supported && enabled) {
       if (platform === "darwin") {
-        readyForScreenshot = Boolean(backendStatus.screenRecording?.granted);
-        readyForInput = Boolean(backendStatus.nativeAvailable && backendStatus.accessibility?.granted);
+        readyForScreenshot = Boolean(backendStatus.screenRecording?.granted && !backendStatus.sessionLocked);
+        readyForInput = Boolean(
+          backendStatus.nativeAvailable &&
+          backendStatus.accessibility?.granted &&
+          !backendStatus.sessionLocked &&
+          !backendStatus.secureInputActive &&
+          listenerHealthy &&
+          cooldownRemainingMs === 0,
+        );
       } else if (platform === "win32") {
         readyForScreenshot = Boolean(!backendStatus.nativeAvailable || backendStatus.inputDesktopAccessible);
-        readyForInput = Boolean(backendStatus.nativeAvailable && backendStatus.inputDesktopAccessible);
+        readyForInput = Boolean(
+          backendStatus.nativeAvailable &&
+          backendStatus.inputDesktopAccessible &&
+          listenerHealthy &&
+          cooldownRemainingMs === 0,
+        );
       }
     }
 
@@ -139,6 +283,15 @@ function createComputerUseController(deps = {}) {
       ready: readyForScreenshot && readyForInput,
       ready_for_screenshot: readyForScreenshot,
       ready_for_input: readyForInput,
+      control_state: controlState,
+      frame_generation: getFrameGeneration(),
+      display_topology_hash: topologyHash,
+      control_epoch: Number.isFinite(Number(backendStatus?.controlEpoch)) ? Number(backendStatus.controlEpoch) : 1,
+      listener_healthy: listenerHealthy,
+      secure_input_active: Boolean(backendStatus?.secureInputActive),
+      session_locked: Boolean(backendStatus?.sessionLocked),
+      cooldown_remaining_ms: cooldownRemainingMs,
+      foreground_window: backendStatus?.foregroundWindow || null,
       permissions: backendStatus,
       displays,
       last_activity: lastActivity,
@@ -152,6 +305,141 @@ function createComputerUseController(deps = {}) {
     sendToMainWindow("computer-use:state-changed", state);
     return state;
   }
+
+  // ---- Visible Independent AI Cursor Overlay (Pure Visual Indicator — NOT a second OS pointer) ----
+
+  function clearCursorTimer() {
+    if (cursorHideTimer) {
+      clearTimeout(cursorHideTimer);
+      cursorHideTimer = null;
+    }
+  }
+
+  function hideAiCursor() {
+    clearCursorTimer();
+    if (!cursorWindow || cursorWindow.isDestroyed?.()) return;
+    try {
+      if (cursorWindow.webContents && !cursorWindow.webContents.isDestroyed?.()) {
+        cursorWindow.webContents.send("computer-use:cursor:update", { visible: false });
+      }
+      cursorWindow.hide?.();
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
+  function showAiCursor(targetDisplay, payload = {}) {
+    if (destroyed || !supported || !targetDisplay || typeof BrowserWindow !== "function") return;
+    const bounds = {
+      x: Math.round(targetDisplay.origin_x),
+      y: Math.round(targetDisplay.origin_y),
+      width: Math.max(100, Math.round(targetDisplay.logical_width)),
+      height: Math.max(100, Math.round(targetDisplay.logical_height)),
+    };
+
+    if (!cursorWindow || cursorWindow.isDestroyed?.()) {
+      cursorWindow = new BrowserWindow({
+        ...bounds,
+        frame: false,
+        transparent: true,
+        resizable: false,
+        movable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        focusable: false,
+        alwaysOnTop: true,
+        skipTaskbar: true,
+        show: false,
+        hasShadow: false,
+        enableLargerThanScreen: true,
+        title: "Flops AI Cursor Overlay",
+        webPreferences: {
+          preload: path.join(appRoot, "bridge", "computerUseCursorPreload.js"),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+      cursorDisplayId = targetDisplay.display_id;
+      try {
+        cursorWindow.setIgnoreMouseEvents?.(true, { forward: true });
+      } catch (_e) {
+        try {
+          cursorWindow.setIgnoreMouseEvents?.(true);
+        } catch (_e2) {
+          /* ignore */
+        }
+      }
+      try {
+        cursorWindow.setAlwaysOnTop?.(true, "screen-saver");
+      } catch (_e) {
+        /* ignore */
+      }
+      try {
+        cursorWindow.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true });
+      } catch (_e) {
+        /* ignore */
+      }
+      if (platform === "win32") {
+        // Windows 10 2004+ WDA_EXCLUDEFROMCAPTURE via setContentProtection keeps AI overlay visible to user
+        // while excluding it from screen capture.
+        try {
+          cursorWindow.setContentProtection?.(true);
+        } catch (_e) {
+          /* ignore */
+        }
+      }
+      cursorWindow.on?.("closed", () => {
+        cursorWindow = null;
+        cursorDisplayId = null;
+        clearCursorTimer();
+      });
+      cursorWindow.webContents?.once?.("did-finish-load", () => {
+        if (!cursorWindow || cursorWindow.isDestroyed?.() || !lastCursorPayload) return;
+        try {
+          cursorWindow.webContents.send("computer-use:cursor:update", lastCursorPayload);
+        } catch (_e) {
+          /* ignore */
+        }
+      });
+      try {
+        cursorWindow.loadFile(path.join(appRoot, "bridge", "computer-use-cursor.html"));
+      } catch (_e) {
+        /* ignore */
+      }
+    } else if (cursorDisplayId !== targetDisplay.display_id) {
+      cursorDisplayId = targetDisplay.display_id;
+      try {
+        cursorWindow.setBounds?.(bounds);
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+
+    lastCursorPayload = { visible: true, ...payload };
+    try {
+      if (cursorWindow.webContents && !cursorWindow.webContents.isDestroyed?.()) {
+        cursorWindow.webContents.send("computer-use:cursor:update", lastCursorPayload);
+      }
+      if (typeof cursorWindow.showInactive === "function") {
+        cursorWindow.showInactive();
+      } else {
+        cursorWindow.show?.();
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+
+    clearCursorTimer();
+    cursorHideTimer = setTimeout(() => {
+      hideAiCursor();
+    }, cursorAutoHideMs);
+    cursorHideTimer.unref?.();
+  }
+
+  // ---- Top Activity HUD ----
 
   function computeHudBounds(targetDisplay) {
     const workArea = targetDisplay?.work_area || { x: 0, y: 0, width: 1280, height: 800 };
@@ -218,7 +506,7 @@ function createComputerUseController(deps = {}) {
       } catch (_e) {
         /* ignore */
       }
-      hudWindow.on("closed", () => {
+      hudWindow.on?.("closed", () => {
         hudWindow = null;
         clearHudTimer();
       });
@@ -264,9 +552,9 @@ function createComputerUseController(deps = {}) {
     hudHideTimer.unref?.();
   }
 
-  function recordActivity(command, args, targetDisplay) {
+  function recordActivity(command, args, targetDisplay, extra = {}) {
     const label = describeActionForHud(command, args);
-    lastActivity = { command, label, at: now() };
+    lastActivity = { command, label, at: now(), phase: extra.phase || "start", ...extra };
     showHudActivity(label, targetDisplay);
     sendToMainWindow("computer-use:activity", lastActivity);
   }
@@ -289,9 +577,188 @@ function createComputerUseController(deps = {}) {
     return { ok: true };
   }
 
-  async function execCommand(command, rawArgs = {}) {
+  async function requireInputSafetyGates(args = {}) {
+    const auth = requireAuthorized();
+    if (!auth.ok) return auth;
+
+    // 1. Ensure physical-input monitor is alive (fail-closed!) — applies to BOTH v1 and v2 callers.
+    if (typeof backend?.startMonitor === "function") {
+      const mon = await backend.startMonitor();
+      if (mon && mon.ok === false) {
+        bumpFrameGeneration("listener_fault");
+        return {
+          ok: false,
+          errorCode: mon.errorCode || "input_listener_unavailable",
+          error: mon.error || "物理输入监听器不可用，已安全拒绝执行桌面控制（fail-closed）。",
+          frame_generation: getFrameGeneration(),
+        };
+      }
+    }
+
+    const st = getBackendStatus();
+    if (st?.faultListenerLost || st?.listenerHealthy === false) {
+      bumpFrameGeneration("listener_fault");
+      return {
+        ok: false,
+        errorCode: "input_listener_unavailable",
+        error: "物理输入监听已失效（fail-closed），已暂停桌面输入以保护用户控制权。",
+        frame_generation: getFrameGeneration(),
+      };
+    }
+
+    // 2. User preemption cooldown gate — applies to BOTH v1 and v2 callers.
+    const cooldownMs = Number.isFinite(Number(st?.cooldownRemainingMs)) ? Number(st.cooldownRemainingMs) : 0;
+    if (cooldownMs > 0) {
+      return {
+        ok: false,
+        errorCode: "user_cooldown_active",
+        error: `检测到用户刚刚操作键鼠，AI 控制处于礼让冷却期（剩余 ${cooldownMs}ms），请冷却后重新截屏确认画面。`,
+        retry_after_ms: cooldownMs,
+        frame_generation: getFrameGeneration(),
+      };
+    }
+
+    // 3. Optional frame generation fence (prevents stale-screenshot misclicks)
+    refreshTopologyFence();
+    if (args.expected_frame_generation != null && String(args.expected_frame_generation).trim() !== "") {
+      const expected = String(args.expected_frame_generation).trim();
+      const current = getFrameGeneration();
+      if (expected !== current) {
+        return {
+          ok: false,
+          errorCode: "stale_frame_generation",
+          error: `动作基于过期画面代际（expected=${expected}, current=${current}），请重新调用 local_computer_screenshot 观察最新桌面。`,
+          frame_generation: current,
+          display_topology_hash: lastTopologyHash,
+        };
+      }
+    }
+
+    // 4. Optional foreground window PID verification (prevents typing into switched window)
+    if (args.expected_foreground_pid != null && args.expected_foreground_pid !== "") {
+      const expectedPid = Number(args.expected_foreground_pid);
+      if (Number.isInteger(expectedPid) && expectedPid > 0) {
+        const fg = typeof backend?.getForegroundWindow === "function"
+          ? await backend.getForegroundWindow()
+          : (st?.foregroundWindow || null);
+        if (fg && Number.isInteger(fg.pid) && fg.pid !== expectedPid) {
+          return {
+            ok: false,
+            errorCode: "foreground_window_changed",
+            error: `当前前台窗口已切换为「${fg.app_name || fg.pid}」（期望 PID ${expectedPid}），已取消本次输入以防误操作。`,
+            foreground_window: fg,
+            frame_generation: getFrameGeneration(),
+          };
+        }
+      }
+    }
+
+    // 5. Single-flight lock: reject concurrent overlapping input commands
+    if (activeInputTask) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: `桌面控制正在执行「${activeInputTask.command}」，请等待完成后再发起下一步操作。`,
+        frame_generation: getFrameGeneration(),
+      };
+    }
+
+    return { ok: true, status: st };
+  }
+
+  async function cancelActiveInput(taskId = "", reason = "cancelled") {
+    if (taskId && activeInputTask && activeInputTask.taskId && activeInputTask.taskId !== String(taskId)) {
+      return { ok: true, matched: false, released_inputs: [] };
+    }
+    bumpFrameGeneration(reason);
+    hideAiCursor();
+    let releaseRes = { releasedInputs: [] };
+    try {
+      if (typeof backend?.cancelActive === "function") {
+        releaseRes = await backend.cancelActive(reason);
+      } else if (typeof backend?.emergencyRelease === "function") {
+        releaseRes = await backend.emergencyRelease(reason);
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+    broadcastState();
+    return {
+      ok: true,
+      matched: true,
+      reason,
+      frame_generation: getFrameGeneration(),
+      released_inputs: Array.isArray(releaseRes?.releasedInputs) ? releaseRes.releasedInputs : [],
+    };
+  }
+
+  function normalizeNativeOutcome(res, command, targetDisplay) {
+    if (!res || typeof res !== "object") {
+      return { ok: false, errorCode: "backend_error", error: "Empty computer-use backend result" };
+    }
+    if (res.ok) {
+      return {
+        ...res,
+        frame_generation: getFrameGeneration(),
+      };
+    }
+    const code = res.errorCode || res.error_code || "backend_error";
+    if (code === "interrupted_by_user") {
+      bumpFrameGeneration("interrupted_by_user");
+      hideAiCursor();
+      recordActivity("user_preempted", {}, targetDisplay, {
+        phase: "interrupted",
+        released_inputs: res.releasedInputs || [],
+      });
+      broadcastState();
+    } else if (code === "input_listener_unavailable") {
+      bumpFrameGeneration("listener_fault");
+      hideAiCursor();
+      recordActivity("listener_fault", {}, targetDisplay, {
+        phase: "fault",
+        released_inputs: res.releasedInputs || [],
+      });
+      broadcastState();
+    }
+    return {
+      ok: false,
+      errorCode: code,
+      error: res.error || `${command} failed`,
+      frame_generation: getFrameGeneration(),
+      ...(res.retryAfterMs != null ? { retry_after_ms: res.retryAfterMs } : {}),
+      ...(res.preemptKind ? { preempt_kind: res.preemptKind } : {}),
+      ...(Array.isArray(res.releasedInputs) ? { released_inputs: res.releasedInputs } : {}),
+    };
+  }
+
+  async function runGuardedInput(command, args, targetDisplay, taskId, execFn) {
+    const gate = await requireInputSafetyGates(args);
+    if (!gate.ok) return gate;
+
+    activeInputTask = { taskId: String(taskId || ""), command, startedAt: now() };
+    broadcastState();
+    try {
+      const raw = await execFn();
+      const normalized = normalizeNativeOutcome(raw, command, targetDisplay);
+      if (normalized.ok && typeof backend?.getForegroundWindow === "function") {
+        try {
+          const fg = await backend.getForegroundWindow();
+          if (fg) normalized.foreground_window = fg;
+        } catch (_e) {
+          /* ignore */
+        }
+      }
+      return normalized;
+    } finally {
+      activeInputTask = null;
+      broadcastState();
+    }
+  }
+
+  async function execCommand(command, rawArgs = {}, meta = {}) {
     const cmd = String(command || "").trim();
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+    const taskId = meta?.taskId || args.task_id || "";
 
     if (!supported) {
       return {
@@ -314,8 +781,21 @@ function createComputerUseController(deps = {}) {
     if (cmd === "screenshot") {
       const dispRes = resolveDisplay(screen, args.display_id);
       if (!dispRes.ok) return dispRes;
+      // Hide AI cursor overlay during capture so it never occludes UI targets in the screenshot
+      hideAiCursor();
       recordActivity("screenshot", args, dispRes.display);
-      return backend.captureDisplay(dispRes.display);
+      const { topologyHash } = refreshTopologyFence();
+      const cap = await backend.captureDisplay(dispRes.display);
+      if (!cap?.ok) return cap;
+      const fg = typeof backend?.getForegroundWindow === "function"
+        ? await backend.getForegroundWindow()
+        : (getBackendStatus()?.foregroundWindow || null);
+      return {
+        ...cap,
+        frame_generation: getFrameGeneration(),
+        display_topology_hash: topologyHash,
+        foreground_window: fg || null,
+      };
     }
 
     if (cmd === "mouse_move") {
@@ -327,16 +807,19 @@ function createComputerUseController(deps = {}) {
         platform,
       });
       if (!pt.ok) return pt;
-      recordActivity("mouse_move", args, pt.display);
-      const res = await backend.moveMouse(pt);
-      if (!res?.ok) return res;
-      return {
-        ok: true,
-        display_id: pt.display.display_id,
-        x: pt.localX,
-        y: pt.localY,
-        coordinate_space: "display_logical",
-      };
+      return runGuardedInput("mouse_move", args, pt.display, taskId, async () => {
+        showAiCursor(pt.display, { x: pt.localX, y: pt.localY, badge: "AI" });
+        recordActivity("mouse_move", args, pt.display);
+        const res = await backend.moveMouse(pt);
+        if (!res?.ok) return res;
+        return {
+          ok: true,
+          display_id: pt.display.display_id,
+          x: pt.localX,
+          y: pt.localY,
+          coordinate_space: "display_logical",
+        };
+      });
     }
 
     if (cmd === "mouse_click") {
@@ -354,24 +837,95 @@ function createComputerUseController(deps = {}) {
       if (!cnt.ok) return cnt;
       const mods = normalizeModifiers(args.modifiers, platform);
       if (!mods.ok) return mods;
+      const restoreCursor = Boolean(args.restore_cursor);
 
-      recordActivity("mouse_click", { ...args, button: btn.button, click_count: cnt.clickCount }, pt.display);
-      const res = await backend.clickMouse(pt, {
-        buttonIndex: btn.buttonIndex,
-        clickCount: cnt.clickCount,
-        modifierMask: mods.mask,
+      return runGuardedInput("mouse_click", args, pt.display, taskId, async () => {
+        showAiCursor(pt.display, {
+          x: pt.localX,
+          y: pt.localY,
+          badge: cnt.clickCount === 2 ? "AI 双击" : btn.button === "right" ? "AI 右键" : "AI 点击",
+          ripple: true,
+        });
+        recordActivity("mouse_click", { ...args, button: btn.button, click_count: cnt.clickCount }, pt.display);
+        const res = await backend.clickMouse(pt, {
+          buttonIndex: btn.buttonIndex,
+          clickCount: cnt.clickCount,
+          modifierMask: mods.mask,
+          restoreCursor,
+        });
+        if (!res?.ok) return res;
+        return {
+          ok: true,
+          display_id: pt.display.display_id,
+          x: pt.localX,
+          y: pt.localY,
+          button: btn.button,
+          click_count: cnt.clickCount,
+          modifiers: mods.modifiers,
+          cursor_restored: Boolean(res.cursorRestored),
+          coordinate_space: "display_logical",
+        };
       });
-      if (!res?.ok) return res;
-      return {
-        ok: true,
-        display_id: pt.display.display_id,
-        x: pt.localX,
-        y: pt.localY,
-        button: btn.button,
-        click_count: cnt.clickCount,
-        modifiers: mods.modifiers,
-        coordinate_space: "display_logical",
-      };
+    }
+
+    if (cmd === "mouse_drag") {
+      const fromPt = resolveDisplayPoint({
+        screenApi: screen,
+        displayId: args.display_id,
+        x: args.from_x,
+        y: args.from_y,
+        platform,
+      });
+      if (!fromPt.ok) return fromPt;
+      const toPt = resolveDisplayPoint({
+        screenApi: screen,
+        displayId: fromPt.display.display_id,
+        x: args.to_x,
+        y: args.to_y,
+        platform,
+      });
+      if (!toPt.ok) return toPt;
+      const btn = normalizeButton(args.button);
+      if (!btn.ok) return btn;
+      const dur = normalizeDragDuration(args.duration_ms);
+      if (!dur.ok) return dur;
+      const mods = normalizeModifiers(args.modifiers, platform);
+      if (!mods.ok) return mods;
+
+      return runGuardedInput("mouse_drag", args, fromPt.display, taskId, async () => {
+        showAiCursor(fromPt.display, {
+          x: toPt.localX,
+          y: toPt.localY,
+          badge: "AI 拖拽",
+          drag: { fromX: fromPt.localX, fromY: fromPt.localY },
+        });
+        recordActivity("mouse_drag", args, fromPt.display);
+        if (typeof backend?.dragMouse !== "function") {
+          return {
+            ok: false,
+            errorCode: "unsupported_operation",
+            error: "Current computer-use backend does not implement dragMouse.",
+          };
+        }
+        const res = await backend.dragMouse(fromPt, toPt, {
+          buttonIndex: btn.buttonIndex,
+          durationMs: dur.durationMs,
+          modifierMask: mods.mask,
+        });
+        if (!res?.ok) return res;
+        return {
+          ok: true,
+          display_id: fromPt.display.display_id,
+          from_x: fromPt.localX,
+          from_y: fromPt.localY,
+          to_x: toPt.localX,
+          to_y: toPt.localY,
+          button: btn.button,
+          duration_ms: dur.durationMs,
+          modifiers: mods.modifiers,
+          coordinate_space: "display_logical",
+        };
+      });
     }
 
     if (cmd === "mouse_scroll") {
@@ -385,32 +939,44 @@ function createComputerUseController(deps = {}) {
       if (!pt.ok) return pt;
       const deltas = normalizeScrollDeltas(args.delta_x, args.delta_y);
       if (!deltas.ok) return deltas;
+      const restoreCursor = Boolean(args.restore_cursor);
 
-      recordActivity("mouse_scroll", args, pt.display);
-      const res = await backend.scrollMouse(pt, { deltaX: deltas.deltaX, deltaY: deltas.deltaY });
-      if (!res?.ok) return res;
-      return {
-        ok: true,
-        display_id: pt.display.display_id,
-        x: pt.localX,
-        y: pt.localY,
-        delta_x: deltas.deltaX,
-        delta_y: deltas.deltaY,
-        coordinate_space: "display_logical",
-      };
+      return runGuardedInput("mouse_scroll", args, pt.display, taskId, async () => {
+        showAiCursor(pt.display, { x: pt.localX, y: pt.localY, badge: "AI 滚动" });
+        recordActivity("mouse_scroll", args, pt.display);
+        const res = await backend.scrollMouse(pt, {
+          deltaX: deltas.deltaX,
+          deltaY: deltas.deltaY,
+          restoreCursor,
+        });
+        if (!res?.ok) return res;
+        return {
+          ok: true,
+          display_id: pt.display.display_id,
+          x: pt.localX,
+          y: pt.localY,
+          delta_x: deltas.deltaX,
+          delta_y: deltas.deltaY,
+          cursor_restored: Boolean(res.cursorRestored),
+          coordinate_space: "display_logical",
+        };
+      });
     }
 
     if (cmd === "type") {
       const textRes = normalizeTypeText(args.text);
       if (!textRes.ok) return textRes;
       const primary = resolveDisplay(screen, null);
-      recordActivity("type", args, primary.ok ? primary.display : null);
-      const res = await backend.typeText(textRes.text);
-      if (!res?.ok) return res;
-      return {
-        ok: true,
-        char_count: textRes.text.length,
-      };
+      const disp = primary.ok ? primary.display : null;
+      return runGuardedInput("type", args, disp, taskId, async () => {
+        recordActivity("type", args, disp);
+        const res = await backend.typeText(textRes.text);
+        if (!res?.ok) return res;
+        return {
+          ok: true,
+          char_count: textRes.text.length,
+        };
+      });
     }
 
     if (cmd === "press_key") {
@@ -419,14 +985,17 @@ function createComputerUseController(deps = {}) {
       const mods = normalizeModifiers(args.modifiers, platform);
       if (!mods.ok) return mods;
       const primary = resolveDisplay(screen, null);
-      recordActivity("press_key", { key: keyRes.key, modifiers: mods.modifiers }, primary.ok ? primary.display : null);
-      const res = await backend.pressKey({ keyCode: keyRes.keyCode, modifierMask: mods.mask });
-      if (!res?.ok) return res;
-      return {
-        ok: true,
-        key: keyRes.key,
-        modifiers: mods.modifiers,
-      };
+      const disp = primary.ok ? primary.display : null;
+      return runGuardedInput("press_key", args, disp, taskId, async () => {
+        recordActivity("press_key", { key: keyRes.key, modifiers: mods.modifiers }, disp);
+        const res = await backend.pressKey({ keyCode: keyRes.keyCode, modifierMask: mods.mask });
+        if (!res?.ok) return res;
+        return {
+          ok: true,
+          key: keyRes.key,
+          modifiers: mods.modifiers,
+        };
+      });
     }
 
     return {
@@ -434,6 +1003,18 @@ function createComputerUseController(deps = {}) {
       errorCode: "unknown_command",
       error: `Unknown computer-use command: ${cmd}`,
     };
+  }
+
+  function verifyBridgeToken(req, token) {
+    const providedToken = String(req.headers["x-flops-computer-use-token"] || "");
+    if (!providedToken || providedToken.length !== token.length) {
+      return false;
+    }
+    try {
+      return crypto.timingSafeEqual(Buffer.from(providedToken), Buffer.from(token));
+    } catch (_e) {
+      return false;
+    }
   }
 
   function startBridgeServer() {
@@ -447,6 +1028,7 @@ function createComputerUseController(deps = {}) {
     const token = crypto.randomBytes(32).toString("hex");
     bridgeServer = http.createServer((req, res) => {
       const send = (status, body) => {
+        if (res.writableEnded) return;
         res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(body));
       };
@@ -459,22 +1041,16 @@ function createComputerUseController(deps = {}) {
           platform: snap.platform,
           enabled: snap.enabled,
           ready: snap.ready,
+          control_state: snap.control_state,
+          listener_healthy: snap.listener_healthy,
         });
       }
 
-      if (req.method !== "POST" || req.url !== "/exec") {
+      if (req.method !== "POST" || (req.url !== "/exec" && req.url !== "/cancel")) {
         return send(404, { ok: false, error: "not found" });
       }
 
-      const providedToken = String(req.headers["x-flops-computer-use-token"] || "");
-      if (!providedToken || providedToken.length !== token.length) {
-        return send(403, { ok: false, error: "forbidden" });
-      }
-      try {
-        if (!crypto.timingSafeEqual(Buffer.from(providedToken), Buffer.from(token))) {
-          return send(403, { ok: false, error: "forbidden" });
-        }
-      } catch (_e) {
+      if (!verifyBridgeToken(req, token)) {
         return send(403, { ok: false, error: "forbidden" });
       }
 
@@ -490,10 +1066,31 @@ function createComputerUseController(deps = {}) {
         } catch (_e) {
           return send(400, { ok: false, error: "invalid json" });
         }
+
+        if (req.url === "/cancel") {
+          try {
+            const result = await cancelActiveInput(payload.task_id || "", payload.reason || "cancelled");
+            return send(200, { ok: true, result });
+          } catch (error) {
+            return send(200, { ok: false, error: error?.message || String(error) });
+          }
+        }
+
+        // If client disconnects mid-flight during a drag/type command, immediately abort and release held keys!
+        const reqTaskId = String(payload.task_id || "");
+        const onPrematureClose = () => {
+          if (!res.writableEnded && activeInputTask && (!reqTaskId || activeInputTask.taskId === reqTaskId)) {
+            void cancelActiveInput(reqTaskId, "connection_closed");
+          }
+        };
+        res.on("close", onPrematureClose);
+
         try {
-          const result = await execCommand(payload.command, payload.args || {});
+          const result = await execCommand(payload.command, payload.args || {}, { taskId: reqTaskId });
+          res.removeListener("close", onPrematureClose);
           return send(200, { ok: true, result });
         } catch (error) {
+          res.removeListener("close", onPrematureClose);
           return send(200, { ok: false, error: error?.message || String(error) });
         }
       });
@@ -560,7 +1157,27 @@ function createComputerUseController(deps = {}) {
 
   function destroy() {
     destroyed = true;
+    unbindScreenListeners();
     clearHudTimer();
+    clearCursorTimer();
+    try {
+      void backend?.emergencyRelease?.("destroy");
+    } catch (_e) {
+      /* ignore */
+    }
+    try {
+      backend?.destroy?.();
+    } catch (_e) {
+      /* ignore */
+    }
+    if (cursorWindow && !cursorWindow.isDestroyed?.()) {
+      try {
+        cursorWindow.destroy();
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+    cursorWindow = null;
     if (hudWindow && !hudWindow.isDestroyed?.()) {
       try {
         hudWindow.destroy();
@@ -574,10 +1191,12 @@ function createComputerUseController(deps = {}) {
 
   return {
     getBridgeInfo: () => bridgeInfo,
+    getFrameGeneration,
     startBridgeServer,
     stopBridgeServer,
     getStateSnapshot,
     setEnabled: writeEnabledSetting,
+    cancelActiveInput,
     execCommand,
     registerIpcHandlers,
     destroy,

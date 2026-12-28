@@ -1,18 +1,26 @@
+#import <AppKit/AppKit.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
 #include <Security/Security.h>
 #include <dlfcn.h>
 #include <libproc.h>
 #include <node_api.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -21,6 +29,91 @@ constexpr uint32_t kModShift = 1u << 0;
 constexpr uint32_t kModCtrl = 1u << 1;
 constexpr uint32_t kModAlt = 1u << 2;
 constexpr uint32_t kModCmd = 1u << 3;
+
+constexpr uint32_t kBtnLeft = 1u << 0;
+constexpr uint32_t kBtnRight = 1u << 1;
+constexpr uint32_t kBtnMiddle = 1u << 2;
+
+constexpr int64_t kMousePreemptCooldownMs = 1500;
+constexpr int64_t kKeyPreemptCooldownMs = 2000;
+constexpr int64_t kHeartbeatMaxAgeMs = 2500;
+constexpr double kMouseMovePreemptThresholdPt = 4.0;
+constexpr double kOwnInjectDriftIgnorePt = 6.0;
+constexpr int64_t kOwnInjectDriftWindowMs = 25;
+
+int64_t NowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t WallClockMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+int64_t GenerateEventMagic() {
+  int64_t val = 0;
+  while (val == 0 || val == -1) {
+    arc4random_buf(&val, sizeof(val));
+  }
+  return val;
+}
+
+const int64_t gEventMagic = GenerateEventMagic();
+
+// ---- Global Monitor & Shared-Control State ----
+
+std::mutex gMonitorLifecycleMutex;
+std::thread gMonitorThread;
+CFRunLoopRef gMonitorRunLoop = nullptr;
+CFMachPortRef gMonitorTap = nullptr;
+CFRunLoopSourceRef gMonitorSource = nullptr;
+CFRunLoopTimerRef gHeartbeatTimer = nullptr;
+
+std::atomic<bool> gMonitorRunning{false};
+std::atomic<bool> gTapHealthy{false};
+std::atomic<bool> gFaultListenerLost{false};
+std::atomic<uint32_t> gRecentDisableCount{0};
+std::atomic<int64_t> gDisableWindowStartMs{0};
+std::atomic<int64_t> gRunLoopHeartbeatMs{0};
+
+std::atomic<uint64_t> gControlEpoch{1};
+std::atomic<bool> gCancelRequested{false};
+std::atomic<int64_t> gPreemptedUntilMs{0};
+std::atomic<int64_t> gLastPreemptWallMs{0};
+std::atomic<int32_t> gLastPreemptKind{0};  // 0=none,1=mouse_move,2=mouse_button,3=scroll,4=key,5=flags
+std::atomic<int64_t> gLastOwnEchoMs{0};
+std::atomic<uint64_t> gOwnEchoCount{0};
+
+std::atomic<double> gLastInjectedX{0.0};
+std::atomic<double> gLastInjectedY{0.0};
+std::atomic<int64_t> gLastInjectedAtMs{0};
+std::atomic<double> gLastPhysMouseX{std::numeric_limits<double>::quiet_NaN()};
+std::atomic<double> gLastPhysMouseY{std::numeric_limits<double>::quiet_NaN()};
+
+// ---- Held Input Ledger (protected by gInjectMutex) ----
+
+struct HeldLedger {
+  uint32_t mouseButtonsMask = 0;
+  double lastMouseX = 0.0;
+  double lastMouseY = 0.0;
+  uint32_t modifiersMask = 0;
+  std::vector<CGKeyCode> keyCodes;
+};
+
+std::mutex gInjectMutex;
+HeldLedger gLedger;
+
+const char* PreemptKindToString(int32_t kind) {
+  switch (kind) {
+    case 1: return "mouse_move";
+    case 2: return "mouse_button";
+    case 3: return "mouse_scroll";
+    case 4: return "keyboard";
+    case 5: return "modifier_flags";
+    default: return "none";
+  }
+}
 
 using ResponsibilityFn = pid_t (*)(pid_t);
 
@@ -53,6 +146,108 @@ std::string QueryPidPath(pid_t pid) {
   return std::string(pathbuf, static_cast<size_t>(ret));
 }
 
+struct SessionState {
+  bool onConsole = true;
+  bool screenLocked = false;
+};
+
+SessionState QuerySessionState() {
+  SessionState state;
+  CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+  if (!dict) {
+    return state;
+  }
+  CFBooleanRef oc = reinterpret_cast<CFBooleanRef>(CFDictionaryGetValue(dict, kCGSessionOnConsoleKey));
+  if (oc && CFGetTypeID(oc) == CFBooleanGetTypeID()) {
+    state.onConsole = CFBooleanGetValue(oc);
+  }
+  CFBooleanRef sl = reinterpret_cast<CFBooleanRef>(CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked")));
+  if (sl && CFGetTypeID(sl) == CFBooleanGetTypeID()) {
+    state.screenLocked = CFBooleanGetValue(sl);
+  }
+  CFRelease(dict);
+  return state;
+}
+
+struct ForegroundWindowInfo {
+  bool valid = false;
+  int32_t pid = 0;
+  std::string appName;
+  std::string bundleId;
+  std::string title;
+  int64_t windowId = 0;
+};
+
+ForegroundWindowInfo QueryForegroundWindow() {
+  ForegroundWindowInfo info;
+  @autoreleasepool {
+    NSRunningApplication* app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (!app) {
+      return info;
+    }
+    info.valid = true;
+    info.pid = static_cast<int32_t>(app.processIdentifier);
+    if (app.localizedName) {
+      info.appName = [app.localizedName UTF8String];
+    }
+    if (app.bundleIdentifier) {
+      info.bundleId = [app.bundleIdentifier UTF8String];
+    }
+
+    CFArrayRef winList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (winList) {
+      CFIndex count = CFArrayGetCount(winList);
+      for (CFIndex i = 0; i < count; ++i) {
+        NSDictionary* w = (__bridge NSDictionary*)CFArrayGetValueAtIndex(winList, i);
+        NSNumber* ownerPid = w[(__bridge NSString*)kCGWindowOwnerPID];
+        NSNumber* layer = w[(__bridge NSString*)kCGWindowLayer];
+        if (ownerPid && ownerPid.intValue == info.pid && (!layer || layer.intValue == 0)) {
+          NSNumber* wid = w[(__bridge NSString*)kCGWindowNumber];
+          NSString* wname = w[(__bridge NSString*)kCGWindowName];
+          if (wid) info.windowId = wid.longLongValue;
+          if (wname && wname.length > 0) info.title = [wname UTF8String];
+          break;
+        }
+      }
+      CFRelease(winList);
+    }
+  }
+  return info;
+}
+
+CGEventSourceRef CreatePrivateTaggedSource() {
+  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  if (source) {
+    CGEventSourceSetUserData(source, gEventMagic);
+    CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+  }
+  return source;
+}
+
+void RecordOwnInjectionPoint(double x, double y) {
+  gLastInjectedX.store(x, std::memory_order_relaxed);
+  gLastInjectedY.store(y, std::memory_order_relaxed);
+  gLastInjectedAtMs.store(NowMs(), std::memory_order_release);
+}
+
+CGPoint GetCurrentCursorLocation() {
+  CGPoint pt = CGPointMake(0.0, 0.0);
+  CGEventRef ev = CGEventCreate(nullptr);
+  if (ev) {
+    pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+  }
+  return pt;
+}
+
+void PostTaggedEvent(CGEventRef ev) {
+  if (!ev) return;
+  CGEventSetIntegerValueField(ev, kCGEventSourceUserData, gEventMagic);
+  CGEventPost(kCGHIDEventTap, ev);
+}
+
 CGEventFlags ModifierMaskToCGFlags(uint32_t mask) {
   CGEventFlags flags = 0;
   if (mask & kModShift) flags |= kCGEventFlagMaskShift;
@@ -62,38 +257,370 @@ CGEventFlags ModifierMaskToCGFlags(uint32_t mask) {
   return flags;
 }
 
-std::vector<CGKeyCode> ModifierKeyCodes(uint32_t mask) {
-  std::vector<CGKeyCode> keys;
-  if (mask & kModCmd) keys.push_back(static_cast<CGKeyCode>(kVK_Command));
-  if (mask & kModCtrl) keys.push_back(static_cast<CGKeyCode>(kVK_Control));
-  if (mask & kModAlt) keys.push_back(static_cast<CGKeyCode>(kVK_Option));
-  if (mask & kModShift) keys.push_back(static_cast<CGKeyCode>(kVK_Shift));
-  return keys;
+std::vector<std::pair<uint32_t, CGKeyCode>> ModifierKeyEntries(uint32_t mask) {
+  std::vector<std::pair<uint32_t, CGKeyCode>> entries;
+  if (mask & kModCmd) entries.push_back({kModCmd, static_cast<CGKeyCode>(kVK_Command)});
+  if (mask & kModCtrl) entries.push_back({kModCtrl, static_cast<CGKeyCode>(kVK_Control)});
+  if (mask & kModAlt) entries.push_back({kModAlt, static_cast<CGKeyCode>(kVK_Option)});
+  if (mask & kModShift) entries.push_back({kModShift, static_cast<CGKeyCode>(kVK_Shift)});
+  return entries;
 }
 
-void PostModifierTransition(CGEventSourceRef source, uint32_t mask, bool down) {
-  const auto codes = ModifierKeyCodes(mask);
+void PostModifierTransitionTracked(CGEventSourceRef source, uint32_t mask, bool down) {
+  const auto entries = ModifierKeyEntries(mask);
   const CGEventFlags flags = down ? ModifierMaskToCGFlags(mask) : 0;
   if (down) {
-    for (CGKeyCode kc : codes) {
-      CGEventRef ev = CGEventCreateKeyboardEvent(source, kc, true);
+    for (const auto& entry : entries) {
+      gLedger.modifiersMask |= entry.first;
+      CGEventRef ev = CGEventCreateKeyboardEvent(source, entry.second, true);
       if (ev) {
         CGEventSetFlags(ev, flags);
-        CGEventPost(kCGHIDEventTap, ev);
+        PostTaggedEvent(ev);
         CFRelease(ev);
       }
     }
   } else {
-    for (auto it = codes.rbegin(); it != codes.rend(); ++it) {
-      CGEventRef ev = CGEventCreateKeyboardEvent(source, *it, false);
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+      CGEventRef ev = CGEventCreateKeyboardEvent(source, it->second, false);
       if (ev) {
         CGEventSetFlags(ev, 0);
-        CGEventPost(kCGHIDEventTap, ev);
+        PostTaggedEvent(ev);
         CFRelease(ev);
       }
+      gLedger.modifiersMask &= ~it->first;
     }
   }
 }
+
+std::vector<std::string> EmergencyReleaseLedgerLocked() {
+  std::vector<std::string> released;
+  if (gLedger.keyCodes.empty() && gLedger.mouseButtonsMask == 0 && gLedger.modifiersMask == 0) {
+    return released;
+  }
+  CGEventSourceRef source = CreatePrivateTaggedSource();
+
+  // 1. Release held regular keys in reverse order
+  for (auto it = gLedger.keyCodes.rbegin(); it != gLedger.keyCodes.rend(); ++it) {
+    CGKeyCode kc = *it;
+    CGEventRef upEv = CGEventCreateKeyboardEvent(source, kc, false);
+    if (upEv) {
+      CGEventSetFlags(upEv, 0);
+      PostTaggedEvent(upEv);
+      CFRelease(upEv);
+    }
+    released.push_back("key:" + std::to_string(static_cast<int>(kc)));
+  }
+  gLedger.keyCodes.clear();
+
+  // 2. Release held mouse buttons at last known drag/click coordinates
+  const CGPoint pt = CGPointMake(gLedger.lastMouseX, gLedger.lastMouseY);
+  const struct { uint32_t bit; CGEventType upType; CGMouseButton btn; const char* name; } kButtons[] = {
+      {kBtnLeft, kCGEventLeftMouseUp, kCGMouseButtonLeft, "mouse:left"},
+      {kBtnRight, kCGEventRightMouseUp, kCGMouseButtonRight, "mouse:right"},
+      {kBtnMiddle, kCGEventOtherMouseUp, kCGMouseButtonCenter, "mouse:middle"},
+  };
+  for (const auto& b : kButtons) {
+    if (gLedger.mouseButtonsMask & b.bit) {
+      RecordOwnInjectionPoint(pt.x, pt.y);
+      CGEventRef upEv = CGEventCreateMouseEvent(source, b.upType, pt, b.btn);
+      if (upEv) {
+        PostTaggedEvent(upEv);
+        CFRelease(upEv);
+      }
+      released.push_back(b.name);
+      gLedger.mouseButtonsMask &= ~b.bit;
+    }
+  }
+
+  // 3. Release held modifiers in reverse order
+  if (gLedger.modifiersMask != 0) {
+    const uint32_t mods = gLedger.modifiersMask;
+    PostModifierTransitionTracked(source, mods, false);
+    if (mods & kModShift) released.push_back("modifier:shift");
+    if (mods & kModAlt) released.push_back("modifier:alt");
+    if (mods & kModCtrl) released.push_back("modifier:ctrl");
+    if (mods & kModCmd) released.push_back("modifier:cmd");
+  }
+
+  if (source) CFRelease(source);
+  return released;
+}
+
+// ---- Monitor Thread Callback (<20us atomic-only) ----
+
+void RecordUserPreemption(int32_t kind, int64_t cooldownMs) {
+  const int64_t now = NowMs();
+  gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+  gCancelRequested.store(true, std::memory_order_release);
+  int64_t targetUntil = now + cooldownMs;
+  int64_t prev = gPreemptedUntilMs.load(std::memory_order_relaxed);
+  while (prev < targetUntil &&
+         !gPreemptedUntilMs.compare_exchange_weak(prev, targetUntil, std::memory_order_release)) {
+  }
+  gLastPreemptWallMs.store(WallClockMs(), std::memory_order_relaxed);
+  gLastPreemptKind.store(kind, std::memory_order_release);
+}
+
+CGEventRef MonitorTapCallback(CGEventTapProxy /*proxy*/, CGEventType type, CGEventRef event, void* /*refcon*/) {
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+    const int64_t now = NowMs();
+    int64_t winStart = gDisableWindowStartMs.load(std::memory_order_relaxed);
+    if (winStart == 0 || (now - winStart) > 10000) {
+      gDisableWindowStartMs.store(now, std::memory_order_relaxed);
+      gRecentDisableCount.store(1, std::memory_order_relaxed);
+    } else {
+      gRecentDisableCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint32_t count = gRecentDisableCount.load(std::memory_order_relaxed);
+    bool recovered = false;
+    if (count <= 1 && gMonitorTap != nullptr) {
+      CGEventTapEnable(gMonitorTap, true);
+      recovered = CGEventTapIsEnabled(gMonitorTap);
+    }
+    if (!recovered) {
+      gTapHealthy.store(false, std::memory_order_release);
+      gFaultListenerLost.store(true, std::memory_order_release);
+      gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+      gCancelRequested.store(true, std::memory_order_release);
+    }
+    return event;
+  }
+
+  if (!event) {
+    return event;
+  }
+
+  const int64_t userData = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+  if (userData == gEventMagic) {
+    gLastOwnEchoMs.store(NowMs(), std::memory_order_release);
+    gOwnEchoCount.fetch_add(1, std::memory_order_relaxed);
+    return event;
+  }
+
+  // External / physical user input detected
+  if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
+    RecordUserPreemption(4, kKeyPreemptCooldownMs);
+    return event;
+  }
+  if (type == kCGEventFlagsChanged) {
+    RecordUserPreemption(5, kKeyPreemptCooldownMs);
+    return event;
+  }
+  if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown) {
+    RecordUserPreemption(2, kMousePreemptCooldownMs);
+    return event;
+  }
+  if (type == kCGEventScrollWheel) {
+    RecordUserPreemption(3, kMousePreemptCooldownMs);
+    return event;
+  }
+  if (type == kCGEventMouseMoved ||
+      type == kCGEventLeftMouseDragged ||
+      type == kCGEventRightMouseDragged ||
+      type == kCGEventOtherMouseDragged) {
+    const CGPoint pt = CGEventGetLocation(event);
+    const int64_t now = NowMs();
+    const int64_t injAt = gLastInjectedAtMs.load(std::memory_order_acquire);
+    const double injX = gLastInjectedX.load(std::memory_order_relaxed);
+    const double injY = gLastInjectedY.load(std::memory_order_relaxed);
+
+    // Filter out OS alignment echoes right next to our own injected coordinate within 25ms
+    if ((now - injAt) <= kOwnInjectDriftWindowMs &&
+        std::hypot(pt.x - injX, pt.y - injY) < kOwnInjectDriftIgnorePt) {
+      gLastPhysMouseX.store(pt.x, std::memory_order_relaxed);
+      gLastPhysMouseY.store(pt.y, std::memory_order_relaxed);
+      return event;
+    }
+
+    const double prevX = gLastPhysMouseX.load(std::memory_order_relaxed);
+    const double prevY = gLastPhysMouseY.load(std::memory_order_relaxed);
+    gLastPhysMouseX.store(pt.x, std::memory_order_relaxed);
+    gLastPhysMouseY.store(pt.y, std::memory_order_relaxed);
+
+    if (std::isfinite(prevX) && std::isfinite(prevY)) {
+      const double dist = std::hypot(pt.x - prevX, pt.y - prevY);
+      const double thresh = (type == kCGEventMouseMoved) ? kMouseMovePreemptThresholdPt : 2.0;
+      if (dist >= thresh) {
+        RecordUserPreemption(1, kMousePreemptCooldownMs);
+      }
+    }
+  }
+  return event;
+}
+
+void HeartbeatTimerCallback(CFRunLoopTimerRef /*timer*/, void* /*info*/) {
+  gRunLoopHeartbeatMs.store(NowMs(), std::memory_order_release);
+  if (gMonitorTap != nullptr) {
+    bool enabled = CGEventTapIsEnabled(gMonitorTap);
+    if (!enabled) {
+      gTapHealthy.store(false, std::memory_order_release);
+      gFaultListenerLost.store(true, std::memory_order_release);
+      gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+      gCancelRequested.store(true, std::memory_order_release);
+    }
+  }
+}
+
+void StopMonitorInternal() {
+  std::lock_guard<std::mutex> lk(gMonitorLifecycleMutex);
+  if (gMonitorRunLoop != nullptr) {
+    CFRunLoopStop(gMonitorRunLoop);
+  }
+  if (gMonitorThread.joinable()) {
+    gMonitorThread.join();
+  }
+  gMonitorRunning.store(false, std::memory_order_release);
+  gTapHealthy.store(false, std::memory_order_release);
+}
+
+bool EnsureMonitorRunningInternal() {
+  std::lock_guard<std::mutex> lk(gMonitorLifecycleMutex);
+  if (gMonitorRunning.load(std::memory_order_acquire) &&
+      gTapHealthy.load(std::memory_order_acquire) &&
+      !gFaultListenerLost.load(std::memory_order_acquire)) {
+    return true;
+  }
+
+  // Tear down any previous faulted thread cleanly before re-creating
+  if (gMonitorRunLoop != nullptr) {
+    CFRunLoopStop(gMonitorRunLoop);
+  }
+  if (gMonitorThread.joinable()) {
+    gMonitorThread.join();
+  }
+
+  if (!AXIsProcessTrusted()) {
+    gTapHealthy.store(false, std::memory_order_release);
+    gFaultListenerLost.store(true, std::memory_order_release);
+    return false;
+  }
+
+  gFaultListenerLost.store(false, std::memory_order_release);
+  gRecentDisableCount.store(0, std::memory_order_relaxed);
+  gDisableWindowStartMs.store(0, std::memory_order_relaxed);
+  gLastPhysMouseX.store(std::numeric_limits<double>::quiet_NaN(), std::memory_order_relaxed);
+  gLastPhysMouseY.store(std::numeric_limits<double>::quiet_NaN(), std::memory_order_relaxed);
+
+  std::atomic<bool> initDone{false};
+  std::atomic<bool> initOk{false};
+
+  gMonitorThread = std::thread([&]() {
+    const CGEventMask mask =
+        CGEventMaskBit(kCGEventMouseMoved) |
+        CGEventMaskBit(kCGEventLeftMouseDown) |
+        CGEventMaskBit(kCGEventLeftMouseUp) |
+        CGEventMaskBit(kCGEventRightMouseDown) |
+        CGEventMaskBit(kCGEventRightMouseUp) |
+        CGEventMaskBit(kCGEventOtherMouseDown) |
+        CGEventMaskBit(kCGEventOtherMouseUp) |
+        CGEventMaskBit(kCGEventLeftMouseDragged) |
+        CGEventMaskBit(kCGEventRightMouseDragged) |
+        CGEventMaskBit(kCGEventOtherMouseDragged) |
+        CGEventMaskBit(kCGEventScrollWheel) |
+        CGEventMaskBit(kCGEventKeyDown) |
+        CGEventMaskBit(kCGEventKeyUp) |
+        CGEventMaskBit(kCGEventFlagsChanged);
+
+    CFMachPortRef tap = CGEventTapCreate(
+        kCGHIDEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionListenOnly,
+        mask,
+        MonitorTapCallback,
+        nullptr);
+    if (!tap) {
+      gTapHealthy.store(false, std::memory_order_release);
+      gFaultListenerLost.store(true, std::memory_order_release);
+      initOk.store(false, std::memory_order_release);
+      initDone.store(true, std::memory_order_release);
+      return;
+    }
+
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRetain(rl);
+
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault,
+        CFAbsoluteTimeGetCurrent() + 0.25,
+        0.5,
+        0,
+        0,
+        HeartbeatTimerCallback,
+        nullptr);
+
+    gMonitorTap = tap;
+    gMonitorSource = source;
+    gHeartbeatTimer = timer;
+    gMonitorRunLoop = rl;
+
+    CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+    CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+
+    const bool enabled = CGEventTapIsEnabled(tap);
+    gRunLoopHeartbeatMs.store(NowMs(), std::memory_order_release);
+    gMonitorRunning.store(enabled, std::memory_order_release);
+    gTapHealthy.store(enabled, std::memory_order_release);
+    gFaultListenerLost.store(!enabled, std::memory_order_release);
+    initOk.store(enabled, std::memory_order_release);
+    initDone.store(true, std::memory_order_release);
+
+    if (enabled) {
+      CFRunLoopRun();
+    }
+
+    CGEventTapEnable(tap, false);
+    CFRunLoopRemoveTimer(rl, timer, kCFRunLoopCommonModes);
+    CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+    CFRelease(source);
+    CFRelease(tap);
+    CFRelease(rl);
+    gMonitorTap = nullptr;
+    gMonitorSource = nullptr;
+    gHeartbeatTimer = nullptr;
+    gMonitorRunLoop = nullptr;
+    gMonitorRunning.store(false, std::memory_order_release);
+    gTapHealthy.store(false, std::memory_order_release);
+  });
+
+  const int64_t waitStart = NowMs();
+  while (!initDone.load(std::memory_order_acquire) && (NowMs() - waitStart) < 1500) {
+    usleep(5000);
+  }
+  return initOk.load(std::memory_order_acquire);
+}
+
+bool IsMonitorHealthyNow() {
+  if (!gMonitorRunning.load(std::memory_order_acquire)) return false;
+  if (!gTapHealthy.load(std::memory_order_acquire)) return false;
+  if (gFaultListenerLost.load(std::memory_order_acquire)) return false;
+  if (gMonitorTap == nullptr || !CGEventTapIsEnabled(gMonitorTap)) return false;
+  if ((NowMs() - gRunLoopHeartbeatMs.load(std::memory_order_acquire)) > kHeartbeatMaxAgeMs) return false;
+  return true;
+}
+
+bool IsInjectionAborted(uint64_t myEpoch) {
+  return gControlEpoch.load(std::memory_order_acquire) != myEpoch ||
+         gCancelRequested.load(std::memory_order_acquire) ||
+         gFaultListenerLost.load(std::memory_order_acquire);
+}
+
+bool SleepInterruptibleMs(int32_t totalMs, uint64_t myEpoch) {
+  int32_t remaining = totalMs;
+  while (remaining > 0) {
+    if (IsInjectionAborted(myEpoch)) return false;
+    int32_t step = std::min(remaining, 4);
+    usleep(static_cast<useconds_t>(step) * 1000u);
+    remaining -= step;
+  }
+  return !IsInjectionAborted(myEpoch);
+}
+
+// ---- N-API Helpers ----
 
 void SetPropBool(napi_env env, napi_value obj, const char* key, bool val) {
   napi_value v;
@@ -104,6 +631,12 @@ void SetPropBool(napi_env env, napi_value obj, const char* key, bool val) {
 void SetPropInt32(napi_env env, napi_value obj, const char* key, int32_t val) {
   napi_value v;
   napi_create_int32(env, val, &v);
+  napi_set_named_property(env, obj, key, v);
+}
+
+void SetPropInt64(napi_env env, napi_value obj, const char* key, int64_t val) {
+  napi_value v;
+  napi_create_int64(env, val, &v);
   napi_set_named_property(env, obj, key, v);
 }
 
@@ -119,12 +652,67 @@ void SetPropString(napi_env env, napi_value obj, const char* key, const std::str
   napi_set_named_property(env, obj, key, v);
 }
 
-napi_value MakeErrorResult(napi_env env, const char* errorCode, const std::string& message) {
+napi_value MakeStringArray(napi_env env, const std::vector<std::string>& items) {
+  napi_value arr;
+  napi_create_array_with_length(env, items.size(), &arr);
+  for (size_t i = 0; i < items.size(); ++i) {
+    napi_value s;
+    napi_create_string_utf8(env, items[i].c_str(), items[i].size(), &s);
+    napi_set_element(env, arr, static_cast<uint32_t>(i), s);
+  }
+  return arr;
+}
+
+napi_value MakeForegroundWindowObj(napi_env env, const ForegroundWindowInfo& fg) {
+  if (!fg.valid) {
+    napi_value nullVal;
+    napi_get_null(env, &nullVal);
+    return nullVal;
+  }
+  napi_value obj;
+  napi_create_object(env, &obj);
+  SetPropInt32(env, obj, "pid", fg.pid);
+  SetPropString(env, obj, "app_name", fg.appName);
+  SetPropString(env, obj, "bundle_id", fg.bundleId);
+  SetPropString(env, obj, "title", fg.title);
+  SetPropInt64(env, obj, "window_id", fg.windowId);
+  return obj;
+}
+
+napi_value MakeErrorResult(napi_env env, const std::string& code, const std::string& msg) {
   napi_value obj;
   napi_create_object(env, &obj);
   SetPropBool(env, obj, "ok", false);
-  SetPropString(env, obj, "errorCode", errorCode);
-  SetPropString(env, obj, "error", message);
+  SetPropString(env, obj, "errorCode", code);
+  SetPropString(env, obj, "error", msg);
+  SetPropInt64(env, obj, "controlEpoch", static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire)));
+  return obj;
+}
+
+napi_value MakeAbortResult(napi_env env, uint64_t myEpoch, const std::vector<std::string>& released) {
+  napi_value obj;
+  napi_create_object(env, &obj);
+  SetPropBool(env, obj, "ok", false);
+
+  const int64_t now = NowMs();
+  const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
+  const int64_t retryAfter = until > now ? (until - now) : 0;
+
+  if (gFaultListenerLost.load(std::memory_order_acquire)) {
+    SetPropString(env, obj, "errorCode", "input_listener_unavailable");
+    SetPropString(env, obj, "error", "macOS physical input event tap became disabled; input halted fail-closed.");
+  } else if (gControlEpoch.load(std::memory_order_acquire) != myEpoch && retryAfter > 0) {
+    SetPropString(env, obj, "errorCode", "interrupted_by_user");
+    SetPropString(env, obj, "error", "Physical user mouse/keyboard input detected; AI control yielded and released all held inputs.");
+    SetPropInt64(env, obj, "retryAfterMs", retryAfter);
+    SetPropString(env, obj, "preemptKind", PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire)));
+  } else {
+    SetPropString(env, obj, "errorCode", "cancelled");
+    SetPropString(env, obj, "error", "Desktop control operation was cancelled and all held inputs were released.");
+  }
+
+  SetPropInt64(env, obj, "controlEpoch", static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire)));
+  napi_set_named_property(env, obj, "releasedInputs", MakeStringArray(env, released));
   return obj;
 }
 
@@ -132,30 +720,60 @@ napi_value MakeOkResult(napi_env env) {
   napi_value obj;
   napi_create_object(env, &obj);
   SetPropBool(env, obj, "ok", true);
+  SetPropInt64(env, obj, "controlEpoch", static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire)));
   return obj;
 }
 
-bool RequireAccessibility(napi_env env, napi_value* outErr) {
-  if (AXIsProcessTrusted()) {
-    return true;
+bool PreflightInjection(napi_env env, napi_value* outErr) {
+  if (!AXIsProcessTrusted()) {
+    *outErr = MakeErrorResult(
+        env,
+        "accessibility_denied",
+        "macOS Accessibility permission is not granted for the current responsible process.");
+    return false;
   }
-  *outErr = MakeErrorResult(
-      env,
-      "accessibility_denied",
-      "macOS Accessibility permission is not granted for the current responsible process.");
-  return false;
-}
 
-std::string CFStringToUtf8(CFStringRef str) {
-  if (!str) return "";
-  CFIndex length = CFStringGetLength(str);
-  CFIndex maxSize = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
-  std::string out(static_cast<size_t>(maxSize), '\0');
-  if (!CFStringGetCString(str, out.data(), maxSize, kCFStringEncodingUTF8)) {
-    return "";
+  const SessionState sess = QuerySessionState();
+  if (!sess.onConsole || sess.screenLocked) {
+    *outErr = MakeErrorResult(
+        env,
+        "session_locked",
+        "macOS GUI session is locked or not on the active console; input injection blocked.");
+    return false;
   }
-  out.resize(std::strlen(out.c_str()));
-  return out;
+
+  if (IsSecureEventInputEnabled()) {
+    *outErr = MakeErrorResult(
+        env,
+        "secure_input_active",
+        "macOS Secure Event Input is active (e.g. password field or authentication prompt); input injection blocked.");
+    return false;
+  }
+
+  if (!IsMonitorHealthyNow()) {
+    if (!EnsureMonitorRunningInternal() || !IsMonitorHealthyNow()) {
+      *outErr = MakeErrorResult(
+          env,
+          "input_listener_unavailable",
+          "macOS physical input monitor (CGEventTap) is unavailable or disabled; failing closed to protect user control.");
+      return false;
+    }
+  }
+
+  const int64_t now = NowMs();
+  const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
+  if (until > now) {
+    napi_value err = MakeErrorResult(
+        env,
+        "user_cooldown_active",
+        "User recently operated physical mouse/keyboard; waiting for cooldown before resuming AI desktop input.");
+    SetPropInt64(env, err, "retryAfterMs", until - now);
+    SetPropString(env, err, "preemptKind", PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire)));
+    *outErr = err;
+    return false;
+  }
+
+  return true;
 }
 
 struct SelfSigningInfo {
@@ -164,6 +782,18 @@ struct SelfSigningInfo {
   std::string teamId;
   std::string identifier;
 };
+
+std::string CFStringToUtf8(CFStringRef str) {
+  if (!str) return "";
+  CFIndex len = CFStringGetLength(str);
+  CFIndex maxSize = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+  std::string out(static_cast<size_t>(maxSize), '\0');
+  if (CFStringGetCString(str, out.data(), maxSize, kCFStringEncodingUTF8)) {
+    out.resize(std::strlen(out.c_str()));
+    return out;
+  }
+  return "";
+}
 
 SelfSigningInfo QuerySelfSigningInfo() {
   SelfSigningInfo result;
@@ -195,6 +825,8 @@ SelfSigningInfo QuerySelfSigningInfo() {
   return result;
 }
 
+// ---- N-API Entrypoints ----
+
 napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   napi_value obj;
   napi_create_object(env, &obj);
@@ -205,17 +837,16 @@ napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   const std::string respPath = QueryPidPath(respPid);
   const bool accessibilityGranted = AXIsProcessTrusted();
   const bool screenRecordingGranted = CGPreflightScreenCaptureAccess();
+  const bool secureInputActive = IsSecureEventInputEnabled();
+  const SessionState sess = QuerySessionState();
   const SelfSigningInfo signing = QuerySelfSigningInfo();
+  const IOHIDAccessType listenAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+  const CGPoint cursor = GetCurrentCursorLocation();
+  const ForegroundWindowInfo fg = QueryForegroundWindow();
 
-  double cursorX = 0.0;
-  double cursorY = 0.0;
-  CGEventRef ev = CGEventCreate(nullptr);
-  if (ev) {
-    CGPoint pt = CGEventGetLocation(ev);
-    cursorX = pt.x;
-    cursorY = pt.y;
-    CFRelease(ev);
-  }
+  const int64_t now = NowMs();
+  const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
+  const int64_t cooldownMs = until > now ? (until - now) : 0;
 
   SetPropBool(env, obj, "ok", true);
   SetPropString(env, obj, "platform", "darwin");
@@ -225,18 +856,86 @@ napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   SetPropString(env, obj, "responsiblePath", respPath);
   SetPropBool(env, obj, "accessibilityGranted", accessibilityGranted);
   SetPropBool(env, obj, "screenRecordingGranted", screenRecordingGranted);
+  SetPropBool(env, obj, "listenAccessGranted", listenAccess == kIOHIDAccessTypeGranted);
+  SetPropBool(env, obj, "secureInputActive", secureInputActive);
+  SetPropBool(env, obj, "sessionLocked", sess.screenLocked || !sess.onConsole);
+  SetPropBool(env, obj, "onConsole", sess.onConsole);
   SetPropBool(env, obj, "signingInspected", signing.inspected);
   SetPropBool(env, obj, "isAdHocSigned", signing.isAdHocSigned);
   SetPropString(env, obj, "teamId", signing.teamId);
   SetPropString(env, obj, "signingIdentifier", signing.identifier);
-  SetPropDouble(env, obj, "cursorX", cursorX);
-  SetPropDouble(env, obj, "cursorY", cursorY);
+  SetPropDouble(env, obj, "cursorX", cursor.x);
+  SetPropDouble(env, obj, "cursorY", cursor.y);
+  SetPropBool(env, obj, "monitorRunning", gMonitorRunning.load(std::memory_order_acquire));
+  SetPropBool(env, obj, "listenerHealthy", IsMonitorHealthyNow());
+  SetPropBool(env, obj, "faultListenerLost", gFaultListenerLost.load(std::memory_order_acquire));
+  SetPropInt64(env, obj, "controlEpoch", static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire)));
+  SetPropInt64(env, obj, "cooldownRemainingMs", cooldownMs);
+  SetPropInt64(env, obj, "lastPreemptAtMs", gLastPreemptWallMs.load(std::memory_order_relaxed));
+  SetPropString(env, obj, "lastPreemptKind", PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire)));
+  SetPropInt64(env, obj, "ownEchoCount", static_cast<int64_t>(gOwnEchoCount.load(std::memory_order_relaxed)));
+  napi_set_named_property(env, obj, "foregroundWindow", MakeForegroundWindowObj(env, fg));
   return obj;
+}
+
+napi_value StartMonitor(napi_env env, napi_callback_info /*info*/) {
+  const bool ok = EnsureMonitorRunningInternal();
+  napi_value res = MakeOkResult(env);
+  SetPropBool(env, res, "ok", ok);
+  SetPropBool(env, res, "listenerHealthy", IsMonitorHealthyNow());
+  SetPropBool(env, res, "faultListenerLost", gFaultListenerLost.load(std::memory_order_acquire));
+  if (!ok) {
+    SetPropString(env, res, "errorCode", "input_listener_unavailable");
+    SetPropString(env, res, "error", "Failed to start macOS CGEventTap input monitor.");
+  }
+  return res;
+}
+
+napi_value StopMonitor(napi_env env, napi_callback_info /*info*/) {
+  StopMonitorInternal();
+  napi_value res = MakeOkResult(env);
+  SetPropBool(env, res, "monitorRunning", false);
+  return res;
+}
+
+napi_value GetForegroundWindowApi(napi_env env, napi_callback_info /*info*/) {
+  const ForegroundWindowInfo fg = QueryForegroundWindow();
+  napi_value res = MakeOkResult(env);
+  napi_set_named_property(env, res, "foregroundWindow", MakeForegroundWindowObj(env, fg));
+  return res;
+}
+
+napi_value CancelActive(napi_env env, napi_callback_info /*info*/) {
+  gCancelRequested.store(true, std::memory_order_release);
+  gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+  std::vector<std::string> released;
+  {
+    std::unique_lock<std::mutex> lk(gInjectMutex, std::try_to_lock);
+    if (lk.owns_lock()) {
+      released = EmergencyReleaseLedgerLocked();
+    }
+  }
+  napi_value res = MakeOkResult(env);
+  napi_set_named_property(env, res, "releasedInputs", MakeStringArray(env, released));
+  return res;
+}
+
+napi_value EmergencyRelease(napi_env env, napi_callback_info /*info*/) {
+  gCancelRequested.store(true, std::memory_order_release);
+  gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+  std::vector<std::string> released;
+  {
+    std::lock_guard<std::mutex> lk(gInjectMutex);
+    released = EmergencyReleaseLedgerLocked();
+  }
+  napi_value res = MakeOkResult(env);
+  napi_set_named_property(env, res, "releasedInputs", MakeStringArray(env, released));
+  return res;
 }
 
 napi_value MoveMouse(napi_env env, napi_callback_info info) {
   napi_value err = nullptr;
-  if (!RequireAccessibility(env, &err)) return err;
+  if (!PreflightInjection(env, &err)) return err;
 
   size_t argc = 2;
   napi_value argv[2];
@@ -252,16 +951,30 @@ napi_value MoveMouse(napi_env env, napi_callback_info info) {
     return MakeErrorResult(env, "invalid_arguments", "x and y must be finite numbers");
   }
 
-  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return MakeErrorResult(env, "control_busy", "Another desktop control input action is currently in progress.");
+  }
+
+  const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
+  gCancelRequested.store(false, std::memory_order_release);
+
+  CGEventSourceRef source = CreatePrivateTaggedSource();
+  RecordOwnInjectionPoint(x, y);
   CGEventRef moveEv = CGEventCreateMouseEvent(
       source, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
   if (!moveEv) {
     if (source) CFRelease(source);
     return MakeErrorResult(env, "event_creation_failed", "Failed to create mouse move CGEvent");
   }
-  CGEventPost(kCGHIDEventTap, moveEv);
+  PostTaggedEvent(moveEv);
   CFRelease(moveEv);
   if (source) CFRelease(source);
+
+  if (IsInjectionAborted(myEpoch)) {
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
   napi_value res = MakeOkResult(env);
   SetPropDouble(env, res, "x", x);
@@ -271,13 +984,13 @@ napi_value MoveMouse(napi_env env, napi_callback_info info) {
 
 napi_value ClickMouse(napi_env env, napi_callback_info info) {
   napi_value err = nullptr;
-  if (!RequireAccessibility(env, &err)) return err;
+  if (!PreflightInjection(env, &err)) return err;
 
-  size_t argc = 5;
-  napi_value argv[5];
+  size_t argc = 6;
+  napi_value argv[6];
   napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
   if (argc < 2) {
-    return MakeErrorResult(env, "invalid_arguments", "clickMouse requires (x, y, button?, clickCount?, modifierMask?)");
+    return MakeErrorResult(env, "invalid_arguments", "clickMouse requires (x, y, button?, clickCount?, modifierMask?, restoreCursor?)");
   }
 
   double x = 0.0;
@@ -285,6 +998,7 @@ napi_value ClickMouse(napi_env env, napi_callback_info info) {
   int32_t buttonIndex = 0;
   int32_t clickCount = 1;
   uint32_t modifierMask = 0;
+  bool restoreCursor = false;
 
   if (napi_get_value_double(env, argv[0], &x) != napi_ok ||
       napi_get_value_double(env, argv[1], &y) != napi_ok ||
@@ -294,45 +1008,74 @@ napi_value ClickMouse(napi_env env, napi_callback_info info) {
   if (argc >= 3) napi_get_value_int32(env, argv[2], &buttonIndex);
   if (argc >= 4) napi_get_value_int32(env, argv[3], &clickCount);
   if (argc >= 5) napi_get_value_uint32(env, argv[4], &modifierMask);
+  if (argc >= 6) napi_get_value_bool(env, argv[5], &restoreCursor);
+
+  std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return MakeErrorResult(env, "control_busy", "Another desktop control input action is currently in progress.");
+  }
+
+  const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
+  gCancelRequested.store(false, std::memory_order_release);
 
   clickCount = std::clamp(clickCount, 1, 3);
   CGEventType downType = kCGEventLeftMouseDown;
   CGEventType upType = kCGEventLeftMouseUp;
   CGMouseButton cgButton = kCGMouseButtonLeft;
+  uint32_t btnBit = kBtnLeft;
   if (buttonIndex == 1) {
     downType = kCGEventRightMouseDown;
     upType = kCGEventRightMouseUp;
     cgButton = kCGMouseButtonRight;
+    btnBit = kBtnRight;
   } else if (buttonIndex == 2) {
     downType = kCGEventOtherMouseDown;
     upType = kCGEventOtherMouseUp;
     cgButton = kCGMouseButtonCenter;
+    btnBit = kBtnMiddle;
   }
 
-  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  const CGPoint savedCursor = GetCurrentCursorLocation();
+  CGEventSourceRef source = CreatePrivateTaggedSource();
   const CGPoint pt = CGPointMake(x, y);
   const CGEventFlags flags = ModifierMaskToCGFlags(modifierMask);
+  gLedger.lastMouseX = x;
+  gLedger.lastMouseY = y;
 
+  RecordOwnInjectionPoint(x, y);
   CGEventRef moveEv = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, cgButton);
   if (moveEv) {
-    CGEventPost(kCGHIDEventTap, moveEv);
+    PostTaggedEvent(moveEv);
     CFRelease(moveEv);
   }
-  usleep(8000);
+  if (!SleepInterruptibleMs(8, myEpoch)) {
+    if (source) CFRelease(source);
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
   if (modifierMask != 0) {
-    PostModifierTransition(source, modifierMask, true);
-    usleep(6000);
+    PostModifierTransitionTracked(source, modifierMask, true);
+    if (!SleepInterruptibleMs(6, myEpoch)) {
+      if (source) CFRelease(source);
+      auto released = EmergencyReleaseLedgerLocked();
+      return MakeAbortResult(env, myEpoch, released);
+    }
   }
 
   for (int32_t i = 1; i <= clickCount; ++i) {
+    if (IsInjectionAborted(myEpoch)) {
+      if (source) CFRelease(source);
+      auto released = EmergencyReleaseLedgerLocked();
+      return MakeAbortResult(env, myEpoch, released);
+    }
     CGEventRef downEv = CGEventCreateMouseEvent(source, downType, pt, cgButton);
     CGEventRef upEv = CGEventCreateMouseEvent(source, upType, pt, cgButton);
     if (!downEv || !upEv) {
       if (downEv) CFRelease(downEv);
       if (upEv) CFRelease(upEv);
-      if (modifierMask != 0) PostModifierTransition(source, modifierMask, false);
       if (source) CFRelease(source);
+      EmergencyReleaseLedgerLocked();
       return MakeErrorResult(env, "event_creation_failed", "Failed to create mouse click CGEvent");
     }
     CGEventSetIntegerValueField(downEv, kCGMouseEventClickState, i);
@@ -341,44 +1084,222 @@ napi_value ClickMouse(napi_env env, napi_callback_info info) {
       CGEventSetFlags(downEv, flags);
       CGEventSetFlags(upEv, flags);
     }
-    CGEventPost(kCGHIDEventTap, downEv);
-    usleep(12000);
-    CGEventPost(kCGHIDEventTap, upEv);
+    gLedger.mouseButtonsMask |= btnBit;
+    RecordOwnInjectionPoint(x, y);
+    PostTaggedEvent(downEv);
     CFRelease(downEv);
+
+    bool okWait = SleepInterruptibleMs(12, myEpoch);
+    RecordOwnInjectionPoint(x, y);
+    PostTaggedEvent(upEv);
+    gLedger.mouseButtonsMask &= ~btnBit;
     CFRelease(upEv);
-    if (i < clickCount) {
-      usleep(20000);
+
+    if (!okWait || IsInjectionAborted(myEpoch)) {
+      if (source) CFRelease(source);
+      auto released = EmergencyReleaseLedgerLocked();
+      return MakeAbortResult(env, myEpoch, released);
+    }
+    if (i < clickCount && !SleepInterruptibleMs(20, myEpoch)) {
+      if (source) CFRelease(source);
+      auto released = EmergencyReleaseLedgerLocked();
+      return MakeAbortResult(env, myEpoch, released);
     }
   }
 
   if (modifierMask != 0) {
-    usleep(6000);
-    PostModifierTransition(source, modifierMask, false);
+    SleepInterruptibleMs(6, myEpoch);
+    PostModifierTransitionTracked(source, modifierMask, false);
   }
+
+  bool cursorRestored = false;
+  if (restoreCursor && !IsInjectionAborted(myEpoch)) {
+    RecordOwnInjectionPoint(savedCursor.x, savedCursor.y);
+    CGEventRef backEv = CGEventCreateMouseEvent(source, kCGEventMouseMoved, savedCursor, kCGMouseButtonLeft);
+    if (backEv) {
+      PostTaggedEvent(backEv);
+      CFRelease(backEv);
+      cursorRestored = true;
+    }
+  }
+
   if (source) CFRelease(source);
+
+  if (IsInjectionAborted(myEpoch)) {
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
   napi_value res = MakeOkResult(env);
   SetPropDouble(env, res, "x", x);
   SetPropDouble(env, res, "y", y);
   SetPropInt32(env, res, "clickCount", clickCount);
+  SetPropBool(env, res, "cursorRestored", cursorRestored);
+  return res;
+}
+
+napi_value DragMouse(napi_env env, napi_callback_info info) {
+  napi_value err = nullptr;
+  if (!PreflightInjection(env, &err)) return err;
+
+  size_t argc = 7;
+  napi_value argv[7];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  if (argc < 4) {
+    return MakeErrorResult(env, "invalid_arguments", "dragMouse requires (fromX, fromY, toX, toY, button?, durationMs?, modifierMask?)");
+  }
+
+  double fromX = 0.0, fromY = 0.0, toX = 0.0, toY = 0.0;
+  int32_t buttonIndex = 0;
+  int32_t durationMs = 400;
+  uint32_t modifierMask = 0;
+
+  if (napi_get_value_double(env, argv[0], &fromX) != napi_ok ||
+      napi_get_value_double(env, argv[1], &fromY) != napi_ok ||
+      napi_get_value_double(env, argv[2], &toX) != napi_ok ||
+      napi_get_value_double(env, argv[3], &toY) != napi_ok ||
+      !std::isfinite(fromX) || !std::isfinite(fromY) ||
+      !std::isfinite(toX) || !std::isfinite(toY)) {
+    return MakeErrorResult(env, "invalid_arguments", "drag coordinates must be finite numbers");
+  }
+  if (argc >= 5) napi_get_value_int32(env, argv[4], &buttonIndex);
+  if (argc >= 6) napi_get_value_int32(env, argv[5], &durationMs);
+  if (argc >= 7) napi_get_value_uint32(env, argv[6], &modifierMask);
+
+  durationMs = std::clamp(durationMs, 80, 3000);
+  const int32_t steps = std::clamp(durationMs / 14, 4, 220);
+  const int32_t stepMs = std::max(4, durationMs / steps);
+
+  std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return MakeErrorResult(env, "control_busy", "Another desktop control input action is currently in progress.");
+  }
+
+  const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
+  gCancelRequested.store(false, std::memory_order_release);
+
+  CGEventType downType = kCGEventLeftMouseDown;
+  CGEventType dragType = kCGEventLeftMouseDragged;
+  CGEventType upType = kCGEventLeftMouseUp;
+  CGMouseButton cgButton = kCGMouseButtonLeft;
+  uint32_t btnBit = kBtnLeft;
+  if (buttonIndex == 1) {
+    downType = kCGEventRightMouseDown;
+    dragType = kCGEventRightMouseDragged;
+    upType = kCGEventRightMouseUp;
+    cgButton = kCGMouseButtonRight;
+    btnBit = kBtnRight;
+  } else if (buttonIndex == 2) {
+    downType = kCGEventOtherMouseDown;
+    dragType = kCGEventOtherMouseDragged;
+    upType = kCGEventOtherMouseUp;
+    cgButton = kCGMouseButtonCenter;
+    btnBit = kBtnMiddle;
+  }
+
+  CGEventSourceRef source = CreatePrivateTaggedSource();
+  const CGEventFlags flags = ModifierMaskToCGFlags(modifierMask);
+  const CGPoint startPt = CGPointMake(fromX, fromY);
+  gLedger.lastMouseX = fromX;
+  gLedger.lastMouseY = fromY;
+
+  RecordOwnInjectionPoint(fromX, fromY);
+  CGEventRef moveEv = CGEventCreateMouseEvent(source, kCGEventMouseMoved, startPt, cgButton);
+  if (moveEv) {
+    PostTaggedEvent(moveEv);
+    CFRelease(moveEv);
+  }
+  if (!SleepInterruptibleMs(10, myEpoch)) {
+    if (source) CFRelease(source);
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
+
+  if (modifierMask != 0) {
+    PostModifierTransitionTracked(source, modifierMask, true);
+    if (!SleepInterruptibleMs(6, myEpoch)) {
+      if (source) CFRelease(source);
+      auto released = EmergencyReleaseLedgerLocked();
+      return MakeAbortResult(env, myEpoch, released);
+    }
+  }
+
+  gLedger.mouseButtonsMask |= btnBit;
+  RecordOwnInjectionPoint(fromX, fromY);
+  CGEventRef downEv = CGEventCreateMouseEvent(source, downType, startPt, cgButton);
+  if (!downEv) {
+    if (source) CFRelease(source);
+    EmergencyReleaseLedgerLocked();
+    return MakeErrorResult(env, "event_creation_failed", "Failed to create drag mouse down CGEvent");
+  }
+  if (flags != 0) CGEventSetFlags(downEv, flags);
+  PostTaggedEvent(downEv);
+  CFRelease(downEv);
+
+  for (int32_t i = 1; i <= steps; ++i) {
+    if (!SleepInterruptibleMs(stepMs, myEpoch)) {
+      if (source) CFRelease(source);
+      auto released = EmergencyReleaseLedgerLocked();
+      return MakeAbortResult(env, myEpoch, released);
+    }
+    const double t = static_cast<double>(i) / static_cast<double>(steps);
+    const double ix = fromX + (toX - fromX) * t;
+    const double iy = fromY + (toY - fromY) * t;
+    gLedger.lastMouseX = ix;
+    gLedger.lastMouseY = iy;
+    RecordOwnInjectionPoint(ix, iy);
+    CGEventRef dragEv = CGEventCreateMouseEvent(source, dragType, CGPointMake(ix, iy), cgButton);
+    if (dragEv) {
+      if (flags != 0) CGEventSetFlags(dragEv, flags);
+      PostTaggedEvent(dragEv);
+      CFRelease(dragEv);
+    }
+  }
+
+  gLedger.lastMouseX = toX;
+  gLedger.lastMouseY = toY;
+  RecordOwnInjectionPoint(toX, toY);
+  CGEventRef upEv = CGEventCreateMouseEvent(source, upType, CGPointMake(toX, toY), cgButton);
+  if (upEv) {
+    if (flags != 0) CGEventSetFlags(upEv, flags);
+    PostTaggedEvent(upEv);
+    CFRelease(upEv);
+  }
+  gLedger.mouseButtonsMask &= ~btnBit;
+
+  if (modifierMask != 0) {
+    SleepInterruptibleMs(6, myEpoch);
+    PostModifierTransitionTracked(source, modifierMask, false);
+  }
+  if (source) CFRelease(source);
+
+  if (IsInjectionAborted(myEpoch)) {
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
+
+  napi_value res = MakeOkResult(env);
+  SetPropDouble(env, res, "fromX", fromX);
+  SetPropDouble(env, res, "fromY", fromY);
+  SetPropDouble(env, res, "toX", toX);
+  SetPropDouble(env, res, "toY", toY);
+  SetPropInt32(env, res, "steps", steps);
   return res;
 }
 
 napi_value ScrollMouse(napi_env env, napi_callback_info info) {
   napi_value err = nullptr;
-  if (!RequireAccessibility(env, &err)) return err;
+  if (!PreflightInjection(env, &err)) return err;
 
-  size_t argc = 4;
-  napi_value argv[4];
+  size_t argc = 5;
+  napi_value argv[5];
   napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
   if (argc < 4) {
-    return MakeErrorResult(env, "invalid_arguments", "scrollMouse requires (x, y, deltaX, deltaY)");
+    return MakeErrorResult(env, "invalid_arguments", "scrollMouse requires (x, y, deltaX, deltaY, restoreCursor?)");
   }
 
-  double x = 0.0;
-  double y = 0.0;
-  double deltaX = 0.0;
-  double deltaY = 0.0;
+  double x = 0.0, y = 0.0, deltaX = 0.0, deltaY = 0.0;
+  bool restoreCursor = false;
   if (napi_get_value_double(env, argv[0], &x) != napi_ok ||
       napi_get_value_double(env, argv[1], &y) != napi_ok ||
       napi_get_value_double(env, argv[2], &deltaX) != napi_ok ||
@@ -387,18 +1308,31 @@ napi_value ScrollMouse(napi_env env, napi_callback_info info) {
       !std::isfinite(deltaX) || !std::isfinite(deltaY)) {
     return MakeErrorResult(env, "invalid_arguments", "scroll arguments must be finite numbers");
   }
+  if (argc >= 5) napi_get_value_bool(env, argv[4], &restoreCursor);
 
-  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return MakeErrorResult(env, "control_busy", "Another desktop control input action is currently in progress.");
+  }
+
+  const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
+  gCancelRequested.store(false, std::memory_order_release);
+
+  const CGPoint savedCursor = GetCurrentCursorLocation();
+  CGEventSourceRef source = CreatePrivateTaggedSource();
+  RecordOwnInjectionPoint(x, y);
   CGEventRef moveEv = CGEventCreateMouseEvent(
       source, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
   if (moveEv) {
-    CGEventPost(kCGHIDEventTap, moveEv);
+    PostTaggedEvent(moveEv);
     CFRelease(moveEv);
   }
-  usleep(8000);
+  if (!SleepInterruptibleMs(8, myEpoch)) {
+    if (source) CFRelease(source);
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
-  // Unified contract: deltaY > 0 scrolls down (content moves up), deltaX > 0 scrolls right.
-  // macOS CoreGraphics pixel wheel: negative wheel1 scrolls down, negative wheel2 scrolls right.
   const int32_t wheelY = static_cast<int32_t>(std::llround(-deltaY));
   const int32_t wheelX = static_cast<int32_t>(std::llround(-deltaX));
   CGEventRef scrollEv = CGEventCreateScrollWheelEvent(
@@ -407,37 +1341,61 @@ napi_value ScrollMouse(napi_env env, napi_callback_info info) {
     if (source) CFRelease(source);
     return MakeErrorResult(env, "event_creation_failed", "Failed to create scroll CGEvent");
   }
-  CGEventPost(kCGHIDEventTap, scrollEv);
+  PostTaggedEvent(scrollEv);
   CFRelease(scrollEv);
+
+  bool cursorRestored = false;
+  if (restoreCursor && !IsInjectionAborted(myEpoch)) {
+    RecordOwnInjectionPoint(savedCursor.x, savedCursor.y);
+    CGEventRef backEv = CGEventCreateMouseEvent(source, kCGEventMouseMoved, savedCursor, kCGMouseButtonLeft);
+    if (backEv) {
+      PostTaggedEvent(backEv);
+      CFRelease(backEv);
+      cursorRestored = true;
+    }
+  }
   if (source) CFRelease(source);
+
+  if (IsInjectionAborted(myEpoch)) {
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
   napi_value res = MakeOkResult(env);
   SetPropDouble(env, res, "x", x);
   SetPropDouble(env, res, "y", y);
   SetPropDouble(env, res, "deltaX", deltaX);
   SetPropDouble(env, res, "deltaY", deltaY);
+  SetPropBool(env, res, "cursorRestored", cursorRestored);
   return res;
 }
 
-void PostSimpleKey(CGEventSourceRef source, CGKeyCode keyCode, CGEventFlags flags) {
+bool PostSimpleKeyInterruptible(CGEventSourceRef source, CGKeyCode keyCode, CGEventFlags flags, uint64_t myEpoch) {
+  if (IsInjectionAborted(myEpoch)) return false;
   CGEventRef downEv = CGEventCreateKeyboardEvent(source, keyCode, true);
   CGEventRef upEv = CGEventCreateKeyboardEvent(source, keyCode, false);
   if (downEv) {
     if (flags != 0) CGEventSetFlags(downEv, flags);
-    CGEventPost(kCGHIDEventTap, downEv);
+    gLedger.keyCodes.push_back(keyCode);
+    PostTaggedEvent(downEv);
     CFRelease(downEv);
   }
-  usleep(10000);
+  bool okWait = SleepInterruptibleMs(10, myEpoch);
   if (upEv) {
     if (flags != 0) CGEventSetFlags(upEv, flags);
-    CGEventPost(kCGHIDEventTap, upEv);
+    PostTaggedEvent(upEv);
     CFRelease(upEv);
   }
+  auto it = std::find(gLedger.keyCodes.rbegin(), gLedger.keyCodes.rend(), keyCode);
+  if (it != gLedger.keyCodes.rend()) {
+    gLedger.keyCodes.erase(std::next(it).base());
+  }
+  return okWait && !IsInjectionAborted(myEpoch);
 }
 
 napi_value TypeText(napi_env env, napi_callback_info info) {
   napi_value err = nullptr;
-  if (!RequireAccessibility(env, &err)) return err;
+  if (!PreflightInjection(env, &err)) return err;
 
   size_t argc = 1;
   napi_value argv[1];
@@ -472,13 +1430,26 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
   }
   CFRelease(cfStr);
 
-  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-  constexpr size_t kChunkLimit = 16;
-  std::vector<UniChar> chunk;
-  chunk.reserve(kChunkLimit);
+  std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return MakeErrorResult(env, "control_busy", "Another desktop control input action is currently in progress.");
+  }
 
-  auto flushChunk = [&]() {
-    if (chunk.empty()) return;
+  const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
+  gCancelRequested.store(false, std::memory_order_release);
+
+  CGEventSourceRef source = CreatePrivateTaggedSource();
+  constexpr size_t kChunkLimit = 4;  // Small chunks for rapid mid-type preemption
+  std::vector<UniChar> chunk;
+  chunk.reserve(kChunkLimit + 1);
+  bool aborted = false;
+
+  auto flushChunk = [&]() -> bool {
+    if (chunk.empty()) return true;
+    if (IsInjectionAborted(myEpoch) || IsSecureEventInputEnabled()) {
+      aborted = true;
+      return false;
+    }
     CGEventRef downEv = CGEventCreateKeyboardEvent(source, 0, true);
     CGEventRef upEv = CGEventCreateKeyboardEvent(source, 0, false);
     if (downEv && upEv) {
@@ -486,48 +1457,60 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
           downEv, static_cast<UniCharCount>(chunk.size()), chunk.data());
       CGEventKeyboardSetUnicodeString(
           upEv, static_cast<UniCharCount>(chunk.size()), chunk.data());
-      CGEventPost(kCGHIDEventTap, downEv);
-      usleep(6000);
-      CGEventPost(kCGHIDEventTap, upEv);
-      usleep(6000);
+      PostTaggedEvent(downEv);
+      bool okMid = SleepInterruptibleMs(5, myEpoch);
+      PostTaggedEvent(upEv);
+      if (!okMid || !SleepInterruptibleMs(5, myEpoch)) {
+        aborted = true;
+      }
     }
     if (downEv) CFRelease(downEv);
     if (upEv) CFRelease(upEv);
     chunk.clear();
+    return !aborted;
   };
 
-  for (size_t i = 0; i < chars.size(); ++i) {
+  for (size_t i = 0; i < chars.size() && !aborted; ++i) {
     UniChar ch = chars[i];
     if (ch == '\r') {
-      if (i + 1 < chars.size() && chars[i + 1] == '\n') {
-        continue;
+      if (i + 1 < chars.size() && chars[i + 1] == '\n') continue;
+      if (!flushChunk() || !PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Return), 0, myEpoch)) {
+        aborted = true;
       }
-      flushChunk();
-      PostSimpleKey(source, static_cast<CGKeyCode>(kVK_Return), 0);
       continue;
     }
     if (ch == '\n') {
-      flushChunk();
-      PostSimpleKey(source, static_cast<CGKeyCode>(kVK_Return), 0);
+      if (!flushChunk() || !PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Return), 0, myEpoch)) {
+        aborted = true;
+      }
       continue;
     }
     if (ch == '\t') {
-      flushChunk();
-      PostSimpleKey(source, static_cast<CGKeyCode>(kVK_Tab), 0);
+      if (!flushChunk() || !PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Tab), 0, myEpoch)) {
+        aborted = true;
+      }
       continue;
     }
     chunk.push_back(ch);
     if (chunk.size() >= kChunkLimit) {
-      // Avoid splitting a UTF-16 surrogate pair across two events.
       if (chunk.back() >= 0xD800 && chunk.back() <= 0xDBFF && i + 1 < chars.size()) {
         chunk.push_back(chars[++i]);
       }
-      flushChunk();
+      if (!flushChunk()) aborted = true;
     }
   }
-  flushChunk();
-
+  if (!aborted) {
+    flushChunk();
+  }
   if (source) CFRelease(source);
+
+  if (aborted || IsInjectionAborted(myEpoch)) {
+    auto released = EmergencyReleaseLedgerLocked();
+    if (IsSecureEventInputEnabled()) {
+      return MakeErrorResult(env, "secure_input_active", "macOS Secure Event Input became active during typing; halted.");
+    }
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
   napi_value res = MakeOkResult(env);
   SetPropInt32(env, res, "codeUnits", static_cast<int32_t>(chars.size()));
@@ -536,7 +1519,7 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
 
 napi_value PressKey(napi_env env, napi_callback_info info) {
   napi_value err = nullptr;
-  if (!RequireAccessibility(env, &err)) return err;
+  if (!PreflightInjection(env, &err)) return err;
 
   size_t argc = 2;
   napi_value argv[2];
@@ -554,30 +1537,62 @@ napi_value PressKey(napi_env env, napi_callback_info info) {
     napi_get_value_uint32(env, argv[1], &modifierMask);
   }
 
-  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return MakeErrorResult(env, "control_busy", "Another desktop control input action is currently in progress.");
+  }
+
+  const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
+  gCancelRequested.store(false, std::memory_order_release);
+
+  CGEventSourceRef source = CreatePrivateTaggedSource();
   const CGEventFlags flags = ModifierMaskToCGFlags(modifierMask);
 
+  bool ok = true;
   if (modifierMask != 0) {
-    PostModifierTransition(source, modifierMask, true);
-    usleep(8000);
+    PostModifierTransitionTracked(source, modifierMask, true);
+    ok = SleepInterruptibleMs(8, myEpoch);
   }
-  PostSimpleKey(source, static_cast<CGKeyCode>(keyCode), flags);
+  if (ok) {
+    ok = PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(keyCode), flags, myEpoch);
+  }
   if (modifierMask != 0) {
-    usleep(8000);
-    PostModifierTransition(source, modifierMask, false);
+    if (ok) SleepInterruptibleMs(8, myEpoch);
+    PostModifierTransitionTracked(source, modifierMask, false);
   }
   if (source) CFRelease(source);
+
+  if (!ok || IsInjectionAborted(myEpoch)) {
+    auto released = EmergencyReleaseLedgerLocked();
+    return MakeAbortResult(env, myEpoch, released);
+  }
 
   napi_value res = MakeOkResult(env);
   SetPropInt32(env, res, "keyCode", keyCode);
   return res;
 }
 
+void CleanupAtExit(void* /*arg*/) {
+  gCancelRequested.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(gInjectMutex);
+    EmergencyReleaseLedgerLocked();
+  }
+  StopMonitorInternal();
+}
+
 napi_value Init(napi_env env, napi_value exports) {
+  napi_add_env_cleanup_hook(env, CleanupAtExit, nullptr);
   const napi_property_descriptor props[] = {
       {"getStatus", nullptr, GetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"startMonitor", nullptr, StartMonitor, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"stopMonitor", nullptr, StopMonitor, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"getForegroundWindow", nullptr, GetForegroundWindowApi, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"cancelActive", nullptr, CancelActive, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"emergencyRelease", nullptr, EmergencyRelease, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"moveMouse", nullptr, MoveMouse, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"clickMouse", nullptr, ClickMouse, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"dragMouse", nullptr, DragMouse, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"scrollMouse", nullptr, ScrollMouse, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"typeText", nullptr, TypeText, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"pressKey", nullptr, PressKey, nullptr, nullptr, nullptr, napi_default, nullptr},

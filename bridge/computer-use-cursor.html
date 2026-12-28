@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Flops AI Cursor Overlay</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      pointer-events: none;
+      user-select: none;
+    }
+    #canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #drag-svg {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #ai-cursor {
+      position: fixed;
+      left: 0;
+      top: 0;
+      transform: translate3d(-100px, -100px, 0);
+      transition: transform 80ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+      opacity: 0;
+      will-change: transform, opacity;
+      pointer-events: none;
+    }
+    #ai-cursor.visible {
+      opacity: 1;
+    }
+    .cursor-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: flex-start;
+    }
+    .cursor-svg {
+      width: 24px;
+      height: 24px;
+      filter: drop-shadow(0 2px 6px rgba(14, 165, 233, 0.55));
+    }
+    .cursor-badge {
+      margin-left: 2px;
+      margin-top: 12px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(2, 132, 199, 0.94);
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+    }
+    .ripple {
+      position: fixed;
+      width: 14px;
+      height: 14px;
+      margin-left: -7px;
+      margin-top: -7px;
+      border-radius: 999px;
+      border: 2.5px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.22);
+      pointer-events: none;
+      animation: ripple-out 420ms ease-out forwards;
+    }
+    @keyframes ripple-out {
+      0% { transform: scale(0.5); opacity: 0.95; }
+      100% { transform: scale(3.2); opacity: 0; }
+    }
+  </style>
+</head>
+<body>
+  <svg id="drag-svg" aria-hidden="true">
+    <line id="drag-line" x1="0" y1="0" x2="0" y2="0" stroke="#38bdf8" stroke-width="2.5" stroke-dasharray="6 4" stroke-linecap="round" opacity="0" />
+    <circle id="drag-start-dot" cx="0" cy="0" r="5" fill="#0284c7" stroke="#ffffff" stroke-width="1.5" opacity="0" />
+  </svg>
+  <div id="canvas">
+    <div id="ai-cursor">
+      <div class="cursor-wrap">
+        <svg class="cursor-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 2.5L19.5 11.2L12.6 13.1L9.6 19.8L4 2.5Z" fill="#0ea5e9" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round" />
+        </svg>
+        <span id="cursor-badge" class="cursor-badge">AI</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -38,7 +38,7 @@ def _load_run_local_computer_tool(service_stub: Any, *, available: bool, call_fn
     }
     exec(compile(mod, str(rt_path), "exec"), scope)  # noqa: S102
     fn = scope["_run_local_computer_tool"]
-    return lambda name, args: fn(service_stub, name, args)
+    return lambda name, args, task_id="": fn(service_stub, name, args, task_id=task_id)
 
 
 def test_computer_use_bridge_roundtrip_and_auth():
@@ -66,6 +66,17 @@ def test_computer_use_bridge_roundtrip_and_auth():
                 self.end_headers()
                 self.wfile.write(b'{"ok":false,"error":"forbidden"}')
                 return
+            if self.path == "/cancel":
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append({"cancel": payload})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"ok": True, "result": {"ok": True, "matched": True, "released_inputs": ["mouse:left"]}}).encode()
+                )
+                return
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             received.append(payload)
@@ -87,9 +98,14 @@ def test_computer_use_bridge_roundtrip_and_auth():
         assert cu_bridge.computer_use_bridge_health_ok(force=True) is True
         assert port in portfwd_policy.core_internal_ports(18300)
 
-        res = cu_bridge.call_computer_use("screen_info", {})
+        res = cu_bridge.call_computer_use("screen_info", {}, task_id="task-1")
         assert res == {"ok": True, "echo": "screen_info"}
-        assert received == [{"command": "screen_info", "args": {}}]
+        assert received == [{"command": "screen_info", "args": {}, "task_id": "task-1"}]
+
+        cancel_res = cu_bridge.cancel_computer_use("task-1", reason="cancel_tool")
+        assert cancel_res["ok"] is True
+        assert cancel_res["released_inputs"] == ["mouse:left"]
+        assert received[-1] == {"cancel": {"task_id": "task-1", "reason": "cancel_tool"}}
 
         # Bad token fails cleanly with HTTP 403
         cu_bridge.update_computer_use_bridge(f"http://127.0.0.1:{port}", "wrong-token")
@@ -106,8 +122,8 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     calls: List[Any] = []
     fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
 
-    def fake_call(command: str, args: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
-        calls.append((command, args, timeout))
+    def fake_call(command: str, args: Dict[str, Any], timeout: float = 30.0, task_id: str = "") -> Dict[str, Any]:
+        calls.append((command, args, timeout, task_id))
         if command == "screenshot":
             return {
                 "ok": True,
@@ -121,10 +137,22 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
                 "image_width": 1512,
                 "image_height": 982,
                 "coordinate_space": "display_logical",
+                "frame_generation": "abcd1234:7",
+                "display_topology_hash": "hash9999",
+                "foreground_window": {"pid": 4242, "app_name": "Notes"},
             }
         return {"ok": True, "command": command, "args": args}
 
     class FakeService:
+        def __init__(self) -> None:
+            self.cancelled: set[str] = set()
+
+        def _f2u_tool_cancelled(self, task_id: str) -> bool:
+            return task_id in self.cancelled
+
+        def _discard_f2u_task_id(self, task_id: str) -> None:
+            self.cancelled.discard(task_id)
+
         def _read_image_for_agent_vision(self, target_path: Path) -> Dict[str, Any]:
             assert target_path.exists()
             assert target_path.read_bytes().startswith(b"\x89PNG")
@@ -140,8 +168,9 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
                 "original_height": 982,
             }
 
-    runner = _load_run_local_computer_tool(FakeService(), available=True, call_fn=fake_call)
-    shot = runner("local_computer_screenshot", {"display_id": "1001"})
+    svc = FakeService()
+    runner = _load_run_local_computer_tool(svc, available=True, call_fn=fake_call)
+    shot = runner("local_computer_screenshot", {"display_id": "1001"}, task_id="t-shot")
     assert shot["ok"] is True
     assert shot["kind"] == "image"
     assert shot["display_id"] == "1001"
@@ -149,15 +178,53 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     assert shot["logical_height"] == 982
     assert shot["image_width"] == 756
     assert shot["image_height"] == 491
+    assert shot["frame_generation"] == "abcd1234:7"
+    assert shot["display_topology_hash"] == "hash9999"
+    assert shot["foreground_window"] == {"pid": 4242, "app_name": "Notes"}
     assert shot["coord_scale_x"] == pytest.approx(2.0)
     assert shot["coord_scale_y"] == pytest.approx(2.0)
 
-    click = runner("local_computer_mouse_click", {"x": 100, "y": 200, "button": "right", "click_count": 2, "modifiers": ["primary"]})
+    click = runner(
+        "local_computer_mouse_click",
+        {
+            "x": 100,
+            "y": 200,
+            "button": "right",
+            "click_count": 2,
+            "modifiers": ["primary"],
+            "expected_frame_generation": "abcd1234:7",
+            "expected_foreground_pid": 4242,
+            "restore_cursor": True,
+        },
+        task_id="t-click",
+    )
     assert click["ok"] is True
     assert calls[-1][0] == "mouse_click"
     assert calls[-1][1]["button"] == "right"
     assert calls[-1][1]["click_count"] == 2
     assert calls[-1][1]["modifiers"] == ["primary"]
+    assert calls[-1][1]["expected_frame_generation"] == "abcd1234:7"
+    assert calls[-1][1]["expected_foreground_pid"] == 4242
+    assert calls[-1][1]["restore_cursor"] is True
+    assert calls[-1][3] == "t-click"
+
+    drag = runner(
+        "local_computer_mouse_drag",
+        {"from_x": 10, "from_y": 20, "to_x": 300, "to_y": 400, "duration_ms": 500, "expected_frame_generation": "abcd1234:7"},
+        task_id="t-drag",
+    )
+    assert drag["ok"] is True
+    assert calls[-1][0] == "mouse_drag"
+    assert calls[-1][1]["from_x"] == 10
+    assert calls[-1][1]["to_y"] == 400
+    assert calls[-1][1]["duration_ms"] == 500
+
+    # Pre-cancelled task must short-circuit without hitting bridge
+    svc.cancelled.add("t-cancelled")
+    cancelled_res = runner("local_computer_type", {"text": "never"}, task_id="t-cancelled")
+    assert cancelled_res["ok"] is False
+    assert cancelled_res["error_code"] == "cancelled"
+    assert "t-cancelled" not in svc.cancelled
 
     scroll = runner("local_computer_mouse_scroll", {"x": 10, "y": 20, "delta_x": 0, "delta_y": 120})
     assert scroll["ok"] is True
@@ -173,7 +240,14 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
 
 
 def test_run_local_computer_tool_refuses_when_bridge_unavailable():
-    runner = _load_run_local_computer_tool(object(), available=False, call_fn=lambda *_a, **_kw: {"ok": True})
+    class DummySvc:
+        def _f2u_tool_cancelled(self, _tid: str) -> bool:
+            return False
+
+        def _discard_f2u_task_id(self, _tid: str) -> None:
+            return None
+
+    runner = _load_run_local_computer_tool(DummySvc(), available=False, call_fn=lambda *_a, **_kw: {"ok": True})
     res = runner("local_computer_screen_info", {})
     assert res["ok"] is False
     assert res["error_code"] == "computer_use_bridge_unavailable"

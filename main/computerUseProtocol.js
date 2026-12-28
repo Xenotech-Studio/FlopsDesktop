@@ -11,6 +11,9 @@ const MOD_SUPER = 1 << 3; // macOS Command / Windows Win key
 
 const MAX_TYPE_TEXT_LENGTH = 2000;
 const MAX_SCROLL_DELTA = 5000;
+const MIN_DRAG_DURATION_MS = 80;
+const MAX_DRAG_DURATION_MS = 3000;
+const DEFAULT_DRAG_DURATION_MS = 400;
 
 // macOS Carbon Events.h kVK_* virtual keycodes (ANSI layout)
 const MACOS_KEYCODES = Object.freeze({
@@ -181,6 +184,34 @@ function normalizeTypeText(rawText) {
   return { ok: true, text: rawText };
 }
 
+function normalizeDragDuration(rawDuration) {
+  if (rawDuration == null || rawDuration === "") {
+    return { ok: true, durationMs: DEFAULT_DRAG_DURATION_MS };
+  }
+  const n = Number(rawDuration);
+  if (!Number.isFinite(n) || n <= 0) {
+    return { ok: false, errorCode: "invalid_arguments", error: "duration_ms must be a positive number" };
+  }
+  const clamped = Math.max(MIN_DRAG_DURATION_MS, Math.min(MAX_DRAG_DURATION_MS, Math.round(n)));
+  return { ok: true, durationMs: clamped };
+}
+
+function computeDisplayTopologyHash(displays = []) {
+  const crypto = require("node:crypto");
+  const canonical = (Array.isArray(displays) ? displays : [])
+    .map((d) => [
+      String(d.display_id ?? ""),
+      Number(d.origin_x) || 0,
+      Number(d.origin_y) || 0,
+      Number(d.logical_width) || 0,
+      Number(d.logical_height) || 0,
+      Number(d.scale_factor) || 1,
+      Boolean(d.is_primary) ? 1 : 0,
+    ])
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  return crypto.createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 12);
+}
+
 function normalizeDisplayInfo(electronDisplay, primaryId) {
   const bounds = electronDisplay?.bounds || { x: 0, y: 0, width: 0, height: 0 };
   const workArea = electronDisplay?.workArea || bounds;
@@ -304,8 +335,14 @@ function describeActionForHud(command, args = {}) {
       const cnt = Number(args.click_count) === 2 ? "双击" : Number(args.click_count) === 3 ? "三击" : btn;
       return `正在${cnt} (${Math.round(Number(args.x) || 0)}, ${Math.round(Number(args.y) || 0)})`;
     }
+    case "mouse_drag":
+      return `正在拖拽 (${Math.round(Number(args.from_x) || 0)}, ${Math.round(Number(args.from_y) || 0)}) → (${Math.round(Number(args.to_x) || 0)}, ${Math.round(Number(args.to_y) || 0)})`;
     case "mouse_scroll":
       return `正在滚动画面 (${Math.round(Number(args.x) || 0)}, ${Math.round(Number(args.y) || 0)})`;
+    case "user_preempted":
+      return "检测到手动操作，已暂停 AI 控制并释放按键";
+    case "listener_fault":
+      return "输入监听异常，已安全暂停桌面控制";
     case "type":
       return "正在输入键盘文本";
     case "press_key": {
@@ -327,6 +364,9 @@ module.exports = {
   MOD_SUPER,
   MAX_TYPE_TEXT_LENGTH,
   MAX_SCROLL_DELTA,
+  MIN_DRAG_DURATION_MS,
+  MAX_DRAG_DURATION_MS,
+  DEFAULT_DRAG_DURATION_MS,
   MACOS_KEYCODES,
   WINDOWS_KEYCODES,
   isSupportedPlatform,
@@ -336,6 +376,8 @@ module.exports = {
   normalizeClickCount,
   normalizeScrollDeltas,
   normalizeTypeText,
+  normalizeDragDuration,
+  computeDisplayTopologyHash,
   normalizeDisplayInfo,
   collectDisplays,
   resolveDisplay,

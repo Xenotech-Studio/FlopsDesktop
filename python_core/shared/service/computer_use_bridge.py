@@ -95,6 +95,7 @@ def call_computer_use(
     command: str,
     args: Optional[Dict[str, Any]] = None,
     timeout: float = 30.0,
+    task_id: str = "",
 ) -> Dict[str, Any]:
     """向 Electron 主进程发送一条 Computer Use 命令，返回结果 dict（含 ok 字段）。"""
     global _health_cache
@@ -107,7 +108,10 @@ def call_computer_use(
             "error": "桌面控制通道不可用（未在 FlopsDesktop 桌面端内运行）。",
         }
 
-    body = json.dumps({"command": command, "args": args or {}}).encode("utf-8")
+    req_payload: Dict[str, Any] = {"command": command, "args": args or {}}
+    if task_id:
+        req_payload["task_id"] = str(task_id)
+    body = json.dumps(req_payload).encode("utf-8")
     req = urllib.request.Request(
         f"{url}/exec",
         data=body,
@@ -147,3 +151,31 @@ def call_computer_use(
             result = {**result, "error_code": result["errorCode"]}
         return result
     return {"ok": True, "result": result}
+
+
+def cancel_computer_use(task_id: str = "", reason: str = "cancelled", timeout: float = 3.0) -> Dict[str, Any]:
+    """向 Electron 主进程发送取消/释放按键指令（POST /cancel）。"""
+    url = _bridge_url()
+    token = _bridge_token()
+    if not url or not token:
+        return {"ok": False, "error_code": "computer_use_bridge_unavailable"}
+
+    body = json.dumps({"task_id": str(task_id or ""), "reason": str(reason or "cancelled")}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url}/cancel",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Flops-Computer-Use-Token": token,
+        },
+    )
+    try:
+        with _opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+        payload = json.loads(raw or "{}")
+        if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
+            return payload["result"]
+        return payload if isinstance(payload, dict) else {"ok": True}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"computer-use cancel failed: {e}"}

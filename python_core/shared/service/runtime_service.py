@@ -74,6 +74,7 @@ from ..powershell_help_reference import build_local_powershell_help_result
 from .browser_bridge import bridge_health_ok, browser_bridge_available, call_browser, update_bridge
 from .computer_use_bridge import (
     call_computer_use,
+    cancel_computer_use,
     computer_use_bridge_available,
     computer_use_bridge_health_ok,
     update_computer_use_bridge,
@@ -1335,6 +1336,12 @@ class RuntimeService:
         # ACP has no documented cancel/interrupt method.  In particular, do not
         # terminate its process: it may own other safely-queued messages.
         self.cancel_search(tid)
+        if computer_use_bridge_available():
+            threading.Thread(
+                target=cancel_computer_use,
+                args=(tid, "cancel_tool"),
+                daemon=True,
+            ).start()
 
     def cancel_search(self, task_id: str) -> None:
         """置位在途 local_search_files 的 stop_event，tree_grep 在下一检查点收束。
@@ -1477,6 +1484,7 @@ class RuntimeService:
         if computer_use_bridge_health_ok():
             caps.append("executor.computer_use")
             caps.append("executor.computer_use.v1")
+            caps.append("executor.computer_use.v2")
         return caps
 
     def _device_info(self) -> Dict[str, str]:
@@ -10635,10 +10643,19 @@ class RuntimeService:
         return call_browser(command, payload, timeout=timeout, conversation_id=str(conversation_id or ""), origin="user")
 
     def _run_local_computer_tool(
-        self, tool_name: str, arguments: Dict[str, Any]
+        self, tool_name: str, arguments: Dict[str, Any], task_id: str = ""
     ) -> Dict[str, Any]:
         """桌面控制工具（Computer Use）：转发到 Electron 主进程回环桥执行。"""
         a = arguments if isinstance(arguments, dict) else {}
+        tid = str(task_id or "").strip()
+        if tid and self._f2u_tool_cancelled(tid):
+            self._discard_f2u_task_id(tid)
+            return {
+                "ok": False,
+                "cancelled": True,
+                "error_code": "cancelled",
+                "error": "Desktop control tool task was cancelled before execution.",
+            }
         if not computer_use_bridge_available():
             return {
                 "ok": False,
@@ -10646,107 +10663,149 @@ class RuntimeService:
                 "error": "桌面控制不可用：请在 macOS 或 Windows 的 FlopsDesktop 应用内运行执行端。",
             }
 
-        if tool_name == "local_computer_screen_info":
-            return call_computer_use("screen_info", {}, timeout=10.0)
+        def _with_shared_guards(payload: Dict[str, Any]) -> Dict[str, Any]:
+            if a.get("expected_frame_generation") is not None:
+                payload["expected_frame_generation"] = a.get("expected_frame_generation")
+            if a.get("expected_foreground_pid") is not None:
+                payload["expected_foreground_pid"] = a.get("expected_foreground_pid")
+            if a.get("restore_cursor") is not None:
+                payload["restore_cursor"] = bool(a.get("restore_cursor"))
+            return payload
 
-        if tool_name == "local_computer_screenshot":
-            res = call_computer_use(
-                "screenshot",
-                {"display_id": a.get("display_id")},
-                timeout=30.0,
-            )
-            if not res.get("ok"):
-                return res
-            b64 = res.get("base64") or ""
-            if not b64:
-                return {"ok": False, "error": "computer screenshot returned empty image"}
-            import tempfile
+        try:
+            if tool_name == "local_computer_screen_info":
+                return call_computer_use("screen_info", {}, timeout=10.0, task_id=tid)
 
-            tmp_path = None
-            try:
-                data = base64.b64decode(b64)
-                fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-computer-shot-")
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(data)
-                tmp_path = Path(tmp_name)
-                vision = self._read_image_for_agent_vision(tmp_path)
-                if isinstance(vision, dict) and vision.get("ok"):
-                    logical_w = res.get("logical_width")
-                    logical_h = res.get("logical_height")
-                    img_w = vision.get("width") or res.get("image_width")
-                    img_h = vision.get("height") or res.get("image_height")
-                    vision["display_id"] = res.get("display_id")
-                    vision["origin_x"] = res.get("origin_x")
-                    vision["origin_y"] = res.get("origin_y")
-                    vision["logical_width"] = logical_w
-                    vision["logical_height"] = logical_h
-                    vision["scale_factor"] = res.get("scale_factor")
-                    vision["image_width"] = img_w
-                    vision["image_height"] = img_h
-                    vision["coordinate_space"] = res.get("coordinate_space") or "display_logical"
-                    if logical_w and img_w:
-                        vision["coord_scale_x"] = round(float(logical_w) / float(img_w), 6)
-                    if logical_h and img_h:
-                        vision["coord_scale_y"] = round(float(logical_h) / float(img_h), 6)
-                return vision
-            except Exception as e:  # noqa: BLE001
-                return {"ok": False, "error": f"computer screenshot save/upload failed: {e}"}
-            finally:
-                if tmp_path is not None:
-                    try:
-                        tmp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            if tool_name == "local_computer_screenshot":
+                res = call_computer_use(
+                    "screenshot",
+                    {"display_id": a.get("display_id")},
+                    timeout=30.0,
+                    task_id=tid,
+                )
+                if not res.get("ok"):
+                    return res
+                b64 = res.get("base64") or ""
+                if not b64:
+                    return {"ok": False, "error": "computer screenshot returned empty image"}
+                import tempfile
 
-        if tool_name == "local_computer_mouse_move":
-            return call_computer_use(
-                "mouse_move",
-                {"x": a.get("x"), "y": a.get("y"), "display_id": a.get("display_id")},
-                timeout=15.0,
-            )
+                tmp_path = None
+                try:
+                    data = base64.b64decode(b64)
+                    fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-computer-shot-")
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                    tmp_path = Path(tmp_name)
+                    vision = self._read_image_for_agent_vision(tmp_path)
+                    if isinstance(vision, dict) and vision.get("ok"):
+                        logical_w = res.get("logical_width")
+                        logical_h = res.get("logical_height")
+                        img_w = vision.get("width") or res.get("image_width")
+                        img_h = vision.get("height") or res.get("image_height")
+                        vision["display_id"] = res.get("display_id")
+                        vision["origin_x"] = res.get("origin_x")
+                        vision["origin_y"] = res.get("origin_y")
+                        vision["logical_width"] = logical_w
+                        vision["logical_height"] = logical_h
+                        vision["scale_factor"] = res.get("scale_factor")
+                        vision["image_width"] = img_w
+                        vision["image_height"] = img_h
+                        vision["coordinate_space"] = res.get("coordinate_space") or "display_logical"
+                        if res.get("frame_generation") is not None:
+                            vision["frame_generation"] = res.get("frame_generation")
+                        if res.get("display_topology_hash") is not None:
+                            vision["display_topology_hash"] = res.get("display_topology_hash")
+                        if res.get("foreground_window") is not None:
+                            vision["foreground_window"] = res.get("foreground_window")
+                        if logical_w and img_w:
+                            vision["coord_scale_x"] = round(float(logical_w) / float(img_w), 6)
+                        if logical_h and img_h:
+                            vision["coord_scale_y"] = round(float(logical_h) / float(img_h), 6)
+                    return vision
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "error": f"computer screenshot save/upload failed: {e}"}
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
-        if tool_name == "local_computer_mouse_click":
-            return call_computer_use(
-                "mouse_click",
-                {
-                    "x": a.get("x"),
-                    "y": a.get("y"),
-                    "button": a.get("button"),
-                    "click_count": a.get("click_count"),
-                    "modifiers": a.get("modifiers"),
-                    "display_id": a.get("display_id"),
-                },
-                timeout=15.0,
-            )
+            if tool_name == "local_computer_mouse_move":
+                return call_computer_use(
+                    "mouse_move",
+                    _with_shared_guards({"x": a.get("x"), "y": a.get("y"), "display_id": a.get("display_id")}),
+                    timeout=15.0,
+                    task_id=tid,
+                )
 
-        if tool_name == "local_computer_mouse_scroll":
-            return call_computer_use(
-                "mouse_scroll",
-                {
-                    "x": a.get("x"),
-                    "y": a.get("y"),
-                    "delta_x": a.get("delta_x"),
-                    "delta_y": a.get("delta_y"),
-                    "display_id": a.get("display_id"),
-                },
-                timeout=15.0,
-            )
+            if tool_name == "local_computer_mouse_click":
+                return call_computer_use(
+                    "mouse_click",
+                    _with_shared_guards({
+                        "x": a.get("x"),
+                        "y": a.get("y"),
+                        "button": a.get("button"),
+                        "click_count": a.get("click_count"),
+                        "modifiers": a.get("modifiers"),
+                        "display_id": a.get("display_id"),
+                    }),
+                    timeout=15.0,
+                    task_id=tid,
+                )
 
-        if tool_name == "local_computer_type":
-            return call_computer_use(
-                "type",
-                {"text": a.get("text")},
-                timeout=20.0,
-            )
+            if tool_name == "local_computer_mouse_drag":
+                return call_computer_use(
+                    "mouse_drag",
+                    _with_shared_guards({
+                        "from_x": a.get("from_x"),
+                        "from_y": a.get("from_y"),
+                        "to_x": a.get("to_x"),
+                        "to_y": a.get("to_y"),
+                        "button": a.get("button"),
+                        "duration_ms": a.get("duration_ms"),
+                        "modifiers": a.get("modifiers"),
+                        "display_id": a.get("display_id"),
+                    }),
+                    timeout=20.0,
+                    task_id=tid,
+                )
 
-        if tool_name == "local_computer_press_key":
-            return call_computer_use(
-                "press_key",
-                {"key": a.get("key"), "modifiers": a.get("modifiers")},
-                timeout=15.0,
-            )
+            if tool_name == "local_computer_mouse_scroll":
+                return call_computer_use(
+                    "mouse_scroll",
+                    _with_shared_guards({
+                        "x": a.get("x"),
+                        "y": a.get("y"),
+                        "delta_x": a.get("delta_x"),
+                        "delta_y": a.get("delta_y"),
+                        "display_id": a.get("display_id"),
+                    }),
+                    timeout=15.0,
+                    task_id=tid,
+                )
 
-        return {"ok": False, "error": f"Unknown computer-use tool: {tool_name}"}
+            if tool_name == "local_computer_type":
+                return call_computer_use(
+                    "type",
+                    _with_shared_guards({"text": a.get("text")}),
+                    timeout=25.0,
+                    task_id=tid,
+                )
+
+            if tool_name == "local_computer_press_key":
+                return call_computer_use(
+                    "press_key",
+                    _with_shared_guards({"key": a.get("key"), "modifiers": a.get("modifiers")}),
+                    timeout=15.0,
+                    task_id=tid,
+                )
+
+            return {"ok": False, "error": f"Unknown computer-use tool: {tool_name}"}
+        finally:
+            if tid:
+                self._discard_f2u_task_id(tid)
 
     def _run_local_tool_task(
         self,
@@ -10764,7 +10823,8 @@ class RuntimeService:
             _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
         if tool_name.startswith("local_computer_"):
-            return self._run_local_computer_tool(tool_name, arguments)
+            _ctid = str(((task or {}).get("task_id") if isinstance(task, dict) else "") or "")
+            return self._run_local_computer_tool(tool_name, arguments, task_id=_ctid)
         if tool_name == "local_git_query":
             tid = str((task or {}).get("task_id") or "")
             try:

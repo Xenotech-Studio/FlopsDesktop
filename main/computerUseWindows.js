@@ -1,6 +1,6 @@
 "use strict";
 
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -39,6 +39,9 @@ function createWindowsComputerUseBackend(deps = {}) {
     isPackaged = false,
     arch = process.arch,
     fsImpl = fs,
+    spawnImpl = spawn,
+    useDaemon = typeof deps.runHelper !== "function",
+    onDaemonEvent = null,
     runHelper = (exePath, args) =>
       execFileSync(exePath, args, {
         encoding: "utf8",
@@ -48,7 +51,221 @@ function createWindowsComputerUseBackend(deps = {}) {
       }),
   } = deps;
 
-  function invokeHelper(args) {
+  let daemonProc = null;
+  let daemonReady = false;
+  let daemonStartPromise = null;
+  let daemonStdoutBuf = "";
+  let daemonSeq = 0;
+  let cachedDaemonStatus = null;
+  let daemonFaulted = false;
+  const pendingReqs = new Map();
+
+  function rejectAllPending(code, error) {
+    for (const [, entry] of pendingReqs.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, errorCode: code, error });
+    }
+    pendingReqs.clear();
+  }
+
+  function handleDaemonLine(line) {
+    const trimmed = String(line || "").trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (_e) {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.event === "ready") {
+      daemonReady = true;
+      if (msg.status && typeof msg.status === "object") {
+        cachedDaemonStatus = msg.status;
+        daemonFaulted = Boolean(msg.status.faultListenerLost || msg.status.listenerHealthy === false);
+      }
+      return;
+    }
+
+    if (msg.event === "user_preempted") {
+      if (cachedDaemonStatus) {
+        cachedDaemonStatus = {
+          ...cachedDaemonStatus,
+          controlEpoch: msg.controlEpoch ?? cachedDaemonStatus.controlEpoch,
+          cooldownRemainingMs: msg.retryAfterMs ?? cachedDaemonStatus.cooldownRemainingMs,
+          lastPreemptKind: msg.preemptKind || cachedDaemonStatus.lastPreemptKind,
+        };
+      }
+      try {
+        onDaemonEvent?.(msg);
+      } catch (_e) {
+        /* ignore */
+      }
+      return;
+    }
+
+    if (msg.event === "listener_fault") {
+      daemonFaulted = true;
+      if (cachedDaemonStatus) {
+        cachedDaemonStatus = {
+          ...cachedDaemonStatus,
+          listenerHealthy: false,
+          faultListenerLost: true,
+        };
+      }
+      try {
+        onDaemonEvent?.(msg);
+      } catch (_e) {
+        /* ignore */
+      }
+      return;
+    }
+
+    if (msg.id != null && pendingReqs.has(String(msg.id))) {
+      const entry = pendingReqs.get(String(msg.id));
+      pendingReqs.delete(String(msg.id));
+      clearTimeout(entry.timer);
+      const result = msg.result && typeof msg.result === "object" ? msg.result : { ok: false, error: "empty daemon result" };
+      if (entry.cmd === "status" && result.ok) {
+        cachedDaemonStatus = result;
+        daemonFaulted = Boolean(result.faultListenerLost || result.listenerHealthy === false);
+      }
+      entry.resolve(result);
+    }
+  }
+
+  function ensureDaemonStarted() {
+    if (!useDaemon) {
+      return Promise.resolve({ ok: true, mode: "oneshot" });
+    }
+    if (daemonProc && !daemonProc.killed && daemonReady) {
+      return Promise.resolve({ ok: true, mode: "daemon" });
+    }
+    if (daemonStartPromise) {
+      return daemonStartPromise;
+    }
+
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    if (!resolved.exists) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "native_helper_missing",
+        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+      });
+    }
+
+    daemonStartPromise = new Promise((resolve) => {
+      let settled = false;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        daemonStartPromise = null;
+        resolve(res);
+      };
+
+      try {
+        daemonProc = spawnImpl(resolved.path, ["--daemon"], {
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "ignore"],
+        });
+      } catch (err) {
+        daemonProc = null;
+        finish({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
+        return;
+      }
+
+      daemonReady = false;
+      daemonFaulted = false;
+      daemonStdoutBuf = "";
+
+      const readyTimer = setTimeout(() => {
+        if (!daemonReady) {
+          finish({
+            ok: false,
+            errorCode: "input_listener_unavailable",
+            error: "Windows Computer Use daemon timed out waiting for listener readiness.",
+          });
+        }
+      }, 2500);
+
+      daemonProc.stdout?.on("data", (chunk) => {
+        daemonStdoutBuf += String(chunk || "");
+        let nl = daemonStdoutBuf.indexOf("\n");
+        while (nl >= 0) {
+          const line = daemonStdoutBuf.slice(0, nl);
+          daemonStdoutBuf = daemonStdoutBuf.slice(nl + 1);
+          handleDaemonLine(line);
+          if (daemonReady && !settled) {
+            clearTimeout(readyTimer);
+            finish({ ok: true, mode: "daemon" });
+          }
+          nl = daemonStdoutBuf.indexOf("\n");
+        }
+      });
+
+      daemonProc.on("exit", () => {
+        clearTimeout(readyTimer);
+        daemonProc = null;
+        daemonReady = false;
+        daemonFaulted = true;
+        rejectAllPending("input_listener_unavailable", "Windows Computer Use helper daemon exited unexpectedly.");
+        try {
+          onDaemonEvent?.({ event: "listener_fault", errorCode: "input_listener_unavailable" });
+        } catch (_e) {
+          /* ignore */
+        }
+        finish({ ok: false, errorCode: "input_listener_unavailable", error: "Windows helper daemon exited during startup." });
+      });
+
+      daemonProc.on("error", (err) => {
+        clearTimeout(readyTimer);
+        daemonProc = null;
+        daemonReady = false;
+        daemonFaulted = true;
+        rejectAllPending("helper_exec_failed", err?.message || String(err));
+        finish({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
+      });
+    });
+
+    return daemonStartPromise;
+  }
+
+  function sendDaemonCommand(args, timeoutMs = 8000) {
+    return ensureDaemonStarted().then((started) => {
+      if (!started.ok) return started;
+      if (!daemonProc || daemonProc.killed || !daemonProc.stdin || daemonProc.stdin.destroyed) {
+        return {
+          ok: false,
+          errorCode: "input_listener_unavailable",
+          error: "Windows Computer Use helper daemon stdin unavailable.",
+        };
+      }
+      const reqId = String(++daemonSeq);
+      const cmd = String(args[0] || "");
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          pendingReqs.delete(reqId);
+          resolve({
+            ok: false,
+            errorCode: "helper_timeout",
+            error: `Windows Computer Use daemon command '${cmd}' timed out after ${timeoutMs}ms.`,
+          });
+        }, timeoutMs);
+        pendingReqs.set(reqId, { resolve, timer, cmd });
+        const line = [reqId, ...args.map((a) => String(a).replace(/[\t\r\n]/g, " "))].join("\t") + "\n";
+        try {
+          daemonProc.stdin.write(line);
+        } catch (err) {
+          clearTimeout(timer);
+          pendingReqs.delete(reqId);
+          resolve({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
+        }
+      });
+    });
+  }
+
+  function invokeHelperSync(args) {
     const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
     if (!resolved.exists) {
       return {
@@ -84,21 +301,43 @@ function createWindowsComputerUseBackend(deps = {}) {
     }
   }
 
-  function getStatus() {
-    const res = invokeHelper(["status"]);
-    if (!res.ok) {
+  function invokeCommand(args, timeoutMs = 8000) {
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    if (!resolved.exists) {
+      return {
+        ok: false,
+        errorCode: "native_helper_missing",
+        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+      };
+    }
+    if (useDaemon) {
+      return sendDaemonCommand(args, timeoutMs);
+    }
+    return invokeHelperSync(args);
+  }
+
+  function formatStatusFromRaw(res) {
+    if (!res || !res.ok) {
       return {
         nativeAvailable: false,
-        nativeError: res.error || "Windows Computer Use helper unavailable",
-        nativeErrorCode: res.errorCode || "native_helper_missing",
+        nativeError: res?.error || "Windows Computer Use helper unavailable",
+        nativeErrorCode: res?.errorCode || "native_helper_missing",
         inputDesktopAccessible: false,
         elevated: null,
         foregroundElevated: null,
         sessionId: null,
+        listenerHealthy: false,
+        faultListenerLost: Boolean(daemonFaulted),
+        controlEpoch: 1,
+        cooldownRemainingMs: 0,
+        foregroundWindow: null,
         uipiNotice: "Windows 非提权（Medium Integrity）进程受 UIPI 限制，无法向管理员提权（Elevated）窗口注入键鼠事件。",
         cursor: null,
       };
     }
+    const listenerHealthy = useDaemon
+      ? Boolean(daemonReady && !daemonFaulted && res.listenerHealthy !== false)
+      : true;
     return {
       nativeAvailable: true,
       nativeError: null,
@@ -107,6 +346,17 @@ function createWindowsComputerUseBackend(deps = {}) {
       elevated: Boolean(res.elevated),
       foregroundElevated: typeof res.foregroundElevated === "boolean" ? res.foregroundElevated : null,
       sessionId: typeof res.sessionId === "number" ? res.sessionId : null,
+      daemonMode: Boolean(res.daemonMode),
+      listenerHealthy,
+      hooksInstalled: typeof res.hooksInstalled === "boolean" ? res.hooksInstalled : null,
+      rawInputInstalled: typeof res.rawInputInstalled === "boolean" ? res.rawInputInstalled : null,
+      faultListenerLost: Boolean(res.faultListenerLost || daemonFaulted),
+      controlEpoch: Number.isFinite(Number(res.controlEpoch)) ? Number(res.controlEpoch) : 1,
+      cooldownRemainingMs: Number.isFinite(Number(res.cooldownRemainingMs)) ? Math.max(0, Number(res.cooldownRemainingMs)) : 0,
+      lastPreemptAtMs: Number.isFinite(Number(res.lastPreemptAtMs)) ? Number(res.lastPreemptAtMs) : 0,
+      lastPreemptKind: typeof res.lastPreemptKind === "string" ? res.lastPreemptKind : "none",
+      ownEchoCount: Number.isFinite(Number(res.ownEchoCount)) ? Number(res.ownEchoCount) : 0,
+      foregroundWindow: res.foregroundWindow || null,
       uipiNotice: res.elevated
         ? "当前进程处于管理员提权状态（High Integrity）。"
         : "当前进程处于标准用户权限（Medium Integrity），受 Windows UIPI 限制无法向管理员提权窗口或 UAC 安全桌面发送输入。",
@@ -120,6 +370,71 @@ function createWindowsComputerUseBackend(deps = {}) {
         height: res.virtualHeight,
       },
     };
+  }
+
+  function getStatus() {
+    if (useDaemon && daemonProc && !daemonProc.killed && cachedDaemonStatus) {
+      // Trigger non-blocking background refresh so sync callers stay fast
+      void sendDaemonCommand(["status"], 2000).catch(() => {});
+      return formatStatusFromRaw(cachedDaemonStatus);
+    }
+    const res = invokeHelperSync(["status"]);
+    return formatStatusFromRaw(res);
+  }
+
+  async function startMonitor() {
+    if (!useDaemon) return { ok: true, listenerHealthy: true };
+    const started = await ensureDaemonStarted();
+    if (!started.ok) return started;
+    const st = await sendDaemonCommand(["status"], 3000);
+    return {
+      ok: Boolean(st?.ok && st.listenerHealthy !== false),
+      listenerHealthy: Boolean(st?.ok && st.listenerHealthy !== false),
+      faultListenerLost: Boolean(st?.faultListenerLost),
+      ...(st?.ok ? {} : { errorCode: st?.errorCode || "input_listener_unavailable", error: st?.error }),
+    };
+  }
+
+  function stopMonitor() {
+    if (!daemonProc) return { ok: true };
+    const proc = daemonProc;
+    daemonProc = null;
+    daemonReady = false;
+    try {
+      proc.stdin?.write(`0\tshutdown\n`);
+      proc.stdin?.end();
+    } catch (_e) {
+      try {
+        proc.kill();
+      } catch (_k) {
+        /* ignore */
+      }
+    }
+    rejectAllPending("cancelled", "Windows helper daemon stopped.");
+    return { ok: true };
+  }
+
+  async function getForegroundWindow() {
+    if (useDaemon && daemonReady) {
+      const res = await sendDaemonCommand(["foreground"], 2000);
+      return res?.foregroundWindow || null;
+    }
+    const st = getStatus();
+    return st.foregroundWindow || null;
+  }
+
+  function cancelActive(reason = "cancelled") {
+    if (useDaemon && daemonProc && !daemonProc.killed) {
+      return sendDaemonCommand(["cancel"], 2000).then((res) => ({ ok: true, ...res, reason }));
+    }
+    return { ok: true, releasedInputs: [], reason };
+  }
+
+  function emergencyRelease(reason = "emergency_stop") {
+    if (useDaemon && daemonProc && !daemonProc.killed) {
+      return sendDaemonCommand(["emergency-release"], 2000).then((res) => ({ ok: true, ...res, reason }));
+    }
+    return { ok: true, releasedInputs: [], reason };
   }
 
   async function captureDisplay(display) {
@@ -195,48 +510,77 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function moveMouse(point) {
-    return invokeHelper(["move", String(point.globalPhysicalX), String(point.globalPhysicalY)]);
+    return invokeCommand(["move", String(point.globalPhysicalX), String(point.globalPhysicalY)]);
   }
 
-  function clickMouse(point, { buttonIndex, clickCount, modifierMask }) {
-    return invokeHelper([
+  function clickMouse(point, { buttonIndex, clickCount, modifierMask, restoreCursor = false }) {
+    return invokeCommand([
       "click",
       String(point.globalPhysicalX),
       String(point.globalPhysicalY),
       String(buttonIndex),
       String(clickCount),
       String(modifierMask),
+      restoreCursor ? "1" : "0",
     ]);
   }
 
-  function scrollMouse(point, { deltaX, deltaY }) {
-    return invokeHelper([
+  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask }) {
+    return invokeCommand(
+      [
+        "drag",
+        String(fromPoint.globalPhysicalX),
+        String(fromPoint.globalPhysicalY),
+        String(toPoint.globalPhysicalX),
+        String(toPoint.globalPhysicalY),
+        String(buttonIndex),
+        String(durationMs),
+        String(modifierMask),
+      ],
+      Math.max(8000, Number(durationMs || 400) + 4000),
+    );
+  }
+
+  function scrollMouse(point, { deltaX, deltaY, restoreCursor = false }) {
+    return invokeCommand([
       "scroll",
       String(point.globalPhysicalX),
       String(point.globalPhysicalY),
       String(deltaX),
       String(deltaY),
+      restoreCursor ? "1" : "0",
     ]);
   }
 
   function typeText(text) {
     const b64 = Buffer.from(String(text), "utf8").toString("base64");
-    return invokeHelper(["type-b64", b64]);
+    return invokeCommand(["type-b64", b64], 20000);
   }
 
   function pressKey({ keyCode, modifierMask }) {
-    return invokeHelper(["press", String(keyCode), String(modifierMask)]);
+    return invokeCommand(["press", String(keyCode), String(modifierMask)]);
+  }
+
+  function destroy() {
+    stopMonitor();
   }
 
   return {
     platform: "win32",
     getStatus,
+    startMonitor,
+    stopMonitor,
+    getForegroundWindow,
+    cancelActive,
+    emergencyRelease,
     captureDisplay,
     moveMouse,
     clickMouse,
+    dragMouse,
     scrollMouse,
     typeText,
     pressKey,
+    destroy,
   };
 }
 

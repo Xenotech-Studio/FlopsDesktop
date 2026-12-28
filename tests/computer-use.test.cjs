@@ -435,3 +435,262 @@ test("Unsupported platforms (linux) degrade cleanly and desktop wiring preserves
   assert.match(pkgSrc, /computer-use\.exe/);
   assert.match(gitignoreSrc, /native\/computer-use\/bin\//);
 });
+
+test("Shared control enforces fail-closed listener gate, cooldown, frame_generation, foreground_pid, drag, AI cursor overlay, and POST /cancel even for v1 callers", async () => {
+  const { EventEmitter } = require("node:events");
+  let storedEnabled = true;
+  let listenerHealthy = true;
+  let faultListenerLost = false;
+  let cooldownRemainingMs = 0;
+  let foregroundWindow = { pid: 1111, app_name: "SafeSandbox", title: "Test" };
+  let releasedCalls = 0;
+  let cancelCalls = 0;
+  let dragCalls = [];
+  const cursorEvents = [];
+  const hudEvents = [];
+
+  class FakeOverlayWindow {
+    constructor(opts) {
+      this.options = opts;
+      this._destroyed = false;
+      this.visible = false;
+      this.ignoreMouseEvents = false;
+      this._finish = [];
+      this.webContents = {
+        isDestroyed: () => this._destroyed,
+        once: (ev, fn) => { if (ev === "did-finish-load") this._finish.push(fn); },
+        send: (ch, payload) => {
+          if (ch === "computer-use:cursor:update") cursorEvents.push(payload);
+          if (ch === "computer-use:hud:update") hudEvents.push(payload);
+        },
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents(flag) { this.ignoreMouseEvents = Boolean(flag); }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setContentProtection() {}
+    setBounds() {}
+    loadFile() { for (const fn of this._finish.splice(0)) fn(); }
+    on() {}
+    showInactive() { this.visible = true; }
+    hide() { this.visible = false; }
+    destroy() { this._destroyed = true; this.visible = false; }
+  }
+
+  const fakeScreen = Object.assign(new EventEmitter(), makeFakeScreen());
+  const controller = createComputerUseController({
+    BrowserWindow: FakeOverlayWindow,
+    screen: fakeScreen,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: storedEnabled }),
+      writeWindowCloseSetting: (patch) => {
+        if (Object.prototype.hasOwnProperty.call(patch, "computerUseEnabled")) {
+          storedEnabled = Boolean(patch.computerUseEnabled);
+        }
+      },
+    },
+    platform: "darwin",
+    backendOverride: {
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true, status: "granted" },
+        screenRecording: { granted: true, status: "granted" },
+        listenerHealthy,
+        faultListenerLost,
+        cooldownRemainingMs,
+        controlEpoch: 1,
+        foregroundWindow,
+      }),
+      startMonitor: () => (listenerHealthy ? { ok: true, listenerHealthy: true } : { ok: false, errorCode: "input_listener_unavailable" }),
+      stopMonitor: () => ({ ok: true }),
+      getForegroundWindow: () => foregroundWindow,
+      cancelActive: () => { cancelCalls += 1; return { ok: true, releasedInputs: ["mouse:left"] }; },
+      emergencyRelease: () => { releasedCalls += 1; return { ok: true, releasedInputs: ["modifier:cmd"] }; },
+      captureDisplay: async (d) => ({
+        ok: true,
+        base64: Buffer.from("png").toString("base64"),
+        display_id: d.display_id,
+        logical_width: d.logical_width,
+        logical_height: d.logical_height,
+      }),
+      moveMouse: () => ({ ok: true }),
+      clickMouse: (_pt, opts) => ({ ok: true, cursorRestored: Boolean(opts.restoreCursor) }),
+      dragMouse: (from, to, opts) => {
+        dragCalls.push({ from, to, opts });
+        return { ok: true, steps: 20 };
+      },
+      scrollMouse: () => ({ ok: true }),
+      typeText: () => ({ ok: true }),
+      pressKey: () => ({ ok: true }),
+    },
+  });
+
+  const info = await controller.startBridgeServer();
+  try {
+    // 1. Screenshot returns frame_generation + display_topology_hash + foreground_window and hides AI cursor
+    const shot = await controller.execCommand("screenshot", {});
+    assert.equal(shot.ok, true);
+    assert.ok(typeof shot.frame_generation === "string" && shot.frame_generation.includes(":"));
+    assert.ok(typeof shot.display_topology_hash === "string" && shot.display_topology_hash.length === 12);
+    assert.equal(shot.foreground_window.pid, 1111);
+
+    // 2. Drag succeeds with valid expected_frame_generation and renders AI drag cursor overlay
+    const dragOk = await controller.execCommand("mouse_drag", {
+      from_x: 100,
+      from_y: 100,
+      to_x: 300,
+      to_y: 250,
+      duration_ms: 350,
+      expected_frame_generation: shot.frame_generation,
+      expected_foreground_pid: 1111,
+    });
+    assert.equal(dragOk.ok, true);
+    assert.equal(dragCalls.length, 1);
+    assert.ok(cursorEvents.some((e) => e.visible === true && e.drag && e.drag.fromX === 100));
+
+    // 3. Stale frame_generation is rejected after display topology event
+    fakeScreen.emit("display-metrics-changed");
+    const staleClick = await controller.execCommand("mouse_click", {
+      x: 50,
+      y: 50,
+      expected_frame_generation: shot.frame_generation,
+    });
+    assert.equal(staleClick.ok, false);
+    assert.equal(staleClick.errorCode, "stale_frame_generation");
+
+    // 4. Foreground PID mismatch blocks typing into wrong window
+    foregroundWindow = { pid: 9999, app_name: "Terminal", title: "zsh" };
+    const wrongFg = await controller.execCommand("type", {
+      text: "rm -rf",
+      expected_foreground_pid: 1111,
+    });
+    assert.equal(wrongFg.ok, false);
+    assert.equal(wrongFg.errorCode, "foreground_window_changed");
+
+    // 5. Old v1 callers (omitting expected_frame_generation) STILL cannot bypass cooldown or listener fault!
+    cooldownRemainingMs = 1200;
+    const v1DuringCooldown = await controller.execCommand("mouse_click", { x: 10, y: 10 });
+    assert.equal(v1DuringCooldown.ok, false);
+    assert.equal(v1DuringCooldown.errorCode, "user_cooldown_active");
+    assert.equal(v1DuringCooldown.retry_after_ms, 1200);
+    cooldownRemainingMs = 0;
+
+    listenerHealthy = false;
+    faultListenerLost = true;
+    const v1DuringFault = await controller.execCommand("type", { text: "hello" });
+    assert.equal(v1DuringFault.ok, false);
+    assert.equal(v1DuringFault.errorCode, "input_listener_unavailable");
+    assert.equal(controller.getStateSnapshot().control_state, "fault_listener_lost");
+
+    listenerHealthy = true;
+    faultListenerLost = false;
+
+    // 6. POST /cancel endpoint requires auth and triggers native cancel + key release
+    const cancelRes = await httpJson(`${info.url}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Flops-Computer-Use-Token": info.token },
+      body: { task_id: "t-99", reason: "cancel_tool" },
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.body.result.ok, true);
+    assert.equal(cancelCalls, 1);
+
+    // 7. Disabling triggers emergencyRelease
+    controller.setEnabled(false);
+    assert.ok(releasedCalls >= 1);
+  } finally {
+    controller.destroy();
+  }
+});
+
+test("Windows daemon backend handles NDJSON commands, drag, and unsolicited user_preempted / listener_fault events", async () => {
+  const { EventEmitter } = require("node:events");
+  const written = [];
+  const events = [];
+
+  class FakeChildProc extends EventEmitter {
+    constructor() {
+      super();
+      this.killed = false;
+      this.stdout = new EventEmitter();
+      this.stdin = {
+        destroyed: false,
+        write: (line) => {
+          written.push(line);
+          const parts = line.trim().split("\t");
+          const [id, cmd] = parts;
+          if (cmd === "drag") {
+            setImmediate(() => {
+              this.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, steps: 18, controlEpoch: 2 } })}\n`);
+            });
+          } else if (cmd === "status") {
+            setImmediate(() => {
+              this.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 2 } })}\n`);
+            });
+          } else if (cmd === "cancel") {
+            setImmediate(() => {
+              this.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, releasedInputs: ["mouse:left"] } })}\n`);
+            });
+          }
+        },
+        end: () => {},
+      };
+    }
+    kill() { this.killed = true; }
+  }
+
+  let fakeProc = null;
+  const winBackend = createWindowsComputerUseBackend({
+    fsImpl: { existsSync: () => true },
+    useDaemon: true,
+    onDaemonEvent: (ev) => events.push(ev),
+    spawnImpl: (_exe, args) => {
+      assert.deepEqual(args, ["--daemon"]);
+      fakeProc = new FakeChildProc();
+      setImmediate(() => {
+        fakeProc.stdout.emit(
+          "data",
+          `${JSON.stringify({ event: "ready", status: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1 } })}\n`,
+        );
+      });
+      return fakeProc;
+    },
+  });
+
+  try {
+    const mon = await winBackend.startMonitor();
+    assert.equal(mon.ok, true);
+    assert.equal(mon.listenerHealthy, true);
+
+    const dragRes = await winBackend.dragMouse(
+      { globalPhysicalX: 100, globalPhysicalY: 200 },
+      { globalPhysicalX: 400, globalPhysicalY: 500 },
+      { buttonIndex: 0, durationMs: 300, modifierMask: 0 },
+    );
+    assert.equal(dragRes.ok, true);
+    assert.ok(written.some((w) => w.includes("\tdrag\t100\t200\t400\t500\t0\t300\t0")));
+
+    // Simulate unsolicited physical preemption event from Win32 hook thread
+    fakeProc.stdout.emit(
+      "data",
+      `${JSON.stringify({ event: "user_preempted", controlEpoch: 3, preemptKind: "keyboard", retryAfterMs: 2000 })}\n`,
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event, "user_preempted");
+
+    // Simulate silent unhook listener fault event -> status flips to listenerHealthy=false
+    fakeProc.stdout.emit(
+      "data",
+      `${JSON.stringify({ event: "listener_fault", errorCode: "input_listener_unavailable" })}\n`,
+    );
+    const st = winBackend.getStatus();
+    assert.equal(st.listenerHealthy, false);
+    assert.equal(st.faultListenerLost, true);
+
+    const cancelRes = await winBackend.cancelActive("cancel_tool");
+    assert.deepEqual(cancelRes.releasedInputs, ["mouse:left"]);
+  } finally {
+    winBackend.destroy();
+  }
+});
