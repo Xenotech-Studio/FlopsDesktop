@@ -72,7 +72,9 @@ function createComputerUseController(deps = {}) {
   let frameSeq = 1;
   let lastTopologyHash = "";
   let lastObservedNativeEpoch = 1;
-  let activeInputTask = null; // { taskId, command, startedAt }
+  let globalCancelEpoch = 0;
+  let toggleGen = 0;
+  let activeInputTask = null; // { taskId, command, startedAt, cancelled, cancelReason }
   let screenListenersBound = false;
   let powerListenersBound = false;
   const cancelledTaskIds = new Set();
@@ -240,6 +242,7 @@ function createComputerUseController(deps = {}) {
   function writeEnabledSetting(enabled) {
     if (!supported) return false;
     const next = Boolean(enabled);
+    const myToggleGen = ++toggleGen;
     try {
       settings?.writeWindowCloseSetting?.({ computerUseEnabled: next });
     } catch (_e) {
@@ -247,8 +250,14 @@ function createComputerUseController(deps = {}) {
     }
     bumpFrameGeneration(next ? "enabled" : "disabled");
     if (!next) {
+      // Immediately invalidate any in-flight task suspended in safety-gate await (P0-A)
+      globalCancelEpoch += 1;
+      if (activeInputTask) {
+        activeInputTask.cancelled = true;
+        activeInputTask.cancelReason = "disabled";
+      }
       // Ordered shutdown: stopMonitor on Windows sends emergency-release + shutdown with grace;
-      // on macOS signal cancel + release then stop monitor cleanly.
+      // on macOS signal cancel + release then stop monitor ONLY if user hasn't re-enabled (P1-1).
       try {
         void backend?.cancelActive?.("disabled");
       } catch (_e) {
@@ -265,8 +274,9 @@ function createComputerUseController(deps = {}) {
           void Promise.resolve(backend?.emergencyRelease?.("disabled"))
             .catch(() => {})
             .finally(() => {
+              if (toggleGen !== myToggleGen || readEnabledSetting()) return;
               try {
-                backend?.stopMonitor?.();
+                void Promise.resolve(backend?.stopMonitor?.()).catch(() => {});
               } catch (_e2) {
                 /* ignore */
               }
@@ -282,7 +292,7 @@ function createComputerUseController(deps = {}) {
         void Promise.resolve(backend?.startMonitor?.({ explicitReset: true }))
           .catch(() => {})
           .finally(() => {
-            if (!destroyed) broadcastState();
+            if (!destroyed && toggleGen === myToggleGen) broadcastState();
           });
       } catch (_e) {
         /* ignore */
@@ -766,6 +776,15 @@ function createComputerUseController(deps = {}) {
           released_inputs: [],
         };
       }
+      activeInputTask.cancelled = true;
+      activeInputTask.cancelReason = reason;
+    } else {
+      // Global cancel (WS disconnect / lock-screen / emergency stop): invalidate any task awaiting safety gates!
+      globalCancelEpoch += 1;
+      if (activeInputTask) {
+        activeInputTask.cancelled = true;
+        activeInputTask.cancelReason = reason;
+      }
     }
 
     bumpFrameGeneration(reason);
@@ -855,19 +874,29 @@ function createComputerUseController(deps = {}) {
       };
     }
 
-    const myTask = { taskId: tid, command, startedAt: now() };
+    const myTask = { taskId: tid, command, startedAt: now(), cancelled: false, cancelReason: "" };
+    const startGlobalCancelEpoch = globalCancelEpoch;
     activeInputTask = myTask;
     broadcastState();
     try {
       const gate = await requireInputSafetyGates(args);
       if (!gate.ok) return gate;
 
-      // Re-check cancellation that may have arrived while awaiting safety gates
-      if (tid && cancelledTaskIds.has(tid)) {
+      // Re-check enabled state & global/per-task cancellation that may have arrived while awaiting safety gates (P0-A)
+      if (!readEnabledSetting()) {
         return {
           ok: false,
-          errorCode: "cancelled",
-          error: "Desktop control task was cancelled while awaiting safety gates.",
+          errorCode: "computer_use_not_enabled",
+          error: "目标桌面端已在等待安全门禁期间关闭「桌面控制（Computer Use）」开关，已拦截本次输入。",
+          frame_generation: getFrameGeneration(),
+        };
+      }
+      if (myTask.cancelled || globalCancelEpoch !== startGlobalCancelEpoch || (tid && cancelledTaskIds.has(tid))) {
+        const cancelCode = myTask.cancelReason === "session_locked" ? "session_locked" : "cancelled";
+        return {
+          ok: false,
+          errorCode: cancelCode,
+          error: `Desktop control task was aborted (${myTask.cancelReason || "cancelled"}) while awaiting safety gates.`,
           frame_generation: getFrameGeneration(),
         };
       }

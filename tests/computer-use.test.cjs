@@ -134,8 +134,11 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
       getMediaAccessStatus: () => (screenRecordingGranted ? "granted" : "denied"),
     },
     loadAddon: () => ({
+      abiVersion: 2,
+      setEventCallback: () => ({ ok: true }),
       getStatus: () => ({
         ok: true,
+        abiVersion: 2,
         pid: 123,
         processPath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
         responsiblePid: 123,
@@ -150,7 +153,7 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
         cursorY: 84,
       }),
       startMonitor: async () => ({ ok: true, listenerHealthy: true, faultListenerLost: false }),
-      stopMonitor: () => ({ ok: true }),
+      stopMonitor: async () => ({ ok: true }),
       moveMouse: (x, y) => { addonCalls.push(["move", x, y]); return { ok: true, x, y }; },
       clickMouse: (...a) => { addonCalls.push(["click", ...a]); return { ok: true }; },
       scrollMouse: (...a) => { addonCalls.push(["scroll", ...a]); return { ok: true }; },
@@ -659,18 +662,23 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
 test("Security regression checks: macOS fail-closed addon, powerMonitor lock/unlock, concurrent single-flight, and Windows daemon lifecycle", async () => {
   const { EventEmitter } = require("node:events");
 
-  // A. Outdated macOS addon lacking startMonitor MUST fail-closed (never listenerHealthy=true)
+  // A. Outdated macOS addon (even if it has legacy sync startMonitor!) MUST fail-closed with native_abi_mismatch (P0-D)
   const outdatedMacBackend = createMacosComputerUseBackend({
     loadAddon: () => ({
-      getStatus: () => ({ ok: true, accessibilityGranted: true, screenRecordingGranted: true }),
+      getStatus: () => ({ ok: true, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true }),
+      startMonitor: () => ({ ok: true, listenerHealthy: true }),
     }),
   });
   const outdatedStatus = outdatedMacBackend.getStatus();
   assert.equal(outdatedStatus.listenerHealthy, false);
   assert.equal(outdatedStatus.faultListenerLost, true);
+  assert.equal(outdatedStatus.abiMismatch, true);
   const outdatedMon = await outdatedMacBackend.startMonitor();
   assert.equal(outdatedMon.ok, false);
-  assert.equal(outdatedMon.errorCode, "input_listener_unavailable");
+  assert.equal(outdatedMon.errorCode, "native_abi_mismatch");
+  const outdatedMove = outdatedMacBackend.moveMouse({ globalLogicalX: 10, globalLogicalY: 10 });
+  assert.equal(outdatedMove.ok, false);
+  assert.equal(outdatedMove.errorCode, "native_abi_mismatch");
 
   // B. powerMonitor lock-screen/unlock-screen and synchronous single-flight lock before async safety gates
   const fakeScreen = makeFakeScreen();
@@ -811,6 +819,171 @@ test("Security regression checks: macOS fail-closed addon, powerMonitor lock/unl
   spawned[1].emit("exit", 0);
   assert.equal(events.length, 0, "intentional stopMonitor must not emit listener_fault");
   assert.ok(spawned[1].written.some((w) => w.includes("emergency-release") && w.includes("shutdown")));
+});
+
+test("Re-review P0-A/C/D and P1-1/2 regressions: gate-await cancel/stop, rapid disable->enable toggle, Windows fault lock & hooksOk=false cleanup", async () => {
+  const { EventEmitter } = require("node:events");
+
+  // 1. P0-A: Emergency stop, WS disconnect, or lock-screen arriving during safety-gate await MUST block execFn()
+  let enabled = true;
+  let gateResolver = null;
+  let clickExecuted = 0;
+  let stopMonitorCount = 0;
+  let releaseResolver = null;
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    screen: makeFakeScreen(),
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: {
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true },
+        screenRecording: { granted: true },
+        listenerHealthy: true,
+        faultListenerLost: false,
+        controlEpoch: 1,
+        cooldownRemainingMs: 0,
+        foregroundWindow: { pid: 100, app_name: "App" },
+      }),
+      startMonitor: async () => {
+        if (gateResolver === "hold") {
+          await new Promise((r) => { gateResolver = r; });
+        }
+        return { ok: true, listenerHealthy: true };
+      },
+      stopMonitor: async () => { stopMonitorCount += 1; return { ok: true }; },
+      getForegroundWindow: async () => ({ pid: 100, app_name: "App" }),
+      cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => {
+        if (releaseResolver === "hold") {
+          await new Promise((r) => { releaseResolver = r; });
+        }
+        return { ok: true, releasedInputs: [] };
+      },
+      clickMouse: async () => { clickExecuted += 1; return { ok: true }; },
+      destroy: () => {},
+    },
+  });
+
+  try {
+    // P0-A(1): Global cancelActiveInput("", "ws_disconnected") during gate await blocks input (even with empty task_id!)
+    gateResolver = "hold";
+    const p1 = ctrl.execCommand("mouse_click", { x: 10, y: 10 }, { taskId: "" });
+    await ctrl.cancelActiveInput("", "ws_disconnected");
+    if (typeof gateResolver === "function") gateResolver();
+    const r1 = await p1;
+    assert.equal(r1.ok, false);
+    assert.equal(r1.errorCode, "cancelled");
+    assert.equal(clickExecuted, 0, "global cancel during gate await must prevent native click");
+
+    // P0-A(2): Emergency stop (setEnabled(false)) during gate await blocks input
+    gateResolver = "hold";
+    const p2 = ctrl.execCommand("mouse_click", { x: 10, y: 10 }, { taskId: "t-stop" });
+    ctrl.setEnabled(false);
+    if (typeof gateResolver === "function") gateResolver();
+    const r2 = await p2;
+    assert.equal(r2.ok, false);
+    assert.equal(r2.errorCode, "computer_use_not_enabled");
+    assert.equal(clickExecuted, 0, "emergency stop during gate await must prevent native click");
+
+    // P1-1: Rapid disable -> enable MUST NOT let old emergencyRelease().finally() kill new monitor
+    enabled = true;
+    stopMonitorCount = 0;
+    releaseResolver = "hold";
+    ctrl.setEnabled(false); // starts slow emergencyRelease
+    ctrl.setEnabled(true);  // user rapidly re-enables before old emergencyRelease resolves
+    if (typeof releaseResolver === "function") releaseResolver();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stopMonitorCount, 0, "stale disable .finally() must not call stopMonitor after re-enable");
+  } finally {
+    ctrl.destroy();
+  }
+
+  // 2. P0-C & P1-2: Windows daemon crash -> explicitReset:false stays fail-closed; stopMonitor clears daemonStartPromise; hooksOk=false kills child
+  const spawned = [];
+  class WinMockProc extends EventEmitter {
+    constructor(mode) {
+      super();
+      this.killed = false;
+      this.written = [];
+      this.stdout = new EventEmitter();
+      this.stdin = {
+        destroyed: false,
+        write: (s) => {
+          this.written.push(s);
+          const parts = s.trim().split("\t");
+          if (parts[1] === "status") {
+            setImmediate(() => {
+              this.stdout.emit("data", `${JSON.stringify({ id: parts[0], result: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1 } })}\n`);
+            });
+          }
+        },
+        end: () => { this.stdin.destroyed = true; },
+      };
+      if (mode === "ok") {
+        setImmediate(() => {
+          this.stdout.emit("data", `${JSON.stringify({ event: "ready", status: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1 } })}\n`);
+        });
+      } else if (mode === "hooks_failed") {
+        setImmediate(() => {
+          this.stdout.emit("data", `${JSON.stringify({ event: "ready", status: { ok: true, inputDesktopAccessible: true, listenerHealthy: false, faultListenerLost: true, hooksInstalled: false, daemonMode: true, controlEpoch: 1 } })}\n`);
+        });
+      }
+    }
+    kill() { this.killed = true; }
+  }
+
+  const modes = ["hooks_failed", "ok", "pending", "ok"];
+  let modeIdx = 0;
+  const winBackend = createWindowsComputerUseBackend({
+    fsImpl: { existsSync: () => true },
+    useDaemon: true,
+    daemonStartupTimeoutMs: 200,
+    spawnImpl: () => {
+      const p = new WinMockProc(modes[modeIdx++] || "ok");
+      spawned.push(p);
+      return p;
+    },
+  });
+
+  // P1-2(a): hooksOk === false immediately terminates broken daemon (no leak) & leaves daemonFaulted=true
+  const hooksFail = await winBackend.startMonitor({ explicitReset: true });
+  assert.equal(hooksFail.ok, false);
+  assert.equal(hooksFail.errorCode, "input_listener_unavailable");
+  assert.ok(spawned[0].written.some((w) => w.includes("shutdown")), "hooksOk=false child must be terminated immediately");
+
+  // P0-C: Routine startMonitor({ explicitReset: false }) MUST NOT clear daemonFaulted or respawn daemon!
+  const blockedRoutine = await winBackend.startMonitor({ explicitReset: false });
+  assert.equal(blockedRoutine.ok, false);
+  assert.equal(blockedRoutine.errorCode, "input_listener_unavailable");
+  assert.equal(spawned.length, 1, "routine startMonitor must not respawn faulted daemon");
+
+  // Explicit reset recovers cleanly; unexpected crash locks fault again
+  const recovered = await winBackend.startMonitor({ explicitReset: true });
+  assert.equal(recovered.ok, true);
+  assert.equal(spawned.length, 2);
+  spawned[1].emit("exit", 1); // unexpected crash -> sets daemonFaulted=true
+  const afterCrashRoutine = await winBackend.startMonitor({ explicitReset: false });
+  assert.equal(afterCrashRoutine.ok, false);
+  assert.equal(afterCrashRoutine.errorCode, "input_listener_unavailable");
+  assert.equal(spawned.length, 2, "must remain fail-closed after crash until explicitReset");
+
+  // P1-2(b): stopMonitor() while startup is pending clears daemonStartPromise so immediate restart succeeds
+  const pendingStart = winBackend.startMonitor({ explicitReset: true }); // spawns modes[2] = "pending"
+  winBackend.stopMonitor(); // clears daemonStartPromise & stops spawned[2]
+  spawned[2].emit("exit", 0);
+  const pendingOut = await pendingStart;
+  assert.equal(pendingOut.ok, false);
+  const freshStart = await winBackend.startMonitor({ explicitReset: true }); // spawns modes[3] = "ok"
+  assert.equal(freshStart.ok, true);
+  assert.equal(spawned.length, 4);
+  winBackend.destroy();
 });
 
 test("Windows daemon backend handles NDJSON commands, drag, and unsolicited user_preempted / listener_fault events", async () => {

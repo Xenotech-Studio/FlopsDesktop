@@ -168,6 +168,19 @@ export default function ComputerUseSettings({ coreApi }) {
         />
       ) : null}
 
+      {isDarwin && enabled && state?.control_state === "fault_listener_lost" ? (
+        <div className="macos-cu-perms-footnote">
+          <p className="macos-cu-perms-subnote" role="alert">
+            <ShieldAlert size={12} aria-hidden />{" "}
+            {perms.abiMismatch
+              ? `macOS 原生模块版本过旧（ABI ${perms.nativeAbiVersion ?? 0}），已安全停用输入，请重新构建原生模块后重启。`
+              : perms.listenAccessGranted === false
+                ? "macOS 物理输入监听未就绪（已安全暂停输入）：请在「系统设置 → 隐私与安全性 → 输入监控」中勾选当前应用，再重新开启上方开关。"
+                : "macOS 物理输入监听异常（已安全暂停输入），请重新开启上方开关以恢复。"}
+          </p>
+        </div>
+      ) : null}
+
       {platform === "win32" && perms ? (
         <div className="macos-cu-perms-footnote">
           <p className="macos-cu-perms-subnote">

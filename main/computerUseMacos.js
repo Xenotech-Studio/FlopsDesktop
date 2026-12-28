@@ -3,6 +3,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+const REQUIRED_MACOS_NATIVE_ABI_VERSION = 2;
+
 function resolveMacosAddonPath({ appRoot = path.resolve(__dirname, ".."), arch = process.arch, fsImpl = fs } = {}) {
   const candidates = [
     path.join(appRoot, "native", "computer-use", "bin", arch, "computer_use.node"),
@@ -100,19 +102,32 @@ function createMacosComputerUseBackend(deps = {}) {
       screenStatus = screenRecordingGranted ? "granted" : "not-granted";
     }
 
-    // Strict fail-closed: if addon failed to load, getStatus threw, or addon does not report listenerHealthy boolean,
-    // treat physical input listener as unhealthy (NEVER default to true).
-    const hasMonitorSupport = Boolean(loaded.ok && typeof loaded.addon.startMonitor === "function");
+    // Strict fail-closed ABI check: reject outdated synchronous binaries (including v1 / pre-ABI-v2 addons
+    // that have startMonitor but lack async N-API, setEventCallback TSFN, or abiVersion >= 2).
+    const addonAbiVersion = loaded.ok
+      ? (Number.isFinite(Number(loaded.addon.abiVersion))
+          ? Number(loaded.addon.abiVersion)
+          : (Number.isFinite(Number(nativeStatus?.abiVersion)) ? Number(nativeStatus.abiVersion) : 0))
+      : 0;
+    const hasRequiredAbi = Boolean(
+      loaded.ok &&
+      addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
+      typeof loaded.addon.startMonitor === "function" &&
+      typeof loaded.addon.setEventCallback === "function",
+    );
+    const abiError = loaded.ok && !hasRequiredAbi
+      ? `Loaded macOS computer_use.node ABI version (${addonAbiVersion}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION} with async N-API & TSFN); rebuild with 'node scripts/build-computer-use.cjs'.`
+      : null;
     const listenerHealthy = Boolean(
       loaded.ok &&
-      hasMonitorSupport &&
+      hasRequiredAbi &&
       nativeStatus &&
       nativeStatus.listenerHealthy === true &&
       !nativeStatus.faultListenerLost,
     );
     const faultListenerLost = Boolean(
       !loaded.ok ||
-      !hasMonitorSupport ||
+      !hasRequiredAbi ||
       !nativeStatus ||
       statusError ||
       nativeStatus.faultListenerLost,
@@ -122,7 +137,9 @@ function createMacosComputerUseBackend(deps = {}) {
 
     return {
       nativeAvailable: loaded.ok,
-      nativeError: loaded.ok ? statusError : loaded.error,
+      nativeAbiVersion: addonAbiVersion,
+      abiMismatch: Boolean(loaded.ok && !hasRequiredAbi),
+      nativeError: loaded.ok ? (abiError || statusError) : loaded.error,
       accessibility: {
         granted: accessibilityGranted,
         status: accessibilityGranted ? "granted" : "not-granted",
@@ -179,14 +196,19 @@ function createMacosComputerUseBackend(deps = {}) {
         faultListenerLost: true,
       };
     }
-    if (typeof loaded.addon.startMonitor !== "function") {
-      // Strict fail-closed: an outdated addon without startMonitor cannot protect physical user control
+    const loadedAbi = Number.isFinite(Number(loaded.addon.abiVersion)) ? Number(loaded.addon.abiVersion) : 0;
+    if (
+      loadedAbi < REQUIRED_MACOS_NATIVE_ABI_VERSION ||
+      typeof loaded.addon.startMonitor !== "function" ||
+      typeof loaded.addon.setEventCallback !== "function"
+    ) {
+      // Strict fail-closed: outdated synchronous addon cannot protect physical user control or non-blocking cancel
       return {
         ok: false,
         listenerHealthy: false,
         faultListenerLost: true,
-        errorCode: "input_listener_unavailable",
-        error: "Loaded macOS computer_use.node lacks startMonitor; rebuild native addon (fail-closed).",
+        errorCode: "native_abi_mismatch",
+        error: `Loaded macOS computer_use.node ABI (${loadedAbi}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION}); rebuild native addon (fail-closed).`,
       };
     }
     try {
@@ -204,11 +226,11 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function stopMonitor() {
-    if (!addon || typeof addon.stopMonitor !== "function") return { ok: true };
+    if (!addon || typeof addon.stopMonitor !== "function") return Promise.resolve({ ok: true });
     try {
-      return addon.stopMonitor();
+      return Promise.resolve(addon.stopMonitor()).catch(() => ({ ok: true }));
     } catch (_e) {
-      return { ok: true };
+      return Promise.resolve({ ok: true });
     }
   }
 
@@ -334,6 +356,14 @@ function createMacosComputerUseBackend(deps = {}) {
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
     const perms = readPermissionsReadOnly();
+    if (perms.abiMismatch) {
+      return {
+        ok: false,
+        errorCode: "native_abi_mismatch",
+        error: perms.nativeError || "Loaded macOS computer_use.node ABI is outdated; rebuild native addon.",
+        permissions: perms,
+      };
+    }
     if (!perms.accessibility.granted) {
       return {
         ok: false,

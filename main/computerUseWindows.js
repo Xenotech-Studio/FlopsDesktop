@@ -190,6 +190,15 @@ function createWindowsComputerUseBackend(deps = {}) {
     if (!useDaemon) {
       return Promise.resolve({ ok: true, mode: "oneshot" });
     }
+    if (daemonFaulted) {
+      return Promise.resolve({
+        ok: false,
+        listenerHealthy: false,
+        faultListenerLost: true,
+        errorCode: "input_listener_unavailable",
+        error: "Windows physical input monitor previously faulted; explicit recovery is required before resuming (fail-closed).",
+      });
+    }
     if (daemonProc && !daemonProc.killed && daemonReady) {
       return Promise.resolve({ ok: true, mode: "daemon" });
     }
@@ -206,12 +215,15 @@ function createWindowsComputerUseBackend(deps = {}) {
       });
     }
 
-    daemonStartPromise = new Promise((resolve) => {
+    let myStartPromise = null;
+    myStartPromise = new Promise((resolve) => {
       let settled = false;
       const finish = (res) => {
         if (settled) return;
         settled = true;
-        daemonStartPromise = null;
+        if (daemonStartPromise === myStartPromise) {
+          daemonStartPromise = null;
+        }
         resolve(res);
       };
 
@@ -260,8 +272,17 @@ function createWindowsComputerUseBackend(deps = {}) {
           if (daemonReady && !settled) {
             clearTimeout(readyTimer);
             if (daemonFaulted) {
+              // Immediately terminate broken daemon when hooksOk === false so it never leaks
+              if (daemonProcState === procState) {
+                daemonProc = null;
+                daemonProcState = null;
+                daemonReady = false;
+              }
+              terminateChild(procState);
               finish({
                 ok: false,
+                listenerHealthy: false,
+                faultListenerLost: true,
                 errorCode: "input_listener_unavailable",
                 error: "Windows Computer Use daemon started but failed to install physical input hooks.",
               });
@@ -321,11 +342,15 @@ function createWindowsComputerUseBackend(deps = {}) {
       });
     });
 
-    return daemonStartPromise;
+    daemonStartPromise = myStartPromise;
+    return myStartPromise;
   }
 
-  function sendDaemonCommand(args, timeoutMs = 8000) {
-    return ensureDaemonStarted().then((started) => {
+  function sendDaemonCommand(args, timeoutMs = 8000, { allowWhenFaulted = false } = {}) {
+    const startStep = allowWhenFaulted && daemonProc && !daemonProc.killed && daemonReady
+      ? Promise.resolve({ ok: true, mode: "daemon" })
+      : ensureDaemonStarted();
+    return startStep.then((started) => {
       if (!started.ok) return started;
       if (!daemonProc || daemonProc.killed || !daemonProc.stdin || daemonProc.stdin.destroyed) {
         return {
@@ -488,7 +513,17 @@ function createWindowsComputerUseBackend(deps = {}) {
 
   async function startMonitor(options = {}) {
     if (!useDaemon) return { ok: true, listenerHealthy: true };
-    if (options && options.explicitReset === true && daemonFaulted) {
+    const explicitReset = Boolean(options && options.explicitReset === true);
+    if (daemonFaulted && !explicitReset) {
+      return {
+        ok: false,
+        listenerHealthy: false,
+        faultListenerLost: true,
+        errorCode: "input_listener_unavailable",
+        error: "Windows physical input monitor previously faulted; explicit recovery is required before resuming (fail-closed).",
+      };
+    }
+    if (explicitReset && daemonFaulted) {
       stopMonitor();
       daemonFaulted = false;
     }
@@ -504,7 +539,13 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function stopMonitor() {
-    if (!daemonProcState) return { ok: true };
+    daemonStartPromise = null;
+    if (!daemonProcState) {
+      daemonProc = null;
+      daemonReady = false;
+      daemonFaulted = false;
+      return { ok: true };
+    }
     const state = daemonProcState;
     daemonProc = null;
     daemonProcState = null;
@@ -526,14 +567,14 @@ function createWindowsComputerUseBackend(deps = {}) {
 
   function cancelActive(reason = "cancelled") {
     if (useDaemon && daemonProc && !daemonProc.killed) {
-      return sendDaemonCommand(["cancel"], 2000).then((res) => ({ ok: true, ...res, reason }));
+      return sendDaemonCommand(["cancel"], 2000, { allowWhenFaulted: true }).then((res) => ({ ok: true, ...res, reason }));
     }
     return { ok: true, cancelSignaled: true, releaseDeferred: false, releasedInputs: [], reason };
   }
 
   function emergencyRelease(reason = "emergency_stop") {
     if (useDaemon && daemonProc && !daemonProc.killed) {
-      return sendDaemonCommand(["emergency-release"], 2000).then((res) => ({ ok: Boolean(res?.ok !== false), ...res, reason }));
+      return sendDaemonCommand(["emergency-release"], 2000, { allowWhenFaulted: true }).then((res) => ({ ok: Boolean(res?.ok !== false), ...res, reason }));
     }
     return { ok: true, releasedInputs: [], reason };
   }

@@ -364,8 +364,13 @@ void MapPhysicalToVirtualAbsolute(double physX, double physY, LONG* outDx, LONG*
   *outDy = static_cast<LONG>(std::clamp(std::llround(ny), 0LL, 65535LL));
 }
 
-bool SendInputsChecked(std::vector<INPUT>& inputs, EchoMode echoMode = EchoMode::None) {
-  if (inputs.empty()) return true;
+struct SendInputsOutcome {
+  bool ok = false;
+  UINT sent = 0;
+};
+
+SendInputsOutcome SendInputsCheckedEx(std::vector<INPUT>& inputs, EchoMode echoMode = EchoMode::None) {
+  if (inputs.empty()) return SendInputsOutcome{true, 0};
   for (auto& in : inputs) {
     if (in.type == INPUT_MOUSE) {
       in.mi.dwExtraInfo = gEventMagic;
@@ -378,7 +383,7 @@ bool SendInputsChecked(std::vector<INPUT>& inputs, EchoMode echoMode = EchoMode:
 
   UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
   if (sent != inputs.size()) {
-    return false;
+    return SendInputsOutcome{false, sent};
   }
 
   // In daemon mode, verify the specific WH_MOUSE_LL or WH_KEYBOARD_LL hook echoed our dwExtraInfo
@@ -394,15 +399,19 @@ bool SendInputsChecked(std::vector<INPUT>& inputs, EchoMode echoMode = EchoMode:
       // Do NOT falsely poison listener as permanently faulted if foreground window is UIPI-elevated
       // or interactive desktop just locked (SendInput to elevated window can be silently dropped).
       if (!IsInputDesktopAccessible() || IsTargetWindowUipiBlocked(GetForegroundWindow())) {
-        return false;
+        return SendInputsOutcome{false, sent};
       }
       gFaultListenerLost.store(true, std::memory_order_release);
       gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
       gCancelRequested.store(true, std::memory_order_release);
-      return false;
+      return SendInputsOutcome{false, sent};
     }
   }
-  return true;
+  return SendInputsOutcome{true, sent};
+}
+
+bool SendInputsChecked(std::vector<INPUT>& inputs, EchoMode echoMode = EchoMode::None) {
+  return SendInputsCheckedEx(inputs, echoMode).ok;
 }
 
 void AppendMouseMove(std::vector<INPUT>& inputs, double physX, double physY) {
@@ -459,7 +468,7 @@ std::vector<std::pair<uint32_t, WORD>> ModifierEntriesForMask(uint32_t mask) {
 }
 
 // Track modifier press/release accurately:
-// - On down: mark each modifier in gLedger before sending its INPUT so partial failure is still releasable.
+// - On down: if SendInput injects 0 events (e.g. UIPI block), roll back that bit so no phantom dirty ledger remains.
 // - On up: ONLY clear each modifier bit from gLedger if SendInputsChecked succeeds!
 bool SendModifiersDownTracked(uint32_t mask, EchoMode echoMode) {
   const auto entries = ModifierEntriesForMask(mask);
@@ -467,7 +476,11 @@ bool SendModifiersDownTracked(uint32_t mask, EchoMode echoMode) {
     gLedger.modifiersMask |= entries[i].first;
     std::vector<INPUT> in;
     AppendVk(in, entries[i].second, false);
-    if (!SendInputsChecked(in, i == 0 ? echoMode : EchoMode::None)) {
+    const SendInputsOutcome out = SendInputsCheckedEx(in, i == 0 ? echoMode : EchoMode::None);
+    if (!out.ok) {
+      if (out.sent == 0) {
+        gLedger.modifiersMask &= ~entries[i].first;
+      }
       return false;
     }
   }
@@ -1065,7 +1078,9 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
       d.mi.dwFlags = downFlag;
       downIn.push_back(d);
       gLedger.mouseButtonsMask |= btnBit;
-      if (!SendInputsChecked(downIn, EchoMode::None)) {
+      const SendInputsOutcome downOut = SendInputsCheckedEx(downIn, EchoMode::None);
+      if (!downOut.ok) {
+        if (downOut.sent == 0) gLedger.mouseButtonsMask &= ~btnBit;
         auto rep = EmergencyReleaseLedgerLocked();
         return MakeErrorJson("send_input_failed", "SendInput click down failed (possible UIPI block).",
                              "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
@@ -1182,7 +1197,9 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
       d.type = INPUT_MOUSE;
       d.mi.dwFlags = downFlag;
       downIn.push_back(d);
-      if (!SendInputsChecked(downIn, EchoMode::None)) {
+      const SendInputsOutcome downOut = SendInputsCheckedEx(downIn, EchoMode::None);
+      if (!downOut.ok) {
+        if (downOut.sent == 0) gLedger.mouseButtonsMask &= ~btnBit;
         auto rep = EmergencyReleaseLedgerLocked();
         return MakeErrorJson("send_input_failed", "SendInput drag down failed.",
                              "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
@@ -1427,7 +1444,11 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
       std::vector<INPUT> keyDown;
       AppendVk(keyDown, vk, false);
       gLedger.vkCodes.push_back(vk);
-      if (!SendInputsChecked(keyDown, modMask == 0 ? EchoMode::Keyboard : EchoMode::None)) {
+      const SendInputsOutcome keyOut = SendInputsCheckedEx(keyDown, modMask == 0 ? EchoMode::Keyboard : EchoMode::None);
+      if (!keyOut.ok) {
+        if (keyOut.sent == 0 && !gLedger.vkCodes.empty() && gLedger.vkCodes.back() == vk) {
+          gLedger.vkCodes.pop_back();
+        }
         auto rep = EmergencyReleaseLedgerLocked();
         if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
         return MakeErrorJson("send_input_failed", "SendInput key down failed.",

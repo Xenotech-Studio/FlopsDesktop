@@ -28,6 +28,8 @@
 
 namespace {
 
+constexpr int32_t kNativeAbiVersion = 2;
+
 constexpr uint32_t kModShift = 1u << 0;
 constexpr uint32_t kModCtrl = 1u << 1;
 constexpr uint32_t kModAlt = 1u << 2;
@@ -79,6 +81,7 @@ CFRunLoopSourceRef gNotifySource = nullptr;
 CFRunLoopTimerRef gHeartbeatTimer = nullptr;
 
 std::atomic<bool> gMonitorRunning{false};
+std::atomic<bool> gStopMonitorRequested{false};
 std::atomic<bool> gTapEnabled{false};
 std::atomic<bool> gTapHealthy{false};
 std::atomic<bool> gFaultListenerLost{false};
@@ -392,6 +395,10 @@ void SignalNotifySourceBestEffort() {
 }
 
 void NotifySourceCallback(void* /*info*/) {
+  if (gStopMonitorRequested.load(std::memory_order_acquire)) {
+    CFRunLoopStop(CFRunLoopGetCurrent());
+    return;
+  }
   FlushPendingNotifications();
 }
 
@@ -604,6 +611,10 @@ CGEventRef MonitorTapCallback(CGEventTapProxy /*proxy*/, CGEventType type, CGEve
 }
 
 void HeartbeatTimerCallback(CFRunLoopTimerRef /*timer*/, void* /*info*/) {
+  if (gStopMonitorRequested.load(std::memory_order_acquire)) {
+    CFRunLoopStop(CFRunLoopGetCurrent());
+    return;
+  }
   gRunLoopHeartbeatMs.store(NowMs(), std::memory_order_release);
   bool enabled = false;
   {
@@ -623,8 +634,13 @@ void HeartbeatTimerCallback(CFRunLoopTimerRef /*timer*/, void* /*info*/) {
 
 void StopMonitorInternal() {
   std::lock_guard<std::mutex> lk(gMonitorLifecycleMutex);
+  gStopMonitorRequested.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> tlk(gTapStateMutex);
+    if (gNotifySource != nullptr && gMonitorRunLoop != nullptr) {
+      CFRunLoopSourceSignal(gNotifySource);
+      CFRunLoopWakeUp(gMonitorRunLoop);
+    }
     if (gMonitorRunLoop != nullptr) {
       CFRunLoopStop(gMonitorRunLoop);
     }
@@ -649,7 +665,6 @@ bool IsMonitorHealthyNow() {
   if (!gTapHealthy.load(std::memory_order_acquire)) return false;
   if (!gTapEnabled.load(std::memory_order_acquire)) return false;
   if (gFaultListenerLost.load(std::memory_order_acquire)) return false;
-  if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) return false;
   if ((NowMs() - gRunLoopHeartbeatMs.load(std::memory_order_acquire)) > kHeartbeatMaxAgeMs) return false;
   return true;
 }
@@ -668,8 +683,13 @@ bool EnsureMonitorRunningInternal(bool explicitReset) {
   }
 
   // Tear down any previous stopped/faulted thread cleanly before re-creating
+  gStopMonitorRequested.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> tlk(gTapStateMutex);
+    if (gNotifySource != nullptr && gMonitorRunLoop != nullptr) {
+      CFRunLoopSourceSignal(gNotifySource);
+      CFRunLoopWakeUp(gMonitorRunLoop);
+    }
     if (gMonitorRunLoop != nullptr) {
       CFRunLoopStop(gMonitorRunLoop);
     }
@@ -677,8 +697,12 @@ bool EnsureMonitorRunningInternal(bool explicitReset) {
   if (gMonitorThread.joinable()) {
     gMonitorThread.join();
   }
+  gStopMonitorRequested.store(false, std::memory_order_release);
 
-  if (!AXIsProcessTrusted() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
+  // Do NOT hard-fail on IOHIDCheckAccess(ListenEvent) before attempting CGEventTapCreate:
+  // on macOS 13-15+, Accessibility alone may permit CGEventTapCreate(ListenOnly), while
+  // runtime VerifyOwnEcho guarantees fail-closed detection if the tap is silently deaf.
+  if (!AXIsProcessTrusted()) {
     gTapHealthy.store(false, std::memory_order_release);
     gTapEnabled.store(false, std::memory_order_release);
     gFaultListenerLost.store(true, std::memory_order_release);
@@ -783,7 +807,7 @@ bool EnsureMonitorRunningInternal(bool explicitReset) {
     }
     initState->cv.notify_all();
 
-    if (enabled) {
+    if (enabled && !gStopMonitorRequested.load(std::memory_order_acquire)) {
       CFRunLoopRun();
     }
 
@@ -837,26 +861,34 @@ bool SleepInterruptibleMs(int32_t totalMs, uint64_t myEpoch) {
   return !IsInjectionAborted(myEpoch);
 }
 
+enum class EchoStatus {
+  Ok = 0,
+  Aborted = 1,
+  SessionLocked = 2,
+  SecureInputActive = 3,
+  ListenerFault = 4,
+};
+
 // Verify our CGEventTap actually received our own tagged event echo (mouse vs keyboard separately).
-// Detects silent tap deafness even when heartbeat timer keeps ticking.
-bool VerifyOwnEcho(bool isKeyboard, uint64_t echoBefore, uint64_t myEpoch) {
+// Returns explicit EchoStatus so session_locked / secure_input_active are never misreported as 'cancelled'.
+EchoStatus VerifyOwnEcho(bool isKeyboard, uint64_t echoBefore, uint64_t myEpoch) {
   auto& counter = isKeyboard ? gKeyOwnEchoCount : gMouseOwnEchoCount;
   const int64_t start = NowMs();
   while (counter.load(std::memory_order_acquire) == echoBefore && (NowMs() - start) < kOwnEchoTimeoutMs) {
-    if (IsInjectionAborted(myEpoch)) return false;
+    if (IsInjectionAborted(myEpoch)) return EchoStatus::Aborted;
     usleep(2000);
   }
   if (counter.load(std::memory_order_acquire) > echoBefore) {
-    return true;
+    return EchoStatus::Ok;
   }
-  if (IsInjectionAborted(myEpoch)) return false;
+  if (IsInjectionAborted(myEpoch)) return EchoStatus::Aborted;
   const SessionState sess = QuerySessionState();
-  if (!sess.onConsole || sess.screenLocked) return false;
-  if (isKeyboard && IsSecureEventInputEnabled()) return false;
+  if (!sess.onConsole || sess.screenLocked) return EchoStatus::SessionLocked;
+  if (isKeyboard && IsSecureEventInputEnabled()) return EchoStatus::SecureInputActive;
 
   TriggerListenerFault();
   FlushPendingNotifications();
-  return false;
+  return EchoStatus::ListenerFault;
 }
 
 // ---- Worker Result Struct (converted to JS on main thread) ----
@@ -988,14 +1020,32 @@ bool CanSafelyRestoreCursor(uint64_t myEpoch, double expectedEndX, double expect
   return true;
 }
 
-bool PostSimpleKeyInterruptible(CGEventSourceRef source, CGKeyCode keyCode, CGEventFlags flags, uint64_t myEpoch, bool verifyEcho) {
-  if (IsInjectionAborted(myEpoch)) return false;
+WorkerResult MakeEchoFailureResult(EchoStatus st, uint64_t myEpoch, std::vector<std::string> released) {
+  if (st == EchoStatus::SessionLocked) {
+    WorkerResult r = MakeWorkerError(
+        "session_locked",
+        "macOS GUI session became locked or inactive during input; halted and released held inputs.");
+    r.releasedInputs = std::move(released);
+    return r;
+  }
+  if (st == EchoStatus::SecureInputActive) {
+    WorkerResult r = MakeWorkerError(
+        "secure_input_active",
+        "macOS Secure Event Input became active during input; halted and released held inputs.");
+    r.releasedInputs = std::move(released);
+    return r;
+  }
+  return MakeWorkerAbort(myEpoch, std::move(released));
+}
+
+EchoStatus PostSimpleKeyInterruptible(CGEventSourceRef source, CGKeyCode keyCode, CGEventFlags flags, uint64_t myEpoch, bool verifyEcho) {
+  if (IsInjectionAborted(myEpoch)) return EchoStatus::Aborted;
   CGEventRef downEv = CGEventCreateKeyboardEvent(source, keyCode, true);
   CGEventRef upEv = CGEventCreateKeyboardEvent(source, keyCode, false);
   if (!downEv || !upEv) {
     if (downEv) CFRelease(downEv);
     if (upEv) CFRelease(upEv);
-    return false;
+    return EchoStatus::Aborted;
   }
   const uint64_t echoBefore = gKeyOwnEchoCount.load(std::memory_order_acquire);
   if (flags != 0) CGEventSetFlags(downEv, flags);
@@ -1003,8 +1053,8 @@ bool PostSimpleKeyInterruptible(CGEventSourceRef source, CGKeyCode keyCode, CGEv
   PostTaggedEvent(downEv);
   CFRelease(downEv);
 
-  bool echoOk = verifyEcho ? VerifyOwnEcho(true, echoBefore, myEpoch) : true;
-  bool okWait = echoOk && SleepInterruptibleMs(10, myEpoch);
+  EchoStatus echoSt = verifyEcho ? VerifyOwnEcho(true, echoBefore, myEpoch) : EchoStatus::Ok;
+  bool okWait = (echoSt == EchoStatus::Ok) && SleepInterruptibleMs(10, myEpoch);
 
   if (flags != 0) CGEventSetFlags(upEv, flags);
   PostTaggedEvent(upEv);
@@ -1014,7 +1064,8 @@ bool PostSimpleKeyInterruptible(CGEventSourceRef source, CGKeyCode keyCode, CGEv
   if (it != gLedger.keyCodes.rend()) {
     gLedger.keyCodes.erase(std::next(it).base());
   }
-  return echoOk && okWait && !IsInjectionAborted(myEpoch);
+  if (echoSt != EchoStatus::Ok) return echoSt;
+  return (okWait && !IsInjectionAborted(myEpoch)) ? EchoStatus::Ok : EchoStatus::Aborted;
 }
 
 // ---- N-API Helpers ----
@@ -1105,8 +1156,15 @@ napi_value WorkerResultToJs(napi_env env, const WorkerResult& r) {
     const int64_t retryAfter = until > now ? (until - now) : 0;
 
     if (gFaultListenerLost.load(std::memory_order_acquire)) {
+      const bool listenGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
       SetPropString(env, obj, "errorCode", "input_listener_unavailable");
-      SetPropString(env, obj, "error", "macOS physical input event tap became disabled or failed echo verification; input halted fail-closed.");
+      SetPropString(
+          env,
+          obj,
+          "error",
+          listenGranted
+              ? "macOS physical input event tap became disabled or failed echo verification; input halted fail-closed."
+              : "macOS 物理输入监听不可用或未收到事件回声（fail-closed）；如已授予辅助功能，请在「系统设置 → 隐私与安全性 → 输入监控」中勾选当前应用后重新开启开关。");
     } else if (gControlEpoch.load(std::memory_order_acquire) != r.abortEpoch && retryAfter > 0) {
       SetPropString(env, obj, "errorCode", "interrupted_by_user");
       SetPropString(env, obj, "error", "Physical user mouse/keyboard input detected; AI control yielded and released all held inputs.");
@@ -1232,12 +1290,27 @@ napi_value ScheduleAsyncWork(napi_env env, const char* name, std::function<Worke
   task->execute = std::move(fn);
 
   napi_value promise = nullptr;
-  napi_create_promise(env, &task->deferred, &promise);
+  if (napi_create_promise(env, &task->deferred, &promise) != napi_ok) {
+    delete task;
+    return MakeErrorResult(env, "native_async_schedule_failed", "Failed to create N-API promise.");
+  }
 
   napi_value resourceName = nullptr;
-  napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resourceName);
-  napi_create_async_work(env, nullptr, resourceName, AsyncExecuteCb, AsyncCompleteCb, task, &task->work);
-  napi_queue_async_work(env, task->work);
+  if (napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resourceName) != napi_ok ||
+      napi_create_async_work(env, nullptr, resourceName, AsyncExecuteCb, AsyncCompleteCb, task, &task->work) != napi_ok) {
+    napi_deferred d = task->deferred;
+    delete task;
+    napi_resolve_deferred(env, d, MakeErrorResult(env, "native_async_schedule_failed", "Failed to create N-API async work."));
+    return promise;
+  }
+
+  if (napi_queue_async_work(env, task->work) != napi_ok) {
+    napi_deferred d = task->deferred;
+    napi_delete_async_work(env, task->work);
+    delete task;
+    napi_resolve_deferred(env, d, MakeErrorResult(env, "native_async_schedule_failed", "Failed to queue N-API async work."));
+    return promise;
+  }
   return promise;
 }
 
@@ -1352,6 +1425,7 @@ napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   const uint64_t keyEcho = gKeyOwnEchoCount.load(std::memory_order_relaxed);
 
   SetPropBool(env, obj, "ok", true);
+  SetPropInt32(env, obj, "abiVersion", kNativeAbiVersion);
   SetPropString(env, obj, "platform", "darwin");
   SetPropInt32(env, obj, "pid", static_cast<int32_t>(selfPid));
   SetPropString(env, obj, "processPath", selfPath);
@@ -1404,18 +1478,26 @@ napi_value StartMonitor(napi_env env, napi_callback_info info) {
     r.listenerHealthy = IsMonitorHealthyNow();
     r.faultListenerLost = gFaultListenerLost.load(std::memory_order_acquire);
     if (!ok) {
+      const bool listenGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
       r.errorCode = "input_listener_unavailable";
-      r.error = "Failed to start macOS CGEventTap input monitor (or listener previously faulted without explicit recovery).";
+      r.error = listenGranted
+                    ? "Failed to start macOS CGEventTap input monitor (or listener previously faulted without explicit recovery)."
+                    : "无法启动 macOS 物理输入监听（CGEventTap）；如已授予辅助功能，请在「系统设置 → 隐私与安全性 → 输入监控」中勾选当前应用后重新开启开关。";
     }
     return r;
   });
 }
 
 napi_value StopMonitor(napi_env env, napi_callback_info /*info*/) {
-  StopMonitorInternal();
-  napi_value res = MakeOkResult(env);
-  SetPropBool(env, res, "monitorRunning", false);
-  return res;
+  return ScheduleAsyncWork(env, "computer_use_stop_monitor", [](uint64_t) -> WorkerResult {
+    StopMonitorInternal();
+    WorkerResult r;
+    r.ok = true;
+    r.hasMonitorFields = true;
+    r.listenerHealthy = false;
+    r.faultListenerLost = gFaultListenerLost.load(std::memory_order_acquire);
+    return r;
+  });
 }
 
 napi_value GetForegroundWindowApi(napi_env env, napi_callback_info /*info*/) {
@@ -1507,7 +1589,11 @@ napi_value MoveMouse(napi_env env, napi_callback_info info) {
     CFRelease(moveEv);
     if (source) CFRelease(source);
 
-    if (!VerifyOwnEcho(false, echoBefore, myEpoch) || IsInjectionAborted(myEpoch)) {
+    const EchoStatus echoSt = VerifyOwnEcho(false, echoBefore, myEpoch);
+    if (echoSt != EchoStatus::Ok) {
+      return MakeEchoFailureResult(echoSt, myEpoch, EmergencyReleaseLedgerLocked());
+    }
+    if (IsInjectionAborted(myEpoch)) {
       return MakeWorkerAbort(myEpoch, EmergencyReleaseLedgerLocked());
     }
 
@@ -1592,7 +1678,12 @@ napi_value ClickMouse(napi_env env, napi_callback_info info) {
           PostTaggedEvent(moveEv);
           CFRelease(moveEv);
         }
-        if (!VerifyOwnEcho(false, echoBefore, myEpoch) || !SleepInterruptibleMs(8, myEpoch)) {
+        const EchoStatus echoSt = VerifyOwnEcho(false, echoBefore, myEpoch);
+        if (echoSt != EchoStatus::Ok) {
+          if (source) CFRelease(source);
+          return MakeEchoFailureResult(echoSt, myEpoch, EmergencyReleaseLedgerLocked());
+        }
+        if (!SleepInterruptibleMs(8, myEpoch)) {
           if (source) CFRelease(source);
           return MakeWorkerAbort(myEpoch, EmergencyReleaseLedgerLocked());
         }
@@ -1765,7 +1856,12 @@ napi_value DragMouse(napi_env env, napi_callback_info info) {
           PostTaggedEvent(moveEv);
           CFRelease(moveEv);
         }
-        if (!VerifyOwnEcho(false, echoBefore, myEpoch) || !SleepInterruptibleMs(10, myEpoch)) {
+        const EchoStatus echoSt = VerifyOwnEcho(false, echoBefore, myEpoch);
+        if (echoSt != EchoStatus::Ok) {
+          if (source) CFRelease(source);
+          return MakeEchoFailureResult(echoSt, myEpoch, EmergencyReleaseLedgerLocked());
+        }
+        if (!SleepInterruptibleMs(10, myEpoch)) {
           if (source) CFRelease(source);
           return MakeWorkerAbort(myEpoch, EmergencyReleaseLedgerLocked());
         }
@@ -1837,9 +1933,12 @@ napi_value DragMouse(napi_env env, napi_callback_info info) {
             PostTaggedEvent(dragEv);
             CFRelease(dragEv);
           }
-          if (shouldVerifyEcho && !VerifyOwnEcho(false, stepEchoBefore, myEpoch)) {
-            if (source) CFRelease(source);
-            return MakeWorkerAbort(myEpoch, EmergencyReleaseLedgerLocked());
+          if (shouldVerifyEcho) {
+            const EchoStatus stepEchoSt = VerifyOwnEcho(false, stepEchoBefore, myEpoch);
+            if (stepEchoSt != EchoStatus::Ok) {
+              if (source) CFRelease(source);
+              return MakeEchoFailureResult(stepEchoSt, myEpoch, EmergencyReleaseLedgerLocked());
+            }
           }
         }
 
@@ -1942,7 +2041,12 @@ napi_value ScrollMouse(napi_env env, napi_callback_info info) {
           PostTaggedEvent(moveEv);
           CFRelease(moveEv);
         }
-        if (!VerifyOwnEcho(false, echoBefore, myEpoch) || !SleepInterruptibleMs(8, myEpoch)) {
+        const EchoStatus echoSt = VerifyOwnEcho(false, echoBefore, myEpoch);
+        if (echoSt != EchoStatus::Ok) {
+          if (source) CFRelease(source);
+          return MakeEchoFailureResult(echoSt, myEpoch, EmergencyReleaseLedgerLocked());
+        }
+        if (!SleepInterruptibleMs(8, myEpoch)) {
           if (source) CFRelease(source);
           return MakeWorkerAbort(myEpoch, EmergencyReleaseLedgerLocked());
         }
@@ -2088,8 +2192,10 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
           CGEventKeyboardSetUnicodeString(downEv, static_cast<UniCharCount>(chunk.size()), chunk.data());
           CGEventKeyboardSetUnicodeString(upEv, static_cast<UniCharCount>(chunk.size()), chunk.data());
           PostTaggedEvent(downEv);
-          bool echoOk = shouldVerifyEcho ? VerifyOwnEcho(true, echoBefore, myEpoch) : true;
-          bool okMid = echoOk && SleepInterruptibleMs(5, myEpoch);
+          const EchoStatus echoSt = shouldVerifyEcho ? VerifyOwnEcho(true, echoBefore, myEpoch) : EchoStatus::Ok;
+          if (echoSt == EchoStatus::SessionLocked) sessionLockedMidType = true;
+          if (echoSt == EchoStatus::SecureInputActive) secureInputMidType = true;
+          bool okMid = (echoSt == EchoStatus::Ok) && SleepInterruptibleMs(5, myEpoch);
           PostTaggedEvent(upEv);
           CFRelease(downEv);
           CFRelease(upEv);
@@ -2107,24 +2213,42 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
           UniChar ch = chars[i];
           if (ch == '\r') {
             if (i + 1 < chars.size() && chars[i + 1] == '\n') continue;
-            if (!flushChunk() || !checkMidSafety() ||
-                !PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Return), 0, myEpoch, chunkCount == 0)) {
+            if (!flushChunk() || !checkMidSafety()) {
+              aborted = true;
+              continue;
+            }
+            const EchoStatus ks = PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Return), 0, myEpoch, chunkCount == 0);
+            if (ks != EchoStatus::Ok) {
+              if (ks == EchoStatus::SessionLocked) sessionLockedMidType = true;
+              if (ks == EchoStatus::SecureInputActive) secureInputMidType = true;
               aborted = true;
             }
             chunkCount++;
             continue;
           }
           if (ch == '\n') {
-            if (!flushChunk() || !checkMidSafety() ||
-                !PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Return), 0, myEpoch, chunkCount == 0)) {
+            if (!flushChunk() || !checkMidSafety()) {
+              aborted = true;
+              continue;
+            }
+            const EchoStatus ks = PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Return), 0, myEpoch, chunkCount == 0);
+            if (ks != EchoStatus::Ok) {
+              if (ks == EchoStatus::SessionLocked) sessionLockedMidType = true;
+              if (ks == EchoStatus::SecureInputActive) secureInputMidType = true;
               aborted = true;
             }
             chunkCount++;
             continue;
           }
           if (ch == '\t') {
-            if (!flushChunk() || !checkMidSafety() ||
-                !PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Tab), 0, myEpoch, chunkCount == 0)) {
+            if (!flushChunk() || !checkMidSafety()) {
+              aborted = true;
+              continue;
+            }
+            const EchoStatus ks = PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(kVK_Tab), 0, myEpoch, chunkCount == 0);
+            if (ks != EchoStatus::Ok) {
+              if (ks == EchoStatus::SessionLocked) sessionLockedMidType = true;
+              if (ks == EchoStatus::SecureInputActive) secureInputMidType = true;
               aborted = true;
             }
             chunkCount++;
@@ -2210,14 +2334,17 @@ napi_value PressKey(napi_env env, napi_callback_info info) {
         CGEventSourceRef source = CreatePrivateTaggedSource();
         const CGEventFlags flags = ModifierMaskToCGFlags(modifierMask);
 
+        EchoStatus failEcho = EchoStatus::Ok;
         bool ok = true;
         if (modifierMask != 0) {
           const uint64_t modEchoBefore = gKeyOwnEchoCount.load(std::memory_order_acquire);
           PostModifierTransitionTracked(source, modifierMask, true);
-          ok = VerifyOwnEcho(true, modEchoBefore, myEpoch) && SleepInterruptibleMs(8, myEpoch);
+          failEcho = VerifyOwnEcho(true, modEchoBefore, myEpoch);
+          ok = (failEcho == EchoStatus::Ok) && SleepInterruptibleMs(8, myEpoch);
         }
         if (ok) {
-          ok = PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(keyCode), flags, myEpoch, modifierMask == 0);
+          failEcho = PostSimpleKeyInterruptible(source, static_cast<CGKeyCode>(keyCode), flags, myEpoch, modifierMask == 0);
+          ok = (failEcho == EchoStatus::Ok);
         }
         if (modifierMask != 0) {
           if (ok) SleepInterruptibleMs(8, myEpoch);
@@ -2226,7 +2353,11 @@ napi_value PressKey(napi_env env, napi_callback_info info) {
         if (source) CFRelease(source);
 
         if (!ok || IsInjectionAborted(myEpoch)) {
-          return MakeWorkerAbort(myEpoch, EmergencyReleaseLedgerLocked());
+          auto released = EmergencyReleaseLedgerLocked();
+          if (failEcho != EchoStatus::Ok) {
+            return MakeEchoFailureResult(failEcho, myEpoch, std::move(released));
+          }
+          return MakeWorkerAbort(myEpoch, std::move(released));
         }
 
         WorkerResult r;
@@ -2258,6 +2389,7 @@ void CleanupAtExit(void* /*arg*/) {
 
 napi_value Init(napi_env env, napi_value exports) {
   napi_add_env_cleanup_hook(env, CleanupAtExit, nullptr);
+  SetPropInt32(env, exports, "abiVersion", kNativeAbiVersion);
   napi_property_descriptor props[] = {
       {"getStatus", nullptr, GetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"setEventCallback", nullptr, SetEventCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
