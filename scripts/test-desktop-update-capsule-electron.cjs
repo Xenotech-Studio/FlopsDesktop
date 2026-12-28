@@ -747,9 +747,21 @@ async function main() {
       const tabs = document.querySelector('.main-mode-bar > .tabs');
       const usage = tabs.querySelector('.subscription-usage-ring');
       const ring = tabs.querySelector('.desktop-update-ring.is-downloading');
+      const svg = ring.querySelector('.desktop-update-ring__svg');
       const arrow = ring.querySelector('.desktop-update-ring__arrow--down');
       const usageRect = usage.getBoundingClientRect();
       const ringRect = ring.getBoundingClientRect();
+      const svgRect = svg.getBoundingClientRect();
+      const arrowRect = arrow.getBoundingClientRect();
+      const usageColor = getComputedStyle(usage).color;
+      const ringColor = getComputedStyle(ring).color;
+      const arcStroke = getComputedStyle(ring.querySelector('.desktop-update-ring__arc')).stroke;
+      const arrowStroke = getComputedStyle(arrow).stroke;
+      const ringCenterX = svgRect.left + svgRect.width / 2;
+      const ringCenterY = svgRect.top + svgRect.height / 2;
+      const iconCenterX = arrowRect.left + arrowRect.width / 2;
+      const iconCenterY = arrowRect.top + arrowRect.height / 2;
+      const usageCenterY = usageRect.top + usageRect.height / 2;
       ring.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const hoverTipText = document.querySelector('[role="tooltip"]')?.textContent || '';
@@ -768,6 +780,11 @@ async function main() {
         role: ring.getAttribute('role'),
         valuenow: Number(ring.getAttribute('aria-valuenow')),
         animationName: getComputedStyle(arrow).animationName,
+        isLucideDownload: arrow.classList.contains('lucide-download'),
+        colorMatchesUsage: ringColor === usageColor && arcStroke === usageColor && arrowStroke === usageColor,
+        iconDeltaX: Math.abs(iconCenterX - ringCenterX),
+        iconDeltaY: Math.abs(iconCenterY - ringCenterY),
+        ringUsageDeltaY: Math.abs(ringCenterY - usageCenterY),
         hoverTipText,
         focusTipText,
         tipDismissedByEsc: tipAfterEsc === null,
@@ -779,6 +796,11 @@ async function main() {
     assert.equal(downloadingCheck.role, "progressbar");
     assert.ok(downloadingCheck.valuenow > 0 && downloadingCheck.valuenow < 100);
     assert.equal(downloadingCheck.animationName, "desktopUpdateArrowDown");
+    assert.equal(downloadingCheck.isLucideDownload, true, "downloading icon must use lucide Download");
+    assert.equal(downloadingCheck.colorMatchesUsage, true, "downloading ring and icon must match usage ring color");
+    assert.ok(downloadingCheck.iconDeltaX <= 0.6, `iconDeltaX=${downloadingCheck.iconDeltaX}`);
+    assert.ok(downloadingCheck.iconDeltaY <= 1.5, `iconDeltaY=${downloadingCheck.iconDeltaY}`);
+    assert.ok(downloadingCheck.ringUsageDeltaY <= 0.6, `ringUsageDeltaY=${downloadingCheck.ringUsageDeltaY}`);
     assert.match(downloadingCheck.hoverTipText, /正在下载更新 v0\.6\.2/);
     assert.match(downloadingCheck.focusTipText, /正在下载更新 v0\.6\.2/);
     assert.equal(downloadingCheck.tipDismissedByEsc, true);
@@ -849,24 +871,43 @@ async function main() {
             const tabs = document.querySelector('.main-mode-bar > .tabs');
             const usages = [...tabs.querySelectorAll('.subscription-usage-ring')];
             const ring = tabs.querySelector('.desktop-update-ring.is-ready');
+            const svg = ring.querySelector('.desktop-update-ring__svg');
+            const upArrow = ring.querySelector('.desktop-update-ring__arrow--up');
             const tabsRect = tabs.getBoundingClientRect();
             const ringRect = ring.getBoundingClientRect();
-            const lastUsageRect = usages.length ? usages[usages.length - 1].getBoundingClientRect() : null;
+            const svgRect = svg.getBoundingClientRect();
+            const arrowRect = upArrow.getBoundingClientRect();
+            const lastUsage = usages.length ? usages[usages.length - 1] : null;
+            const lastUsageRect = lastUsage ? lastUsage.getBoundingClientRect() : null;
+            const usageColor = lastUsage ? getComputedStyle(lastUsage).color : null;
+            const ringColor = getComputedStyle(ring).color;
+            const arcStroke = getComputedStyle(ring.querySelector('.desktop-update-ring__arc--full')).stroke;
+            const arrowStroke = getComputedStyle(upArrow).stroke;
             return {
-              hasUpArrow: Boolean(ring.querySelector('.desktop-update-ring__arrow--up')),
+              hasUpArrow: Boolean(upArrow),
+              isLucideArrowUp: upArrow.classList.contains('lucide-arrow-up'),
               hasFullArc: Boolean(ring.querySelector('.desktop-update-ring__arc--full')),
               isLastChild: tabs.lastElementChild === ring,
               rightOfAllUsage: lastUsageRect ? ringRect.left >= lastUsageRect.right - 1 : true,
               fitsViewport: tabsRect.left >= 0 && tabsRect.right <= window.innerWidth + 1,
               singleRow: Math.abs(ringRect.top - tabsRect.top) < 12,
+              colorMatchesUsage: usageColor ? (ringColor === usageColor && arcStroke === usageColor && arrowStroke === usageColor) : true,
+              iconDeltaX: Math.abs((arrowRect.left + arrowRect.width / 2) - (svgRect.left + svgRect.width / 2)),
+              iconDeltaY: Math.abs((arrowRect.top + arrowRect.height / 2) - (svgRect.top + svgRect.height / 2)),
+              ringUsageDeltaY: lastUsageRect ? Math.abs((svgRect.top + svgRect.height / 2) - (lastUsageRect.top + lastUsageRect.height / 2)) : 0,
             };
           })()`);
           assert.equal(res.hasUpArrow, true);
+          assert.equal(res.isLucideArrowUp, true);
           assert.equal(res.hasFullArc, true);
           assert.equal(res.isLastChild, true);
           assert.equal(res.rightOfAllUsage, true);
           assert.equal(res.fitsViewport, true);
           assert.equal(res.singleRow, true);
+          assert.equal(res.colorMatchesUsage, true, "ready ring and icon must match usage ring color in light and dark");
+          assert.ok(res.iconDeltaX <= 0.6, `ready iconDeltaX=${res.iconDeltaX}`);
+          assert.ok(res.iconDeltaY <= 0.6, `ready iconDeltaY=${res.iconDeltaY}`);
+          assert.ok(res.ringUsageDeltaY <= 0.6, `ready ringUsageDeltaY=${res.ringUsageDeltaY}`);
           layoutCases += 1;
         }
       }

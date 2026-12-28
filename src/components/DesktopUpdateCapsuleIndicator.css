@@ -1,13 +1,14 @@
 /* Top-center capsule desktop update progress / ready-to-upgrade ring.
-   Matches .subscription-usage-ring geometry (32x32 hit box, 26x26 ring). */
+   Matches .subscription-usage-ring geometry (32x32 hit box, 26x26 ring at top/left 3px)
+   and neutral theme color (var(--color-text-muted)) in both light and dark themes. */
 
 @keyframes desktopUpdateArrowDown {
   0%, 100% {
-    transform: translateY(-1.6px);
+    transform: translateY(-1.25px);
     opacity: 0.72;
   }
   50% {
-    transform: translateY(1.6px);
+    transform: translateY(1.25px);
     opacity: 1;
   }
 }
@@ -24,20 +25,18 @@
   padding: 0;
   border: none;
   background: transparent;
-  border-radius: 999px;
-  color: var(--color-text-muted, #525252);
+  border-radius: 50%;
+  line-height: 0;
+  color: var(--color-text-muted);
   -webkit-app-region: no-drag;
   box-sizing: border-box;
-  vertical-align: middle;
 }
 
 .desktop-update-ring.is-downloading {
-  color: #2563eb;
   cursor: default;
 }
 
 .desktop-update-ring.is-ready {
-  color: #15803d;
   cursor: pointer;
 }
 
@@ -47,20 +46,7 @@
 }
 
 .desktop-update-ring.is-error {
-  color: var(--color-text-muted, #737373);
   cursor: pointer;
-}
-
-html[data-theme="dark"] .desktop-update-ring.is-downloading {
-  color: #60a5fa;
-}
-
-html[data-theme="dark"] .desktop-update-ring.is-ready {
-  color: #4ade80;
-}
-
-html[data-theme="dark"] .desktop-update-ring.is-error {
-  color: var(--color-text-muted, #919191);
 }
 
 .desktop-update-ring:focus-visible {
@@ -74,12 +60,18 @@ html[data-theme="dark"] .desktop-update-ring.is-error {
   height: 26px;
   top: 3px;
   left: 3px;
+  opacity: 0.8;
   pointer-events: none;
+}
+
+.desktop-update-ring:hover > .desktop-update-ring__svg,
+.desktop-update-ring:focus-visible > .desktop-update-ring__svg {
+  opacity: 1;
 }
 
 .desktop-update-ring__track {
   stroke: currentColor;
-  opacity: 0.22;
+  opacity: 0.2;
 }
 
 .desktop-update-ring__arc {
@@ -87,15 +79,29 @@ html[data-theme="dark"] .desktop-update-ring.is-error {
   transition: stroke-dasharray 180ms ease-out;
 }
 
-.desktop-update-ring__arc--full {
-  opacity: 0.96;
+.desktop-update-ring__icon-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }
 
 .desktop-update-ring__arrow {
-  position: relative;
-  z-index: 1;
   display: block;
+  flex-shrink: 0;
+  color: currentColor;
+  opacity: 0.8;
   pointer-events: none;
+}
+
+.desktop-update-ring:hover .desktop-update-ring__arrow,
+.desktop-update-ring:focus-visible .desktop-update-ring__arrow {
+  opacity: 1;
 }
 
 .desktop-update-ring.is-downloading .desktop-update-ring__arrow--down {
@@ -108,12 +114,12 @@ html[data-theme="dark"] .desktop-update-ring.is-error {
   transition: transform 140ms ease-out;
 }
 
-.desktop-update-ring.is-error .desktop-update-ring__svg {
-  opacity: 0.65;
+.desktop-update-ring.is-error > .desktop-update-ring__svg {
+  opacity: 0.55;
 }
 
 .desktop-update-ring.is-error .desktop-update-ring__arrow--down {
-  opacity: 0.7;
+  opacity: 0.65;
 }
 
 .desktop-update-ring__badge {
@@ -123,7 +129,7 @@ html[data-theme="dark"] .desktop-update-ring.is-error {
   font-size: 9px;
   font-weight: 700;
   line-height: 11px;
-  color: var(--error, #dc2626);
+  color: currentColor;
   pointer-events: none;
 }
 
@@ -142,10 +148,6 @@ html[data-theme="dark"] .desktop-update-ring.is-error {
 @media (forced-colors: active) {
   .desktop-update-ring {
     color: ButtonText;
-  }
-  .desktop-update-ring.is-downloading,
-  .desktop-update-ring.is-ready {
-    color: LinkText;
   }
   .desktop-update-ring__track {
     opacity: 0.35;

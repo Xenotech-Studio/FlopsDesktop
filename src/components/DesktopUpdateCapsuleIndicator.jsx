@@ -1,4 +1,5 @@
 import React from "react";
+import { ArrowUp, Download } from "lucide-react";
 import ModelTooltip from "./ModelTooltip.jsx";
 import "./unified-nav-focus.css";
 import "./DesktopUpdateCapsuleIndicator.css";
@@ -95,43 +96,29 @@ export function buildDesktopUpdateDisplay(updateState) {
   return null;
 }
 
-function DownArrowIcon() {
+function DownloadingIcon() {
   return (
-    <svg
-      className="desktop-update-ring__arrow desktop-update-ring__arrow--down"
-      viewBox="0 0 16 16"
-      width="13"
-      height="13"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.1"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M8 3.2v8.6" />
-      <path d="M4.6 8.6L8 12l3.4-3.4" />
-    </svg>
+    <span className="desktop-update-ring__icon-slot" aria-hidden="true">
+      <Download
+        size={12}
+        strokeWidth={2.1}
+        className="desktop-update-ring__arrow desktop-update-ring__arrow--down"
+        aria-hidden="true"
+      />
+    </span>
   );
 }
 
-function UpArrowIcon() {
+function ReadyUpgradeIcon() {
   return (
-    <svg
-      className="desktop-update-ring__arrow desktop-update-ring__arrow--up"
-      viewBox="0 0 16 16"
-      width="13"
-      height="13"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M8 12.8V4.2" />
-      <path d="M4.6 7.4L8 4l3.4 3.4" />
-    </svg>
+    <span className="desktop-update-ring__icon-slot" aria-hidden="true">
+      <ArrowUp
+        size={12}
+        strokeWidth={2.2}
+        className="desktop-update-ring__arrow desktop-update-ring__arrow--up"
+        aria-hidden="true"
+      />
+    </span>
   );
 }
 
@@ -172,7 +159,7 @@ export default function DesktopUpdateCapsuleIndicator({
               cy="16"
               r={RING_RADIUS}
               fill="none"
-              strokeWidth="2.1"
+              strokeWidth="2"
             />
             <circle
               className="desktop-update-ring__arc"
@@ -180,13 +167,13 @@ export default function DesktopUpdateCapsuleIndicator({
               cy="16"
               r={RING_RADIUS}
               fill="none"
-              strokeWidth="2.1"
+              strokeWidth="2"
               strokeLinecap="round"
               strokeDasharray={`${arcLength} ${RING_CIRCUMFERENCE}`}
               transform="rotate(-90 16 16)"
             />
           </svg>
-          <DownArrowIcon />
+          <DownloadingIcon />
         </span>
       </ModelTooltip>
     );
@@ -222,10 +209,10 @@ export default function DesktopUpdateCapsuleIndicator({
               cy="16"
               r={RING_RADIUS}
               fill="none"
-              strokeWidth="2.1"
+              strokeWidth="2"
             />
           </svg>
-          <UpArrowIcon />
+          <ReadyUpgradeIcon />
         </button>
       </ModelTooltip>
     );
@@ -258,10 +245,10 @@ export default function DesktopUpdateCapsuleIndicator({
             cy="16"
             r={RING_RADIUS}
             fill="none"
-            strokeWidth="2.1"
+            strokeWidth="2"
           />
         </svg>
-        <DownArrowIcon />
+        <DownloadingIcon />
         <span className="desktop-update-ring__badge" aria-hidden="true">!</span>
       </button>
     </ModelTooltip>
