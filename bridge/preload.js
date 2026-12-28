@@ -151,6 +151,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return () => ipcRenderer.removeListener('browser:iconVariants', listener);
     },
     openPasswords: (windowId) => ipcRenderer.invoke("browser:passwords:open", { windowId }),
+    getWebAuthnWaiting: () => ipcRenderer.invoke("browser:webauthn:waiting"),
+    onWebAuthnWaiting: (cb) => {
+      const listener = (_event, payload) => cb(payload);
+      ipcRenderer.on("browser:webauthnWaiting", listener);
+      return () => ipcRenderer.removeListener("browser:webauthnWaiting", listener);
+    },
     externalReferenceAction: (payload) => ipcRenderer.invoke("browser:externalReferenceAction", payload),
     externalWaitAction: (payload) => ipcRenderer.invoke("browser:externalWaitAction", payload),
     onExternalWaits: (cb) => {

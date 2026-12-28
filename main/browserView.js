@@ -40,6 +40,7 @@ const {
   desktopCapturer,
   safeStorage,
   powerMonitor,
+  systemPreferences,
 } = require("electron");
 const { safeType } = require('./cobrowserTyping');
 const { AsyncLocalStorage } = require('node:async_hooks');
@@ -280,6 +281,7 @@ const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenControll
   hideChrome: () => hideChromeView('html-fullscreen'),
 });
 const { createPasswordManager } = require("./passwords/passwordManager");
+const { createPasskeyManager } = require("./passkeys/passkeyManager");
 const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
   current: () => [...windows.values()].find(w => presentingConvForWindow(w.id)) || null,
   alive: w => windows.get(w.id) === w && ![...convs.values()].some(c => c._closingIds?.has(w.id)),
@@ -336,10 +338,56 @@ function emitOpenManagementTab({ conversationId, kind, subpage = "", origin = ""
   return true;
 }
 let passwordManager = null;
+let passkeyManager = null;
+let lastPasskeyAuth = { userId: "", serverBaseUrl: "", accessToken: "", deviceId: "" };
+let lastWebAuthnWaiting = null;
+function findWindowByFrame(frame) {
+  if (!frame) return null;
+  for (const [, w] of windows) {
+    const wc = w?.view?.webContents;
+    if (!wc || wc.isDestroyed()) continue;
+    try {
+      if (wc.mainFrame === frame) return { windowId: w.id, wc };
+      for (const f of wc.mainFrame?.framesInSubtree || []) {
+        if (f === frame) return { windowId: w.id, wc };
+      }
+    } catch {}
+  }
+  return null;
+}
+function ensurePasskeyManager() {
+  if (!passkeyManager) {
+    passkeyManager = createPasskeyManager({
+      app,
+      session: session.fromPartition(BROWSER_PARTITION),
+      safeStorage,
+      systemPreferences,
+      powerMonitor,
+      getParent: getMainWindow,
+      getWindowForFrame: findWindowByFrame,
+      onWaitingChange: (waiting) => {
+        lastWebAuthnWaiting = waiting || null;
+        const wc = getMainWindow()?.webContents;
+        try { if (wc && !wc.isDestroyed()) wc.send("browser:webauthnWaiting", lastWebAuthnWaiting); } catch (_) {}
+      },
+      onStateChange: () => {
+        passwordManager?.refreshTab?.();
+      },
+      fetchImpl: businessFetch,
+    });
+    passkeyManager.configureSystemWebAuthn();
+    if (lastPasskeyAuth.userId || lastPasskeyAuth.deviceId) {
+      passkeyManager.setAuth(lastPasskeyAuth);
+    }
+  }
+  return passkeyManager;
+}
 function ensurePasswordManager() {
+  const passkeys = ensurePasskeyManager();
   if (!passwordManager) passwordManager = createPasswordManager({
     getParent: getMainWindow,
     partition: session.fromPartition(BROWSER_PARTITION),
+    passkeyManager: passkeys,
     onOpenManageTab: (wc) => {
       const win = [...windows.values()].find(w => w.view.webContents === wc) || null;
       const gkey = win ? (presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId)) : GLOBAL_GROUP;
@@ -4437,6 +4485,9 @@ function observePresentationWindow() {
 function applyBounds() {
   observePresentationWindow();
   externalWaits.cancelUnpresented();
+  if (passkeyManager && lastWebAuthnWaiting?.windowId && !presentingConvForWindow(lastWebAuthnWaiting.windowId)) {
+    passkeyManager.cancelForWindowId(lastWebAuthnWaiting.windowId, "tab_switched");
+  }
   const privatePresented = embeddedPrivateBrowser?.blocksOrdinary() === true;
   if (privatePresented) {
     for (const win of windows.values()) htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
@@ -7199,6 +7250,7 @@ function destroyWindow(wid, { forget = false, alreadyClosed = false } = {}) {
   // Release native dialog callbacks before destroying their renderer.
   externalRequests.abort(wid, true);
   externalWaits.abort(wid, true);
+  passkeyManager?.cancelForWindowId(wid, "window_closed");
   win.dialogs?.cancel("window-closed");
   abortDialogWaiters(wid);
   cancelWaitsForWindow(wid);
@@ -12174,6 +12226,13 @@ async function runCommand(command, a, gkey, ctx) {
         accessToken: serverSync.token,
         deviceId: selfExecutorId || "",
       });
+      lastPasskeyAuth = {
+        userId: waitUserId || "",
+        serverBaseUrl: serverSync.baseUrl || "",
+        accessToken: serverSync.token || "",
+        deviceId: selfExecutorId || "",
+      };
+      passkeyManager?.setAuth(lastPasskeyAuth);
       // 首次拿到完整凭据 → 把已存在的窗口补报一次（凭据到位前创建的窗口没能上报）。
       // 注意这里**只能补报，不能反向对账**（"我这儿只有这些，其余请删掉"）：新进程的 windows
       // 才刚开始填，那么做会把上一次会话留下的记录全删光，而那正是「重启可恢复」要读的东西。
@@ -12589,6 +12648,8 @@ function destroyAll() {
   passwordTabSurface.corners = null;
   passwordTabSurface.targetWindowId = null;
   passwordManager?.dispose(); passwordManager = null;
+  passkeyManager?.dispose(); passkeyManager = null;
+  lastWebAuthnWaiting = null;
   destroyCornerMasks();
   destroyChromeView();
   destroyDeviceBarView();
@@ -12707,6 +12768,11 @@ function registerIpcHandlers(ipcMain) {
     const win = payload?.windowId ? getWindow(normalizeObjectId(payload.windowId)) : presentedWindow();
     ensurePasswordManager().open(win?.view.webContents || null);
     return { ok: true };
+  });
+  // Read-only non-sensitive WebAuthn waiting banner state (approval is NEVER exposed via renderer/AI/relay).
+  ipcMain.handle("browser:webauthn:waiting", (event) => {
+    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, waiting: null };
+    return { ok: true, waiting: lastWebAuthnWaiting };
   });
   ipcMain.handle("browser:insertReference", (event, raw) => {
     const win = [...windows.values()].find(w => w.view.webContents === event.sender);

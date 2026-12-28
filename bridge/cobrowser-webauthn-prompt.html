@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Flops · 通行密钥确认</title>
+  <link rel="stylesheet" href="cobrowser-webauthn-prompt.css">
+</head>
+<body>
+  <main class="card">
+    <div class="eyebrow">FLOPS · 本机安全验证</div>
+    <h1 id="title">正在加载验证信息…</h1>
+    <p id="subtitle" class="muted"></p>
+    <div id="context-box" class="context-box" hidden>
+      <div class="ctx-row"><span class="ctx-k">站点 (RP ID)</span><code id="ctx-rpid"></code></div>
+      <div class="ctx-row" id="ctx-origin-row" hidden><span class="ctx-k">来源 (Origin)</span><code id="ctx-origin"></code></div>
+      <div class="ctx-row" id="ctx-account-row" hidden><span class="ctx-k">账号</span><span id="ctx-account"></span></div>
+      <div class="ctx-row" id="ctx-op-row" hidden><span class="ctx-k">操作</span><span id="ctx-op"></span></div>
+    </div>
+    <div id="options-list" class="options-list" hidden></div>
+    <div id="unavailable-section" class="unavail-section" hidden>
+      <div class="unavail-title">当前不可用的验证方式</div>
+      <div id="unavailable-list" class="unavail-list"></div>
+    </div>
+    <p id="security-note" class="security-note">仅可由本机本人在可信系统界面确认；网页、AI 与远程控制无法代为批准。</p>
+    <p id="error-box" class="error-box" hidden role="alert"></p>
+    <div class="actions">
+      <button id="cancel-btn" type="button" class="btn">取消</button>
+      <button id="confirm-btn" type="button" class="btn primary" hidden>本机确认</button>
+    </div>
+  </main>
+  <script src="cobrowser-webauthn-prompt.js"></script>
+</body>
+</html>

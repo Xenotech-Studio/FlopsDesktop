@@ -1066,7 +1066,7 @@ export default function CobrowserChromeRoot() {
         <div className="cbchrome-sep" role="separator" />
         <button type="button" role="menuitem" className="cbchrome-item" onClick={() => openManagementTab('passwords')}>
           <KeyRound size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
-          <span className="cbchrome-item-label">密码管理</span>
+          <span className="cbchrome-item-label">密码与通行密钥</span>
         </button>
         <button type="button" role="menuitem" className="cbchrome-item" onClick={() => bridge.openPortForward()}>
           <Cable size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />

@@ -6,7 +6,7 @@ const { PasswordService, originOf } = require('./PasswordService');
 const { installFocusComposerKeyRelay } = require('../pageNavigationRelay');
 const UI_CHANNEL = 'cobrowser:password-manager';
 
-function createPasswordManager({ getParent, partition, onOpenManageTab = null }) {
+function createPasswordManager({ getParent, partition, onOpenManageTab = null, passkeyManager = null }) {
   const vault = new PasswordVault({ file: path.join(app.getPath('userData'), 'cobrowser-password-vault.json'), safeStorage, requireAuthorization: true,
     authorizationFile: path.join(app.getPath('userData'), 'cobrowser-password-access') });
   // Transient prompt BrowserWindow state (automatic login candidate / locked-vault autofill authorization / standalone open).
@@ -177,7 +177,40 @@ function createPasswordManager({ getParent, partition, onOpenManageTab = null })
         else { if (generation !== uiGeneration || !view || view.webContents.isDestroyed()) throw new Error("document_changed"); }
       };
       const activeTarget = () => (isTab ? tabTarget : target);
-      const { action, entryId } = request || {};
+      const { action, entryId, subAction, payload } = request || {};
+      if (action === 'passkeys') {
+        if (!passkeyManager) return { ok: false, error: 'passkeys_unavailable', platform: process.platform };
+        try {
+          return await passkeyManager.handleUiAction(String(subAction || 'state'), payload || {});
+        } catch (err) {
+          const allowed = new Set([
+            'account_required',
+            'auth_required',
+            'secure_storage_unavailable',
+            'passkey_store_corrupt',
+            'vault_key_not_provisioned',
+            'invalid_device_id',
+            'target_device_not_pending',
+            'local_verification_cancelled',
+            'credential_not_found',
+            'confirm_reset_required',
+            'device_not_trusted',
+            'device_not_registered',
+            'device_key_mismatch',
+            'revoked_key_cannot_reenroll',
+            'pairing_expired',
+            'epoch_mismatch',
+            'revision_conflict',
+            'sync_conflict_retries_exhausted',
+            'unknown_passkey_action',
+          ]);
+          return {
+            ok: false,
+            error: allowed.has(err?.message) ? err.message : 'passkey_operation_failed',
+            platform: process.platform,
+          };
+        }
+      }
       if (action === 'authorize') {
         vault.authorize();
         if (!isTab && pendingFill) {

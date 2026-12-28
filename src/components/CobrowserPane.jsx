@@ -1228,6 +1228,18 @@ function OrdinaryCobrowserPane({
   const [showDocCard, setShowDocCard] = useState(null);
   const [externalRefBusy, setExternalRefBusy] = useState(false);
   const [externalWaitBusy, setExternalWaitBusy] = useState(false);
+  const [webauthnWaiting, setWebauthnWaiting] = useState(null);
+  useEffect(() => {
+    if (!browser || typeof browser.onWebAuthnWaiting !== "function") return undefined;
+    let alive = true;
+    void browser.getWebAuthnWaiting?.().then((res) => {
+      if (alive && res?.ok) setWebauthnWaiting(res.waiting || null);
+    }).catch(() => {});
+    const off = browser.onWebAuthnWaiting((payload) => {
+      if (alive) setWebauthnWaiting(payload || null);
+    });
+    return () => { alive = false; off?.(); };
+  }, [browser]);
   const stillReason = pendingDialog
     ? `dialog:${dialogKey}`
     : showDocCard
@@ -5359,9 +5371,9 @@ function OrdinaryCobrowserPane({
             ) : null}
           </button>
         ) : null}
-        <button type="button" className="browser-nav-btn" aria-label="密码管理"
+        <button type="button" className="browser-nav-btn" aria-label="密码与通行密钥管理"
           aria-pressed={activeInternalTab?.kind === "passwords"}
-          title={isCross && !activeInternalTab ? "请在页面所在设备打开密码库" : "密码管理（仅此设备）"}
+          title={isCross && !activeInternalTab ? "请在页面所在设备打开密码与通行密钥库" : "密码与通行密钥管理"}
           disabled={(isCross && !activeInternalTab) || !managementBridge}
           onClick={() => openInternalTab({ kind: "passwords", ...(!activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}) })}><KeyRound size={16} /></button>
         <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
@@ -5384,6 +5396,8 @@ function OrdinaryCobrowserPane({
       {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
       {!activeInternalTab && isCross && !crossOffline && activeTab?.pendingDialog?.via === 'cdp' &&
         <div className="cobrowser-navigation-notice" role="status">执行设备上有原生网页对话框，请在执行设备上处理；这里不会重复弹出确认卡。</div>}
+      {!activeInternalTab && !isCross && webauthnWaiting?.active && (!webauthnWaiting.windowId || webauthnWaiting.windowId === activeTab?.id) &&
+        <div className="cobrowser-navigation-notice" role="status">{webauthnWaiting.message || `正在等待本机本人确认通行密钥（${webauthnWaiting.relyingPartyId || ''}）…`} 请在可信本机确认窗口中操作，AI 与远端无法代批。</div>}
       <div className="cobrowser-viewport-wrap" ref={viewportWrapRef}>
         {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
