@@ -16,6 +16,21 @@ from ..shared.config import RuntimeErrorResponse
 from ..shared.http import request_json, request_multipart
 from ..shared.json_util import parse_json_line
 
+VALID_DESKTOP_PLATFORMS = ("win32", "darwin-arm64", "darwin-x64")
+
+
+def normalize_desktop_platform(raw: Optional[str]) -> Optional[str]:
+    """Strictly validate desktop release platform (`win32` | `darwin-arm64` | `darwin-x64`).
+
+    Non-desktop clients omit this value (returning None); legacy/unknown values
+    such as ``darwin`` or ``linux`` are rejected fail-closed so the server never
+    receives an ambiguous platform declaration.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    return text if text in VALID_DESKTOP_PLATFORMS else None
+
 
 class ClientRemote:
     """HTTP client for remote Flops server: login, conversations, chat stream, models, flowdoc."""
@@ -1061,23 +1076,32 @@ class ClientRemote:
         access_token: str,
         device_id: str,
         timeout: int = 120,
+        desktop_platform: Optional[str] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """常驻 inbox SSE：GET /api/conversations/inbox/stream，推送 inbox_snapshot(running/unread) +
-        conversation_run / conversation_unread / sidebar_refresh（与 FlopsWeb 侧栏 inbox 同源）。
-        只是会话级元数据（哪些会话在跑 / 未读 / 结构变化），不含消息明文，无需 K_conv 解密。
+        desktop_release_latest + conversation_run / conversation_unread / sidebar_refresh（与 FlopsWeb 同源）。
+        只是会话级/发布级元数据，不含消息明文，无需 K_conv 解密。
+
+        desktop_platform 仅由桌面客户端显式声明（严格限 win32 / darwin-arm64 / darwin-x64）；
+        非桌面调用方省略时保持原请求不变以维持兼容。
 
         timeout 是 socket 读超时，兼作上游存活判据：服务端每 25s 必发一次 `: keepalive`，所以
         静默 120s（连丢 4 拍）只可能是上游连接已经死了——机器休眠 / 网络切换后 TCP 被系统单方面
         回收，这边 read() 却会一直挂着。超时抛错让本条流收线，UI 侧随即重连。原值 900s 意味着
         睡醒后最长 15 分钟收不到任何 inbox 事件。"""
+        plat = normalize_desktop_platform(desktop_platform)
         url = base_url.rstrip("/") + "/api/conversations/inbox/stream"
+        headers = {
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {access_token}",
+            "X-Flops-Device-Id": device_id,
+        }
+        if plat is not None:
+            url = f"{url}?desktop_platform={urllib.parse.quote(plat, safe='')}"
+            headers["X-Flops-Desktop-Platform"] = plat
         req = urllib.request.Request(
             url=url,
-            headers={
-                "Accept": "text/event-stream",
-                "Authorization": f"Bearer {access_token}",
-                "X-Flops-Device-Id": device_id,
-            },
+            headers=headers,
             method="GET",
         )
         try:

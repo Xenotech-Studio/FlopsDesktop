@@ -12,17 +12,17 @@ const INITIAL_RETRY_BACKOFF_MS = 30 * 1000;
 const MAX_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
 /**
- * Parse an official desktop release version (`x.y.z`, optional leading `v`).
- * Prerelease / build-metadata / malformed strings are rejected fail-closed so
- * non-official builds never trigger automatic downloads.
+ * Parse an official desktop release version (`x.y.z`).
+ * Prerelease / build-metadata / leading-v / malformed strings are rejected
+ * fail-closed so non-official builds never trigger automatic downloads.
  *
  * @param {unknown} raw
  * @returns {string | null}
  */
 function normalizeOfficialVersion(raw) {
-  if (typeof raw !== "string" && typeof raw !== "number") return null;
-  const text = String(raw).trim();
-  const match = /^v?(\d+\.\d+\.\d+)$/.exec(text);
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  const match = /^(\d+\.\d+\.\d+)$/.exec(text);
   return match ? match[1] : null;
 }
 
@@ -62,9 +62,8 @@ function resolveDesktopReleasePlatform(platform = process.platform, arch = proce
 }
 
 function normalizePlatformKey(raw) {
-  const text = String(raw || "").trim().toLowerCase();
-  if (!text) return null;
-  if (text === "darwin") return SUPPORTED_PLATFORMS.DARWIN_ARM64;
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
   if (
     text === SUPPORTED_PLATFORMS.WIN32 ||
     text === SUPPORTED_PLATFORMS.DARWIN_ARM64 ||
@@ -74,6 +73,8 @@ function normalizePlatformKey(raw) {
   }
   return null;
 }
+
+const VALID_RELEASE_REASONS = new Set(["connect_snapshot", "release_published"]);
 
 function clampPercent(raw) {
   const num = Number(raw);
@@ -544,9 +545,11 @@ function createDesktopUpdaterController(options = {}) {
   }
 
   /**
-   * Handle a normalized realtime release notification from the server.
+   * Handle a normalized realtime `desktop_release_latest` notification from the server.
    *
-   * Security boundary: ONLY `version`, `platform`, and `kind` are consulted.
+   * Security boundary: strictly requires `channel === "stable"`, exact matching
+   * `platform` (`win32` | `darwin-arm64` | `darwin-x64`), official semver `version`,
+   * and valid `reason` (`connect_snapshot` | `release_published`).
    * No download URL or binary metadata from the event is ever used; downloads
    * always proceed exclusively through `electron-updater`'s trusted feed.
    */
@@ -556,6 +559,16 @@ function createDesktopUpdaterController(options = {}) {
     }
     if (!platformKey) {
       return Promise.resolve({ ok: true, accepted: false, reason: "unsupported_platform", state: getSnapshot() });
+    }
+    if (signal.type !== undefined && signal.type !== "desktop_release_latest") {
+      return Promise.resolve({ ok: true, accepted: false, reason: "invalid_event_type", state: getSnapshot() });
+    }
+    if (signal.channel !== "stable") {
+      return Promise.resolve({ ok: true, accepted: false, reason: "unsupported_channel", state: getSnapshot() });
+    }
+    const signalReason = typeof signal.reason === "string" ? signal.reason.trim() : "";
+    if (!VALID_RELEASE_REASONS.has(signalReason)) {
+      return Promise.resolve({ ok: true, accepted: false, reason: "invalid_reason", state: getSnapshot() });
     }
     const signalPlatform = normalizePlatformKey(signal.platform);
     if (!signalPlatform || signalPlatform !== platformKey) {
@@ -598,7 +611,13 @@ function createDesktopUpdaterController(options = {}) {
       const inFlightVersion = state.availableVersion || state.targetVersion;
       if (inFlightVersion && isStrictlyNewer(latestVersion, inFlightVersion)) {
         // Queue newer version until current check/download finishes; never run parallel downloads.
-        queuedServerSignal = { ...signal, platform: signalPlatform, version: latestVersion };
+        queuedServerSignal = {
+          type: "desktop_release_latest",
+          channel: "stable",
+          reason: signalReason,
+          platform: signalPlatform,
+          version: latestVersion,
+        };
         return Promise.resolve({
           ok: true,
           accepted: true,

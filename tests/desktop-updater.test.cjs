@@ -19,6 +19,10 @@ function createFakeAutoUpdater({ autoDownload = true } = {}) {
   emitter.autoDownload = autoDownload;
   emitter.autoInstallOnAppQuit = true;
   emitter.checkCalls = 0;
+  emitter.setFeedUrlCalls = 0;
+  emitter.setFeedURL = () => {
+    emitter.setFeedUrlCalls += 1;
+  };
   emitter.nextCheckResult = null;
   emitter.checkForUpdates = () => {
     emitter.checkCalls += 1;
@@ -58,10 +62,22 @@ function createFakeWindow() {
   };
 }
 
+function releaseEvent(patch = {}) {
+  return {
+    type: "desktop_release_latest",
+    platform: "darwin-arm64",
+    version: "0.6.2",
+    channel: "stable",
+    release_date: "2026-12-28T02:00:00Z",
+    reason: "connect_snapshot",
+    ...patch,
+  };
+}
+
 test("version normalization and strict official semver comparison", () => {
   assert.equal(normalizeOfficialVersion("0.6.2"), "0.6.2");
-  assert.equal(normalizeOfficialVersion("v0.6.2"), "0.6.2");
   assert.equal(normalizeOfficialVersion(" 1.2.3 "), "1.2.3");
+  assert.equal(normalizeOfficialVersion("v0.6.2"), null);
   assert.equal(normalizeOfficialVersion("0.6.2-beta.1"), null);
   assert.equal(normalizeOfficialVersion("0.6.2+build.1"), null);
   assert.equal(normalizeOfficialVersion("0.6"), null);
@@ -85,7 +101,7 @@ test("desktop release platform resolution across macOS arm64, macOS x64, Windows
   assert.equal(resolveDesktopReleasePlatform("freebsd", "x64"), null);
 });
 
-test("realtime adapter parses connect snapshot and live release pushes with strict platform/version filtering and no URLs", async () => {
+test("realtime adapter strictly enforces desktop_release_latest + stable channel + exact platform + valid semver and strips URLs", async () => {
   const adapterUrl = pathToFileURL(
     path.join(__dirname, "../src/lib/desktopReleaseRealtimeAdapter.mjs"),
   ).href;
@@ -100,48 +116,82 @@ test("realtime adapter parses connect snapshot and live release pushes with stri
   assert.equal(resolveClientReleasePlatform("win32", "x64"), "win32");
   assert.equal(resolveClientReleasePlatform("linux", "x64"), null);
 
-  // Connect snapshot with map of releases: extracts only matching platform, strips any extra URLs
+  // Valid connect_snapshot event (even if attacker/proxy injects URL fields, they are stripped)
   const snapSignal = extractDesktopReleaseSignal(
-    {
-      type: "inbox_snapshot",
-      desktop_latest_releases: {
-        win32: { version: "0.6.5", url: "https://evil.invalid/a.exe" },
-        "darwin-arm64": {
-          version: "0.6.2",
-          published_at: "2026-12-28T02:00:00Z",
-          download_url: "https://evil.invalid/b.zip",
-        },
-        "darwin-x64": "0.6.1",
-      },
-    },
+    releaseEvent({
+      reason: "connect_snapshot",
+      url: "https://evil.invalid/a.zip",
+      download_url: "https://evil.invalid/b.zip",
+      feed_url: "https://evil.invalid/feed",
+    }),
     { platformKey: "darwin-arm64", connectionId: 3 },
   );
   assert.deepEqual(snapSignal, {
-    kind: "snapshot",
+    type: "desktop_release_latest",
+    channel: "stable",
+    reason: "connect_snapshot",
     platform: "darwin-arm64",
     version: "0.6.2",
-    publishedAt: "2026-12-28T02:00:00Z",
-    sourceEventType: "inbox_snapshot",
+    releaseDate: "2026-12-28T02:00:00Z",
     connectionId: 3,
   });
   assert.equal("url" in snapSignal, false);
   assert.equal("download_url" in snapSignal, false);
+  assert.equal("feed_url" in snapSignal, false);
 
-  // Live publish event for another platform -> ignored
+  // Valid release_published event
+  const pubSignal = extractDesktopReleaseSignal(
+    releaseEvent({ platform: "win32", version: "0.6.3", reason: "release_published" }),
+    { platformKey: "win32", connectionId: 4 },
+  );
+  assert.equal(pubSignal.reason, "release_published");
+  assert.equal(pubSignal.platform, "win32");
+  assert.equal(pubSignal.version, "0.6.3");
+
+  // Reject non-stable channel
+  for (const badChannel of ["beta", "canary", "rc", "STABLE", "", null, undefined]) {
+    assert.equal(
+      extractDesktopReleaseSignal(releaseEvent({ channel: badChannel }), {
+        platformKey: "darwin-arm64",
+      }),
+      null,
+      `channel=${String(badChannel)} must be rejected`,
+    );
+  }
+
+  // Reject wrong or legacy/ambiguous platform
+  for (const badPlatform of ["win32", "darwin-x64", "darwin", "linux", ""]) {
+    assert.equal(
+      extractDesktopReleaseSignal(releaseEvent({ platform: badPlatform }), {
+        platformKey: "darwin-arm64",
+      }),
+      null,
+      `platform=${badPlatform} must be rejected on darwin-arm64`,
+    );
+  }
+
+  // Reject invalid versions
+  for (const badVersion of ["0.6.2-beta.1", "v0.6.2", "0.6", "latest", ""]) {
+    assert.equal(
+      extractDesktopReleaseSignal(releaseEvent({ version: badVersion }), {
+        platformKey: "darwin-arm64",
+      }),
+      null,
+      `version=${badVersion} must be rejected`,
+    );
+  }
+
+  // Reject invalid event type or invalid reason
   assert.equal(
-    extractDesktopReleaseSignal(
-      { type: "desktop_release_published", platform: "win32", version: "0.6.3" },
-      { platformKey: "darwin-arm64", connectionId: 4 },
-    ),
+    extractDesktopReleaseSignal(releaseEvent({ type: "inbox_snapshot" }), {
+      platformKey: "darwin-arm64",
+    }),
     null,
   );
-
-  // Prerelease version -> rejected fail-closed
   assert.equal(
-    extractDesktopReleaseSignal(
-      { type: "desktop_release_published", platform: "darwin-arm64", version: "0.6.3-beta.1" },
-      { platformKey: "darwin-arm64", connectionId: 4 },
-    ),
+    extractDesktopReleaseSignal(releaseEvent({ reason: "manual_test" }), {
+      platformKey: "darwin-arm64",
+    }),
     null,
   );
 
@@ -157,17 +207,43 @@ test("realtime adapter parses connect snapshot and live release pushes with stri
       },
     },
   });
+  assert.equal(bridge.platformKey, "darwin-arm64");
   await bridge.handleInboxEvent(
-    { type: "desktop_release_published", platform: "darwin-arm64", version: "0.6.2" },
+    releaseEvent({ version: "0.6.2", reason: "release_published" }),
     { connectionId: 9 },
   );
   assert.equal(forwarded.length, 1);
   assert.equal(forwarded[0].version, "0.6.2");
-  assert.equal(forwarded[0].kind, "release_published");
+  assert.equal(forwarded[0].reason, "release_published");
+  assert.equal(forwarded[0].channel, "stable");
   assert.equal(forwarded[0].connectionId, 9);
 });
 
-test("desktopUpdater ignores same/older/wrong-platform/prerelease signals and triggers trusted check once for newer version", async () => {
+test("streamInbox buildInboxStreamRequest declares exact desktop_platform and preserves non-desktop compatibility", async () => {
+  const streamInboxUrl = pathToFileURL(
+    path.join(__dirname, "../src/lib/streamInbox.js"),
+  ).href;
+  const { buildInboxStreamRequest } = await import(streamInboxUrl);
+
+  const macArm = buildInboxStreamRequest("darwin-arm64");
+  assert.equal(macArm.path, "/core/chat/inbox/stream?desktop_platform=darwin-arm64");
+  assert.equal(macArm.headers["X-Flops-Desktop-Platform"], "darwin-arm64");
+  assert.deepEqual(JSON.parse(macArm.body), { desktop_platform: "darwin-arm64" });
+
+  const win = buildInboxStreamRequest("win32");
+  assert.equal(win.path, "/core/chat/inbox/stream?desktop_platform=win32");
+  assert.equal(win.headers["X-Flops-Desktop-Platform"], "win32");
+
+  // Non-desktop / unsupported platforms omit desktop_platform cleanly
+  for (const nonDesktop of [null, undefined, "", "darwin", "linux"]) {
+    const req = buildInboxStreamRequest(nonDesktop);
+    assert.equal(req.path, "/core/chat/inbox/stream");
+    assert.equal("X-Flops-Desktop-Platform" in req.headers, false);
+    assert.equal(req.body, "{}");
+  }
+});
+
+test("desktopUpdater enforces stable channel, exact platform, official semver, and triggers trusted feed check without touching feed URL", async () => {
   const autoUpdater = createFakeAutoUpdater();
   const win = createFakeWindow();
   let clock = 10_000;
@@ -186,54 +262,65 @@ test("desktopUpdater ignores same/older/wrong-platform/prerelease signals and tr
   assert.equal(autoUpdater.autoDownload, true);
   assert.equal(autoUpdater.autoInstallOnAppQuit, false);
 
+  // Non-stable channel rejected
+  const betaRes = await controller.handleServerRelease(
+    releaseEvent({ channel: "beta", version: "0.9.0" }),
+  );
+  assert.equal(betaRes.accepted, false);
+  assert.equal(betaRes.reason, "unsupported_channel");
+  assert.equal(autoUpdater.checkCalls, 0);
+
+  // Legacy 'darwin' platform rejected
+  const legacyPlat = await controller.handleServerRelease(
+    releaseEvent({ platform: "darwin", version: "0.9.0" }),
+  );
+  assert.equal(legacyPlat.accepted, false);
+  assert.equal(legacyPlat.reason, "platform_mismatch");
+  assert.equal(autoUpdater.checkCalls, 0);
+
   // Same version
-  const sameRes = await controller.handleServerRelease({
-    kind: "snapshot",
-    platform: "darwin-arm64",
-    version: "0.6.1",
-  });
+  const sameRes = await controller.handleServerRelease(
+    releaseEvent({ version: "0.6.1", reason: "connect_snapshot" }),
+  );
   assert.equal(sameRes.accepted, false);
   assert.equal(sameRes.reason, "not_newer");
   assert.equal(autoUpdater.checkCalls, 0);
 
   // Older version
-  const olderRes = await controller.handleServerRelease({
-    kind: "release_published",
-    platform: "darwin-arm64",
-    version: "0.6.0",
-  });
+  const olderRes = await controller.handleServerRelease(
+    releaseEvent({ version: "0.6.0", reason: "release_published" }),
+  );
   assert.equal(olderRes.accepted, false);
   assert.equal(olderRes.reason, "not_newer");
   assert.equal(autoUpdater.checkCalls, 0);
 
   // Wrong platform
-  const wrongPlat = await controller.handleServerRelease({
-    kind: "release_published",
-    platform: "darwin-x64",
-    version: "0.6.9",
-  });
+  const wrongPlat = await controller.handleServerRelease(
+    releaseEvent({ platform: "darwin-x64", version: "0.6.9", reason: "release_published" }),
+  );
   assert.equal(wrongPlat.accepted, false);
   assert.equal(wrongPlat.reason, "platform_mismatch");
   assert.equal(autoUpdater.checkCalls, 0);
 
   // Prerelease
-  const preRes = await controller.handleServerRelease({
-    kind: "release_published",
-    platform: "darwin-arm64",
-    version: "0.6.2-rc.1",
-  });
+  const preRes = await controller.handleServerRelease(
+    releaseEvent({ version: "0.6.2-rc.1", reason: "release_published" }),
+  );
   assert.equal(preRes.accepted, false);
   assert.equal(preRes.reason, "invalid_version");
   assert.equal(autoUpdater.checkCalls, 0);
 
-  // Newer version -> triggers trusted autoUpdater.checkForUpdates once
-  const newerRes = await controller.handleServerRelease({
-    kind: "snapshot",
-    platform: "darwin-arm64",
-    version: "0.6.2",
-  });
+  // Newer version (even with hostile url in payload) -> triggers trusted autoUpdater.checkForUpdates once, never calls setFeedURL
+  const newerRes = await controller.handleServerRelease(
+    releaseEvent({
+      version: "0.6.2",
+      reason: "connect_snapshot",
+      url: "https://evil.invalid/hijack.zip",
+    }),
+  );
   assert.equal(newerRes.accepted, true);
   assert.equal(autoUpdater.checkCalls, 1);
+  assert.equal(autoUpdater.setFeedUrlCalls, 0);
 
   // Simulate updater events: available -> progress -> duplicate reconnect while downloading -> downloaded
   autoUpdater.emit("update-available", { version: "0.6.2" });
@@ -247,11 +334,9 @@ test("desktopUpdater ignores same/older/wrong-platform/prerelease signals and tr
   assert.equal(controller.getState().progress.percent, 42.6);
 
   // Reconnect snapshot while downloading must NOT trigger a second download
-  const dupWhileDownloading = await controller.handleServerRelease({
-    kind: "snapshot",
-    platform: "darwin-arm64",
-    version: "0.6.2",
-  });
+  const dupWhileDownloading = await controller.handleServerRelease(
+    releaseEvent({ version: "0.6.2", reason: "connect_snapshot" }),
+  );
   assert.equal(dupWhileDownloading.accepted, false);
   assert.equal(dupWhileDownloading.reason, "already_in_flight");
   assert.equal(autoUpdater.checkCalls, 1);
@@ -263,11 +348,9 @@ test("desktopUpdater ignores same/older/wrong-platform/prerelease signals and tr
   assert.equal(controller.getState().progress.percent, 100);
 
   // Reconnect snapshot for same already-downloaded version must NOT re-download
-  const dupAfterDownloaded = await controller.handleServerRelease({
-    kind: "snapshot",
-    platform: "darwin-arm64",
-    version: "0.6.2",
-  });
+  const dupAfterDownloaded = await controller.handleServerRelease(
+    releaseEvent({ version: "0.6.2", reason: "connect_snapshot" }),
+  );
   assert.equal(dupAfterDownloaded.accepted, false);
   assert.equal(dupAfterDownloaded.reason, "already_downloaded");
   assert.equal(autoUpdater.checkCalls, 1);
@@ -305,21 +388,17 @@ test("desktopUpdater queues newer release mid-download, enforces failure backoff
   assert.equal(installCalls, 0);
 
   // Start downloading 0.6.2
-  await controller.handleServerRelease({
-    kind: "release_published",
-    platform: "win32",
-    version: "0.6.2",
-  });
+  await controller.handleServerRelease(
+    releaseEvent({ platform: "win32", version: "0.6.2", reason: "release_published" }),
+  );
   autoUpdater.emit("update-available", { version: "0.6.2" });
   autoUpdater.emit("download-progress", { percent: 25 });
   assert.equal(autoUpdater.checkCalls, 1);
 
   // Mid-download, server publishes 0.6.3 -> queued, NOT parallel download
-  const queued = await controller.handleServerRelease({
-    kind: "release_published",
-    platform: "win32",
-    version: "0.6.3",
-  });
+  const queued = await controller.handleServerRelease(
+    releaseEvent({ platform: "win32", version: "0.6.3", reason: "release_published" }),
+  );
   assert.equal(queued.queued, true);
   assert.equal(autoUpdater.checkCalls, 1);
 
@@ -332,7 +411,7 @@ test("desktopUpdater queues newer release mid-download, enforces failure backoff
   assert.equal(controller.getState().status, "downloaded");
   assert.equal(controller.getState().downloadedVersion, "0.6.2");
 
-  // Now simulate explicit retry for 0.6.3 where download actually starts then fails mid-download
+  // Explicit retry for 0.6.3 where download actually starts then fails mid-download
   await controller.checkForUpdates({ source: "manual", force: true, targetVersion: "0.6.3" });
   autoUpdater.emit("update-available", { version: "0.6.3" });
   autoUpdater.emit("download-progress", { percent: 50 });
@@ -342,21 +421,17 @@ test("desktopUpdater queues newer release mid-download, enforces failure backoff
   assert.equal(controller.getState().canRetry, true);
 
   // Immediate reconnect snapshot for failed 0.6.3 respects retry backoff
-  const backedOff = await controller.handleServerRelease({
-    kind: "snapshot",
-    platform: "win32",
-    version: "0.6.3",
-  });
+  const backedOff = await controller.handleServerRelease(
+    releaseEvent({ platform: "win32", version: "0.6.3", reason: "connect_snapshot" }),
+  );
   assert.equal(backedOff.accepted, false);
   assert.equal(backedOff.reason, "retry_backoff");
 
   // After backoff elapses, reconnect snapshot automatically retries
   clock += INITIAL_RETRY_BACKOFF_MS + 1;
-  const retried = await controller.handleServerRelease({
-    kind: "snapshot",
-    platform: "win32",
-    version: "0.6.3",
-  });
+  const retried = await controller.handleServerRelease(
+    releaseEvent({ platform: "win32", version: "0.6.3", reason: "connect_snapshot" }),
+  );
   assert.equal(retried.accepted, true);
   autoUpdater.emit("update-available", { version: "0.6.3" });
   autoUpdater.emit("update-downloaded", { version: "0.6.3" });

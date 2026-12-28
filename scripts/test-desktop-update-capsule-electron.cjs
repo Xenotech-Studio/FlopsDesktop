@@ -423,18 +423,20 @@ async function main() {
   const currentPlatformKey = resolveDesktopReleasePlatform(process.platform, process.arch);
   assert.equal(currentPlatformKey, "darwin-arm64", "expected Apple Silicon macOS test host");
 
-  // 1. Same version / older version / wrong platform -> zero updater requests, indicator hidden
+  // 1. Same version / older version / wrong platform / non-stable channel -> zero updater requests, indicator hidden
   await exec(`(async () => {
-    await window.__probe.sendInboxEvent({ type: "inbox_snapshot", desktop_latest_releases: { "${currentPlatformKey}": "0.6.1" } }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_published", platform: "${currentPlatformKey}", version: "0.6.0" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_published", platform: "win32", version: "0.9.0" }, { connectionId: 1 });
-    await window.__probe.sendInboxEvent({ type: "desktop_release_published", platform: "darwin-x64", version: "0.9.0" }, { connectionId: 1 });
+    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.1", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "connect_snapshot" }, { connectionId: 1 });
+    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.0", channel: "stable", release_date: "2026-12-27T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
+    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.9.0", channel: "beta", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
+    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "win32", version: "0.9.0", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
+    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "darwin-x64", version: "0.9.0", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
+    await window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "darwin", version: "0.9.0", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published" }, { connectionId: 1 });
   })()`);
-  assert.equal(feedRequests.length, 0, "same/older/other-platform messages must not trigger feed fetch");
+  assert.equal(feedRequests.length, 0, "same/older/non-stable/other-platform messages must not trigger feed fetch");
   assert.equal(await exec("document.querySelector('.desktop-update-ring')"), null);
 
-  // 2. Live release push -> triggers real electron-updater download with real progress!
-  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_published", platform: "${currentPlatformKey}", version: "0.6.2" }, { connectionId: 2 })`);
+  // 2. Live release push (with hostile URL that must be ignored) -> triggers real electron-updater download from trusted feed!
+  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.2", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "release_published", url: "https://untrusted.invalid/evil.zip", download_url: "https://untrusted.invalid/evil.zip" }, { connectionId: 2 })`);
   await Promise.race([
     midChunkSent,
     new Promise((_, rej) => setTimeout(() => rej(new Error(`midChunkSent timeout; feedRequests=${JSON.stringify(feedRequests)} zipRequests=${JSON.stringify(zipRequests)} state=${JSON.stringify(desktopUpdater.getState())}`)), 10000)),
@@ -451,7 +453,7 @@ async function main() {
   );
 
   // Duplicate reconnect snapshot while downloading must NOT start a second zip download
-  await exec(`window.__probe.sendInboxEvent({ type: "inbox_snapshot", desktop_latest_releases: { "${currentPlatformKey}": "0.6.2" } }, { connectionId: 3 })`);
+  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.2", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "connect_snapshot" }, { connectionId: 3 })`);
   assert.equal(zipRequests.length, 1, "must not start duplicate parallel zip downloads");
 
   // Verify DOM placement (right of usage ring), animation, tooltip (hover + keyboard focus + Escape), reduced motion, and non-clickable install
@@ -533,7 +535,7 @@ async function main() {
   assert.equal(nativeQuitCalls, 0);
 
   // Reconnect snapshot after download completes must NOT re-download
-  await exec(`window.__probe.sendInboxEvent({ type: "inbox_snapshot", desktop_latest_releases: { "${currentPlatformKey}": "0.6.2" } }, { connectionId: 4 })`);
+  await exec(`window.__probe.sendInboxEvent({ type: "desktop_release_latest", platform: "${currentPlatformKey}", version: "0.6.2", channel: "stable", release_date: "2026-12-28T02:00:00Z", reason: "connect_snapshot" }, { connectionId: 4 })`);
   assert.equal(zipRequests.length, 1, "already-downloaded version must not re-download on reconnect");
 
   // Reload renderer window -> verify state hydrates directly into ready state!
@@ -635,7 +637,9 @@ async function main() {
   feedVersion = "0.6.3";
   feedMode = "fail-500";
   await retryController.handleServerRelease({
-    kind: "release_published",
+    type: "desktop_release_latest",
+    channel: "stable",
+    reason: "release_published",
     platform: currentPlatformKey,
     version: "0.6.3",
   });

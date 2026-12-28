@@ -1995,7 +1995,9 @@ function App() {
         }
       }
     };
-    const stop = runInboxStreamLoop(coreApi.runtimeBaseUrl, onInbox);
+    const stop = runInboxStreamLoop(coreApi.runtimeBaseUrl, onInbox, {
+      desktopPlatform: desktopUpdateBridge.platformKey,
+    });
     return () => {
       window.removeEventListener("flopsInboxDisconnected", invalidateResumeInbox);
       window.removeEventListener("offline", invalidateResumeInbox);

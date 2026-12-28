@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import inspect
 import json
 import os
 import signal
@@ -19,6 +20,45 @@ from ..http import request_json
 from ..storage import AppConfigStore, SessionStore
 from . import runtime_lock
 from .runtime_service import RuntimeService
+from ...client.remote import normalize_desktop_platform
+
+
+def _extract_inbox_desktop_platform(
+    headers: Any,
+    parsed_url: urllib.parse.ParseResult,
+    payload: Any,
+) -> Optional[str]:
+    """Extract strict desktop_platform (`win32` | `darwin-arm64` | `darwin-x64`) from
+    header `X-Flops-Desktop-Platform`, query `desktop_platform`, or JSON body."""
+    candidates = []
+    if headers is not None and hasattr(headers, "get"):
+        candidates.append(headers.get("X-Flops-Desktop-Platform"))
+    qs = urllib.parse.parse_qs(parsed_url.query or "")
+    if "desktop_platform" in qs and qs["desktop_platform"]:
+        candidates.append(qs["desktop_platform"][0])
+    if isinstance(payload, dict):
+        candidates.append(payload.get("desktop_platform"))
+    for raw in candidates:
+        normalized = normalize_desktop_platform(raw)
+        if normalized is not None:
+            return normalized
+    return None
+
+
+def _invoke_prepare_inbox_stream(service: Any, desktop_platform: Optional[str]):
+    """Forward `desktop_platform` to `service.prepare_inbox_stream` when accepted,
+    while remaining backward-compatible if RuntimeService has not yet wired the kwarg."""
+    fn = service.prepare_inbox_stream
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_kw = "desktop_platform" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_kw:
+        return fn(desktop_platform=desktop_platform)
+    return fn()
 
 
 
@@ -371,7 +411,8 @@ def build_handler(
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
-            path = _normalize_api_path(urllib.parse.urlparse(self.path).path)
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = _normalize_api_path(parsed_url.path)
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b"{}"
 
@@ -571,8 +612,9 @@ def build_handler(
                     return
                 if path == "/core/chat/inbox/stream":
                     # 常驻 inbox SSE：代理 flops /api/conversations/inbox/stream，UI 实时感知
-                    # 别端发消息 / 后台任务起 run / 未读 / 结构变化。无 body；SSE 范式同 /core/chat/stream。
-                    inbox_iter = service.prepare_inbox_stream()
+                    # 别端发消息 / 桌面版发布推送 / 后台任务起 run / 未读 / 结构变化。
+                    desktop_platform = _extract_inbox_desktop_platform(self.headers, parsed_url, payload)
+                    inbox_iter = _invoke_prepare_inbox_stream(service, desktop_platform)
                     self.close_connection = True
                     self.send_response(200)
                     _set_cors_headers(self)

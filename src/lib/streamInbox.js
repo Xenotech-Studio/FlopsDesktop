@@ -1,5 +1,6 @@
 import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
 import { subscribeAppForeground } from "./appForeground.js";
+import { normalizeClientPlatformKey } from "./desktopReleaseRealtimeAdapter.mjs";
 
 import { updateResumeInbox } from "./conversationResumeInbox.js";
 
@@ -30,19 +31,45 @@ export function dispatchInboxHistoryEvent(event, account) {
 }
 
 /**
- * 常驻 inbox SSE：POST 本地 Core `/core/chat/inbox/stream`（无 body），由 Core 代理到服务器
- * `/api/conversations/inbox/stream`。推送 inbox_snapshot(running/unread) + conversation_run /
- * conversation_unread / sidebar_refresh（与 FlopsWeb 侧栏 inbox 同源）。
+ * Construct the local Core inbox SSE request.
+ * Desktop clients declare their strict platform (`win32` | `darwin-arm64` | `darwin-x64`)
+ * via query param, header, and JSON body; non-desktop / unsupported callers omit it
+ * completely to preserve full backward compatibility.
+ */
+export function buildInboxStreamRequest(desktopPlatform) {
+  const platformKey = normalizeClientPlatformKey(desktopPlatform);
+  if (!platformKey) {
+    return {
+      path: "/core/chat/inbox/stream",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    };
+  }
+  return {
+    path: `/core/chat/inbox/stream?desktop_platform=${encodeURIComponent(platformKey)}`,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Flops-Desktop-Platform": platformKey,
+    },
+    body: JSON.stringify({ desktop_platform: platformKey }),
+  };
+}
+
+/**
+ * 常驻 inbox SSE：POST 本地 Core `/core/chat/inbox/stream`（桌面端附带严格平台声明），由 Core 代理到服务器
+ * `/api/conversations/inbox/stream`。推送 inbox_snapshot(running/unread) + desktop_release_latest +
+ * conversation_run / conversation_unread / sidebar_refresh（与 FlopsWeb 侧栏 inbox 同源）。
  *
  * desktop 范式：renderer 不直连 flops server，统一走本地 core runtime（与 chat_v2 流一致）。
  *
  * 单次连接读到底；断开 / 出错后由 runInboxStreamLoop 自动重连（这是常驻长连，不是一次性请求）。
  */
-async function streamInboxOnce(runtimeBaseUrl, onEvent, signal) {
-  const response = await fetchRuntimeCoreOrV1(runtimeBaseUrl, "/core/chat/inbox/stream", {
+async function streamInboxOnce(runtimeBaseUrl, onEvent, signal, options = {}) {
+  const req = buildInboxStreamRequest(options?.desktopPlatform);
+  const response = await fetchRuntimeCoreOrV1(runtimeBaseUrl, req.path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: "{}",
+    headers: req.headers,
+    body: req.body,
     signal,
   });
   if (!response.ok || !response.body) {
@@ -103,7 +130,7 @@ const INBOX_STALL_CHECK_MS = 15000;
  * @param {(event:object)=>void} onEvent  解析后的 inbox 事件
  * @returns {() => void} stop
  */
-export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
+export function runInboxStreamLoop(runtimeBaseUrl, onEvent, options = {}) {
   if (!runtimeBaseUrl) return () => {};
   let stopped = false;
   /** 当前这一条连接的 controller（每次重连换新）：stop 与主动掐断都作用于它 */
@@ -167,6 +194,7 @@ export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
             onEvent(event, { connectionId });
           },
           ac.signal,
+          options,
         );
       } catch (_err) {
         // 静默：core 未起 / 网络抖动 / 主动掐断（AbortError）→ 一律等会儿重连
