@@ -13,7 +13,7 @@ const { createFailureTracker } = require('./cobrowserProxyFailures');
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
 // boundary, NOT an OS sandbox against arbitrary same-user commands / global CDP.
-function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
+function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyContext = () => ({ mode: 'direct', ephemeral: true, sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } }), presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
   const { WebContentsView, session, ipcMain, dialog } = electron;
   const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
   let revision = 0;
@@ -25,8 +25,11 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
   const trusted = e => validHost(getHost()) && e.sender === getHost().webContents && e.senderFrame === e.sender.mainFrame;
   function snapshot(cid) {
     const g = groups.get(cid);
+    const proxyCtx = typeof getProxyContext === 'function' ? getProxyContext() : { mode: 'direct', ephemeral: true, sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } };
     return { conversationId: cid, revision, selected: !!g?.selected, error: g?.error || '',
-      active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
+      active: g?.active || null, proxyFailuresOpen: !!g?.proxyFailuresOpen,
+      proxy: { ...proxyCtx, ephemeral: true },
+      tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
         url: navigationAddress(t.navigation?.snapshot(), t.url),
         navigation: t.navigation?.snapshot() || null, pendingDialog: t.dialogs?.pending || null,
         failures: g.failures ? g.failures.list(t.id) : [],
@@ -51,7 +54,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     for (const g of groups.values()) for (const t of g.tabs.values()) t.view.setVisible(false);
     if (!surface) return;
     const g = groups.get(surface.cid), b = surface.bounds;
-    if (!g?.selected || !b || !surface.pageVisible || g.permissions.list().requests.length || g.confirming) return;
+    if (!g?.selected || !b || !surface.pageVisible || g.permissions.list().requests.length || g.confirming || g.proxyFailuresOpen) return;
     const t = g.tabs.get(g.active);
     if (!t || t.wc.isDestroyed() || epoch !== revision) return;
     if (t.dialogs?.pending || navigationOverlay(t.navigation?.snapshot())) return;
@@ -71,6 +74,8 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     const g = groups.get(cid);
     if (!g || g.closed) return;
     g.closed = true; groups.delete(cid); changed(cid);
+    g.proxyFailuresOpen = false;
+    g.tempProxyRules.length = 0;
     g.unsubBeforeRequest?.();
     g.failures?.dispose();
     for (const t of [...g.tabs.values()]) {
@@ -136,7 +141,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     const partition = `flops-private-${crypto.randomUUID()}`;
     const ses = session.fromPartition(partition, { cache: false });
     registerDialogPreload(ses);
-    const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false };
+    const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false, tempProxyRules: [], proxyFailuresOpen: false };
     g.unsubBeforeRequest = observeBeforeRequest(ses, details => {
       for (const t of g.tabs.values()) if (t.wc.id === details.webContentsId) t.navigation.request(details);
     });
@@ -156,7 +161,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     ses.setDisplayMediaRequestHandler((_r, callback) => callback({}));
     ses.on('will-download', event => { event.preventDefault(); g.error = '本版无痕不支持下载；未保存文件。'; publish(cid); });
     try {
-      await applyProxy(ses);
+      await applyProxy(ses, g.tempProxyRules);
       if (surfaces.get(cid)?.owner !== owner || !validHost(s.host)) throw Error('unavailable');
       groups.set(cid, g); return g;
     } catch {
@@ -184,7 +189,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     } });
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
     g.failures?.track(wc, t.id);
-    t.navigation = createNavigation(wc, { externalProtocol: url => classifyExternalUrl(url).kind !== 'web', changed: () => { if (!g.closed) changed(g.cid); } });
+    t.navigation = createNavigation(wc, { externalProtocol: url => classifyExternalUrl(url).kind !== 'web', onStop: () => g.failures?.markStop(wc), changed: () => { if (!g.closed) changed(g.cid); } });
     if (externalPopupOwner) t.navigation.ownPopup({ close: () => {
       const opener = g.tabs.get(externalPopupOwner.opener.id);
       if (opener !== externalPopupOwner.opener || !opener.navigation.sameIdentity(externalPopupOwner.document)) return;
@@ -301,7 +306,43 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
         if (!g || g.closed) return unavailable;
         switch (payload.action) {
           case 'select': g.selected = payload.selected === true; changed(cid); break;
-          case 'activate': if (!t) return unavailable; g.active = t.id; changed(cid); break;
+          case 'activate': if (!t) return unavailable; g.active = t.id; g.proxyFailuresOpen = false; changed(cid); break;
+          case 'proxyFailuresPanel': g.proxyFailuresOpen = payload.open === true; changed(cid); break;
+          case 'applyProxyFailures': {
+            if (!t || !Array.isArray(payload.domains)) return unavailable;
+            const selected = new Set(payload.domains.slice(0, 20).map(String));
+            const rows = (g.failures ? g.failures.list(t.id) : []).filter(row => selected.has(row.domain));
+            if (!rows.length) return unavailable;
+            const target = String(payload.target || '').trim();
+            const ctx = typeof getProxyContext === 'function' ? getProxyContext() : { sources: [] };
+            const validSourceIds = new Set((ctx?.sources || []).map(x => String(x.id)));
+            if (target !== 'direct' && !validSourceIds.has(target)) return unavailable;
+            // Ephemeral in-memory rules for this temporary private session only:
+            // never written to disk, ordinary profile, or online proxy preferences.
+            const byPattern = new Map(rows.map(row => [row.pattern, { type: 'host', pattern: row.pattern, target }]));
+            const handled = new Set();
+            const nextRules = [];
+            for (const rule of g.tempProxyRules) {
+              if (!byPattern.has(rule.pattern)) { nextRules.push(rule); continue; }
+              if (!handled.has(rule.pattern)) nextRules.push(byPattern.get(rule.pattern));
+              handled.add(rule.pattern);
+            }
+            for (const row of rows) {
+              if (!handled.has(row.pattern)) nextRules.push(byPattern.get(row.pattern));
+              handled.add(row.pattern);
+            }
+            if (nextRules.length > 100) return { ok: false, reason: 'limit' };
+            await applyProxy(g.session, nextRules);
+            if (g.closed || surfaces.get(cid)?.owner !== owner) return unavailable;
+            g.tempProxyRules = nextRules;
+            g.failures?.acknowledge(t.id, rows);
+            g.proxyFailuresOpen = false;
+            changed(cid);
+            if (t.url && t.url !== 'about:blank' && t.navigation?.snapshot?.().method === 'GET') {
+              t.navigation.retry();
+            }
+            break;
+          }
           case 'permission': g.permissions.answer(payload); break;
           case 'dialog': return t?.dialogs.answer(payload) || unavailable;
           case 'close': {

@@ -5963,6 +5963,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // A one-shot retry is allowed only while the exact proxy application
     // generation remains installed. Route/auth changes settle elsewhere.
     automaticRetryKey: () => cobrowserProxy.routingGeneration(),
+    onStop: () => cobrowserProxy.markStop(wc),
     changed: state => {
       win.documentLoading = state.loading;
       if (navigationOverlay(state) || state.status === 'cancelled' || state.externalHandoff) {
@@ -12705,7 +12706,8 @@ function registerIpcHandlers(ipcMain) {
   });
   embeddedPrivateBrowser = require('./cobrowserPrivateEmbedded').createEmbeddedPrivateBrowser({
     electron: require('electron'), getHost: getMainWindow,
-    applyProxy: ses => cobrowserProxy.applyToTemporarySession(ses),
+    applyProxy: (ses, tempRules) => cobrowserProxy.applyToTemporarySession(ses, tempRules),
+    getProxyContext: () => cobrowserProxy.temporaryProxyContext(),
     presentationChanged: () => { if (embeddedPrivateBrowser?.blocksOrdinary()) hideChromeView('private-presentation'); applyBounds(); },
   });
   // User-only entry: no browser:command / HTTP bridge / relay route. Private views

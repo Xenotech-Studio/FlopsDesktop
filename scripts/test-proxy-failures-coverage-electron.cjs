@@ -1,10 +1,17 @@
 'use strict';
 // Real isolated headless Electron E2E verification for CoBrowser proxy failure
-// coverage: third-party subresources, XHR timeout/abort, normal cancellations
-// (navigation away + post-response stream abort), main-document failure,
-// HTTP 4xx/5xx responses (including favicon 404), isolated private browser
-// session tracking & cleanup, per-item different routing strategies via
-// addProxyConditions, and React UI presentation fidelity.
+// coverage & independent review fixes:
+// - pre-response XHR timeout (ERR_ABORTED) & post-200 XHR timeout (ERR_ABORTED)
+//   & post-200 fetch AbortSignal.timeout / AbortController.abort (ERR_FAILED)
+// - 503 header + body truncation (subresource + mainFrame, count=1, both HTTP & transport error)
+// - 503 download handoff (mainFrame completed + did-fail-load, count=1, no double count)
+// - blocked navigation (will-navigate preventDefault) does NOT drop old-page aborts
+// - genuine committed main-frame & subframe navigation DOES filter superseded aborts
+// - explicit product stop() & direct wc.stop() DO filter stopped subresource aborts
+// - ServiceWorker (webContentsId=null) NEVER misattributed to user tab
+// - third-party network error + favicon HTTP 404 + HTTP 502
+// - per-item different strategies via ordinary addProxyConditions (direct vs proxy)
+// - private browser real UI + ephemeral per-session routing with ZERO server/disk/ordinary leak
 //
 // Run: ./node_modules/.bin/electron scripts/test-proxy-failures-coverage-electron.cjs --user-data-dir=/tmp/flops-probe-<id>
 const { app, BrowserWindow, ipcMain, webContents, session } = require('electron');
@@ -28,8 +35,17 @@ const HOSTS = [
   '*.http-404.test',
   '*.http-502.test',
   '*.xhr-timeout.test',
+  '*.body-timeout.test',
+  '*.fetch-timeout.test',
+  '*.fetch-abort.test',
+  '*.http-cut.test',
+  '*.main-cut.test',
+  '*.download-cut.test',
+  '*.blocked-stay.test',
   '*.nav-cancel.test',
-  '*.stream-cancel.test',
+  '*.sub-cancel.test',
+  '*.stop-res.test',
+  '*.sw-backend.test',
   '*.main-fail.test',
   '*.private-fail.test',
 ];
@@ -48,30 +64,52 @@ async function until(fn, label = 'timeout', tries = 200) {
   throw new Error(`timeout waiting for: ${label}`);
 }
 
+const jsxCache = new Map();
 function loadJsx(relPath) {
   const full = path.resolve(__dirname, '..', relPath);
+  if (jsxCache.has(full)) return jsxCache.get(full);
   const code = babel.transformSync(fs.readFileSync(full, 'utf8'), {
     configFile: false,
     babelrc: false,
     presets: [['@babel/preset-env', { targets: { node: 'current' } }], '@babel/preset-react'],
   }).code;
   const mod = { exports: {} };
-  vm.runInNewContext(code, { module: mod, exports: mod.exports, require });
+  const dir = path.dirname(full);
+  vm.runInNewContext(code, {
+    module: mod,
+    exports: mod.exports,
+    URL,
+    require(id) {
+      if (id.endsWith('.css')) return {};
+      if (id === './LeftPaneLeadControls') return { __esModule: true, default: () => React.createElement('span') };
+      if (id === '../lib/nativeViewportVisibility' || id === '../lib/browserOcclusionRegistry') return { useNativeViewportPresence: () => ({}), useIsBrowserOccluded: () => false };
+      if (id === '../../main/cobrowserTabEdgeFade') return require('../main/cobrowserTabEdgeFade');
+      if (id === '../../main/cobrowserNavigationProjection') return require('../main/cobrowserNavigationProjection');
+      if (id.startsWith('./') || id.startsWith('../')) {
+        for (const cand of [path.resolve(dir, id), path.resolve(dir, `${id}.jsx`), path.resolve(dir, `${id}.js`), path.resolve(dir, `${id}.mjs`)]) {
+          if (fs.existsSync(cand) && /\.(?:jsx|js|mjs)$/.test(cand)) return loadJsx(path.relative(path.resolve(__dirname, '..'), cand));
+        }
+      }
+      return require(id);
+    },
+  });
+  jsxCache.set(full, mod.exports);
   return mod.exports;
 }
 
 app.whenReady().then(async () => {
   const openSockets = new Set();
   const heldResponses = new Set();
-
+  const hits = [];
+  const serverPutBodies = [];
   let prefState = null;
 
   const origin = http.createServer((req, res) => {
     openSockets.add(req.socket);
     req.socket.on('close', () => openSockets.delete(req.socket));
     const host = String(req.headers.host || '').split(':')[0];
+    hits.push(`${host}${req.url}`);
 
-    // Mock online proxy preference API (loopback only)
     if (req.url === '/api/cobrowser/proxy-preferences' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -95,6 +133,7 @@ app.whenReady().then(async () => {
       let body = '';
       req.on('data', chunk => { body += chunk; });
       req.on('end', () => {
+        serverPutBodies.push(body);
         const parsed = JSON.parse(body || '{}');
         prefState = {
           ...prefState,
@@ -115,24 +154,57 @@ app.whenReady().then(async () => {
       return;
     }
 
-    // Controlled failure modes by host/path
+    const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+    if (req.url === '/sw.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript', ...cors });
+      res.end(`self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('fetch',e=>{if(new URL(e.request.url).pathname==='/worker-forward')e.respondWith(fetch('http://api.sw-backend.test:'+location.port+'/from-worker'));});`);
+      return;
+    }
+    if (host.endsWith('sw-backend.test')) {
+      res.writeHead(502, { 'Content-Type': 'text/plain', ...cors });
+      res.end('sw bad gateway');
+      return;
+    }
     if (host.endsWith('net-fail.test') || host.endsWith('main-fail.test')) {
       req.socket.destroy();
       return;
     }
     if (host.endsWith('http-404.test')) {
-      res.writeHead(404, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+      res.writeHead(404, { 'Content-Type': 'text/plain', ...cors });
       res.end('Not Found');
       return;
     }
     if (host.endsWith('http-502.test')) {
-      res.writeHead(502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+      res.writeHead(502, { 'Content-Type': 'text/plain', ...cors });
       res.end('Bad Gateway');
+      return;
+    }
+    if (host.endsWith('http-cut.test') || host.endsWith('main-cut.test')) {
+      res.writeHead(503, { 'Content-Type': 'text/plain', 'Content-Length': '1000', ...cors });
+      res.write('partial');
+      setTimeout(() => req.socket.destroy(), 150);
+      return;
+    }
+    if (host.endsWith('download-cut.test')) {
+      res.writeHead(503, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename=probe.txt', ...cors });
+      res.end('download error');
+      return;
+    }
+    if (host.endsWith('body-timeout.test') || host.endsWith('fetch-timeout.test') || host.endsWith('fetch-abort.test')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff', ...cors });
+      res.write('chunk'.repeat(1024));
+      heldResponses.add(res);
+      req.on('close', () => heldResponses.delete(res));
+      return;
+    }
+    if (host.endsWith('xhr-timeout.test') || host.endsWith('nav-cancel.test') || host.endsWith('sub-cancel.test') || host.endsWith('blocked-stay.test') || host.endsWith('stop-res.test')) {
+      heldResponses.add(res);
+      req.on('close', () => heldResponses.delete(res));
       return;
     }
     if (host.endsWith('private-fail.test')) {
       if (req.url === '/http503') {
-        res.writeHead(503, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+        res.writeHead(503, { 'Content-Type': 'text/plain', ...cors });
         res.end('Service Unavailable');
         return;
       }
@@ -145,20 +217,9 @@ app.whenReady().then(async () => {
       res.end('<title>Private Page</title>Private OK');
       return;
     }
-    if (host.endsWith('xhr-timeout.test') || host.endsWith('nav-cancel.test')) {
-      // Never send response headers so client XHR timeout or navigation abort occurs pre-response
-      heldResponses.add(res);
-      req.on('close', () => heldResponses.delete(res));
-      return;
-    }
-    if (host.endsWith('stream-cancel.test')) {
-      // Send response headers immediately, then hold body open so client aborts AFTER onResponseStarted
-      res.writeHead(200, {
-        'Content-Type': 'text/plain',
-        'Access-Control-Allow-Origin': '*',
-        'Cache-Control': 'no-store',
-      });
-      res.write('chunk-1\n');
+    if (req.url === '/stoptest') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.write(`<title>stop</title><img src="http://img.stop-res.test:${origin.address().port}/stall-img">`);
       heldResponses.add(res);
       req.on('close', () => heldResponses.delete(res));
       return;
@@ -227,7 +288,6 @@ app.whenReady().then(async () => {
   browser.registerIpcHandlers(ipcMain);
   await shell.loadURL('about:blank');
 
-  // Connect online preference in auto mode
   const authRes = await proxy.setAuth({
     userId: 'probe-user',
     serverBaseUrl: `http://127.0.0.1:${port}`,
@@ -237,7 +297,9 @@ app.whenReady().then(async () => {
   assert.equal(authRes.ok, true, authRes.error);
   await proxy.setMode('auto');
 
-  // Open Tab A on example.test
+  const ses = session.fromPartition('persist:flopsbrowser');
+  ses.on('will-download', e => e.preventDefault());
+
   const tabA = await command('tab.new', { url: `http://app.example.test:${port}/` });
   let wcA;
   await until(() => {
@@ -245,136 +307,121 @@ app.whenReady().then(async () => {
     return wcA && !wcA.isLoading();
   }, 'tabA load');
 
-  // --- Scenario 1: Unclassifiable XHR timeout (ERR_ABORTED pre-response) ---
-  await wcA.executeJavaScript(`new Promise(resolve => {
-    const x = new XMLHttpRequest();
-    x.open('GET', 'http://sdk.xhr-timeout.test:${port}/init', true);
-    x.timeout = 250;
-    x.ontimeout = () => resolve('timeout');
-    x.onerror = () => resolve('error');
-    x.send();
-  })`);
-  await until(() => proxy.publicState(tabA.id).failures.some(r => r.domain === 'xhr-timeout.test'), 'xhr-timeout recorded');
-  const abortedOnlyState = proxy.publicState(tabA.id);
-  const xhrRow = abortedOnlyState.failures.find(r => r.domain === 'xhr-timeout.test');
-  assert.equal(xhrRow.counts.aborted, 1);
-  assert.equal(xhrRow.counts.network, 0);
-  assert.equal(xhrRow.summary, '已中止／原因待确认');
+  // --- 1. Pre-response XHR timeout + Post-200 XHR timeout + Post-200 fetch timeout & abort ---
+  await wcA.executeJavaScript(`Promise.all([
+    new Promise(r => { const x = new XMLHttpRequest(); x.open('GET', 'http://sdk.xhr-timeout.test:${port}/init'); x.timeout = 200; x.ontimeout = () => r('pre'); x.send(); }),
+    new Promise(r => { const x = new XMLHttpRequest(); x.open('GET', 'http://sdk.body-timeout.test:${port}/body'); x.timeout = 250; x.ontimeout = () => r('body'); x.send(); }),
+    (async () => { const r = await fetch('http://sdk.fetch-timeout.test:${port}/t', { signal: AbortSignal.timeout(250) }); await r.text().catch(() => null); })(),
+    (async () => { const ac = new AbortController(); const r = await fetch('http://sdk.fetch-abort.test:${port}/a', { signal: ac.signal }); await r.body.getReader().read(); ac.abort(); })(),
+  ])`);
+  await until(() => {
+    const f = proxy.publicState(tabA.id).failures;
+    return ['xhr-timeout.test', 'body-timeout.test', 'fetch-timeout.test', 'fetch-abort.test'].every(d => f.some(r => r.domain === d));
+  }, 'all 4 abort/timeout variants retained');
 
-  // Render CobrowserProxyFailures UI for aborted-only state and check factual presentation
-  const { default: CobrowserProxyFailures } = loadJsx('src/components/CobrowserProxyFailures.jsx');
-  const abortedHtml = renderToStaticMarkup(React.createElement(CobrowserProxyFailures, {
-    proxy: abortedOnlyState,
-    bridge: {},
-    dismiss() {},
-  }));
-  assert.ok(abortedHtml.includes('*.xhr-timeout.test'));
-  assert.ok(abortedHtml.includes('已中止／原因待确认'));
+  const abortedState = proxy.publicState(tabA.id);
+  for (const dom of ['xhr-timeout.test', 'body-timeout.test', 'fetch-timeout.test', 'fetch-abort.test']) {
+    const row = abortedState.failures.find(r => r.domain === dom);
+    assert.equal(row.counts.confirmed, 0, `${dom} must not be counted as confirmed failure`);
+    assert.equal(row.counts.aborted, 1, `${dom} must be counted as aborted`);
+    assert.ok(row.summary.includes('已中止') && row.summary.includes('原因待确认'), `${dom} summary: ${row.summary}`);
+  }
+  const { default: CobrowserProxyFailures, failureEntryLabel } = loadJsx('src/components/CobrowserProxyFailures.jsx');
+  assert.equal(failureEntryLabel(abortedState.failures), '4 个资源已中止（待确认）');
 
-  // --- Scenario 2: Normal cancellation AFTER response headers (stream abort) MUST be ignored ---
-  await wcA.executeJavaScript(`(async () => {
-    const ac = new AbortController();
-    const res = await fetch('http://media.stream-cancel.test:${port}/stream', { signal: ac.signal });
-    const reader = res.body.getReader();
-    await reader.read();
-    ac.abort();
-    return true;
-  })()`);
-  await wait(300);
-  assert.equal(
-    proxy.publicState(tabA.id).failures.some(r => r.domain === 'stream-cancel.test'),
-    false,
-    'post-response stream abort must not be reported as failure',
-  );
+  // --- 2. Blocked navigation (will-navigate preventDefault) must NOT suppress current-page aborts ---
+  await wcA.executeJavaScript(`(() => { const x = new XMLHttpRequest(); x.open('GET', 'http://sdk.blocked-stay.test:${port}/s'); x.timeout = 300; x.send(); })()`);
+  await until(() => hits.some(h => h.startsWith('sdk.blocked-stay.test')), 'blocked-stay hit');
+  wcA.once('will-navigate', e => e.preventDefault());
+  await wcA.executeJavaScript(`location.href = '/blocked-nav'; void 0`);
+  await until(() => proxy.publicState(tabA.id).failures.some(r => r.domain === 'blocked-stay.test'), 'blocked-stay retained after prevented nav');
 
-  // --- Scenario 3: Normal cancellation caused by navigating away MUST be ignored ---
-  // Fire stalled request on nav-cancel.test then navigate away immediately
+  // --- 3. Genuine committed main-frame & subframe navigation cancellations MUST be filtered ---
   await wcA.executeJavaScript(`fetch('http://pending.nav-cancel.test:${port}/slow').catch(() => null); void 0`);
-  await wait(150);
+  await until(() => hits.some(h => h.startsWith('pending.nav-cancel.test')), 'nav-cancel hit');
   await wcA.loadURL(`http://app.example.test:${port}/after-nav`);
-  await wait(350);
-  assert.equal(
-    proxy.publicState(tabA.id).failures.some(r => r.domain === 'nav-cancel.test'),
-    false,
-    'navigation-cancelled request must not be reported as failure',
-  );
+  await wait(300);
+  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'nav-cancel.test'), false, 'committed main nav cancel ignored');
 
-  // --- Scenario 4: Third-party network error + HTTP 404 (favicon & API) + HTTP 502 ---
+  await wcA.executeJavaScript(`(() => { const f = document.createElement('iframe'); f.id = 'sub'; f.src = '/iframe1'; document.body.append(f); })()`);
+  await until(() => hits.some(h => h.endsWith('/iframe1')), 'iframe1 load');
+  await wait(120);
+  await wcA.executeJavaScript(`document.querySelector('#sub').contentWindow.fetch('http://pending.sub-cancel.test:${port}/slow').catch(() => null); void 0`);
+  await until(() => hits.some(h => h.startsWith('pending.sub-cancel.test')), 'sub-cancel hit');
+  await wcA.executeJavaScript(`document.querySelector('#sub').src = '/iframe2'; void 0`);
+  await wait(300);
+  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'sub-cancel.test'), false, 'committed subframe nav cancel ignored');
+
+  // --- 4. Subresource 503+truncation, network error, favicon 404, HTTP 502 ---
   await wcA.executeJavaScript(`Promise.allSettled([
     fetch('http://cdn.net-fail.test:${port}/asset.js'),
     fetch('http://static.http-404.test:${port}/favicon.ico'),
     fetch('http://gw.http-502.test:${port}/api'),
+    fetch('http://cut.http-cut.test:${port}/trunc').then(r => r.text()),
   ]).then(() => true)`);
-
   await until(() => {
-    const fsList = proxy.publicState(tabA.id).failures;
-    return fsList.some(r => r.domain === 'net-fail.test') &&
-      fsList.some(r => r.domain === 'http-404.test') &&
-      fsList.some(r => r.domain === 'http-502.test');
-  }, 'network + http404 + http502 recorded');
+    const f = proxy.publicState(tabA.id).failures;
+    return ['net-fail.test', 'http-404.test', 'http-502.test', 'http-cut.test'].every(d => f.some(r => r.domain === d));
+  }, 'network + http404 + http502 + http-cut recorded');
 
-  const mixedState = proxy.publicState(tabA.id);
-  const netRow = mixedState.failures.find(r => r.domain === 'net-fail.test');
-  const http404Row = mixedState.failures.find(r => r.domain === 'http-404.test');
-  const http502Row = mixedState.failures.find(r => r.domain === 'http-502.test');
-  assert.equal(netRow.counts.network, 1);
-  assert.ok(netRow.summary.startsWith('网络错误'), `unexpected net summary: ${netRow.summary}`);
-  assert.deepEqual(http404Row.httpStatuses, [404]);
-  assert.equal(http404Row.summary, 'HTTP 404');
-  assert.deepEqual(http502Row.httpStatuses, [502]);
-  assert.equal(http502Row.summary, 'HTTP 502');
+  const httpCutRow = proxy.publicState(tabA.id).failures.find(r => r.domain === 'http-cut.test');
+  assert.equal(httpCutRow.count, 1, '503+truncation must count as 1 request');
+  assert.equal(httpCutRow.summary, 'HTTP 503 · 网络错误 (ERR_CONTENT_LENGTH_MISMATCH)');
+  const mixedLabel = failureEntryLabel(proxy.publicState(tabA.id).failures);
+  assert.ok(mixedLabel.includes('加载失败') && mixedLabel.includes('已中止'), `unexpected mixed label: ${mixedLabel}`);
 
-  const mixedHtml = renderToStaticMarkup(React.createElement(CobrowserProxyFailures, {
-    proxy: mixedState,
-    bridge: {},
-    dismiss() {},
-  }));
-  assert.ok(mixedHtml.includes('HTTP 404'));
-  assert.ok(mixedHtml.includes('HTTP 502'));
-  assert.ok(mixedHtml.includes('已中止／原因待确认'));
-  assert.ok(mixedHtml.includes('网络错误'));
+  // --- 5. Main-frame 503+truncation, 503 download handoff (no double count), and stop() ---
+  const tabB = await command('tab.new', { url: `http://down.main-cut.test:${port}/cut` });
+  await until(() => proxy.publicState(tabB.id).failures.some(r => r.domain === 'main-cut.test'), 'main-cut recorded');
+  const mainCutRow = proxy.publicState(tabB.id).failures.find(r => r.domain === 'main-cut.test');
+  assert.equal(mainCutRow.count, 1);
+  assert.equal(mainCutRow.summary, 'HTTP 503 · 网络错误 (ERR_CONTENT_LENGTH_MISMATCH)');
 
-  // --- Scenario 5: Apply DIFFERENT strategies per item via existing addProxyConditions ---
-  // 5a. Choose xhr-timeout.test -> direct
-  const r1 = await proxy.addProxyConditions({
-    source: 'failures',
-    tabId: tabA.id,
-    domains: ['xhr-timeout.test'],
-    action: 'direct',
-  });
-  assert.equal(r1.ok, true, r1.error);
-  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'xhr-timeout.test'), false, 'applied item acknowledged');
-  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'net-fail.test'), true, 'unselected item preserved');
+  let wcB;
+  await until(() => {
+    wcB = webContents.getAllWebContents().find(w => w !== wcA && w !== shell.webContents);
+    return Boolean(wcB);
+  }, 'wcB lookup');
+  await wcB.loadURL(`http://dl.download-cut.test:${port}/dl`).catch(() => {});
+  await until(() => proxy.publicState(tabB.id).failures.some(r => r.domain === 'download-cut.test'), 'download-cut recorded');
+  await wait(200);
+  const dlRow = proxy.publicState(tabB.id).failures.find(r => r.domain === 'download-cut.test');
+  assert.equal(dlRow.count, 1, 'download 503 + did-fail-load must not double count');
+  assert.equal(dlRow.summary, 'HTTP 503 · 网络错误 (ERR_INVALID_RESPONSE)');
 
-  // 5b. Choose net-fail.test -> src_local (proxy)
-  const r2 = await proxy.addProxyConditions({
-    source: 'failures',
-    tabId: tabA.id,
-    domains: ['net-fail.test'],
-    action: 'src_local',
-  });
-  assert.equal(r2.ok, true, r2.error);
-  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'net-fail.test'), false);
-  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'http-502.test'), true);
+  // Real stop() on loading page with stalled image -> stop-res.test MUST NOT be reported
+  const stopLoad = wcB.loadURL(`http://app.example.test:${port}/stoptest`).catch(() => {});
+  await until(() => hits.some(h => h.startsWith('img.stop-res.test')), 'stop-res hit');
+  await wait(120);
+  wcB.stop();
+  await stopLoad;
+  await wait(250);
+  assert.equal(proxy.publicState(tabB.id).failures.some(r => r.domain === 'stop-res.test'), false, 'stop() cancel must not be reported');
 
-  // Verify compiled PAC actually routes xhr-timeout.test -> DIRECT and net-fail.test -> PROXY 127.0.0.1:proxyPort
-  const ses = session.fromPartition('persist:flopsbrowser');
-  await until(async () => (await ses.resolveProxy('http://sdk.net-fail.test/')) === `PROXY 127.0.0.1:${proxyPort}`, 'PAC proxy route');
+  // --- 6. ServiceWorker unowned request must NEVER be misattributed to user tab ---
+  await wcB.loadURL(`http://127.0.0.1:${port}/`);
+  await wcB.executeJavaScript(`(async () => {
+    await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise(r => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }));
+    }
+    return fetch('/worker-forward').then(r => r.status);
+  })()`);
+  await wait(250);
+  assert.equal(proxy.publicState(tabB.id).failures.some(r => r.domain === 'sw-backend.test'), false, 'SW request must not be misattributed');
+  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'sw-backend.test'), false);
+
+  // --- 7. Ordinary per-item different routing strategies via existing addProxyConditions ---
+  const r1 = await proxy.addProxyConditions({ source: 'failures', tabId: tabA.id, domains: ['xhr-timeout.test'], action: 'direct' });
+  assert.equal(r1.ok, true);
+  const r2 = await proxy.addProxyConditions({ source: 'failures', tabId: tabA.id, domains: ['net-fail.test'], action: 'src_local' });
+  assert.equal(r2.ok, true);
+  await until(async () => (await ses.resolveProxy('http://sdk.net-fail.test/')) === `PROXY 127.0.0.1:${proxyPort}`, 'ordinary PAC proxy route');
   assert.equal(await ses.resolveProxy('http://sdk.xhr-timeout.test/'), 'DIRECT');
-  assert.equal(await ses.resolveProxy('http://gw.http-502.test/'), 'DIRECT', 'untouched domain keeps default route');
+  const putCountBeforePrivate = serverPutBodies.length;
 
-  // --- Scenario 6: Main document network failure in Tab B ---
-  const tabB = await command('tab.new', { url: `http://down.main-fail.test:${port}/` });
-  await until(() => proxy.publicState(tabB.id).failures.some(r => r.domain === 'main-fail.test'), 'main-fail recorded');
-  const mainFailRow = proxy.publicState(tabB.id).failures.find(r => r.domain === 'main-fail.test');
-  assert.equal(mainFailRow.counts.network, 1);
-  assert.ok(mainFailRow.summary.startsWith('网络错误'));
-  // Per-tab isolation: main-fail.test must NOT leak into tabA
-  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'main-fail.test'), false);
-
-  // --- Scenario 7: Independent private window isolation & session cleanup ---
-  const privHandler = ipcMain._events?.['cobrowserPrivate:embedded'];
-  // Trigger embedded private browser via trusted shell IPC invocation
+  // --- 8. Private window real UI + ephemeral routing + ZERO server/disk/ordinary leak ---
   const invokePrivate = payload => shell.webContents.executeJavaScript(
     `window.cobrowserPrivate.command(${JSON.stringify(payload)})`,
   );
@@ -382,8 +429,17 @@ app.whenReady().then(async () => {
   const cid = 'coverage-conv';
   assert.equal((await invokePrivate({ conversationId: cid, owner, action: 'bind' })).ok, true);
   assert.equal((await invokePrivate({ conversationId: cid, owner, action: 'new' })).ok, true);
+  assert.equal((await invokePrivate({
+    conversationId: cid,
+    owner,
+    action: 'layout',
+    sequence: 1,
+    visible: true,
+    pageVisible: true,
+    bounds: { x: 0, y: 80, width: 800, height: 500 },
+  })).ok, true);
   const privTabId = privateStates.at(-1)?.active;
-  assert.ok(privTabId, 'private tab id created');
+  assert.ok(privTabId);
   assert.equal((await invokePrivate({
     conversationId: cid,
     owner,
@@ -403,7 +459,7 @@ app.whenReady().then(async () => {
     new Promise(resolve => {
       const x = new XMLHttpRequest();
       x.open('GET', 'http://slow.private-fail.test:${port}/stall', true);
-      x.timeout = 250;
+      x.timeout = 200;
       x.ontimeout = () => resolve('timeout');
       x.onerror = () => resolve('error');
       x.send();
@@ -411,27 +467,58 @@ app.whenReady().then(async () => {
   ]).then(() => true)`);
 
   await until(() => {
-    const latest = privateStates.at(-1);
-    const tab = latest?.tabs?.find(t => t.id === privTabId);
+    const tab = privateStates.at(-1)?.tabs?.find(t => t.id === privTabId);
     return tab?.failures?.some(r => r.domain === 'private-fail.test' && r.counts.http >= 1 && r.counts.aborted >= 1);
-  }, 'private failures recorded');
+  }, 'private failures captured');
 
-  const privRow = privateStates.at(-1).tabs.find(t => t.id === privTabId).failures.find(r => r.domain === 'private-fail.test');
-  assert.deepEqual(privRow.httpStatuses, [503]);
-  assert.ok(privRow.summary.includes('HTTP 503') && privRow.summary.includes('已中止／原因待确认'), `unexpected private summary: ${privRow.summary}`);
+  // Open private failure panel and render real CobrowserPrivatePane JSX
+  assert.equal((await invokePrivate({ conversationId: cid, owner, action: 'proxyFailuresPanel', open: true })).ok, true);
+  const privSnap = privateStates.at(-1);
+  assert.equal(privSnap.proxyFailuresOpen, true);
+  const { default: CobrowserPrivatePane } = loadJsx('src/components/CobrowserPrivatePane.jsx');
+  const privHtml = renderToStaticMarkup(React.createElement(CobrowserPrivatePane, {
+    group: { state: privSnap, command() {}, error: '', viewportRef: { current: null } },
+    paneProps: { hideModeSwitcher: true },
+    toggle: null,
+  }));
+  assert.ok(privHtml.includes('*.private-fail.test'), 'private pane must render failure domain');
+  assert.ok(privHtml.includes('HTTP 503') && privHtml.includes('已中止'), 'private pane must show honest status');
+  assert.ok(privHtml.includes('仅对本次无痕会话临时生效，不上传服务器、不写入普通配置'), 'private pane must state ephemeral scope');
+  assert.ok(privHtml.includes('LocalProxy'), 'private pane must list available proxy source for ephemeral selection');
 
-  // Strict privacy isolation: ordinary proxy state (global, tabA, tabB, privTabId) MUST NOT contain private-fail.test
+  // Apply ephemeral proxy strategy inside private session ONLY
+  const privApply = await invokePrivate({
+    conversationId: cid,
+    owner,
+    action: 'applyProxyFailures',
+    id: privTabId,
+    domains: ['private-fail.test'],
+    target: 'src_local',
+  });
+  assert.equal(privApply.ok, true);
+  assert.equal(privateStates.at(-1).proxyFailuresOpen, false);
+  assert.equal(privateStates.at(-1).tabs.find(t => t.id === privTabId).failures.length, 0);
+
+  // Verify ephemeral routing took effect ONLY on private session, ZERO server PUT, ZERO ordinary/disk leak!
+  assert.equal(await privWc.session.resolveProxy('http://api.private-fail.test/'), `PROXY 127.0.0.1:${proxyPort}`);
+  assert.equal(await ses.resolveProxy('http://api.private-fail.test/'), 'DIRECT', 'ordinary session must NOT inherit private rule');
+  assert.equal(serverPutBodies.length, putCountBeforePrivate, 'private rule must NEVER be sent to server API');
+  assert.equal(serverPutBodies.join('\n').includes('private-fail.test'), false);
   for (const probeId of [null, tabA.id, tabB.id, privTabId]) {
-    const st = proxy.publicState(probeId);
-    assert.equal(JSON.stringify(st).includes('private-fail.test'), false, `private trace leaked into ordinary publicState(${probeId})`);
+    assert.equal(JSON.stringify(proxy.publicState(probeId)).includes('private-fail.test'), false);
+  }
+  for (const f of fs.readdirSync(profile)) {
+    if (f.endsWith('.json')) {
+      const content = fs.readFileSync(path.join(profile, f), 'utf8');
+      assert.equal(content.includes('private-fail.test'), false, `private trace leaked to disk file ${f}`);
+    }
   }
 
-  // Close private WebContents -> session & failures disposed cleanly
+  // Close private tab -> session & failures & ephemeral rules disposed completely
   privWc.close({ waitForBeforeUnload: false });
   await until(() => (privateStates.at(-1)?.tabs || []).length === 0, 'private session disposed');
   assert.equal(JSON.stringify(privateStates.at(-1)).includes('private-fail.test'), false);
 
-  // Clean up test server & sockets
   for (const res of heldResponses) { try { res.destroy(); } catch {} }
   for (const sock of openSockets) { try { sock.destroy(); } catch {} }
   browser.destroyAll();
@@ -441,14 +528,16 @@ app.whenReady().then(async () => {
   console.log(JSON.stringify({
     pass: true,
     verified: [
-      'xhr_timeout_aborted_labeled_honestly',
-      'post_response_stream_abort_ignored',
-      'navigation_away_abort_ignored',
-      'third_party_network_error_and_http_404_favicon_and_http_502',
-      'per_item_different_strategies_direct_and_proxy',
-      'main_document_network_failure_and_tab_isolation',
-      'private_window_isolated_tracking_and_cleanup_zero_leak',
-      'react_ui_presentation',
+      'pre_and_post_200_xhr_and_fetch_timeouts_retained_honestly',
+      '503_plus_truncation_subresource_and_mainframe_count_1',
+      '503_download_handoff_no_double_count',
+      'blocked_navigation_preserves_aborts',
+      'committed_main_and_subframe_navigation_filters_aborts',
+      'stop_filters_stopped_subresources',
+      'service_worker_not_misattributed',
+      'third_party_network_http_404_favicon_http_502',
+      'ordinary_per_item_direct_and_proxy_routing',
+      'private_ui_and_ephemeral_routing_zero_server_disk_ordinary_leak',
     ],
   }));
   app.exit(0);

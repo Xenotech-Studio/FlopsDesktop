@@ -24,7 +24,7 @@ function navigationOverlay(state) {
 function navigationFailure(state) { return !!state && ['failed', 'crashed'].includes(state.status); }
 
 function createNavigation(wc, { changed = () => {}, enabled = () => true, now = Date.now, externalProtocol = () => false,
-  automaticRetryKey = null, setTimer = setTimeout, clearTimer = clearTimeout, automaticRetryDelayMs = 250 } = {}) {
+  automaticRetryKey = null, setTimer = setTimeout, clearTimer = clearTimeout, automaticRetryDelayMs = 250, onStop = null } = {}) {
   let state = { instance: randomUUID(), revision: 0, sequence: 0, status: 'idle', requestedUrl: '', finalUrl: '', lastCommittedUrl: '',
     method: null, canRetry: false, loading: false, unresponsive: false, error: null };
   let disposed = false, expectedStart = null, committed = false;
@@ -189,7 +189,9 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     abandonAutomaticChain();
     expectedStart = null;
     state = { ...state, sequence: state.sequence + 1, status: 'cancelled', loading: false, unresponsive: false, error: null };
-    emit(); wc.stop();
+    emit();
+    try { onStop?.(); } catch {}
+    wc.stop();
   }
   function load(url, options, preserveAutomaticRetry = false) {
     // An explicit shell navigation takes ownership away from a popup launch.

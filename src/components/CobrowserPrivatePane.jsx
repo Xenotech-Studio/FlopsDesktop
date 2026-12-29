@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, VenetianMask, Wrench } from 'lucide-react';
 import ModeSwitchIcon from './ModeSwitchIcon';
 import CobrowserDialog from './CobrowserDialog';
+import CobrowserProxyFailures, { failureEntryLabel } from './CobrowserProxyFailures';
 import LeftPaneLeadControls from './LeftPaneLeadControls';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
@@ -140,6 +141,15 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
     <CobrowserNavigationNotice navigation={active?.navigation} onStop={() => void command('stop', { id: active?.id })} />
     <div className="cobrowser-private-notice" role="note">无痕浏览 · 仅本对话本机可见，不记录历史；关闭最后一个无痕标签后丢弃数据。
       <span> 不隐藏网络身份；暂不支持下载、屏幕共享、密码填充和 Web API。</span>
+      {!!active?.failures?.length && (
+        <button
+          type="button"
+          className="cobrowser-private-failures-btn"
+          onClick={() => void command('proxyFailuresPanel', { open: !state.proxyFailuresOpen })}
+        >
+          {failureEntryLabel(active.failures)}
+        </button>
+      )}
     </div>
     {(error || state.error) && <div className="cobrowser-private-notice" role="status">{error || state.error}</div>}
     <div className="cobrowser-viewport-wrap" ref={viewportRef}>
@@ -153,6 +163,22 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       {active?.pendingDialog && <CobrowserDialog key={active.pendingDialog.requestId} dialog={active.pendingDialog}
         active={paneProps.paneActive !== false} blocked={requests.length > 0}
         onAnswer={(accept, promptText, requestId) => command('dialog', { id: active.id, accept, promptText, requestId })} />}
+      {state.proxyFailuresOpen && active && <div className="cobrowser-jsdialog">
+        <CobrowserProxyFailures
+          key={`private:${active.id}:${state.revision}`}
+          proxy={{
+            ...(state.proxy || { mode: 'direct', sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } }),
+            ephemeral: true,
+            failures: active.failures || [],
+            failureTabId: active.id,
+          }}
+          bridge={{
+            addProxyConditions: async ({ domains, action }) =>
+              (await command('applyProxyFailures', { id: active.id, domains, target: action })) || { ok: false },
+          }}
+          dismiss={() => void command('proxyFailuresPanel', { open: false })}
+        />
+      </div>}
       {requests.map(r => <div className="cobrowser-jsdialog" key={r.id} role="dialog" aria-label="无痕网站权限">
         <div className="cobrowser-jsdialog-card"><div className="cobrowser-jsdialog-title">请求使用{r.types.map(t => state.permissions.labels[t]).join('、')}</div>
           <p>{r.origin}</p><p className="cobrowser-jsdialog-hint">顶层站点：{r.topSite}；授权仅保留在本次无痕会话。</p>

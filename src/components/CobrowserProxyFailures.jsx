@@ -1,13 +1,41 @@
 import React, { useEffect, useRef, useState } from 'react';
 
+export function summarizeFailureCounts(rows) {
+  let confirmed = 0;
+  let aborted = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const total = Math.max(0, Number(row?.count) || 0);
+    if (row?.counts && (row.counts.confirmed != null || row.counts.aborted != null)) {
+      const rowConfirmed = Math.max(0, Number(row.counts.confirmed) || 0);
+      const rowAborted = Math.max(0, Number(row.counts.aborted) || 0);
+      if (rowConfirmed + rowAborted > 0) {
+        confirmed += rowConfirmed;
+        aborted += rowAborted;
+        continue;
+      }
+    }
+    confirmed += total;
+  }
+  return { confirmed, aborted, total: confirmed + aborted };
+}
+
+export function failureEntryLabel(rows) {
+  const { confirmed, aborted } = summarizeFailureCounts(rows);
+  if (confirmed > 0 && aborted > 0) return `${confirmed} 个加载失败，${aborted} 个已中止`;
+  if (confirmed === 0 && aborted > 0) return `${aborted} 个资源已中止（待确认）`;
+  return `${confirmed} 个资源加载失败`;
+}
+
 export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
   // Snapshot selection on opening; live errors must not reselect unchecked rows.
   const rows = proxy.failures || [];
+  const isEphemeral = proxy.ephemeral === true;
   const effectiveAuto = proxy.effectiveAuto || { kind: 'online_none', readonly: false, sources: [] };
-  const canEditActive = effectiveAuto.kind === 'online_active' && !effectiveAuto.readonly;
-  const isReadonly = effectiveAuto.kind === 'online_active' && !!effectiveAuto.readonly;
-  const unavailableReason =
-    isReadonly
+  const canEditActive = isEphemeral || (effectiveAuto.kind === 'online_active' && !effectiveAuto.readonly);
+  const isReadonly = !isEphemeral && effectiveAuto.kind === 'online_active' && !!effectiveAuto.readonly;
+  const unavailableReason = isEphemeral
+    ? ''
+    : isReadonly
       ? '当前激活的是只读共享方案，不能修改原方案规则。如需自定义，请到代理设置切换到自己的方案。'
       : effectiveAuto.kind === 'online_revoked'
         ? '当前激活的共享方案已撤销或删除，已停用旧缓存且未切直连。请先到代理设置恢复。'
@@ -74,7 +102,9 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
         </select>
       </label>
     )}
-    <p>应用后会更新或添加当前方案的域名规则，并保持当前运行模式不变；当前本机页面会自动刷新，表单提交页除外。</p>
+    <p>{isEphemeral
+      ? '仅对本次无痕会话临时生效，不上传服务器、不写入普通配置；关闭最后一个无痕标签后清空。'
+      : '应用后会更新或添加当前方案的域名规则，并保持当前运行模式不变；当前本机页面会自动刷新，表单提交页除外。'}</p>
     {error && <p role="alert">{error}</p>}
     <div className="cbchrome-failure-actions">
       <button disabled={busy} onClick={dismiss}>取消</button>

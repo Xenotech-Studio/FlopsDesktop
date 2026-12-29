@@ -3,8 +3,8 @@
 // Shared per-session Electron webRequest observer dispatcher.
 // Electron's session.webRequest.on* methods replace any previously registered
 // listener on the same session; routing read-only observers through one
-// WeakMap-scoped dispatcher prevents silent overwrites and avoids leaking
-// ephemeral private sessions after disposal.
+// WeakMap-scoped dispatcher prevents silent overwrites and detaches native
+// callbacks when all observers unsubscribe (e.g. disposed private sessions).
 const dispatchers = new WeakMap();
 
 function getDispatcher(ses) {
@@ -28,6 +28,14 @@ function getDispatcher(ses) {
   return d;
 }
 
+function detachIfEmpty(ses, d, key, methodName) {
+  if (d[key].size > 0 || !d.installed[key]) return;
+  d.installed[key] = false;
+  if (typeof ses?.webRequest?.[methodName] === 'function') {
+    try { ses.webRequest[methodName](null); } catch {}
+  }
+}
+
 function observeBeforeRequest(ses, listener) {
   const d = getDispatcher(ses);
   if (!d || typeof listener !== 'function' || typeof ses.webRequest.onBeforeRequest !== 'function') return () => {};
@@ -41,7 +49,10 @@ function observeBeforeRequest(ses, listener) {
       callback({});
     });
   }
-  return () => { d.beforeRequest.delete(listener); };
+  return () => {
+    d.beforeRequest.delete(listener);
+    detachIfEmpty(ses, d, 'beforeRequest', 'onBeforeRequest');
+  };
 }
 
 function observeSimple(ses, key, methodName, listener) {
@@ -56,7 +67,10 @@ function observeSimple(ses, key, methodName, listener) {
       }
     });
   }
-  return () => { d[key].delete(listener); };
+  return () => {
+    d[key].delete(listener);
+    detachIfEmpty(ses, d, key, methodName);
+  };
 }
 
 const observeResponseStarted = (ses, listener) => observeSimple(ses, 'responseStarted', 'onResponseStarted', listener);

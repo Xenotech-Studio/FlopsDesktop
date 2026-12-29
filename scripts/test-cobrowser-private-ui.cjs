@@ -10,6 +10,7 @@ function load(file) {
   vm.runInNewContext(code, { module, exports: module.exports, require: id => {
     if (id === './MinimizeWorkspaceButton.jsx') return load('MinimizeWorkspaceButton.jsx');
     if (id === './CobrowserDialog') return load('CobrowserDialog.jsx');
+    if (id === './CobrowserProxyFailures') return load('CobrowserProxyFailures.jsx');
     if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
     if (id === './CobrowserNavigationStatus') return load('CobrowserNavigationStatus.jsx');
     if (id === '../lib/useBrowserAddress') return load('../lib/useBrowserAddress.js');

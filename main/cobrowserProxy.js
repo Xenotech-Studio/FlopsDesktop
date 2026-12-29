@@ -845,8 +845,78 @@ function addProxyConditions(payload = {}) {
   return task;
 }
 
+function compileTemporarySessionPac(tempRules, cfg = state, onlineSnapshot = online) {
+  const pref = activeAuthorizedPreference(onlineSnapshot);
+  const sources = pref ? pref.sources : [];
+  const sourceById = new Map(sources.map((s) => [s.id, s]));
+  const pacTargetOf = (targetId) => {
+    if (targetId === "direct") return "DIRECT";
+    const src = sourceById.get(targetId);
+    if (!src) return "PROXY 127.0.0.1:1";
+    const host = String(src.host || "");
+    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    return `${src.protocol === "socks5" ? "SOCKS5" : "PROXY"} ${formattedHost}:${src.port}`;
+  };
+  const lines = [
+    "function FindProxyForURL(url, host) {",
+    '  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") return "DIRECT";',
+  ];
+  for (const r of Array.isArray(tempRules) ? tempRules.slice(0, 100) : []) {
+    if (!r || r.type !== "host" || !r.pattern) continue;
+    const rule = { type: "host", pattern: String(r.pattern).trim(), target: String(r.target || "").trim() };
+    if (!rule.pattern || !ruleIsValid(rule)) continue;
+    lines.push(`  if (${ruleCondition(rule)}) return ${jsStr(pacTargetOf(rule.target))};`);
+  }
+  const c = cfg || state;
+  if (c.mode === "direct") {
+    lines.push('  return "DIRECT";');
+  } else if (c.mode === "proxy") {
+    const chosen = resolveManualSource(pref, c.manualSourceId);
+    lines.push(`  return ${jsStr(chosen ? pacTargetOf(chosen.id) : "PROXY 127.0.0.1:1")};`);
+  } else if (c.mode === "auto") {
+    if (pref) {
+      for (const rule of pref.rules) {
+        if (!ruleIsValid(rule)) continue;
+        lines.push(`  if (${ruleCondition(rule)}) return ${jsStr(pacTargetOf(rule.target))};`);
+      }
+      lines.push(`  return ${jsStr(pacTargetOf(pref.default_route))};`);
+    } else {
+      lines.push('  return "PROXY 127.0.0.1:1";');
+    }
+  } else {
+    lines.push('  return "DIRECT";');
+  }
+  lines.push("}");
+  return lines.join("\n");
+}
+
+function temporaryProxyConfigOf(tempRules = [], cfg = state, onlineSnapshot = online) {
+  if (!Array.isArray(tempRules) || tempRules.length === 0) {
+    return proxyConfigOf(cfg, onlineSnapshot).config;
+  }
+  const pac = compileTemporarySessionPac(tempRules, cfg, onlineSnapshot);
+  return { mode: "pac_script", pacScript: pacDataUrl(pac) };
+}
+
+function temporaryProxyContext() {
+  const pref = activeAuthorizedPreference(online);
+  const sources = pref ? pref.sources.map((s) => ({ id: s.id, name: s.name })) : [];
+  return {
+    mode: state.mode,
+    ephemeral: true,
+    sources,
+    effectiveAuto: {
+      kind: "online_active",
+      readonly: false,
+      sources,
+    },
+  };
+}
+
 module.exports = {
-  applyToTemporarySession: (ses) => ses.setProxy(proxyConfigOf(state, online).config),
+  applyToTemporarySession: (ses, tempRules = []) => ses.setProxy(temporaryProxyConfigOf(tempRules, state, online)),
+  temporaryProxyContext,
+  markStop: (wc) => failures.markStop(wc),
   configure,
   registerIpcHandlers,
   publicState,

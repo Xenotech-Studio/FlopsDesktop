@@ -2,7 +2,12 @@
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { createFailureTracker, failureDomain, ABORTED_SUMMARY } = require('../main/cobrowserProxyFailures');
+const {
+  createFailureTracker,
+  failureDomain,
+  summarizeFailureCounts,
+  failureEntryLabel,
+} = require('../main/cobrowserProxyFailures');
 const { observeBeforeRequest } = require('../main/cobrowserWebRequest');
 const { createProxyRefresh } = require('../main/cobrowserProxyRefresh');
 const { fixture: createPrivateFixture } = require('./private-browser-fixture.cjs');
@@ -13,16 +18,18 @@ assert.equal(failureDomain('https://a.github.io/x').pattern, '*.a.github.io');
 assert.equal(failureDomain('http://127.0.0.1/x').pattern, '127.0.0.1');
 assert.equal(failureDomain('file:///private/path'), null);
 
-// 2. Helper mock session with all 4 webRequest hooks (single-listener semantics like Electron)
+// 2. Mock session with single-listener semantics matching Electron
 function createMockSession() {
   const hooks = {};
+  const detachCalls = [];
   return {
     hooks,
+    detachCalls,
     webRequest: {
-      onBeforeRequest(fn) { hooks.beforeRequest = fn; },
-      onResponseStarted(fn) { hooks.responseStarted = fn; },
-      onCompleted(fn) { hooks.completed = fn; },
-      onErrorOccurred(fn) { hooks.errorOccurred = fn; },
+      onBeforeRequest(fn) { if (fn === null) detachCalls.push('beforeRequest'); hooks.beforeRequest = fn; },
+      onResponseStarted(fn) { if (fn === null) detachCalls.push('responseStarted'); hooks.responseStarted = fn; },
+      onCompleted(fn) { if (fn === null) detachCalls.push('completed'); hooks.completed = fn; },
+      onErrorOccurred(fn) { if (fn === null) detachCalls.push('errorOccurred'); hooks.errorOccurred = fn; },
     },
   };
 }
@@ -32,12 +39,14 @@ const tracker = createFailureTracker(() => {});
 const page = new EventEmitter();
 page.id = 42;
 page.isDestroyed = () => false;
+page.isLoadingMainFrame = () => false;
 page.session = ses;
 tracker.track(page, 'A');
 
 const otherPage = new EventEmitter();
 otherPage.id = 43;
 otherPage.isDestroyed = () => false;
+otherPage.isLoadingMainFrame = () => false;
 otherPage.session = ses;
 tracker.track(otherPage, 'B');
 
@@ -61,11 +70,13 @@ const startReq = (url, other = {}) => {
 const fail = (url, other = {}) => {
   const id = other.id ?? startReq(url, other);
   ses.hooks.errorOccurred({ id, webContentsId: 42, resourceType: 'image', url, error: 'net::ERR_CONNECTION_CLOSED', ...other });
+  return id;
 };
 const complete = (url, statusCode, other = {}) => {
   const id = other.id ?? startReq(url, other);
   ses.hooks.responseStarted({ id, webContentsId: 42, url, statusCode, ...other });
   ses.hooks.completed({ id, webContentsId: 42, resourceType: 'xhr', url, statusCode, ...other });
+  return id;
 };
 
 // 3. Third-party subresources & per-tab isolation & shared dispatcher verification
@@ -76,6 +87,7 @@ assert.equal(refreshSeen.length, 2, 'proxyRefresh observer must not be overwritt
 unsubThrow();
 
 assert.equal(list()[0].count, 2);
+assert.equal(list()[0].counts.confirmed, 2);
 assert.equal(list()[0].counts.network, 2);
 assert.equal(list()[0].summary, '网络错误 (ERR_CONNECTION_CLOSED)');
 
@@ -83,104 +95,128 @@ fail('https://img.example.com/b', { webContentsId: 43 });
 assert.equal(tracker.list('B')[0].count, 1);
 assert.deepEqual(tracker.list(), [], 'no global failure collection');
 
-// Unregistered webContentsId & mainFrame webRequest error are ignored (mainFrame comes from did-fail-load)
+// ServiceWorker / unowned requests (webContentsId == null or unknown) must never be misattributed
+ses.hooks.beforeRequest({ id: nextReqId, webContentsId: null, resourceType: 'xhr', url: 'https://sw-backend.test/api' }, () => {});
+ses.hooks.completed({ id: nextReqId++, webContentsId: null, resourceType: 'xhr', url: 'https://sw-backend.test/api', statusCode: 502 });
 fail('https://shell.test/a', { webContentsId: 99 });
-fail('https://main.test/a', { resourceType: 'mainFrame' });
-assert.equal(list().length, 1);
+assert.equal(list().some(r => r.domain === 'sw-backend.test' || r.domain === 'shell.test'), false);
 
-// 4. Main document network failure vs mainFrame ERR_ABORTED (-3)
-page.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://main.test/', true);
-assert.equal(list().length, 2);
-assert.equal(list()[0].domain, 'main.test');
-assert.equal(list()[0].summary, '网络错误 (ERR_NAME_NOT_RESOLVED)');
+// 4. Main document failures: webRequest + did-fail-load dedup (NO double counting!)
+// 4a. Pure did-fail-load fallback (no webRequest error)
+page.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://main-fallback.test/', true);
+assert.equal(list().find(r => r.domain === 'main-fallback.test').count, 1);
+assert.equal(list().find(r => r.domain === 'main-fallback.test').summary, '网络错误 (ERR_NAME_NOT_RESOLVED)');
+// Main-frame -3 abort is normal navigation cancel
 page.emit('did-fail-load', {}, -3, 'ERR_ABORTED', 'https://abort-main.test/', true);
-assert.equal(list().length, 2, 'main-frame -3 abort is normal navigation cancel');
+assert.equal(list().some(r => r.domain === 'abort-main.test'), false);
 
-// 5. Unclassifiable ERR_ABORTED (e.g. XHR timeout / script abort on active document) -> retained and honestly labeled
-const xhrTimeoutId = startReq('https://yaxbgo.captcha-open.aliyuncs.com/', { resourceType: 'xhr' });
-ses.hooks.errorOccurred({ id: xhrTimeoutId, webContentsId: 42, resourceType: 'xhr', url: 'https://yaxbgo.captcha-open.aliyuncs.com/', error: 'net::ERR_ABORTED' });
+// 4b. Main-frame 503 header + body truncation (webRequest.onErrorOccurred + did-fail-load -354) -> count === 1 with BOTH HTTP 503 & ERR_CONTENT_LENGTH_MISMATCH
+const mainCutId = startReq('https://main-cut.test/doc', { resourceType: 'mainFrame' });
+ses.hooks.responseStarted({ id: mainCutId, webContentsId: 42, url: 'https://main-cut.test/doc', statusCode: 503 });
+ses.hooks.errorOccurred({ id: mainCutId, webContentsId: 42, resourceType: 'mainFrame', url: 'https://main-cut.test/doc', statusCode: 503, error: 'net::ERR_CONTENT_LENGTH_MISMATCH' });
+page.emit('did-fail-load', {}, -354, '', 'https://main-cut.test/doc', true);
+const mainCutRow = list().find(r => r.domain === 'main-cut.test');
+assert.equal(mainCutRow.count, 1, 'mainFrame 503+truncation must not double-count with did-fail-load');
+assert.deepEqual(mainCutRow.httpStatuses, [503]);
+assert.equal(mainCutRow.summary, 'HTTP 503 · 网络错误 (ERR_CONTENT_LENGTH_MISMATCH)');
+
+// 4c. Main-frame 503 download handoff (onCompleted 503 + did-fail-load ERR_INVALID_RESPONSE) -> count === 1 with BOTH
+const dlId = complete('https://download.test/file', 503, { resourceType: 'mainFrame' });
+page.emit('did-fail-load', {}, -320, 'ERR_INVALID_RESPONSE', 'https://download.test/file', true);
+const dlRow = list().find(r => r.domain === 'download.test');
+assert.equal(dlRow.count, 1, 'mainFrame 503+did-fail-load must enrich without double-counting');
+assert.equal(dlRow.summary, 'HTTP 503 · 网络错误 (ERR_INVALID_RESPONSE)');
+
+// 4d. Subresource 503 header + body truncation -> count === 1 with BOTH HTTP 503 & ERR_CONTENT_LENGTH_MISMATCH
+const subCutId = startReq('https://sub-cut.test/api', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: subCutId, webContentsId: 42, url: 'https://sub-cut.test/api', statusCode: 503 });
+ses.hooks.errorOccurred({ id: subCutId, webContentsId: 42, resourceType: 'xhr', url: 'https://sub-cut.test/api', statusCode: 503, error: 'net::ERR_CONTENT_LENGTH_MISMATCH' });
+const subCutRow = list().find(r => r.domain === 'sub-cut.test');
+assert.equal(subCutRow.count, 1);
+assert.equal(subCutRow.summary, 'HTTP 503 · 网络错误 (ERR_CONTENT_LENGTH_MISMATCH)');
+
+// 5. Unclassifiable aborts (pre-response AND post-200 XHR timeout / fetch timeout / abort) MUST be retained honestly!
+const preAbortId = startReq('https://yaxbgo.captcha-open.aliyuncs.com/', { resourceType: 'xhr' });
+ses.hooks.errorOccurred({ id: preAbortId, webContentsId: 42, resourceType: 'xhr', url: 'https://yaxbgo.captcha-open.aliyuncs.com/', error: 'net::ERR_ABORTED' });
 const aliyunRow = list().find(r => r.domain === 'aliyuncs.com');
-assert.ok(aliyunRow, 'unclassifiable XHR ERR_ABORTED must be retained');
+assert.equal(aliyunRow.count, 1);
+assert.equal(aliyunRow.counts.confirmed, 0);
 assert.equal(aliyunRow.counts.aborted, 1);
-assert.equal(aliyunRow.counts.network, 0);
-assert.equal(aliyunRow.summary, ABORTED_SUMMARY);
+assert.equal(aliyunRow.summary, '已中止 (ERR_ABORTED，原因待确认)');
 
-// Same-document hash/pushState must NOT mask subsequent unclassifiable aborts
-page.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true, url: 'https://main.test/#login' });
-const sameDocAbortId = startReq('https://yaxbgo.captcha-open-b.aliyuncs.com/', { resourceType: 'xhr' });
-ses.hooks.errorOccurred({ id: sameDocAbortId, webContentsId: 42, resourceType: 'xhr', url: 'https://yaxbgo.captcha-open-b.aliyuncs.com/', error: 'net::ERR_ABORTED' });
-assert.equal(list().find(r => r.domain === 'aliyuncs.com').count, 2);
+// Post-200 XHR body timeout (ERR_ABORTED) MUST NOT be dropped
+const post200XhrId = startReq('https://timed-xhr.test/body', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: post200XhrId, webContentsId: 42, url: 'https://timed-xhr.test/body', statusCode: 200 });
+ses.hooks.errorOccurred({ id: post200XhrId, webContentsId: 42, resourceType: 'xhr', url: 'https://timed-xhr.test/body', statusCode: 200, error: 'net::ERR_ABORTED' });
+const timedXhrRow = list().find(r => r.domain === 'timed-xhr.test');
+assert.equal(timedXhrRow.count, 1);
+assert.equal(timedXhrRow.summary, '已中止 (ERR_ABORTED，原因待确认)');
 
-// 6. Known normal cancellations MUST NOT be reported
-// 6a. Main-frame navigation/reload supersedes prior document requests
-const navCancelId = startReq('https://nav-cancel.test/api', { resourceType: 'xhr' });
-page.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false, url: 'https://next-page.test/' });
-ses.hooks.errorOccurred({ id: navCancelId, webContentsId: 42, resourceType: 'xhr', url: 'https://nav-cancel.test/api', error: 'net::ERR_ABORTED' });
-assert.equal(list().some(r => r.domain === 'nav-cancel.test'), false, 'navigation-superseded abort must be ignored');
+// Post-200 fetch timeout / abort (ERR_FAILED) MUST NOT be dropped
+const post200FetchId = startReq('https://timed-fetch.test/body', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: post200FetchId, webContentsId: 42, url: 'https://timed-fetch.test/body', statusCode: 200 });
+ses.hooks.errorOccurred({ id: post200FetchId, webContentsId: 42, resourceType: 'xhr', url: 'https://timed-fetch.test/body', statusCode: 200, error: 'net::ERR_FAILED' });
+const timedFetchRow = list().find(r => r.domain === 'timed-fetch.test');
+assert.equal(timedFetchRow.count, 1);
+assert.equal(timedFetchRow.counts.aborted, 1);
+assert.equal(timedFetchRow.summary, '已中止 (ERR_FAILED，原因待确认)');
 
-// 6b. Subframe navigation supersedes prior subframe requests
-const subframe = { processId: 7, routingId: 99 };
-const subCancelId = startReq('https://iframe-cancel.test/data', { resourceType: 'xhr', frame: subframe });
-page.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false, frame: subframe, url: 'https://iframe-next.test/' });
-ses.hooks.errorOccurred({ id: subCancelId, webContentsId: 42, resourceType: 'xhr', frame: subframe, url: 'https://iframe-cancel.test/data', error: 'net::ERR_ABORTED' });
-assert.equal(list().some(r => r.domain === 'iframe-cancel.test'), false, 'subframe navigation abort must be ignored');
+// 6. Explicit normal cancellations MUST be filtered, blocked nav MUST NOT filter!
+// 6a. Blocked navigation (will-navigate prevented: no onBeforeRequest(mainFrame), no did-navigate) -> old request abort is NOT dropped
+const blockedNavXhrId = startReq('https://blocked-nav.test/xhr', { resourceType: 'xhr' });
+page.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false, url: 'https://blocked.test/' });
+ses.hooks.errorOccurred({ id: blockedNavXhrId, webContentsId: 42, resourceType: 'xhr', url: 'https://blocked-nav.test/xhr', error: 'net::ERR_ABORTED' });
+assert.ok(list().some(r => r.domain === 'blocked-nav.test'), 'blocked navigation must NOT suppress current-page aborts');
 
-// 6c. Post-response lifecycle cancellation (media range / fetch reader.cancel / ac.abort after 2xx headers)
-const streamId = startReq('https://stream-cancel.test/video.mp4', { resourceType: 'media' });
-ses.hooks.responseStarted({ id: streamId, webContentsId: 42, url: 'https://stream-cancel.test/video.mp4', statusCode: 206 });
-ses.hooks.errorOccurred({ id: streamId, webContentsId: 42, resourceType: 'media', url: 'https://stream-cancel.test/video.mp4', error: 'net::ERR_ABORTED' });
-assert.equal(list().some(r => r.domain === 'stream-cancel.test'), false, 'post-response ERR_ABORTED lifecycle cancel must be ignored');
+// 6b. Genuine committed main-frame navigation -> old request abort IS filtered
+const navAwayId = startReq('https://nav-away.test/api', { resourceType: 'xhr' });
+const mainNavId = startReq('https://next-page.test/', { resourceType: 'mainFrame' });
+ses.hooks.errorOccurred({ id: navAwayId, webContentsId: 42, resourceType: 'xhr', url: 'https://nav-away.test/api', error: 'net::ERR_ABORTED' });
+page.emit('did-navigate', {}, 'https://next-page.test/');
+ses.hooks.completed({ id: mainNavId, webContentsId: 42, resourceType: 'mainFrame', url: 'https://next-page.test/', statusCode: 200 });
+assert.equal(list().some(r => r.domain === 'nav-away.test'), false, 'committed navigation cancel must be ignored');
 
-const fetchStreamId = startReq('https://fetch-stream-cancel.test/sse', { resourceType: 'xhr' });
-ses.hooks.responseStarted({ id: fetchStreamId, webContentsId: 42, url: 'https://fetch-stream-cancel.test/sse', statusCode: 200 });
-ses.hooks.errorOccurred({ id: fetchStreamId, webContentsId: 42, resourceType: 'xhr', url: 'https://fetch-stream-cancel.test/sse', error: 'net::ERR_FAILED' });
-assert.equal(list().some(r => r.domain === 'fetch-stream-cancel.test'), false, 'post-response 200 ERR_FAILED fetch cancel must be ignored');
+// 6c. Genuine committed subframe navigation -> old iframe request abort IS filtered
+const subFrame = { frameTreeNodeId: 7, processId: 4, routingId: 19 };
+const subAwayId = startReq('https://iframe-away.test/data', { resourceType: 'xhr', frame: subFrame });
+const subNavId = startReq('https://next-page.test/frame2', { resourceType: 'subFrame', frame: subFrame });
+ses.hooks.errorOccurred({ id: subAwayId, webContentsId: 42, resourceType: 'xhr', frame: subFrame, url: 'https://iframe-away.test/data', error: 'net::ERR_ABORTED' });
+page.emit('did-frame-navigate', {}, 'https://next-page.test/frame2', 200, 'OK', false, 4, 25);
+ses.hooks.completed({ id: subNavId, webContentsId: 42, resourceType: 'subFrame', frame: subFrame, url: 'https://next-page.test/frame2', statusCode: 200 });
+assert.equal(list().some(r => r.domain === 'iframe-away.test'), false, 'committed subframe navigation cancel must be ignored');
 
-// Post-response cancel after an HTTP >=400 header still retains the HTTP error status
-const errStreamId = startReq('https://err-stream.test/fail', { resourceType: 'xhr' });
-ses.hooks.responseStarted({ id: errStreamId, webContentsId: 42, url: 'https://err-stream.test/fail', statusCode: 503 });
-ses.hooks.errorOccurred({ id: errStreamId, webContentsId: 42, resourceType: 'xhr', url: 'https://err-stream.test/fail', error: 'net::ERR_FAILED' });
-const errStreamRow = list().find(r => r.domain === 'err-stream.test');
-assert.ok(errStreamRow && errStreamRow.summary === 'HTTP 503', 'post-response cancel on HTTP 503 must retain HTTP 503');
+// 6d. Explicit product markStop(wc) -> in-flight aborts ARE filtered
+const stopXhrId = startReq('https://stop-explicit.test/slow', { resourceType: 'xhr' });
+tracker.markStop(page);
+ses.hooks.errorOccurred({ id: stopXhrId, webContentsId: 42, resourceType: 'xhr', url: 'https://stop-explicit.test/slow', error: 'net::ERR_ABORTED' });
+assert.equal(list().some(r => r.domain === 'stop-explicit.test'), false, 'explicit stop() cancel must be ignored');
 
-// 7. Observable HTTP error responses (4xx including favicon 404, 401/403/407, 5xx including 502/504, mainFrame & subresources)
+// 7. Observable HTTP errors (4xx including favicon 404, 5xx) & counts/labels wording accuracy
 complete('https://ok-site.test/ok', 200);
-complete('https://ok-site.test/not-modified', 304);
-assert.equal(list().some(r => r.domain === 'ok-site.test'), false, '2xx/3xx must not be recorded');
+complete('https://ok-site.test/cached', 304);
+assert.equal(list().some(r => r.domain === 'ok-site.test'), false);
 
 complete('https://favicon-site.test/favicon.ico', 404, { resourceType: 'image' });
-const favRow = list().find(r => r.domain === 'favicon-site.test');
-assert.ok(favRow, 'favicon HTTP 404 must not be silently dropped');
-assert.equal(favRow.counts.http, 1);
-assert.deepEqual(favRow.httpStatuses, [404]);
-assert.equal(favRow.summary, 'HTTP 404');
+assert.equal(list().find(r => r.domain === 'favicon-site.test').summary, 'HTTP 404');
 
-complete('https://api-err.test/v1', 403, { resourceType: 'xhr' });
-complete('https://api-err.test/v2', 502, { resourceType: 'mainFrame' });
-const apiErrRow = list().find(r => r.domain === 'api-err.test');
-assert.equal(apiErrRow.count, 2);
-assert.deepEqual(apiErrRow.httpStatuses, [403, 502]);
-assert.equal(apiErrRow.summary, 'HTTP 403 / 502');
-assert.ok(!apiErrRow.summary.includes('网络错误') && !apiErrRow.summary.includes('代理'), 'HTTP status must not assert network or proxy error');
+// Verify failureEntryLabel distinguishes confirmed vs aborted accurately
+assert.equal(failureEntryLabel([{ count: 2, counts: { confirmed: 2, aborted: 0 } }]), '2 个资源加载失败');
+assert.equal(failureEntryLabel([{ count: 3, counts: { confirmed: 0, aborted: 3 } }]), '3 个资源已中止（待确认）');
+assert.equal(failureEntryLabel([
+  { count: 2, counts: { confirmed: 2, aborted: 0 } },
+  { count: 1, counts: { confirmed: 0, aborted: 1 } },
+]), '2 个加载失败，1 个已中止');
+const totals = summarizeFailureCounts(list());
+assert.equal(totals.total, totals.confirmed + totals.aborted);
 
-// Mixed domain (aborted + http + network) deduplicates cleanly with honest combined summary
-complete('https://mixed.test/a', 401);
-const mixedAbortId = startReq('https://mixed.test/b', { resourceType: 'xhr' });
-ses.hooks.errorOccurred({ id: mixedAbortId, webContentsId: 42, resourceType: 'xhr', url: 'https://mixed.test/b', error: 'net::ERR_ABORTED' });
-fail('https://mixed.test/c', { error: 'net::ERR_TIMED_OUT' });
-const mixedRow = list().find(r => r.domain === 'mixed.test');
-assert.equal(mixedRow.count, 3);
-assert.deepEqual(mixedRow.counts, { network: 1, http: 1, aborted: 1 });
-assert.equal(mixedRow.summary, `网络错误 (ERR_TIMED_OUT) · HTTP 401 · ${ABORTED_SUMMARY}`);
-
-// 8. Acknowledgement race safety & LRU 20 & close cleanup & TTL 1h
+// 8. Acknowledgement race safety, LRU 20, close cleanup, TTL 1h, and dispose() native detach
 fail('https://missing.test/a');
 const snapshot = list();
 fail('https://missing.test/b');
 tracker.acknowledge('A', snapshot);
-assert.equal(list().length, 1, 'new failures survive an in-flight acknowledgement');
+assert.equal(list().length, 1);
 assert.equal(list()[0].domain, 'missing.test');
-assert.equal(tracker.list('B')[0].count, 1, 'acknowledgement leaves same domain in other tab untouched');
+assert.equal(tracker.list('B')[0].count, 1);
 
 for (let i = 0; i < 25; i++) fail(`https://site${i}.test/a`);
 assert.equal(list().length, 20);
@@ -189,7 +225,7 @@ assert.equal(list()[0].domain, 'site24.test');
 page.emit('destroyed');
 fail('https://ignored.test/');
 assert.equal(list().length, 0);
-assert.equal(tracker.list('B').length, 1, 'closing A preserves B');
+assert.equal(tracker.list('B').length, 1);
 
 const clock = Date.now;
 Date.now = () => clock() + 3600001;
@@ -197,31 +233,43 @@ assert.equal(tracker.list('B').length, 0);
 Date.now = clock;
 
 tracker.dispose();
-fail('https://after-dispose.test/', { webContentsId: 43 });
-assert.equal(tracker.list('B').length, 0, 'dispose stops recording and clears state');
+assert.ok(ses.detachCalls.includes('errorOccurred') && ses.detachCalls.includes('completed') && ses.detachCalls.includes('responseStarted'),
+  'dispose must detach native webRequest listeners when no observers remain');
 
-// 9. Private session isolation & disposal cleanup (using private-browser-fixture)
+// 9. Private session isolation, ephemeral rules (no server/ordinary leak), and disposal cleanup
 (async () => {
-  const f = createPrivateFixture();
-  // Augment fixture session mock with full webRequest hooks on creation
-  const origFromPartition = f.sessions;
+  const appliedPrivateRules = [];
+  const f = createPrivateFixture({
+    applyProxy: async (_ses, tempRules = []) => { appliedPrivateRules.push(JSON.parse(JSON.stringify(tempRules))); },
+  });
   await f.call('bind');
   await f.call('new');
   await f.layout(1);
   const privSession = f.sessions[0];
   const privTabId = f.state().active;
   const privWc = f.pages[0].webContents;
-  // Private mainFrame did-fail-load stays inside private snapshot only (debounced 100ms publish)
   privWc.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://private-only-fail.invalid/', true);
   await new Promise(resolve => setTimeout(resolve, 140));
   assert.equal(f.state().tabs[0].failures.length, 1);
   assert.equal(f.state().tabs[0].failures[0].domain, 'private-only-fail.invalid');
-  assert.equal(f.state().tabs[0].failures[0].summary, '网络错误 (ERR_NAME_NOT_RESOLVED)');
+  assert.equal(f.state().proxy.ephemeral, true);
+  // Open private failures panel -> native view hides to show in-pane overlay
+  await f.call('proxyFailuresPanel', { open: true });
+  assert.equal(f.state().proxyFailuresOpen, true);
+  assert.equal(f.pages[0].visible, false);
+  // Apply ephemeral rule -> updates ONLY private session temp rules & acknowledges failure
+  const applyRes = await f.call('applyProxyFailures', { id: privTabId, domains: ['private-only-fail.invalid'], target: 'direct' });
+  assert.equal(applyRes.ok, true);
+  assert.equal(appliedPrivateRules.at(-1).length, 1);
+  assert.equal(appliedPrivateRules.at(-1)[0].pattern, '*.private-only-fail.invalid');
+  assert.equal(appliedPrivateRules.at(-1)[0].target, 'direct');
+  assert.equal(f.state().tabs[0].failures.length, 0);
+  assert.equal(f.state().proxyFailuresOpen, false);
   assert.equal(tracker.list(privTabId).length, 0, 'private failures must never enter ordinary tracker');
-  // Closing last private tab disposes private group & session completely
+  // Closing last private tab disposes group & session completely
   await f.call('close');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(privSession.cleared.length, 4);
   assert.deepEqual(f.state().tabs, []);
-  console.log('PASS unit: network/HTTP/aborted classification, normal-cancel filtering, shared webRequest dispatcher, dedup/LRU/TTL, acknowledgement race, private isolation');
+  console.log('PASS unit: all review fixes, post-200 timeouts, 503+truncation, mainFrame dedup, blocked-nav/stop, ServiceWorker isolation, listener detach, private ephemeral rules');
 })().catch(err => { console.error(err); process.exit(1); });

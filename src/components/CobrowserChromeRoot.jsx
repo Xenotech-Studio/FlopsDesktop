@@ -22,7 +22,7 @@ import BookmarkIcon from "./BookmarkIcon";
 import BookmarkFolderIcon from "./BookmarkFolderIcon";
 import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
-import CobrowserProxyFailures from './CobrowserProxyFailures';
+import CobrowserProxyFailures, { failureEntryLabel } from './CobrowserProxyFailures';
 import CobrowserDataPanel from './CobrowserDataPanel';
 import CobrowserPermissionsPanel from './CobrowserPermissionsPanel';
 import CobrowserHistoryPanel from './CobrowserHistoryPanel';
@@ -560,15 +560,7 @@ export default function CobrowserChromeRoot() {
       await bridge?.addProxyConditions?.({ source: 'current', domains: [row.domain], action });
     } catch (_e) {}
   }, [bridge, present?.activeProxyDomain]);
-  const proxyFailureCount = (proxy.failures || []).reduce((sum, row) => sum + Math.max(0, Number(row.count) || 0), 0);
-  const proxyFailuresOnlyAborted =
-    (proxy.failures || []).length > 0 &&
-    (proxy.failures || []).every(
-      (row) => row.counts && (row.counts.network || 0) === 0 && (row.counts.http || 0) === 0 && (row.counts.aborted || 0) > 0,
-    );
-  const proxyFailureMenuLabel = proxyFailuresOnlyAborted
-    ? `${proxyFailureCount} 个资源已中止（待确认）`
-    : `${proxyFailureCount} 个资源加载失败`;
+  const proxyFailureMenuLabel = failureEntryLabel(proxy.failures || []);
   const effectiveAuto = proxy.effectiveAuto || { kind: "online_none", readonly: false, sources: [], rules: [] };
   const activeOnline = proxy.online?.active || { status: "none" };
   const manualSource = proxy.manualSource || null;
