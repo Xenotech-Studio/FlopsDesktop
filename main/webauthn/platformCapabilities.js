@@ -210,6 +210,13 @@ function inspectWebAuthnCapabilities({
         status: 'available',
         reason: '通过 Chromium 原生 FIDO2 传输支持外置安全密钥。',
       },
+      hybridPhoneQr: {
+        id: 'hybridPhoneQr',
+        label: '附近手机扫码通行密钥（FIDO Hybrid / caBLEv2）',
+        available: false,
+        status: 'unsupported_platform',
+        reason: '当前平台未启用桌面端自绘 hybrid 二维码路径。',
+      },
       flopsPasskeys: {
         id: 'flopsPasskeys',
         label: 'Flops 通行密钥（端到端加密跨设备同步）',
@@ -339,6 +346,18 @@ function inspectWebAuthnCapabilities({
       reason: '支持免 PIN 的 USB/HID FIDO2 安全密钥；当前 Electron 45 尚未支持 FIDO2 PIN 输入框（electron#24573），需 PIN 的安全密钥会被 Electron 取消。',
     };
 
+    // 5. macOS Hybrid Phone QR (official Electron 45 has no native QR UI; isolated experiment is default OFF)
+    const expHybridQrOn = env?.FLOPS_EXPERIMENTAL_WEBAUTHN_HYBRID_QR === '1';
+    base.authenticators.hybridPhoneQr = {
+      id: 'hybridPhoneQr',
+      label: '附近 iPhone / 手机扫码通行密钥（FIDO Hybrid）',
+      available: false,
+      status: expHybridQrOn ? 'experimental_adapter_opt_in' : 'experimental_disabled_by_default',
+      reason: expHybridQrOn
+        ? '已显式开启实验适配层，需搭配已应用隔离补丁并编译的实验版 Electron 才可触发；运行官方 Electron 时自动静默停用，不影响其他认证器或后续升级。'
+        : '官方 Electron 45 macOS 暂未提供原生 hybrid 手机扫码 UI；实验性隔离适配默认关闭，保持官方 Electron 正常升级路径不受影响。',
+    };
+
     // Build safe app.configureWebAuthn options ONLY for genuinely entitled authenticators.
     const cfg = {};
     if (base.authenticators.macosTouchID.available) {
@@ -382,6 +401,15 @@ function inspectWebAuthnCapabilities({
       status: available ? 'available' : 'unavailable',
       reason: available
         ? '由 Windows 原生 WebAuthn 弹窗统一支持 USB/NFC 安全密钥（含 PIN）及手机混合通行密钥。'
+        : '需要 Windows 原生 webauthn.dll 支持。',
+    };
+    base.authenticators.hybridPhoneQr = {
+      id: 'hybridPhoneQr',
+      label: '附近手机扫码通行密钥（Windows 原生）',
+      available,
+      status: available ? 'available_via_os_dialog' : 'unavailable',
+      reason: available
+        ? '由 Windows 原生 webauthn.dll 弹窗直接提供手机二维码扫码支持。'
         : '需要 Windows 原生 webauthn.dll 支持。',
     };
   } else {

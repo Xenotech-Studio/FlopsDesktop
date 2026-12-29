@@ -3,6 +3,9 @@
 const { randomUUID } = require('node:crypto');
 const { inspectWebAuthnCapabilities } = require('./platformCapabilities');
 const { openWebAuthnPrompt } = require('./webauthnPrompt');
+const { buildQrMatrix } = require('./qrSvg');
+
+const FIDO_QR_URI_RE = /^FIDO:\/\d{20,300}$/;
 
 function frameOrigin(frame) {
   try {
@@ -103,7 +106,9 @@ function createSystemWebAuthnManager({
   capabilityInspector = inspectWebAuthnCapabilities,
   electron = null,
   platform = process.platform,
+  experimentalHybridQr = process.env.FLOPS_EXPERIMENTAL_WEBAUTHN_HYBRID_QR === '1',
 } = {}) {
+  const hybridQrAdapterEnabled = platform === 'darwin' && experimentalHybridQr === true;
   let capabilities = capabilityInspector({ platform, app, systemPreferences, safeStorage });
   let configured = false;
   let configuredOptions = null;
@@ -471,9 +476,143 @@ function createSystemWebAuthnManager({
     }
   }
 
+  // ── Thin Experimental Hybrid QR Adapter (Default OFF; macOS opt-in only) ──
+  // Isolated single adapter point: if official unpatched Electron is used (including
+  // after upgrading to v46/v47+), these events simply never fire and zero other
+  // authenticators are affected. Delete this block once upstream Electron supports hybrid QR.
+  let activeHybridEntry = null;
+
+  function handleHybridQr(_event, details, cancelCallback) {
+    let cancelled = false;
+    const cancelOnce = () => {
+      if (cancelled) return;
+      cancelled = true;
+      try { cancelCallback?.(); } catch {}
+    };
+
+    if (disposed || !hybridQrAdapterEnabled) {
+      cancelOnce();
+      return;
+    }
+
+    const relyingPartyId = String(details?.relyingPartyId || '').trim();
+    const qrUri = String(details?.qrUri || '').trim();
+    const frame = details?.frame || null;
+    // Strict FIDO hybrid URI validation; never log qrUri or forward it to webpage/AI/remote.
+    if (!relyingPartyId || !FIDO_QR_URI_RE.test(qrUri) || (frame && !isFrameAlive(frame))) {
+      cancelOnce();
+      return;
+    }
+
+    let qrMatrix;
+    try {
+      qrMatrix = buildQrMatrix(qrUri);
+    } catch {
+      cancelOnce();
+      return;
+    }
+
+    if (activeHybridEntry) {
+      activeHybridEntry.cancel('superseded');
+    }
+
+    const origin = frameOrigin(frame);
+    const winMeta = getWindowForFrame(frame) || null;
+    const wc = winMeta?.wc || null;
+    const id = randomUUID();
+
+    const promptDetails = {
+      kind: 'hybrid-qr',
+      title: '使用附近 iPhone 扫码验证',
+      subtitle: '此站点请求通过标准 FIDO Hybrid（蓝牙近距 + 手机确认）验证你的身份。',
+      relyingPartyId,
+      origin,
+      operationLabel: '手机通行密钥登录 (WebAuthn get · 仅实验路径)',
+      qrMatrix,
+      status: 'waiting_scan',
+      unavailableOptions: [],
+    };
+
+    let cleanupLifecycle = () => {};
+    let handle = null;
+    const entry = {
+      id,
+      kind: 'hybrid-qr',
+      relyingPartyId,
+      origin,
+      windowId: winMeta?.windowId || null,
+      wc,
+      frame,
+      at: Date.now(),
+      message: `正在等待附近 iPhone 扫码确认 ${relyingPartyId}…`,
+      updateStatus(status) {
+        try { handle?.updateStatus?.(status); } catch {}
+      },
+      closeFromEngine(reason = 'completed') {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        if (activeHybridEntry === entry) activeHybridEntry = null;
+        cleanupLifecycle();
+        try { handle?.dismiss?.(reason); } catch {}
+        publishWaiting();
+      },
+      cancel(reason = 'cancelled') {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        if (activeHybridEntry === entry) activeHybridEntry = null;
+        cleanupLifecycle();
+        try { handle?.dismiss?.(reason); } catch {}
+        cancelOnce();
+        publishWaiting();
+      },
+    };
+
+    activeHybridEntry = entry;
+    pending.set(id, entry);
+    cleanupLifecycle = attachLifecycleCleanup(entry, wc, frame);
+    publishWaiting();
+
+    try {
+      handle = promptOpener({
+        parent: getParent(),
+        details: promptDetails,
+        ...(electron ? { electron } : {}),
+      });
+      Promise.resolve(handle.promise)
+        .then(() => {
+          // Prompt closed or user clicked Cancel: trigger Chromium native cancellation.
+          entry.cancel('user_cancelled');
+        })
+        .catch(() => {
+          entry.cancel('prompt_error');
+        });
+    } catch {
+      entry.cancel('prompt_open_failed');
+    }
+  }
+
+  function handleHybridQrStatus(_event, details) {
+    if (!activeHybridEntry) return;
+    const rpId = String(details?.relyingPartyId || '').trim();
+    if (rpId && rpId !== activeHybridEntry.relyingPartyId) return;
+    activeHybridEntry.updateStatus(String(details?.status || 'waiting_scan'));
+  }
+
+  function handleHybridQrClosed(_event, details) {
+    if (!activeHybridEntry) return;
+    const rpId = String(details?.relyingPartyId || '').trim();
+    if (rpId && rpId !== activeHybridEntry.relyingPartyId) return;
+    activeHybridEntry.closeFromEngine(String(details?.reason || 'closed'));
+  }
+
   if (session && typeof session.on === 'function') {
     session.on('select-webauthn-authenticator', handleSelectAuthenticator);
     session.on('select-webauthn-account', handleSelectAccount);
+    if (hybridQrAdapterEnabled) {
+      session.on('webauthn-hybrid-qr', handleHybridQr);
+      session.on('webauthn-hybrid-qr-status', handleHybridQrStatus);
+      session.on('webauthn-hybrid-qr-closed', handleHybridQrClosed);
+    }
   }
 
   const onSystemLock = () => cancelAll('screen_locked');
@@ -488,6 +627,7 @@ function createSystemWebAuthnManager({
       configured,
       configuredOptions,
       configureError,
+      experimentalHybridQrAdapterEnabled: hybridQrAdapterEnabled,
       pendingCount: pending.size,
       waiting: [...pending.values()][0]
         ? {
@@ -509,6 +649,11 @@ function createSystemWebAuthnManager({
     if (session && typeof session.removeListener === 'function') {
       session.removeListener('select-webauthn-authenticator', handleSelectAuthenticator);
       session.removeListener('select-webauthn-account', handleSelectAccount);
+      if (hybridQrAdapterEnabled) {
+        session.removeListener('webauthn-hybrid-qr', handleHybridQr);
+        session.removeListener('webauthn-hybrid-qr-status', handleHybridQrStatus);
+        session.removeListener('webauthn-hybrid-qr-closed', handleHybridQrClosed);
+      }
     }
     if (powerMonitor && typeof powerMonitor.removeListener === 'function') {
       powerMonitor.removeListener('lock-screen', onSystemLock);

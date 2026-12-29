@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "experiment": "electron-webauthn-hybrid-qr",
+  "baselineElectronVersion": "v45.0.0",
+  "baselineChromiumVersion": "156.0.8078.48",
+  "patchFile": "patches/electron-v45.0.0-webauthn-hybrid-qr.patch",
+  "defaultEnabled": false,
+  "activationFlag": "--enable-experimental-webauthn-hybrid-qr",
+  "activationEnv": "FLOPS_EXPERIMENTAL_WEBAUTHN_HYBRID_QR=1",
+  "scope": {
+    "platform": "darwin",
+    "operations": ["get"],
+    "noAppleEntitlementRequired": true,
+    "noIcloudPrivateStore": true
+  },
+  "electronFiles": [
+    {
+      "path": "shell/browser/webauthn/electron_authenticator_request_client_delegate.h",
+      "requiredSymbols": [
+        "class ElectronAuthenticatorRequestClientDelegate",
+        "RegisterActionCallbacks(",
+        "OnTransportAvailabilityEnumerated(",
+        "CancelRequest("
+      ]
+    },
+    {
+      "path": "shell/browser/webauthn/electron_authenticator_request_client_delegate.cc",
+      "requiredSymbols": [
+        "ElectronAuthenticatorRequestClientDelegate::RegisterActionCallbacks(",
+        "ElectronAuthenticatorRequestClientDelegate::CancelRequest(",
+        "gin_helper::EmitEvent("
+      ]
+    }
+  ],
+  "chromiumHeaders": [
+    {
+      "path": "content/public/browser/authenticator_request_client_delegate.h",
+      "requiredSymbols": [
+        "virtual void ConfigureDiscoveries(",
+        "virtual void OnTransactionSuccessful(",
+        "virtual void OnTransactionFailed("
+      ]
+    },
+    {
+      "path": "device/fido/fido_discovery_factory.h",
+      "requiredSymbols": [
+        "set_cable_data(",
+        "set_network_context_factory(",
+        "set_cable_event_callback("
+      ]
+    },
+    {
+      "path": "device/fido/cable/v2_handshake.h",
+      "requiredSymbols": [
+        "std::string Encode(base::span<const uint8_t, kQRKeySize> qr_key,"
+      ]
+    },
+    {
+      "path": "device/fido/cable/v2_constants.h",
+      "requiredSymbols": [
+        "kQRKeySize",
+        "kPhoneConnected",
+        "kBLEAdvertReceived",
+        "kReady"
+      ]
+    }
+  ],
+  "jsEventContract": {
+    "startEvent": "webauthn-hybrid-qr",
+    "statusEvent": "webauthn-hybrid-qr-status",
+    "closeEvent": "webauthn-hybrid-qr-closed",
+    "qrUriPattern": "^FIDO:/\\d{20,300}$",
+    "neverPassedToJs": [
+      "qr_generator_key",
+      "private_keys",
+      "webauthn_challenge",
+      "ctap_signatures"
+    ]
+  }
+}

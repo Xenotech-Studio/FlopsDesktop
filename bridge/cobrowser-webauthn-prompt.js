@@ -3,6 +3,48 @@
 const $ = (id) => document.getElementById(id);
 let busy = false;
 
+const HYBRID_STATUS_TEXT = {
+  waiting_scan: '请打开附近 iPhone 相机扫描二维码，并在手机上本人确认。',
+  phone_connected: '手机已连接中继通道，正在等待蓝牙近距信号…',
+  ble_advert_received: '已确认附近手机蓝牙近距信号，正在建立加密会话…',
+  ready: '已与手机建立安全连接，请在 iPhone 上完成面容 ID / 触控 ID 确认…',
+};
+
+function renderQrMatrixDom(container, qrMatrix) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const size = Number(qrMatrix?.size || 0);
+  const modules = qrMatrix?.modules;
+  if (!size || !Array.isArray(modules) || modules.length !== size * size) return;
+  const qz = 4;
+  const full = size + qz * 2;
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${full} ${full}`);
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'WebAuthn 手机扫码二维码');
+
+  const bg = document.createElementNS(ns, 'rect');
+  bg.setAttribute('width', String(full));
+  bg.setAttribute('height', String(full));
+  bg.setAttribute('fill', '#ffffff');
+  svg.appendChild(bg);
+
+  const pathParts = [];
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (modules[r * size + c]) {
+        pathParts.push(`M${c + qz},${r + qz}h1v1h-1z`);
+      }
+    }
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', pathParts.join(''));
+  path.setAttribute('fill', '#000000');
+  svg.appendChild(path);
+
+  container.replaceChildren(svg);
+}
+
 async function submitResponse(payload) {
   if (busy) return;
   busy = true;
@@ -46,7 +88,16 @@ async function init() {
     $('ctx-op').textContent = details.operationLabel;
   }
 
-  if (details.kind === 'select-authenticator' || details.kind === 'select-account') {
+  if (details.kind === 'hybrid-qr') {
+    $('qr-section').hidden = false;
+    renderQrMatrixDom($('qr-container'), details.qrMatrix);
+    $('qr-status').textContent = HYBRID_STATUS_TEXT[details.status] || HYBRID_STATUS_TEXT.waiting_scan;
+    window.webauthnPrompt.onStatus?.((payload) => {
+      if (payload?.status && HYBRID_STATUS_TEXT[payload.status]) {
+        $('qr-status').textContent = HYBRID_STATUS_TEXT[payload.status];
+      }
+    });
+  } else if (details.kind === 'select-authenticator' || details.kind === 'select-account') {
     const list = $('options-list');
     list.hidden = false;
     list.replaceChildren();

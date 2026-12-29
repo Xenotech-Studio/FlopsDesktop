@@ -23,7 +23,7 @@ function openWebAuthnPrompt({
     parent: parent && !parent.isDestroyed() ? parent : undefined,
     modal: false,
     width: 470,
-    height: details?.unavailableOptions?.length ? 470 : 370,
+    height: details?.kind === 'hybrid-qr' ? 540 : (details?.unavailableOptions?.length ? 470 : 370),
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -132,6 +132,12 @@ function openWebAuthnPrompt({
 
   return {
     promise,
+    updateStatus(status) {
+      if (settled || win.isDestroyed() || win.webContents.isDestroyed()) return;
+      try {
+        win.webContents.send('webauthn-prompt:status', { status: String(status || '') });
+      } catch {}
+    },
     dismiss(reason = 'cancelled') {
       finish({ accepted: false, reason });
     },

@@ -1,0 +1,346 @@
+diff --git a/shell/browser/webauthn/electron_authenticator_request_client_delegate.cc b/shell/browser/webauthn/electron_authenticator_request_client_delegate.cc
+index 4f92bbb..30676f3 100644
+--- a/shell/browser/webauthn/electron_authenticator_request_client_delegate.cc
++++ b/shell/browser/webauthn/electron_authenticator_request_client_delegate.cc
+@@ -5,19 +5,29 @@
+ #include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <iterator>
+ #include <string>
+ #include <utility>
+ 
+ #include "base/base64url.h"
++#include "base/command_line.h"
+ #include "base/containers/span.h"
++#include "base/environment.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/location.h"
++#include "base/rand_util.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "device/fido/authenticator_get_assertion_response.h"
++#include "device/fido/cable/v2_constants.h"
++#include "device/fido/cable/v2_handshake.h"
+ #include "device/fido/fido_authenticator.h"
++#include "device/fido/fido_discovery_factory.h"
+ #include "device/fido/public/fido_types.h"
+ #include "device/fido/public/public_key_credential_descriptor.h"
+ #include "device/fido/public/public_key_credential_user_entity.h"
+@@ -70,6 +80,30 @@ std::string CredentialIdFor(
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
++bool IsExperimentalHybridQrEnabled() {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "enable-experimental-webauthn-hybrid-qr")) {
++    return true;
++  }
++  auto env = base::Environment::Create();
++  std::string val;
++  return env && env->GetVar("FLOPS_EXPERIMENTAL_WEBAUTHN_HYBRID_QR", &val) &&
++         val == "1";
++}
++
++network::mojom::NetworkContext* GetNetworkContextForFrame(
++    content::GlobalRenderFrameHostId rfh_id) {
++  content::RenderFrameHost* rfh = content::RenderFrameHost::FromID(rfh_id);
++  content::WebContents* web_contents =
++      rfh ? content::WebContents::FromRenderFrameHost(rfh) : nullptr;
++  if (!web_contents || !web_contents->GetBrowserContext()) {
++    return nullptr;
++  }
++  content::StoragePartition* partition =
++      web_contents->GetBrowserContext()->GetDefaultStoragePartition();
++  return partition ? partition->GetNetworkContext() : nullptr;
++}
++
+ // Mirrors Chromium's cross-origin (iframe) ceremony check.
+ bool IsSameOriginWithAncestors(content::RenderFrameHost* frame) {
+   const url::Origin& origin = frame->GetLastCommittedOrigin();
+@@ -144,7 +178,11 @@ ElectronAuthenticatorRequestClientDelegate::
+     : render_frame_host_id_(render_frame_host->GetGlobalId()) {}
+ 
+ ElectronAuthenticatorRequestClientDelegate::
+-    ~ElectronAuthenticatorRequestClientDelegate() = default;
++    ~ElectronAuthenticatorRequestClientDelegate() {
++#if BUILDFLAG(IS_MAC)
++  EmitHybridQrClosed("destroyed");
++#endif
++}
+ 
+ void ElectronAuthenticatorRequestClientDelegate::SetRelyingPartyId(
+     const std::string& rp_id) {
+@@ -175,8 +213,197 @@ void ElectronAuthenticatorRequestClientDelegate::RegisterActionCallbacks(
+         request_ble_permission_callback) {
+   cancel_callback_ = std::move(cancel_callback);
+   request_callback_ = std::move(request_callback);
++  request_ble_permission_callback_ = std::move(request_ble_permission_callback);
++}
++
++void ElectronAuthenticatorRequestClientDelegate::ConfigureDiscoveries(
++    const url::Origin& origin,
++    const std::string& rp_id,
++    RequestSource request_source,
++    device::FidoRequestType request_type,
++    std::optional<device::ResidentKeyRequirement> resident_key_requirement,
++    device::UserVerificationRequirement user_verification_requirement,
++    bool cmtg_key_requested,
++    std::optional<std::string_view> user_name,
++    bool is_enclave_authenticator_available,
++    device::FidoDiscoveryFactory* fido_discovery_factory) {
++#if BUILDFLAG(IS_MAC)
++  // Strictly opt-in experimental macOS hybrid QR (caBLEv2) getAssertion path.
++  // Default OFF: official Electron behavior is unchanged unless opted in.
++  if (!IsExperimentalHybridQrEnabled() || !fido_discovery_factory ||
++      request_type != device::FidoRequestType::kGetAssertion) {
++    return;
++  }
++
++  content::RenderFrameHost* rfh =
++      content::RenderFrameHost::FromID(render_frame_host_id_);
++  content::WebContents* web_contents =
++      rfh ? content::WebContents::FromRenderFrameHost(rfh) : nullptr;
++  gin::WeakCell<api::Session>* session =
++      web_contents
++          ? api::Session::FromBrowserContext(web_contents->GetBrowserContext())
++          : nullptr;
++  if (!session || !session->Get()) {
++    return;
++  }
++
++  v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
++  v8::HandleScope scope(isolate);
++  v8::Local<v8::Object> session_wrapper;
++  if (!session->Get()->GetWrapper(isolate).ToLocal(&session_wrapper)) {
++    return;
++  }
++
++  // Generate ephemeral caBLEv2 QR key inside Chromium/C++ only.
++  // Never expose raw key material, challenges, or assertions to JS; emit
++  // only the standard FIDO:/... QR URI for local trusted display.
++  std::array<uint8_t, device::cablev2::kQRKeySize> qr_generator_key;
++  base::RandBytes(qr_generator_key);
++  const std::string qr_uri =
++      device::cablev2::qr::Encode(qr_generator_key, request_type);
++
++  v8::Local<v8::Object> details = gin::DataObjectBuilder(isolate)
++                                      .Set("relyingPartyId", rp_id)
++                                      .Set("operation", "get")
++                                      .Set("qrUri", qr_uri)
++                                      .Set("frame", rfh)
++                                      .Build();
++  v8::Local<v8::Object> event_object = gin_helper::internal::Event::New(isolate)
++                                           ->GetWrapper(isolate)
++                                           .ToLocalChecked();
++
++  base::WeakPtr<ElectronAuthenticatorRequestClientDelegate> weak_this =
++      weak_factory_.GetWeakPtr();
++  v8::Local<v8::Value> emit_result = gin_helper::EmitEvent(
++      isolate, session_wrapper, "webauthn-hybrid-qr", event_object, details,
++      base::BindRepeating(
++          &ElectronAuthenticatorRequestClientDelegate::OnHybridQrCancelFromUi,
++          weak_factory_.GetWeakPtr()));
++  if (!weak_this) {
++    return;
++  }
++
++  bool had_listener = false;
++  if (!gin::ConvertFromV8(isolate, emit_result, &had_listener) ||
++      !had_listener) {
++    return;
++  }
++
++  hybrid_qr_active_ = true;
++  fido_discovery_factory->set_network_context_factory(base::BindRepeating(
++      &GetNetworkContextForFrame, render_frame_host_id_));
++  fido_discovery_factory->set_cable_data(request_type, qr_generator_key);
++  fido_discovery_factory->set_cable_event_callback(base::BindRepeating(
++      &ElectronAuthenticatorRequestClientDelegate::OnHybridCableEvent,
++      weak_factory_.GetWeakPtr()));
++
++  if (request_ble_permission_callback_) {
++    request_ble_permission_callback_.Run(base::DoNothing());
++  }
++#endif
+ }
+ 
++void ElectronAuthenticatorRequestClientDelegate::OnTransactionSuccessful(
++    RequestSource request_source,
++    device::FidoRequestType request_type,
++    device::AuthenticatorType authenticator_type) {
++#if BUILDFLAG(IS_MAC)
++  EmitHybridQrClosed("succeeded");
++#endif
++}
++
++void ElectronAuthenticatorRequestClientDelegate::OnTransactionFailed(
++    std::optional<device::AuthenticatorType> authenticator_type,
++    InterestingFailureReason reason) {
++#if BUILDFLAG(IS_MAC)
++  EmitHybridQrClosed("failed");
++#endif
++}
++
++#if BUILDFLAG(IS_MAC)
++void ElectronAuthenticatorRequestClientDelegate::OnHybridCableEvent(
++    device::cablev2::Event event) {
++  if (!hybrid_qr_active_) {
++    return;
++  }
++  const char* status = "waiting_scan";
++  switch (event) {
++    case device::cablev2::Event::kPhoneConnected:
++      status = "phone_connected";
++      break;
++    case device::cablev2::Event::kBLEAdvertReceived:
++      status = "ble_advert_received";
++      break;
++    case device::cablev2::Event::kReady:
++      status = "ready";
++      break;
++  }
++  content::RenderFrameHost* rfh =
++      content::RenderFrameHost::FromID(render_frame_host_id_);
++  content::WebContents* web_contents =
++      rfh ? content::WebContents::FromRenderFrameHost(rfh) : nullptr;
++  gin::WeakCell<api::Session>* session =
++      web_contents
++          ? api::Session::FromBrowserContext(web_contents->GetBrowserContext())
++          : nullptr;
++  if (!session || !session->Get()) {
++    return;
++  }
++  v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
++  v8::HandleScope scope(isolate);
++  v8::Local<v8::Object> session_wrapper;
++  if (!session->Get()->GetWrapper(isolate).ToLocal(&session_wrapper)) {
++    return;
++  }
++  v8::Local<v8::Object> details = gin::DataObjectBuilder(isolate)
++                                      .Set("relyingPartyId", relying_party_id_)
++                                      .Set("status", status)
++                                      .Build();
++  gin_helper::EmitEvent(isolate, session_wrapper, "webauthn-hybrid-qr-status",
++                        details);
++}
++
++void ElectronAuthenticatorRequestClientDelegate::OnHybridQrCancelFromUi(
++    gin::Arguments* args) {
++  if (!hybrid_qr_active_) {
++    return;
++  }
++  EmitHybridQrClosed("cancelled_by_ui");
++  CancelRequest();
++}
++
++void ElectronAuthenticatorRequestClientDelegate::EmitHybridQrClosed(
++    const std::string& reason) {
++  if (!hybrid_qr_active_) {
++    return;
++  }
++  hybrid_qr_active_ = false;
++  content::RenderFrameHost* rfh =
++      content::RenderFrameHost::FromID(render_frame_host_id_);
++  content::WebContents* web_contents =
++      rfh ? content::WebContents::FromRenderFrameHost(rfh) : nullptr;
++  gin::WeakCell<api::Session>* session =
++      web_contents
++          ? api::Session::FromBrowserContext(web_contents->GetBrowserContext())
++          : nullptr;
++  if (!session || !session->Get()) {
++    return;
++  }
++  v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
++  v8::HandleScope scope(isolate);
++  v8::Local<v8::Object> session_wrapper;
++  if (!session->Get()->GetWrapper(isolate).ToLocal(&session_wrapper)) {
++    return;
++  }
++  v8::Local<v8::Object> details = gin::DataObjectBuilder(isolate)
++                                      .Set("relyingPartyId", relying_party_id_)
++                                      .Set("reason", reason)
++                                      .Build();
++  gin_helper::EmitEvent(isolate, session_wrapper, "webauthn-hybrid-qr-closed",
++                        details);
++}
++#endif
++
+ void ElectronAuthenticatorRequestClientDelegate::SelectAccount(
+     std::vector<device::AuthenticatorGetAssertionResponse> responses,
+     base::OnceCallback<void(device::AuthenticatorGetAssertionResponse)>
+diff --git a/shell/browser/webauthn/electron_authenticator_request_client_delegate.h b/shell/browser/webauthn/electron_authenticator_request_client_delegate.h
+index c709ecb..d0b8b39 100644
+--- a/shell/browser/webauthn/electron_authenticator_request_client_delegate.h
++++ b/shell/browser/webauthn/electron_authenticator_request_client_delegate.h
+@@ -6,7 +6,9 @@
+ #define ELECTRON_SHELL_BROWSER_WEBAUTHN_ELECTRON_AUTHENTICATOR_REQUEST_CLIENT_DELEGATE_H_
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/dcheck_is_on.h"
+@@ -15,6 +17,7 @@
+ #include "build/build_config.h"
+ #include "content/public/browser/authenticator_request_client_delegate.h"
+ #include "content/public/browser/global_routing_id.h"
++#include "device/fido/cable/v2_constants.h"
+ #include "device/fido/fido_discovery_base.h"
+ #include "device/fido/fido_request_handler_base.h"
+ 
+@@ -65,6 +68,24 @@ class ElectronAuthenticatorRequestClientDelegate
+       base::RepeatingCallback<
+           void(device::FidoRequestHandlerBase::BlePermissionCallback)>
+           request_ble_permission_callback) override;
++  void ConfigureDiscoveries(
++      const url::Origin& origin,
++      const std::string& rp_id,
++      RequestSource request_source,
++      device::FidoRequestType request_type,
++      std::optional<device::ResidentKeyRequirement> resident_key_requirement,
++      device::UserVerificationRequirement user_verification_requirement,
++      bool cmtg_key_requested,
++      std::optional<std::string_view> user_name,
++      bool is_enclave_authenticator_available,
++      device::FidoDiscoveryFactory* fido_discovery_factory) override;
++  void OnTransactionSuccessful(
++      RequestSource request_source,
++      device::FidoRequestType request_type,
++      device::AuthenticatorType authenticator_type) override;
++  void OnTransactionFailed(
++      std::optional<device::AuthenticatorType> authenticator_type,
++      InterestingFailureReason reason) override;
+   void SelectAccount(
+       std::vector<device::AuthenticatorGetAssertionResponse> responses,
+       base::OnceCallback<void(device::AuthenticatorGetAssertionResponse)>
+@@ -93,11 +114,22 @@ class ElectronAuthenticatorRequestClientDelegate
+   void MaybeEmitSelectAuthenticatorEvent();
+   void DispatchDefaultAuthenticator();
+   void OnAuthenticatorSelected(gin::Arguments* args);
++#if BUILDFLAG(IS_MAC)
++  void OnHybridCableEvent(device::cablev2::Event event);
++  void OnHybridQrCancelFromUi(gin::Arguments* args);
++  void EmitHybridQrClosed(const std::string& reason);
++#endif
+ 
+   const content::GlobalRenderFrameHostId render_frame_host_id_;
+   std::string relying_party_id_;
+   base::OnceClosure cancel_callback_;
+   device::FidoRequestHandlerBase::RequestCallback request_callback_;
++  base::RepeatingCallback<
++      void(device::FidoRequestHandlerBase::BlePermissionCallback)>
++      request_ble_permission_callback_;
++#if BUILDFLAG(IS_MAC)
++  bool hybrid_qr_active_ = false;
++#endif
+ 
+   base::ScopedObservation<device::FidoRequestHandlerBase,
+                           device::FidoRequestHandlerBase::Observer>
