@@ -1180,3 +1180,355 @@ test("Round-3 P1-new1 & P2-new1 race regressions: macOS serialized start/stop or
     winBackend.destroy();
   }
 });
+
+test("macOS startMonitor preserves queued explicitReset across concurrent routine start without leaking across stop, failure, destroy, or new listener fault", async () => {
+  function createControllableMacBackend() {
+    let faultLatched = true;
+    let monitorRunning = false;
+    let nativeEventCb = null;
+    const calls = [];
+    let stopGate = null;
+    let startGate = null;
+    let nextStartBehavior = "normal"; // "normal" | "fail" | "throw" | "stale_ok"
+    const forwardedEvents = [];
+
+    const backend = createMacosComputerUseBackend({
+      onEvent: (ev) => forwardedEvents.push(ev),
+      loadAddon: () => ({
+        abiVersion: 2,
+        setEventCallback: (cb) => {
+          nativeEventCb = cb;
+          return { ok: true };
+        },
+        getStatus: () => ({
+          ok: true,
+          abiVersion: 2,
+          accessibilityGranted: true,
+          screenRecordingGranted: true,
+          monitorRunning,
+          listenerHealthy: monitorRunning && !faultLatched,
+          faultListenerLost: faultLatched,
+        }),
+        startMonitor: async (explicitReset) => {
+          calls.push(`start:${explicitReset ? "reset" : "normal"}`);
+          if (startGate === "hold") {
+            await new Promise((resolve) => { startGate = resolve; });
+          }
+          const behavior = nextStartBehavior;
+          nextStartBehavior = "normal";
+          if (behavior === "throw") {
+            faultLatched = true;
+            monitorRunning = false;
+            throw new Error("simulated native startMonitor throw");
+          }
+          if (behavior === "fail") {
+            faultLatched = true;
+            monitorRunning = false;
+            return {
+              ok: false,
+              listenerHealthy: false,
+              faultListenerLost: true,
+              errorCode: "input_listener_unavailable",
+              error: "simulated native startMonitor failure",
+            };
+          }
+          if (behavior === "stale_ok") {
+            return { ok: true, listenerHealthy: true, faultListenerLost: false };
+          }
+          if (faultLatched && !explicitReset) {
+            return {
+              ok: false,
+              listenerHealthy: false,
+              faultListenerLost: true,
+              errorCode: "input_listener_unavailable",
+              error: "fault latched; explicit reset required",
+            };
+          }
+          if (explicitReset) {
+            faultLatched = false;
+          }
+          monitorRunning = true;
+          return { ok: true, listenerHealthy: true, faultListenerLost: false };
+        },
+        stopMonitor: async () => {
+          calls.push("stop");
+          if (stopGate === "hold") {
+            await new Promise((resolve) => { stopGate = resolve; });
+          }
+          monitorRunning = false;
+          return { ok: true, listenerHealthy: false, faultListenerLost: faultLatched };
+        },
+        cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      }),
+    });
+
+    const flushMicrotasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    return {
+      backend,
+      calls,
+      forwardedEvents,
+      setFaultLatched: (v) => { faultLatched = Boolean(v); },
+      setNextStartBehavior: (b) => { nextStartBehavior = b; },
+      holdNextStop: () => { stopGate = "hold"; },
+      releaseStop: () => {
+        assert.equal(typeof stopGate, "function", "expected stopMonitor to be in flight");
+        const r = stopGate;
+        stopGate = null;
+        r();
+      },
+      holdNextStart: () => { startGate = "hold"; },
+      releaseStart: () => {
+        assert.equal(typeof startGate, "function", "expected startMonitor to be in flight");
+        const r = startGate;
+        startGate = null;
+        r();
+      },
+      emitListenerFault: () => {
+        faultLatched = true;
+        monitorRunning = false;
+        assert.equal(typeof nativeEventCb, "function", "native event callback should be registered");
+        nativeEventCb({ event: "listener_fault", errorCode: "input_listener_unavailable", controlEpoch: 99 });
+      },
+      flushMicrotasks,
+    };
+  }
+
+  // 1. Success: stop in flight -> explicit start(true) queued -> routine start(false) arrives ->
+  //    explicit start is NOT overwritten, runs once with reset, routine start awaits and receives result,
+  //    and subsequent routine start(false) does NOT inherit explicitReset.
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus(); // ensure addon loaded
+    env.holdNextStop();
+    const pStop = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+
+    const pExplicit = env.backend.startMonitor({ explicitReset: true });
+    const pRoutine = env.backend.startMonitor({ explicitReset: false });
+    env.releaseStop();
+
+    const [rStop, rExplicit, rRoutine] = await Promise.all([pStop, pExplicit, pRoutine]);
+    assert.equal(rStop.ok, true);
+    assert.equal(rExplicit.ok, true, "queued explicit reset must not be cancelled by routine start");
+    assert.equal(rExplicit.listenerHealthy, true);
+    assert.equal(rRoutine.ok, true, "routine start should await in-flight explicit start and get its result");
+    assert.equal(rRoutine.listenerHealthy, true);
+    assert.deepEqual(env.calls, ["stop", "start:reset"]);
+
+    // Subsequent routine start after settlement must NOT inherit explicitReset
+    env.setFaultLatched(true);
+    const rAfter = await env.backend.startMonitor({ explicitReset: false });
+    assert.equal(rAfter.ok, false);
+    assert.equal(rAfter.errorCode, "input_listener_unavailable");
+    assert.deepEqual(env.calls, ["stop", "start:reset", "start:normal"]);
+    env.backend.destroy();
+  }
+
+  // 2. Failure (both { ok: false } and thrown error): routine caller faithfully gets failure,
+  //    and subsequent routine start(false) does NOT inherit explicitReset.
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus();
+    env.holdNextStop();
+    env.setNextStartBehavior("fail");
+    const pStop = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+
+    const pExplicit = env.backend.startMonitor({ explicitReset: true });
+    const pRoutine = env.backend.startMonitor({ explicitReset: false });
+    env.releaseStop();
+
+    const [, rExplicit, rRoutine] = await Promise.all([pStop, pExplicit, pRoutine]);
+    assert.equal(rExplicit.ok, false);
+    assert.equal(rExplicit.errorCode, "input_listener_unavailable");
+    assert.equal(rRoutine.ok, false);
+    assert.equal(rRoutine.errorCode, "input_listener_unavailable");
+    assert.deepEqual(env.calls, ["stop", "start:reset"]);
+
+    // Subsequent routine start must stay normal (not elevated to reset)
+    const rAfterFail = await env.backend.startMonitor({ explicitReset: false });
+    assert.equal(rAfterFail.ok, false);
+    assert.equal(rAfterFail.errorCode, "input_listener_unavailable");
+    assert.deepEqual(env.calls, ["stop", "start:reset", "start:normal"]);
+
+    // Same when native startMonitor throws
+    env.holdNextStop();
+    env.setNextStartBehavior("throw");
+    const pStop2 = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+    const pExplicitThrow = env.backend.startMonitor({ explicitReset: true });
+    const pRoutineThrow = env.backend.startMonitor({ explicitReset: false });
+    env.releaseStop();
+
+    const [, rExplicitThrow, rRoutineThrow] = await Promise.all([pStop2, pExplicitThrow, pRoutineThrow]);
+    assert.equal(rExplicitThrow.ok, false);
+    assert.equal(rExplicitThrow.errorCode, "input_listener_unavailable");
+    assert.equal(rRoutineThrow.ok, false);
+    assert.equal(rRoutineThrow.errorCode, "input_listener_unavailable");
+
+    const rAfterThrow = await env.backend.startMonitor({ explicitReset: false });
+    assert.equal(rAfterThrow.ok, false);
+    assert.deepEqual(env.calls, ["stop", "start:reset", "start:normal", "stop", "start:reset", "start:normal"]);
+    env.backend.destroy();
+  }
+
+  // 3. Stop truncation: stop1 in flight -> explicit start(true) -> routine start(false) -> stop2 ->
+  //    both queued starts are cancelled without calling native startMonitor, and later routine start(false) does NOT reset.
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus();
+    env.holdNextStop();
+    const pStop1 = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+
+    const pExplicit = env.backend.startMonitor({ explicitReset: true });
+    const pRoutine = env.backend.startMonitor({ explicitReset: false });
+    const pStop2 = env.backend.stopMonitor();
+    env.releaseStop();
+
+    const [rStop1, rExplicit, rRoutine, rStop2] = await Promise.all([pStop1, pExplicit, pRoutine, pStop2]);
+    assert.equal(rStop1.ok, true);
+    assert.equal(rExplicit.ok, false);
+    assert.equal(rExplicit.errorCode, "cancelled");
+    assert.equal(rRoutine.ok, false);
+    assert.equal(rRoutine.errorCode, "cancelled");
+    assert.equal(rStop2.ok, true);
+    assert.deepEqual(env.calls, ["stop", "stop"], "truncated explicit start must not invoke native startMonitor");
+
+    // Subsequent routine start after stop2 must NOT inherit cancelled explicitReset
+    const rAfterStop = await env.backend.startMonitor({ explicitReset: false });
+    assert.equal(rAfterStop.ok, false);
+    assert.equal(rAfterStop.errorCode, "input_listener_unavailable");
+    assert.deepEqual(env.calls, ["stop", "stop", "start:normal"]);
+    env.backend.destroy();
+  }
+
+  // 4a. New listener_fault while explicit start is queued behind stop:
+  //     must abort queued explicit reset (never call addon.startMonitor(true)), fail closed for both callers,
+  //     and keep subsequent routine start(false) fail-closed until a fresh explicitReset arrives after the fault.
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus();
+    env.holdNextStop();
+    const pStop = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+
+    const pExplicit = env.backend.startMonitor({ explicitReset: true });
+    const pRoutineBeforeFault = env.backend.startMonitor({ explicitReset: false });
+    env.emitListenerFault();
+    const pRoutineAfterFault = env.backend.startMonitor({ explicitReset: false });
+    env.releaseStop();
+
+    const [, rExplicit, rRoutineBefore, rRoutineAfter] = await Promise.all([
+      pStop,
+      pExplicit,
+      pRoutineBeforeFault,
+      pRoutineAfterFault,
+    ]);
+    assert.equal(rExplicit.ok, false);
+    assert.equal(rExplicit.faultListenerLost, true);
+    assert.equal(rExplicit.errorCode, "input_listener_unavailable");
+    assert.equal(rRoutineBefore.ok, false);
+    assert.equal(rRoutineBefore.faultListenerLost, true);
+    assert.equal(rRoutineBefore.errorCode, "input_listener_unavailable");
+    assert.equal(rRoutineAfter.ok, false);
+    assert.equal(rRoutineAfter.errorCode, "input_listener_unavailable");
+    assert.deepEqual(env.calls, ["stop", "start:normal"], "queued explicit start invalidated by new fault must not run start:reset");
+    assert.equal(env.forwardedEvents.length, 1);
+
+    // Fresh explicit reset issued AFTER the new fault recovers cleanly
+    const rFreshExplicit = await env.backend.startMonitor({ explicitReset: true });
+    assert.equal(rFreshExplicit.ok, true);
+    assert.equal(rFreshExplicit.listenerHealthy, true);
+    assert.deepEqual(env.calls, ["stop", "start:normal", "start:reset"]);
+    env.backend.destroy();
+  }
+
+  // 4b. New listener_fault while explicit start is already in-flight inside native startMonitor(true):
+  //     both in-flight callers fail closed even if native returns stale ok, and routine start after fault runs normal (fails closed).
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus();
+    env.holdNextStart();
+    env.setNextStartBehavior("stale_ok");
+
+    const pExplicit = env.backend.startMonitor({ explicitReset: true });
+    await env.flushMicrotasks();
+    const pRoutineJoined = env.backend.startMonitor({ explicitReset: false });
+    env.emitListenerFault();
+    const pRoutineAfterFault = env.backend.startMonitor({ explicitReset: false });
+    env.releaseStart();
+
+    const [rExplicit, rJoined, rAfterFault] = await Promise.all([pExplicit, pRoutineJoined, pRoutineAfterFault]);
+    assert.equal(rExplicit.ok, false);
+    assert.equal(rExplicit.faultListenerLost, true);
+    assert.equal(rExplicit.errorCode, "input_listener_unavailable");
+    assert.equal(rJoined.ok, false);
+    assert.equal(rJoined.faultListenerLost, true);
+    assert.equal(rJoined.errorCode, "input_listener_unavailable");
+    assert.equal(rAfterFault.ok, false);
+    assert.equal(rAfterFault.errorCode, "input_listener_unavailable");
+    assert.deepEqual(env.calls, ["start:reset", "start:normal"]);
+    env.backend.destroy();
+  }
+
+  // 5. Destroy truncation: destroy() immediately invalidates queued explicit start and prevents post-destroy reset leak.
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus();
+    env.holdNextStop();
+    const pStop = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+
+    const pExplicit = env.backend.startMonitor({ explicitReset: true });
+    const pRoutine = env.backend.startMonitor({ explicitReset: false });
+    env.backend.destroy();
+    env.releaseStop();
+
+    const [, rExplicit, rRoutine] = await Promise.all([pStop, pExplicit, pRoutine]);
+    assert.equal(rExplicit.ok, false);
+    assert.equal(rExplicit.errorCode, "cancelled");
+    assert.equal(rRoutine.ok, false);
+    assert.equal(rRoutine.errorCode, "cancelled");
+
+    const rPostDestroy = await env.backend.startMonitor({ explicitReset: false });
+    assert.equal(rPostDestroy.ok, false);
+    assert.equal(rPostDestroy.errorCode, "cancelled");
+    assert.ok(!env.calls.includes("start:reset"), "destroy() must prevent queued explicit reset from running");
+    assert.ok(!env.calls.includes("start:normal"), "post-destroy startMonitor must not invoke native startMonitor");
+  }
+
+  // 6. Reverse order (no elevation of routine start): stop in flight -> routine start(false) queued first ->
+  //    explicit start(true) arrives -> routine start is cancelled (not elevated) and explicit start runs start:reset.
+  {
+    const env = createControllableMacBackend();
+    env.backend.getStatus();
+    env.holdNextStop();
+    const pStop = env.backend.stopMonitor();
+    await env.flushMicrotasks();
+
+    const pRoutineFirst = env.backend.startMonitor({ explicitReset: false });
+    const pExplicitSecond = env.backend.startMonitor({ explicitReset: true });
+    const pRoutineThird = env.backend.startMonitor({ explicitReset: false });
+    env.releaseStop();
+
+    const [, rRoutineFirst, rExplicitSecond, rRoutineThird] = await Promise.all([
+      pStop,
+      pRoutineFirst,
+      pExplicitSecond,
+      pRoutineThird,
+    ]);
+    assert.equal(rRoutineFirst.ok, false);
+    assert.equal(rRoutineFirst.errorCode, "cancelled");
+    assert.equal(rExplicitSecond.ok, true);
+    assert.equal(rRoutineThird.ok, true);
+    assert.deepEqual(env.calls, ["stop", "start:reset"]);
+    env.backend.destroy();
+  }
+});

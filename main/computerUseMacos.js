@@ -37,8 +37,21 @@ function createMacosComputerUseBackend(deps = {}) {
   let addon = null;
   let addonError = null;
   let eventCallbackRegistered = false;
+  let destroyed = false;
   let monitorOpSeq = 0;
+  let listenerFaultSeq = 0;
+  let pendingStart = null; // { seq, explicitReset, faultSeq, started, promise }
   let monitorOpChain = Promise.resolve();
+
+  function handleNativeEvent(ev) {
+    if (ev && ev.event === "listener_fault") {
+      listenerFaultSeq += 1;
+      pendingStart = null;
+    }
+    if (typeof onEvent === "function") {
+      onEvent(ev);
+    }
+  }
 
   function ensureAddon() {
     if (addon) return { ok: true, addon };
@@ -46,9 +59,9 @@ function createMacosComputerUseBackend(deps = {}) {
     try {
       addon = loadAddon(resolvedPath);
       addonError = null;
-      if (typeof onEvent === "function" && typeof addon.setEventCallback === "function" && !eventCallbackRegistered) {
+      if (typeof addon.setEventCallback === "function" && !eventCallbackRegistered) {
         try {
-          addon.setEventCallback(onEvent);
+          addon.setEventCallback(handleNativeEvent);
           eventCallbackRegistered = true;
         } catch (_e) {
           /* ignore */
@@ -190,6 +203,14 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function startMonitor(options = {}) {
+    if (destroyed) {
+      return Promise.resolve({
+        ok: false,
+        listenerHealthy: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+      });
+    }
     const loaded = ensureAddon();
     if (!loaded.ok) {
       return Promise.resolve({
@@ -213,19 +234,75 @@ function createMacosComputerUseBackend(deps = {}) {
         error: `Loaded macOS computer_use.node ABI (${loadedAbi}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION}); rebuild native addon (fail-closed).`,
       });
     }
-    const mySeq = ++monitorOpSeq;
     const explicitReset = Boolean(options && options.explicitReset === true);
+    // Coalesce into an active start in the same unbroken generation without bumping monitorOpSeq:
+    // - Routine start(false) waits on the queued/in-flight start (preserving explicitReset without elevating routine starts).
+    // - Duplicate explicitReset(true) coalesces only while the prior explicitReset is still queued.
+    // - Never coalesces across stopMonitor, destroy, settlement, or a new listener_fault.
+    if (
+      pendingStart &&
+      pendingStart.seq === monitorOpSeq &&
+      pendingStart.faultSeq === listenerFaultSeq &&
+      (!explicitReset || (pendingStart.explicitReset && !pendingStart.started))
+    ) {
+      return pendingStart.promise;
+    }
+
+    const mySeq = ++monitorOpSeq;
+    const entry = {
+      seq: mySeq,
+      explicitReset,
+      faultSeq: listenerFaultSeq,
+      started: false,
+      promise: null,
+    };
     const run = async () => {
-      if (monitorOpSeq !== mySeq) {
-        return {
-          ok: false,
-          listenerHealthy: false,
-          errorCode: "cancelled",
-          error: "macOS startMonitor superseded by a newer lifecycle request.",
-        };
-      }
       try {
-        return await loaded.addon.startMonitor(explicitReset);
+        if (destroyed) {
+          return {
+            ok: false,
+            listenerHealthy: false,
+            errorCode: "cancelled",
+            error: "macOS Computer Use backend has been destroyed.",
+          };
+        }
+        if (listenerFaultSeq !== entry.faultSeq) {
+          return {
+            ok: false,
+            listenerHealthy: false,
+            faultListenerLost: true,
+            errorCode: "input_listener_unavailable",
+            error: "macOS monitor start aborted because a new listener fault occurred before start executed.",
+          };
+        }
+        if (monitorOpSeq !== mySeq) {
+          return {
+            ok: false,
+            listenerHealthy: false,
+            errorCode: "cancelled",
+            error: "macOS startMonitor superseded by a newer lifecycle request.",
+          };
+        }
+        entry.started = true;
+        const res = await loaded.addon.startMonitor(explicitReset);
+        if (destroyed) {
+          return {
+            ok: false,
+            listenerHealthy: false,
+            errorCode: "cancelled",
+            error: "macOS Computer Use backend has been destroyed.",
+          };
+        }
+        if (listenerFaultSeq !== entry.faultSeq && (!res || res.ok !== false)) {
+          return {
+            ok: false,
+            listenerHealthy: false,
+            faultListenerLost: true,
+            errorCode: "input_listener_unavailable",
+            error: "macOS input listener faulted while startMonitor was completing.",
+          };
+        }
+        return res;
       } catch (error) {
         return {
           ok: false,
@@ -234,15 +311,25 @@ function createMacosComputerUseBackend(deps = {}) {
           errorCode: "input_listener_unavailable",
           error: error?.message || String(error),
         };
+      } finally {
+        if (pendingStart === entry) {
+          pendingStart = null;
+        }
       }
     };
     const next = monitorOpChain.then(run, run);
+    entry.promise = next;
+    pendingStart = entry;
     monitorOpChain = next.catch(() => {});
     return next;
   }
 
   function stopMonitor() {
-    if (!addon || typeof addon.stopMonitor !== "function") return Promise.resolve({ ok: true });
+    pendingStart = null;
+    if (!addon || typeof addon.stopMonitor !== "function") {
+      ++monitorOpSeq;
+      return Promise.resolve({ ok: true });
+    }
     const mySeq = ++monitorOpSeq;
     const targetAddon = addon;
     const run = async () => {
@@ -482,6 +569,9 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function destroy() {
+    destroyed = true;
+    pendingStart = null;
+    ++monitorOpSeq;
     if (addon && typeof addon.setEventCallback === "function") {
       try {
         addon.setEventCallback(null);
