@@ -28,12 +28,14 @@ export const THREE_COL_FIT_DOC_RIGHT_GAP_PX = 12; // matches --chat-doc-cowriter
 export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) + 28 (16 base left + 12 doc-to-chat split gap)
 
 /**
- * Proportional workspace auto-expand defaults:
+ * Workspace auto-expand defaults:
  *   - Show hanging expand capsule when visible content span is strictly < 60% of visible window row width.
- *   - Scale all visible regions uniformly until hitting:
+ *   - Grow directory tree (if 3-col) proportionally within [minTree, maxTree] while splitting remaining
+ *     content budget EQUALLY between visible doc/code/browser pane width and visible chat content width
+ *     (`|paneWidth - chatContentMaxPx| <= 1px` whenever within existing hard caps/floors), stopping at:
  *       1) available window inner span (`layoutRowWidthPx - 16 - 19`), OR
  *       2) reasonable total visible width ceiling (`1800px`), OR
- *       3) any visible region's existing hard max-width cap (tree 600, doc pane 820/880/960 or row-capped flowbase/xwide, chat 1200).
+ *       3) existing per-region hard max-width caps (tree 600, doc pane 820/880/960 or row-capped flowbase/xwide, chat 1200).
  */
 export const WORKSPACE_EXPAND_RATIO_THRESHOLD = 0.6;
 export const WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX = 1800;
@@ -89,69 +91,26 @@ function sanitizePositive(value, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function allocateWithFloors(budget, targets, mins) {
-  const result = [0, 0, 0];
-  let remaining = budget;
-  let active = [0, 1, 2];
+function splitEqualPairWithBounds(budget, minA, maxA, minB, maxB) {
+  const safeMaxA = Math.max(minA, maxA);
+  const safeMaxB = Math.max(minB, maxB);
+  const clampedBudget = Math.max(minA + minB, Math.min(safeMaxA + safeMaxB, Math.floor(budget)));
+  const half = Math.floor(clampedBudget / 2);
+  const rem = clampedBudget - 2 * half;
 
-  while (active.length > 0) {
-    const targetSum = active.reduce((acc, idx) => acc + targets[idx], 0);
-    const raw = new Map();
-    const belowFloor = [];
-    for (const idx of active) {
-      const share = targetSum > 0 ? (remaining * targets[idx]) / targetSum : remaining / active.length;
-      raw.set(idx, share);
-      if (share < mins[idx]) {
-        belowFloor.push(idx);
-      }
-    }
-    if (belowFloor.length === 0) {
-      for (const idx of active) {
-        result[idx] = raw.get(idx);
-      }
-      break;
-    }
-    for (const idx of belowFloor) {
-      result[idx] = mins[idx];
-      remaining -= mins[idx];
-    }
-    active = active.filter((idx) => !belowFloor.includes(idx));
-  }
-
-  let treeWidth = Math.max(mins[0], Math.floor(result[0]));
-  let paneWidth = Math.max(mins[1], Math.floor(result[1]));
-  let chatOuter = Math.max(mins[2], Math.floor(result[2]));
-
-  // Distribute leftover pixels (up to 2px from floor) to pane -> chat -> tree without exceeding budget.
-  let slack = budget - (treeWidth + paneWidth + chatOuter);
-  if (slack > 0) {
-    paneWidth += slack;
-    slack = 0;
-  }
-
-  // Safety guard: never exceed budget.
-  let excess = treeWidth + paneWidth + chatOuter - budget;
-  if (excess > 0) {
-    const takePane = Math.min(excess, Math.max(0, paneWidth - mins[1]));
-    paneWidth -= takePane;
-    excess -= takePane;
-    if (excess > 0) {
-      const takeChat = Math.min(excess, Math.max(0, chatOuter - mins[2]));
-      chatOuter -= takeChat;
-      excess -= takeChat;
-    }
-    if (excess > 0) {
-      const takeTree = Math.min(excess, Math.max(0, treeWidth - mins[0]));
-      treeWidth -= takeTree;
-    }
-  }
-
-  return [treeWidth, paneWidth, chatOuter];
+  let a = Math.max(minA, Math.min(safeMaxA, half + rem));
+  let b = Math.max(minB, Math.min(safeMaxB, clampedBudget - a));
+  a = Math.max(minA, Math.min(safeMaxA, clampedBudget - b));
+  return [a, b];
 }
 
 /**
- * Compute proportional normal widths (treeWidth, paneWidth, chatContentMaxPx)
- * that satisfy the existing `cowriterWideTreeActive` threshold within existing drag bounds.
+ * Compute one-shot normal-width three-column fit (`treeWidth`, `paneWidth`, `chatContentMaxPx`)
+ * that satisfies `cowriterWideTreeActive` within existing drag bounds:
+ *   - Directory tree keeps its existing proportional share (clamped to `[120, 600]` and leaving
+ *     at least `minPane + minChat` for the two main columns).
+ *   - Remaining content width is split EQUALLY between visible doc/code pane width and visible
+ *     chat content width (`paneWidth ≈ chatContentMaxPx`, within physical floors/caps).
  */
 export function computeNormalThreeColFit({
   rowWidthPx,
@@ -170,7 +129,9 @@ export function computeNormalThreeColFit({
 
   const minTree = THREE_COL_FIT_TREE_MIN_PX;
   const minPane = THREE_COL_FIT_PANE_MIN_PX;
-  const minChatOuter = THREE_COL_FIT_CHAT_CONTENT_MIN_PX + 2 * pad + gutter;
+  const minChat = THREE_COL_FIT_CHAT_CONTENT_MIN_PX;
+  const chatFixedPx = 2 * pad + gutter;
+  const minChatOuter = minChat + chatFixedPx;
   const minRowWidth = minTree + minPane + minChatOuter + overhead;
 
   if (!Number.isFinite(row) || row < minRowWidth) {
@@ -183,34 +144,31 @@ export function computeNormalThreeColFit({
     };
   }
 
-  const budget = row - overhead;
+  const contentBudget = row - overhead - chatFixedPx;
   const paneCap = Math.max(minPane, Math.floor(sanitizePositive(maxPanePx, 960)));
+  const chatCap = THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX;
   const curTree = Math.max(minTree, Math.min(THREE_COL_FIT_TREE_MAX_PX, Math.round(sanitizePositive(currentTreePx, 180))));
   const curPane = Math.max(minPane, Math.min(paneCap, Math.round(sanitizePositive(currentPanePx, 530))));
-  const curChatOuter = Math.max(
-    minChatOuter,
-    Math.round(sanitizePositive(currentChatContentPx, 450)) + 2 * pad + gutter,
-  );
+  const curChat = Math.max(minChat, Math.min(chatCap, Math.round(sanitizePositive(currentChatContentPx, 450))));
 
+  const maxTreeAllowed = Math.min(THREE_COL_FIT_TREE_MAX_PX, contentBudget - (minPane + minChat));
+  const curSum = curTree + curPane + curChat;
   let treeWidth;
-  let paneWidth;
-  let chatOuter;
-
-  if (curTree + curPane + curChatOuter <= budget) {
-    treeWidth = curTree;
-    paneWidth = curPane;
-    chatOuter = curChatOuter;
+  if (curSum <= contentBudget) {
+    treeWidth = Math.max(minTree, Math.min(maxTreeAllowed, curTree));
   } else {
-    [treeWidth, paneWidth, chatOuter] = allocateWithFloors(
-      budget,
-      [curTree, curPane, curChatOuter],
-      [minTree, minPane, minChatOuter],
-    );
-    paneWidth = Math.min(paneWidth, paneCap);
-    treeWidth = Math.min(treeWidth, THREE_COL_FIT_TREE_MAX_PX);
+    const scaledTree = Math.floor((contentBudget * curTree) / curSum);
+    treeWidth = Math.max(minTree, Math.min(maxTreeAllowed, scaledTree));
   }
 
-  const chatContentMaxPx = Math.max(THREE_COL_FIT_CHAT_CONTENT_MIN_PX, chatOuter - 2 * pad - gutter);
+  const pairBudget = contentBudget - treeWidth;
+  const [paneWidth, chatContentMaxPx] = splitEqualPairWithBounds(
+    pairBudget,
+    minPane,
+    paneCap,
+    minChat,
+    chatCap,
+  );
 
   return {
     canFit: true,
@@ -387,28 +345,9 @@ export function computeWorkspaceProportionalExpand({
   const windowMaxSpan = Math.floor(rowW - baseLeft - minRight);
   const totalCap = Math.max(0, Math.floor(sanitizePositive(maxTotalWidthPx, WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX)));
   const maxSpan = Math.min(windowMaxSpan, totalCap);
+  const maxContentBudget = maxSpan - internalGaps;
 
-  const treeCap = wideTreeActive
-    ? Math.max(treeW, Math.floor(sanitizePositive(maxTreePx, THREE_COL_FIT_TREE_MAX_PX)))
-    : Infinity;
-  const paneCap = Math.max(paneW, Math.floor(sanitizePositive(maxPanePx, 960)));
-  const chatCap = Math.max(chatW, Math.floor(sanitizePositive(maxChatContentPx, THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX)));
-
-  const kByTotal = (maxSpan - internalGaps) / sumRegions;
-  const kByTree = wideTreeActive ? treeCap / treeW : Infinity;
-  const kByPane = paneCap / paneW;
-  const kByChat = chatCap / chatW;
-
-  const candidates = [
-    { k: kByTotal, reason: windowMaxSpan <= totalCap ? "window" : "total-cap" },
-    { k: kByTree, reason: "tree-cap" },
-    { k: kByPane, reason: "pane-cap" },
-    { k: kByChat, reason: "chat-cap" },
-  ];
-  candidates.sort((a, b) => a.k - b.k);
-  const { k, reason: stopReason } = candidates[0];
-
-  if (!Number.isFinite(k) || k <= 1) {
+  if (!Number.isFinite(maxContentBudget) || maxContentBudget <= sumRegions) {
     return {
       canExpand: false,
       occupancyRatio,
@@ -418,22 +357,51 @@ export function computeWorkspaceProportionalExpand({
       paneWidth: paneW,
       chatContentMaxPx: chatW,
       scaleFactor: 1,
-      stopReason,
+      stopReason: windowMaxSpan <= totalCap ? "window" : "total-cap",
       hangingSlotWidthPx,
     };
   }
 
-  const nextTree = wideTreeActive ? Math.min(treeCap, Math.floor(treeW * k)) : 0;
-  const nextPane = Math.min(paneCap, Math.floor(paneW * k));
-  const nextChat = Math.min(chatCap, Math.floor(chatW * k));
+  const minTree = THREE_COL_FIT_TREE_MIN_PX;
+  const minPane = THREE_COL_FIT_PANE_MIN_PX;
+  const minChat = THREE_COL_FIT_CHAT_CONTENT_MIN_PX;
+  const treeCap = wideTreeActive
+    ? Math.max(minTree, Math.floor(sanitizePositive(maxTreePx, THREE_COL_FIT_TREE_MAX_PX)))
+    : 0;
+  const paneCap = Math.max(minPane, Math.floor(sanitizePositive(maxPanePx, 960)));
+  const chatCap = Math.max(minChat, Math.floor(sanitizePositive(maxChatContentPx, THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX)));
+
+  const totalScale = maxContentBudget / sumRegions;
+  let nextTree = 0;
+  if (wideTreeActive) {
+    const maxTreeForPair = Math.max(minTree, maxContentBudget - (minPane + minChat));
+    const scaledTree = Math.floor(treeW * totalScale);
+    nextTree = Math.max(minTree, Math.min(treeCap, maxTreeForPair, Math.max(treeW, scaledTree)));
+  }
+
+  const pairBudget = maxContentBudget - nextTree;
+  const [nextPane, nextChat] = splitEqualPairWithBounds(
+    pairBudget,
+    minPane,
+    paneCap,
+    minChat,
+    chatCap,
+  );
+
   const targetSpanPx = nextTree + nextPane + nextChat + internalGaps;
   const gainPx = targetSpanPx - currentSpanPx;
-  const grewAny =
-    (wideTreeActive && nextTree > treeW) || nextPane > paneW || nextChat > chatW;
-  const monotonic =
-    (!wideTreeActive || nextTree >= treeW) && nextPane >= paneW && nextChat >= chatW;
+  const stopReason =
+    nextPane >= paneCap && nextChat >= chatCap && (!wideTreeActive || nextTree >= treeCap)
+      ? "hard-cap"
+      : nextPane >= paneCap && nextChat > nextPane
+        ? "pane-cap"
+        : nextChat >= chatCap && nextPane > nextChat
+          ? "chat-cap"
+          : windowMaxSpan <= totalCap
+            ? "window"
+            : "total-cap";
 
-  if (!monotonic || !grewAny || gainPx < minGainPx || targetSpanPx > maxSpan) {
+  if (gainPx < minGainPx || targetSpanPx > maxSpan) {
     return {
       canExpand: false,
       occupancyRatio,
@@ -456,7 +424,7 @@ export function computeWorkspaceProportionalExpand({
     treeWidth: nextTree,
     paneWidth: nextPane,
     chatContentMaxPx: nextChat,
-    scaleFactor: k,
+    scaleFactor: targetSpanPx / currentSpanPx,
     stopReason,
     hangingSlotWidthPx,
   };
