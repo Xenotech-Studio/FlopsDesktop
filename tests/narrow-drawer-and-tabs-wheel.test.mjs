@@ -174,8 +174,8 @@ test('production tree resize effect cleans up on blur, cancel, buttons=0, visibi
   assert(start >= 0 && end > start, 'production tree resize effect & start handlers must exist');
   const resizeBlock = panelSource.slice(start, end);
 
-  function createResizeHarness({ initialWidth = 300, wideActive = false } = {}) {
-    let width = initialWidth;
+  function createResizeHarness({ initialWidth = 300, savedWidth = initialWidth, wideActive = false } = {}) {
+    let width = savedWidth;
     let resizing = false;
     let effectCleanup = null;
     const persisted = [];
@@ -211,12 +211,13 @@ test('production tree resize effect cleans up on blur, cancel, buttons=0, visibi
       cowriterExternalTreeResizingRef: { current: false },
       cowriterExternalTreeResizeStartX: { current: 0 },
       cowriterExternalTreeResizeStartWidth: { current: 0 },
-      cowriterExternalTreeResizeSavedWidthRef: { current: initialWidth },
+      cowriterExternalTreeResizeSavedWidthRef: { current: savedWidth },
       cowriterExternalTreeResizeMinWidthRef: { current: 120 },
       cowriterExternalTreeResizeMaxWidthRef: { current: 600 },
       cowriterExternalTreeResizeMovedRef: { current: false },
       cowriterWideTreeDragLockRef: { current: null },
       cowriterWideTreeActiveRef: { current: wideActive },
+      savedCowriterExternalTreeWidthRef: { current: savedWidth },
       cowriterExternalTreeWidthRef: { current: initialWidth },
     };
 
@@ -233,7 +234,7 @@ test('production tree resize effect cleans up on blur, cancel, buttons=0, visibi
       useCallback: (fn) => fn,
       useEffect: (fn) => { effectBody = fn; },
       get cowriterExternalTreeResizing() { return resizing; },
-      setCowriterExternalTreeWidth: (next) => { width = next; },
+      setSavedCowriterExternalTreeWidth: (next) => { width = next; },
       setCowriterExternalTreeResizing: (next) => {
         if (next === resizing) return;
         resizing = next;
@@ -387,6 +388,17 @@ test('production tree resize effect cleans up on blur, cancel, buttons=0, visibi
   assert.equal(h7.doc.body.style.userSelect, '');
   assert.equal(h7.refs.cowriterExternalTreeResizingRef.current, false);
   assert.equal(h7.refs.cowriterWideTreeDragLockRef.current, null);
+
+  // 9. Escape mid-drag from unset CoCoder default (saved null, rendered 270 -> dragged to 310 -> Esc): restores null, does NOT persist
+  const h8 = createResizeHarness({ initialWidth: 270, savedWidth: null });
+  h8.handlers.onCowriterInlineTreeResizeStart(h8.makeInlineStartEvent({ clientX: 270, paneWidth: 530, renderedWidth: 270 }));
+  h8.emitDoc('mousemove', { clientX: 310, buttons: 1 });
+  assert.equal(h8.width, 310);
+  h8.emitWin('keydown', { key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} }, true);
+  assert.equal(h8.resizing, false);
+  assert.equal(h8.width, null);
+  assert.deepEqual(h8.persisted, []);
+  assert.equal(h8.totalListeners(), 0);
 });
 
 test('drawer-only visual polish CSS is strictly scoped to .cowriter-doc-pane > and does not leak to permanent wide-tree sidebar', () => {
