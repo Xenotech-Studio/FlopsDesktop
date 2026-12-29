@@ -185,11 +185,30 @@ page.emit('did-frame-navigate', {}, 'https://next-page.test/frame2', 200, 'OK', 
 ses.hooks.completed({ id: subNavId, webContentsId: 42, resourceType: 'subFrame', frame: subFrame, url: 'https://next-page.test/frame2', statusCode: 200 });
 assert.equal(list().some(r => r.domain === 'iframe-away.test'), false, 'committed subframe navigation cancel must be ignored');
 
-// 6d. Explicit product markStop(wc) -> in-flight aborts ARE filtered
-const stopXhrId = startReq('https://stop-explicit.test/slow', { resourceType: 'xhr' });
-tracker.markStop(page);
-ses.hooks.errorOccurred({ id: stopXhrId, webContentsId: 42, resourceType: 'xhr', url: 'https://stop-explicit.test/slow', error: 'net::ERR_ABORTED' });
-assert.equal(list().some(r => r.domain === 'stop-explicit.test'), false, 'explicit stop() cancel must be ignored');
+// 6d. Explicit stop() filters pre-response / 2xx in-flight aborts, preserves already-observed HTTP >=400, and wraps/restores wc.stop()
+let rawStopCalls = 0;
+const origPageStop = () => { rawStopCalls += 1; };
+const stopPage = new EventEmitter();
+stopPage.id = 44;
+stopPage.isDestroyed = () => false;
+stopPage.isLoadingMainFrame = () => false;
+stopPage.stop = origPageStop;
+tracker.track(stopPage, 'STOP');
+const preStopTimeoutId = startReq('https://pre-stop-timeout.test/a', { webContentsId: 44, resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: preStopTimeoutId, webContentsId: 44, url: 'https://pre-stop-timeout.test/a', statusCode: 200 });
+ses.hooks.errorOccurred({ id: preStopTimeoutId, webContentsId: 44, resourceType: 'xhr', url: 'https://pre-stop-timeout.test/a', statusCode: 200, error: 'net::ERR_ABORTED' });
+const stop503Id = startReq('https://stop-503.test/b', { webContentsId: 44, resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: stop503Id, webContentsId: 44, url: 'https://stop-503.test/b', statusCode: 503 });
+const stopPendingId = startReq('https://stop-explicit.test/slow', { webContentsId: 44, resourceType: 'image' });
+stopPage.stop();
+assert.equal(rawStopCalls, 1);
+ses.hooks.errorOccurred({ id: stop503Id, webContentsId: 44, resourceType: 'xhr', url: 'https://stop-503.test/b', statusCode: 503, error: 'net::ERR_FAILED' });
+ses.hooks.errorOccurred({ id: stopPendingId, webContentsId: 44, resourceType: 'image', url: 'https://stop-explicit.test/slow', error: 'net::ERR_ABORTED' });
+assert.ok(tracker.list('STOP').some(r => r.domain === 'pre-stop-timeout.test' && r.summary.includes('ERR_ABORTED')), 'pre-stop timeout preserved');
+assert.ok(tracker.list('STOP').some(r => r.domain === 'stop-503.test' && r.summary === 'HTTP 503' && r.count === 1), 'already-observed 503 preserved on stop');
+assert.equal(tracker.list('STOP').some(r => r.domain === 'stop-explicit.test'), false, 'explicit stop() pending cancel must be ignored');
+stopPage.emit('destroyed');
+assert.equal(stopPage.stop, origPageStop, 'wc.stop must be restored on destroyed');
 
 // 7. Observable HTTP errors (4xx including favicon 404, 5xx) & counts/labels wording accuracy
 complete('https://ok-site.test/ok', 200);

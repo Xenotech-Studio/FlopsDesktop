@@ -30,10 +30,11 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
   // Snapshot selection on opening; live errors must not reselect unchecked rows.
   const rows = proxy.failures || [];
   const isEphemeral = proxy.ephemeral === true;
+  const ephemeralFailClosed = isEphemeral && proxy.failClosed === true;
   const effectiveAuto = proxy.effectiveAuto || { kind: 'online_none', readonly: false, sources: [] };
-  const canEditActive = isEphemeral || (effectiveAuto.kind === 'online_active' && !effectiveAuto.readonly);
+  const canEditActive = isEphemeral ? !ephemeralFailClosed : (effectiveAuto.kind === 'online_active' && !effectiveAuto.readonly);
   const isReadonly = !isEphemeral && effectiveAuto.kind === 'online_active' && !!effectiveAuto.readonly;
-  const unavailableReason = isEphemeral
+  const unavailableReason = isEphemeral && !ephemeralFailClosed
     ? ''
     : isReadonly
       ? '当前激活的是只读共享方案，不能修改原方案规则。如需自定义，请到代理设置切换到自己的方案。'

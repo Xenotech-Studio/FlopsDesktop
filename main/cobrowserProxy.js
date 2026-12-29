@@ -45,6 +45,9 @@ let routingGeneration = 0;
 let desired = state;
 let changeVersion = 0;
 let applyQueue = Promise.resolve();
+// Live ephemeral private sessions (strictly in-memory; never persisted or exposed in publicState).
+// Map<Session, { rules: Array, onSync: Function|null, closed: boolean, lastKey: string }>
+const temporarySessions = new Map();
 
 // ── 账号在线方案状态（按账号严格隔离，内部缓存不可跨账号/不可越过失权或同意边界）──
 let authState = { userId: "", serverBaseUrl: "", accessToken: "", deviceId: "", accountKey: "" };
@@ -188,20 +191,60 @@ function browserSession() {
   }
 }
 
+async function applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, { force = false } = {}) {
+  if (!ses || !rec || rec.closed || typeof ses.setProxy !== "function") return false;
+  const config = temporaryProxyConfigOf(rec.rules, cfg, onlineSnapshot);
+  const key = JSON.stringify(config);
+  if (!force && rec.lastKey === key) return true;
+  try {
+    await ses.setProxy(config);
+    if (rec.closed) return false;
+    rec.lastKey = key;
+    return true;
+  } catch (_e) {
+    // Fail-closed: never silently leave stale or revoked proxy configuration active.
+    try {
+      await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+      rec.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
+    } catch (_e2) {}
+    return false;
+  }
+}
+
+async function syncAllTemporarySessions(cfg, onlineSnapshot, { force = false } = {}) {
+  for (const [ses, rec] of [...temporarySessions.entries()]) {
+    if (rec.closed) {
+      temporarySessions.delete(ses);
+      continue;
+    }
+    await applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, { force });
+    if (!rec.closed) {
+      try {
+        rec.onSync?.();
+      } catch (_e) {}
+    }
+  }
+}
+
 async function applyCurrent({ force = false, cfg = state, onlineSnapshot = online } = {}) {
   const ses = browserSession();
   if (!ses) return false;
   const { config, pac } = proxyConfigOf(cfg, onlineSnapshot);
   const key = JSON.stringify(config);
-  if (!force && applied.key === key) return true;
-  try {
-    await ses.setProxy(config);
-    applied = { key, pac };
-    routingGeneration += 1;
-    return true;
-  } catch (_e) {
-    return false;
+  let ok = true;
+  if (force || applied.key !== key) {
+    try {
+      await ses.setProxy(config);
+      applied = { key, pac };
+      routingGeneration += 1;
+    } catch (_e) {
+      ok = false;
+    }
   }
+  if (ok) {
+    await syncAllTemporarySessions(cfg, onlineSnapshot, { force });
+  }
+  return ok;
 }
 
 // ── 对外状态 ─────────────────────────────────────────────────────────────────
@@ -846,7 +889,12 @@ function addProxyConditions(payload = {}) {
 }
 
 function compileTemporarySessionPac(tempRules, cfg = state, onlineSnapshot = online) {
+  const c = cfg || state;
   const pref = activeAuthorizedPreference(onlineSnapshot);
+  // Fail-closed parity with ordinary auto/proxy modes when no authorized scheme is active.
+  if (c.mode !== "direct" && !pref) {
+    return FAIL_CLOSED_AUTO_PAC;
+  }
   const sources = pref ? pref.sources : [];
   const sourceById = new Map(sources.map((s) => [s.id, s]));
   const pacTargetOf = (targetId) => {
@@ -867,7 +915,6 @@ function compileTemporarySessionPac(tempRules, cfg = state, onlineSnapshot = onl
     if (!rule.pattern || !ruleIsValid(rule)) continue;
     lines.push(`  if (${ruleCondition(rule)}) return ${jsStr(pacTargetOf(rule.target))};`);
   }
-  const c = cfg || state;
   if (c.mode === "direct") {
     lines.push('  return "DIRECT";');
   } else if (c.mode === "proxy") {
@@ -891,30 +938,168 @@ function compileTemporarySessionPac(tempRules, cfg = state, onlineSnapshot = onl
 }
 
 function temporaryProxyConfigOf(tempRules = [], cfg = state, onlineSnapshot = online) {
-  if (!Array.isArray(tempRules) || tempRules.length === 0) {
-    return proxyConfigOf(cfg, onlineSnapshot).config;
+  const c = cfg || state;
+  const pref = activeAuthorizedPreference(onlineSnapshot);
+  if (c.mode !== "direct" && !pref) {
+    return c.mode === "proxy"
+      ? { ...FAIL_CLOSED_MANUAL_PROXY }
+      : { mode: "pac_script", pacScript: pacDataUrl(FAIL_CLOSED_AUTO_PAC) };
   }
-  const pac = compileTemporarySessionPac(tempRules, cfg, onlineSnapshot);
+  if (!Array.isArray(tempRules) || tempRules.length === 0) {
+    return proxyConfigOf(c, onlineSnapshot).config;
+  }
+  const pac = compileTemporarySessionPac(tempRules, c, onlineSnapshot);
   return { mode: "pac_script", pacScript: pacDataUrl(pac) };
 }
 
 function temporaryProxyContext() {
   const pref = activeAuthorizedPreference(online);
+  const effectiveAuto = buildEffectiveAutoSummary();
   const sources = pref ? pref.sources.map((s) => ({ id: s.id, name: s.name })) : [];
+  const failClosed = state.mode !== "direct" && !pref;
   return {
     mode: state.mode,
     ephemeral: true,
+    failClosed,
     sources,
     effectiveAuto: {
-      kind: "online_active",
+      kind: failClosed ? effectiveAuto.kind : "online_active",
       readonly: false,
       sources,
     },
   };
 }
 
+function enqueueProxyTask(fn) {
+  const task = applyQueue.then(fn);
+  applyQueue = task.catch(() => {});
+  return task;
+}
+
+function registerTemporarySession(ses, { onSync = null, validate = null } = {}) {
+  const rec = { rules: [], onSync: typeof onSync === "function" ? onSync : null, closed: false, lastKey: "" };
+  temporarySessions.set(ses, rec);
+  return enqueueProxyTask(async () => {
+    if (rec.closed || (typeof validate === "function" && !validate())) {
+      rec.closed = true;
+      temporarySessions.delete(ses);
+      if (typeof ses?.setProxy === "function") {
+        try { await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY }); } catch (_e) {}
+      }
+      return { ok: false, stale: true };
+    }
+    if (typeof ses?.setProxy !== "function") return { ok: true };
+    const config = temporaryProxyConfigOf(rec.rules, state, online);
+    try {
+      await ses.setProxy(config);
+    } catch (_e) {
+      rec.closed = true;
+      temporarySessions.delete(ses);
+      try { await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY }); } catch (_e2) {}
+      return { ok: false };
+    }
+    if (rec.closed || (typeof validate === "function" && !validate())) {
+      rec.closed = true;
+      temporarySessions.delete(ses);
+      try { await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY }); } catch (_e) {}
+      return { ok: false, stale: true };
+    }
+    rec.lastKey = JSON.stringify(config);
+    return { ok: true };
+  });
+}
+
+function updateTemporarySessionRules(ses, nextRules, { validate = null, target = "" } = {}) {
+  const normalized = Array.isArray(nextRules)
+    ? nextRules.slice(0, 100).map((r) => ({ type: "host", pattern: String(r.pattern || "").trim(), target: String(r.target || "").trim() }))
+    : [];
+  return enqueueProxyTask(async () => {
+    const rec = temporarySessions.get(ses);
+    if (!rec || rec.closed || (typeof validate === "function" && !validate())) {
+      return { ok: false, stale: true };
+    }
+    const pref = activeAuthorizedPreference(online);
+    if (state.mode !== "direct" && !pref) {
+      return { ok: false, reason: online.active?.status || "no_active_preference" };
+    }
+    if (target && target !== "direct") {
+      if (!pref || !pref.sources.some((s) => s.id === target)) {
+        return { ok: false, reason: "invalid_source" };
+      }
+    }
+    const prevRules = rec.rules;
+    const nextConfig = temporaryProxyConfigOf(normalized, state, online);
+    if (typeof ses?.setProxy === "function") {
+      try {
+        await ses.setProxy(nextConfig);
+      } catch (_e) {
+        // Restore prior valid routing on failure; fail-closed if rollback fails.
+        const rollbackConfig = temporaryProxyConfigOf(prevRules, state, online);
+        try {
+          await ses.setProxy(rollbackConfig);
+          rec.lastKey = JSON.stringify(rollbackConfig);
+        } catch (_e2) {
+          try {
+            await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+            rec.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
+          } catch (_e3) {}
+        }
+        return { ok: false };
+      }
+      // Atomic post-await validation: if lease changed while setProxy was suspended,
+      // roll back to prior valid PAC so receipt and live routing stay strictly consistent.
+      if (rec.closed) {
+        return { ok: false, stale: true };
+      }
+      if (typeof validate === "function" && !validate()) {
+        const rollbackConfig = temporaryProxyConfigOf(prevRules, state, online);
+        try {
+          await ses.setProxy(rollbackConfig);
+          rec.lastKey = JSON.stringify(rollbackConfig);
+        } catch (_e) {
+          try {
+            await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+            rec.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
+          } catch (_e2) {}
+        }
+        return { ok: false, stale: true };
+      }
+    }
+    rec.rules = normalized;
+    rec.lastKey = JSON.stringify(nextConfig);
+    return { ok: true };
+  });
+}
+
+function retireTemporarySession(ses) {
+  const rec = temporarySessions.get(ses);
+  if (rec) {
+    rec.closed = true;
+    rec.rules = [];
+    rec.onSync = null;
+    temporarySessions.delete(ses);
+  }
+  return enqueueProxyTask(async () => {
+    if (typeof ses?.setProxy !== "function") return true;
+    // Purge private PAC from Chromium's native ProxyResolutionService and fail-closed.
+    try {
+      await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  });
+}
+
 module.exports = {
-  applyToTemporarySession: (ses, tempRules = []) => ses.setProxy(temporaryProxyConfigOf(tempRules, state, online)),
+  applyToTemporarySession: (ses, tempRules = []) =>
+    enqueueProxyTask(() => {
+      if (typeof ses?.setProxy !== "function") return false;
+      return ses.setProxy(temporaryProxyConfigOf(tempRules, state, online));
+    }),
+  registerTemporarySession,
+  updateTemporarySessionRules,
+  retireTemporarySession,
   temporaryProxyContext,
   markStop: (wc) => failures.markStop(wc),
   configure,

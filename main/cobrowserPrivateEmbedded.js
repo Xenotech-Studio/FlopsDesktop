@@ -13,7 +13,7 @@ const { createFailureTracker } = require('./cobrowserProxyFailures');
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
 // boundary, NOT an OS sandbox against arbitrary same-user commands / global CDP.
-function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyContext = () => ({ mode: 'direct', ephemeral: true, sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } }), presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
+function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, registerProxy = null, updateProxyRules = null, retireProxy = null, getProxyContext = () => ({ mode: 'direct', ephemeral: true, failClosed: false, sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } }), presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
   const { WebContentsView, session, ipcMain, dialog } = electron;
   const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
   let revision = 0;
@@ -28,6 +28,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
     const proxyCtx = typeof getProxyContext === 'function' ? getProxyContext() : { mode: 'direct', ephemeral: true, sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } };
     return { conversationId: cid, revision, selected: !!g?.selected, error: g?.error || '',
       active: g?.active || null, proxyFailuresOpen: !!g?.proxyFailuresOpen,
+      proxyFailuresOpenRevision: g?.proxyFailuresOpenRevision || 0,
       proxy: { ...proxyCtx, ephemeral: true },
       tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
         url: navigationAddress(t.navigation?.snapshot(), t.url),
@@ -78,6 +79,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
     g.tempProxyRules.length = 0;
     g.unsubBeforeRequest?.();
     g.failures?.dispose();
+    const retirePromise = typeof retireProxy === 'function' ? Promise.resolve().then(() => retireProxy(g.session)) : Promise.resolve();
     for (const t of [...g.tabs.values()]) {
       t.dialogs.cancel('session-closed');
       try { if (validHost(t.host)) t.host.contentView.removeChildView(t.view); } catch {}
@@ -85,8 +87,11 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
     }
     g.tabs.clear();
     // Electron has no Session.destroy(). Clear and retire this unique memory
-    // partition; never reuse it, even if one native cleanup promise fails.
-    await Promise.allSettled(['clearStorageData', 'clearCache', 'clearAuthCache', 'closeAllConnections'].map(name => Promise.resolve().then(() => g.session[name]())));
+    // partition (including wiping its native proxy PAC); never reuse it.
+    await Promise.allSettled([
+      retirePromise,
+      ...['clearStorageData', 'clearCache', 'clearAuthCache', 'closeAllConnections'].map(name => Promise.resolve().then(() => g.session[name]())),
+    ]);
   }
   function resetHostPresentation(host) {
     if (!host) return;
@@ -141,7 +146,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
     const partition = `flops-private-${crypto.randomUUID()}`;
     const ses = session.fromPartition(partition, { cache: false });
     registerDialogPreload(ses);
-    const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false, tempProxyRules: [], proxyFailuresOpen: false };
+    const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false, tempProxyRules: [], proxyFailuresOpen: false, proxyFailuresOpenRevision: 0 };
     g.unsubBeforeRequest = observeBeforeRequest(ses, details => {
       for (const t of g.tabs.values()) if (t.wc.id === details.webContentsId) t.navigation.request(details);
     });
@@ -161,14 +166,23 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
     ses.setDisplayMediaRequestHandler((_r, callback) => callback({}));
     ses.on('will-download', event => { event.preventDefault(); g.error = '本版无痕不支持下载；未保存文件。'; publish(cid); });
     try {
-      await applyProxy(ses, g.tempProxyRules);
-      if (surfaces.get(cid)?.owner !== owner || !validHost(s.host)) throw Error('unavailable');
+      const validateLease = () => !g.closed && surfaces.get(cid)?.owner === owner && validHost(s.host);
+      if (typeof registerProxy === 'function') {
+        const reg = await registerProxy(ses, { onSync: () => { if (!g.closed) publish(cid); }, validate: validateLease });
+        if (!reg?.ok) throw Error('unavailable');
+      } else {
+        await applyProxy(ses, g.tempProxyRules);
+      }
+      if (!validateLease()) throw Error('unavailable');
       groups.set(cid, g); return g;
     } catch {
       g.closed = true;
       g.unsubBeforeRequest?.();
       g.failures?.dispose();
-      await Promise.allSettled([ses.clearStorageData(), ses.clearCache(), ses.closeAllConnections()]);
+      await Promise.allSettled([
+        typeof retireProxy === 'function' ? Promise.resolve().then(() => retireProxy(ses)) : Promise.resolve(),
+        ses.clearStorageData(), ses.clearCache(), ses.closeAllConnections(),
+      ]);
       throw Error('unavailable');
     }
   }
@@ -307,14 +321,21 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
         switch (payload.action) {
           case 'select': g.selected = payload.selected === true; changed(cid); break;
           case 'activate': if (!t) return unavailable; g.active = t.id; g.proxyFailuresOpen = false; changed(cid); break;
-          case 'proxyFailuresPanel': g.proxyFailuresOpen = payload.open === true; changed(cid); break;
+          case 'proxyFailuresPanel': {
+            const nextOpen = payload.open === true;
+            if (nextOpen && !g.proxyFailuresOpen) g.proxyFailuresOpenRevision += 1;
+            g.proxyFailuresOpen = nextOpen;
+            changed(cid);
+            break;
+          }
           case 'applyProxyFailures': {
             if (!t || !Array.isArray(payload.domains)) return unavailable;
             const selected = new Set(payload.domains.slice(0, 20).map(String));
             const rows = (g.failures ? g.failures.list(t.id) : []).filter(row => selected.has(row.domain));
             if (!rows.length) return unavailable;
             const target = String(payload.target || '').trim();
-            const ctx = typeof getProxyContext === 'function' ? getProxyContext() : { sources: [] };
+            const ctx = typeof getProxyContext === 'function' ? getProxyContext() : { sources: [], failClosed: false };
+            if (ctx?.failClosed) return { ok: false, reason: ctx.effectiveAuto?.kind || 'no_active_preference' };
             const validSourceIds = new Set((ctx?.sources || []).map(x => String(x.id)));
             if (target !== 'direct' && !validSourceIds.has(target)) return unavailable;
             // Ephemeral in-memory rules for this temporary private session only:
@@ -332,8 +353,19 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, getProxyC
               handled.add(row.pattern);
             }
             if (nextRules.length > 100) return { ok: false, reason: 'limit' };
-            await applyProxy(g.session, nextRules);
-            if (g.closed || surfaces.get(cid)?.owner !== owner) return unavailable;
+            const validateLease = () => !g.closed && surfaces.get(cid)?.owner === owner && validHost(s.host);
+            if (typeof updateProxyRules === 'function') {
+              const applied = await updateProxyRules(g.session, nextRules, { validate: validateLease, target });
+              if (!applied?.ok) return applied?.reason ? { ok: false, reason: applied.reason } : unavailable;
+            } else {
+              const prevRules = g.tempProxyRules;
+              await applyProxy(g.session, nextRules);
+              if (!validateLease()) {
+                if (!g.closed) { try { await applyProxy(g.session, prevRules); } catch {} }
+                return unavailable;
+              }
+            }
+            if (!validateLease()) return unavailable;
             g.tempProxyRules = nextRules;
             g.failures?.acknowledge(t.id, rows);
             g.proxyFailuresOpen = false;

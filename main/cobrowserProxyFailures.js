@@ -276,7 +276,6 @@ function createFailureTracker(onChange) {
     const wcId = typeof wcOrId === 'object' ? wcOrId.id : wcOrId;
     const page = pages.get(wcId);
     if (!page || page.closing) return;
-    page.loadingMainDeferred.length = 0;
     for (const req of inflight.values()) {
       if (req.wcId === wcId) req.explicitStop = true;
     }
@@ -311,13 +310,34 @@ function createFailureTracker(onChange) {
         frameEpochs: new Map(),
         pendingMainNav: null,
         pendingFrameNavs: new Map(),
-        activeMainReqId: null,
-        loadingMainDeferred: [],
         recentMainRecorded: null,
         closing: false,
         detach: null,
       };
       pages.set(wc.id, page);
+
+      // Intercept direct wc.stop() calls uniformly alongside navigation.stop()
+      // so explicit browser stops never misreport in-flight subresource aborts,
+      // while never discarding failures already observed prior to stop().
+      let restoreStop = null;
+      if (typeof wc.stop === 'function') {
+        const hadOwnStop = Object.prototype.hasOwnProperty.call(wc, 'stop');
+        const origStop = wc.stop;
+        try {
+          const wrappedStop = function (...args) {
+            markStop(wc);
+            return origStop.apply(this, args);
+          };
+          wc.stop = wrappedStop;
+          restoreStop = () => {
+            if (wc.stop !== wrappedStop) return;
+            try {
+              if (hadOwnStop) wc.stop = origStop;
+              else delete wc.stop;
+            } catch {}
+          };
+        } catch {}
+      }
 
       // Main-frame navigation ONLY advances docEpoch when actually committed (did-navigate),
       // never on will-navigate-blocked did-start-navigation.
@@ -355,18 +375,9 @@ function createFailureTracker(onChange) {
         if (matchedKey) page.pendingFrameNavs.delete(matchedKey);
       };
 
-      // Legacy fallback for unit mocks that emit did-start-navigation without webRequest/did-navigate.
-      const onDidFinishLoad = () => {
-        if (disposed || page.closing) return;
-        page.activeMainReqId = null;
-        flushDeferred(tabId, page.loadingMainDeferred);
-      };
-
       const onDidStopLoading = () => {
         if (disposed || page.closing) return;
         if (wc.isLoadingMainFrame?.()) return;
-        page.activeMainReqId = null;
-        flushDeferred(tabId, page.loadingMainDeferred);
         if (page.pendingMainNav) {
           flushDeferred(tabId, page.pendingMainNav.deferred);
           page.pendingMainNav = null;
@@ -376,10 +387,7 @@ function createFailureTracker(onChange) {
       // Main-frame network fallback when webRequest did not already record the request.
       const onFailLoad = (_event, code, description, url, mainFrame) => {
         if (disposed || page.closing || !mainFrame || !pages.has(wc.id)) return;
-        page.activeMainReqId = null;
         if (isAbortError(code)) {
-          // Confirmed stop / navigation abort on mainFrame: discard stop-triggered subresource aborts.
-          page.loadingMainDeferred.length = 0;
           page.pendingMainNav = null;
           return;
         }
@@ -387,7 +395,6 @@ function createFailureTracker(onChange) {
           flushDeferred(tabId, page.pendingMainNav.deferred);
           page.pendingMainNav = null;
         }
-        flushDeferred(tabId, page.loadingMainDeferred);
 
         const recent = page.recentMainRecorded;
         if (recent && recent.url === url) {
@@ -403,7 +410,6 @@ function createFailureTracker(onChange) {
 
       const onDestroyed = () => {
         page.closing = true;
-        page.loadingMainDeferred.length = 0;
         page.pendingMainNav = null;
         page.pendingFrameNavs.clear();
         pages.delete(wc.id);
@@ -414,9 +420,10 @@ function createFailureTracker(onChange) {
       };
 
       page.detach = () => {
+        restoreStop?.();
+        restoreStop = null;
         wc.removeListener?.('did-navigate', onDidNavigate);
         wc.removeListener?.('did-frame-navigate', onDidFrameNavigate);
-        wc.removeListener?.('did-finish-load', onDidFinishLoad);
         wc.removeListener?.('did-stop-loading', onDidStopLoading);
         wc.removeListener?.('did-fail-load', onFailLoad);
         wc.removeListener?.('destroyed', onDestroyed);
@@ -424,7 +431,6 @@ function createFailureTracker(onChange) {
 
       wc.on?.('did-navigate', onDidNavigate);
       wc.on?.('did-frame-navigate', onDidFrameNavigate);
-      wc.on?.('did-finish-load', onDidFinishLoad);
       wc.on?.('did-stop-loading', onDidStopLoading);
       wc.on('did-fail-load', onFailLoad);
       wc.once('destroyed', onDestroyed);
@@ -446,7 +452,6 @@ function createFailureTracker(onChange) {
             } else {
               page.pendingMainNav.reqId = details.id;
             }
-            page.activeMainReqId = details.id ?? null;
             page.recentMainRecorded = null;
           } else if (details.resourceType === 'subFrame' && fkey) {
             const existing = page.pendingFrameNavs.get(fkey);
@@ -494,10 +499,6 @@ function createFailureTracker(onChange) {
           const wcId = details.webContentsId ?? req?.wcId;
           const page = pages.get(wcId);
           if (!page || page.closing) return;
-          if (details.id != null && details.id === page.activeMainReqId) {
-            page.activeMainReqId = null;
-            flushDeferred(page.tabId, page.loadingMainDeferred);
-          }
           const statusCode = Number(details.statusCode);
           if (Number.isInteger(statusCode) && statusCode >= 400) {
             const row = record(page.tabId, details.url, { kind: 'http', statusCode });
@@ -525,9 +526,11 @@ function createFailureTracker(onChange) {
           // Main-frame errors: handle here so we preserve exact error names + HTTP status (e.g. 503 + ERR_CONTENT_LENGTH_MISMATCH)
           // and prevent double counting when did-fail-load also fires.
           if (details.resourceType === 'mainFrame') {
-            if (details.id != null && details.id === page.activeMainReqId) page.activeMainReqId = null;
             if (isAbortError(details.error)) {
-              page.loadingMainDeferred.length = 0;
+              if (hasHttpError) {
+                const row = record(page.tabId, details.url, { kind: 'http', statusCode });
+                if (row) page.recentMainRecorded = { url: details.url, domain: row.domain, kind: 'http', statusCode, reqId: details.id };
+              }
               if (page.pendingMainNav && (details.id == null || page.pendingMainNav.reqId === details.id)) {
                 page.pendingMainNav = null;
               }
@@ -537,7 +540,6 @@ function createFailureTracker(onChange) {
               flushDeferred(page.tabId, page.pendingMainNav.deferred);
               page.pendingMainNav = null;
             }
-            flushDeferred(page.tabId, page.loadingMainDeferred);
             const row = record(page.tabId, details.url, {
               kind: hasHttpError ? 'http_network' : 'network',
               statusCode: hasHttpError ? statusCode : 0,
@@ -549,8 +551,12 @@ function createFailureTracker(onChange) {
             return;
           }
 
-          // Explicit user/product stop() cancellation on in-flight requests
+          // Explicit user/product stop() cancellation on in-flight requests:
+          // preserve any ALREADY-OBSERVED HTTP >=400 status, filter only the stop-induced abort itself.
           if (req?.explicitStop && (isAbortError(details.error) || (req.responseStarted && isErrFailed(details.error)))) {
+            if (hasHttpError) {
+              record(page.tabId, details.url, { kind: 'http', statusCode });
+            }
             return;
           }
 
@@ -585,12 +591,6 @@ function createFailureTracker(onChange) {
                 pending.deferred.push({ url: details.url, detail: abortDetail });
                 return;
               }
-            }
-            // 3. Active main document body is still streaming (e.g. direct wc.stop() cancels subresources
-            //    right before mainFrame emits ERR_ABORTED / did-fail-load -3). Defer until mainFrame settles.
-            if (page.activeMainReqId != null) {
-              page.loadingMainDeferred.push({ url: details.url, detail: abortDetail });
-              return;
             }
             // Otherwise: unclassifiable abort (pre-response OR post-200 XHR timeout / script abort).
             // Never assume post-2xx abort is normal cancellation; retain honestly with raw code.
@@ -627,7 +627,6 @@ function createFailureTracker(onChange) {
       sessionCleanups.length = 0;
       for (const page of pages.values()) {
         page.closing = true;
-        page.loadingMainDeferred.length = 0;
         page.pendingMainNav = null;
         page.pendingFrameNavs.clear();
         try { page.detach?.(); } catch {}

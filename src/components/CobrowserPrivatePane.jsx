@@ -165,9 +165,9 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
         onAnswer={(accept, promptText, requestId) => command('dialog', { id: active.id, accept, promptText, requestId })} />}
       {state.proxyFailuresOpen && active && <div className="cobrowser-jsdialog">
         <CobrowserProxyFailures
-          key={`private:${active.id}:${state.revision}`}
+          key={`private:${active.id}:${state.proxyFailuresOpenRevision || 0}`}
           proxy={{
-            ...(state.proxy || { mode: 'direct', sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } }),
+            ...(state.proxy || { mode: 'direct', failClosed: false, sources: [], effectiveAuto: { kind: 'online_active', readonly: false, sources: [] } }),
             ephemeral: true,
             failures: active.failures || [],
             failureTabId: active.id,

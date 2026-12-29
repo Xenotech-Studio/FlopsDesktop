@@ -292,6 +292,7 @@ const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
     else {
       // Chromium can coalesce loadURL with the identical uncommitted request.
       // Cancel that GET first, then reissue its target through the new proxy.
+      cobrowserProxy.markStop(w.view.webContents);
       w.view.webContents.stop();
       w.navigation.load(url);
     }
@@ -12707,6 +12708,9 @@ function registerIpcHandlers(ipcMain) {
   embeddedPrivateBrowser = require('./cobrowserPrivateEmbedded').createEmbeddedPrivateBrowser({
     electron: require('electron'), getHost: getMainWindow,
     applyProxy: (ses, tempRules) => cobrowserProxy.applyToTemporarySession(ses, tempRules),
+    registerProxy: (ses, opts) => cobrowserProxy.registerTemporarySession(ses, opts),
+    updateProxyRules: (ses, rules, opts) => cobrowserProxy.updateTemporarySessionRules(ses, rules, opts),
+    retireProxy: ses => cobrowserProxy.retireTemporarySession(ses),
     getProxyContext: () => cobrowserProxy.temporaryProxyContext(),
     presentationChanged: () => { if (embeddedPrivateBrowser?.blocksOrdinary()) hideChromeView('private-presentation'); applyBounds(); },
   });
