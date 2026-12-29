@@ -21,6 +21,9 @@ export const THREE_COL_FIT_PANE_MIN_PX = 320;
 export const THREE_COL_FIT_CHAT_CONTENT_MIN_PX = 360;
 export const THREE_COL_FIT_CHAT_INLINE_PAD_PX = 10;
 export const THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX = 9;
+export const THREE_COL_FIT_BASE_LEFT_MARGIN_PX = 16; // matches --chat-doc-composer-inline / top sidebar button
+export const THREE_COL_FIT_TREE_RIGHT_GAP_PX = 1; // matches .cowriter-external-tree-wrap margin-right
+export const THREE_COL_FIT_DOC_RIGHT_GAP_PX = 12; // matches --chat-doc-cowriter-split-gap
 export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) + 28 (16 base left + 12 doc-to-chat split gap)
 
 /**
@@ -201,4 +204,50 @@ export function computeNormalThreeColFit({
     paneWidth,
     chatContentMaxPx,
   };
+}
+
+/**
+ * Compute extra left offset (`--cowriter-group-padding-left`) that horizontally centers
+ * the visible 2-column (doc + chat) or 3-column (tree + doc + chat) group within the
+ * available visible row width (`layoutRowWidthPx`), measured from real visual outer edges:
+ *   - Left outer edge:  baseLeftMarginPx (16px, aligned with top global sidebar button) + padLeft
+ *   - Right outer edge: chatMinRightOuterPx (19px = 10px inline pad + 9px scrollbar) + (freeSpace - padLeft)
+ *
+ * When `freeSpace <= 0` (tight / threshold / narrow window), returns 0 so the left edge
+ * stays safely at `baseLeftMarginPx` (16px, never flush at 0px) and never goes negative.
+ * When `freeSpace > 0`, centers the visible group so `M_L === M_R` (clamped to `[baseLeft, baseLeft + freeSpace]`
+ * so neither side is ever compressed below its physical minimum margin).
+ */
+export function computeCowriterGroupPaddingLeftPx({
+  layoutRowWidthPx,
+  wideTreeActive,
+  treeWidthPx = 0,
+  paneWidthPx = 0,
+  chatMainOuterWidthPx = 0,
+  baseLeftMarginPx = THREE_COL_FIT_BASE_LEFT_MARGIN_PX,
+  treeRightGapPx = THREE_COL_FIT_TREE_RIGHT_GAP_PX,
+  docRightGapPx = THREE_COL_FIT_DOC_RIGHT_GAP_PX,
+  chatMinRightOuterPx = THREE_COL_FIT_CHAT_INLINE_PAD_PX + THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX,
+}) {
+  const rowW = Number(layoutRowWidthPx);
+  if (!Number.isFinite(rowW) || rowW <= 0) return 0;
+
+  const baseLeft = Math.max(0, Number(baseLeftMarginPx) || 0);
+  const minRight = Math.max(0, Number(chatMinRightOuterPx) || 0);
+  const treeOccupy = wideTreeActive
+    ? Math.max(0, Number(treeWidthPx) || 0) + Math.max(0, Number(treeRightGapPx) || 0)
+    : 0;
+  const docGap = Math.max(0, Number(docRightGapPx) || 0);
+  const paneW = Math.max(0, Number(paneWidthPx) || 0);
+  const chatOuter = Math.max(0, Number(chatMainOuterWidthPx) || 0);
+
+  const minGroupW = baseLeft + treeOccupy + paneW + docGap + chatOuter;
+  const freeSpace = rowW - minGroupW;
+  if (freeSpace <= 0) return 0;
+
+  // Total outer blank M_L + M_R = freeSpace + baseLeft + minRight;
+  // target M_L = (M_L + M_R) / 2 -> padLeft = target - baseLeft, clamped to [0, freeSpace].
+  const targetLeft = (freeSpace + baseLeft + minRight) / 2;
+  const clampedLeft = Math.max(baseLeft, Math.min(baseLeft + freeSpace, targetLeft));
+  return clampedLeft - baseLeft;
 }

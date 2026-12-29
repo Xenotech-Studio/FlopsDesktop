@@ -234,6 +234,7 @@ import {
   resolveExternalTreeWidthPx,
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
+  computeCowriterGroupPaddingLeftPx,
 } from "../lib/cowriterThreeColFit.js";
 import {
   makeCowriterCreateDraftDocId,
@@ -3277,6 +3278,16 @@ function ChatConversationPanel({
     if (base <= 0) return 0;
     return base;
   }, [cowriterStableRowWidthPx, chatBodyRowWidthPx]);
+  /**
+   * 当前可见行宽（已扣抽屉）= 全宽 - 即时 convSidebarOpenWidthPx。
+   * CSS 侧抽屉开合不改 .chat-body 宽（push-overflow），本减法就是窗口内实际可见的行宽，
+   * 抽屉开合即时一步变化，无 200ms 滞后。整组居中偏移（cowriterGroupPaddingLeft）用它。
+   */
+  const cowriterLayoutRowWidthPx = useMemo(() => {
+    if (cowriterFullRowWidthPx <= 0) return 0;
+    return Math.max(0, cowriterFullRowWidthPx - convSidebarOpenWidthPx);
+  }, [cowriterFullRowWidthPx, convSidebarOpenWidthPx]);
+  const cowriterGroupPaddingLeftRef = useRef(0);
 
   // 首测后把稳定宽度同步一次，之后由 ResizeObserver 的 200ms 防抖接管
   useEffect(() => {
@@ -3583,9 +3594,12 @@ function ChatConversationPanel({
     const handleMouseMove = (e) => {
       const deltaX = e.clientX - cowriterChatResizeStartX.current;
       const mainW = chatBodyMainWidthRef.current;
+      // 整组居中时，拖宽对话列会同步回收左侧居中留白（cowriterGroupPaddingLeft -> 0），
+      // 可展宽上限应计入可回收的居中留白，确保一次拖拽即可平滑直达物理右缘（padding + scrollbar）。
+      const availableMainW = mainW > 0 ? mainW + cowriterGroupPaddingLeftRef.current : undefined;
       const next = clampCowriterChatContentMaxWidthPx(
         cowriterChatResizeStartUserPx.current + deltaX,
-        mainW > 0 ? mainW : undefined,
+        availableMainW,
         COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
         COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
       );
@@ -10780,9 +10794,28 @@ function ChatConversationPanel({
       ? "capsule"
       : "menu";
 
-  // 左侧外缘统一与顶栏全局侧栏按钮对齐（--chat-doc-composer-inline: 16px，与 CoBrowser 一致）；
-  // 不再按 1:2 偏置右移，右侧对话列可沿剩余宽度展宽至物理右侧留白（inline pad + 滚动条槽）。
-  const cowriterGroupPaddingLeft = useMemo(() => 0, []);
+  // 两列/三列作为一个整体按真实可见外缘（左目录/文档左缘 ↔ 对话正文/输入框右缘）在可用行宽内居中；
+  // 紧窗/临界无余量时归 0，左缘保持 --chat-doc-composer-inline (16px，与顶栏全局侧栏按钮 / CoBrowser 对齐)，
+  // 右缘保持 19px（10px inline pad + 9px 滚动条槽），不贴边、不裁剪、不产生虚算留白。
+  const cowriterGroupPaddingLeft = useMemo(() => {
+    if (!leftPaneLayoutActive) return 0;
+    return computeCowriterGroupPaddingLeftPx({
+      layoutRowWidthPx: cowriterLayoutRowWidthPx,
+      wideTreeActive: cowriterWideTreeActive,
+      treeWidthPx: cowriterExternalTreeWidth,
+      paneWidthPx: cowriterPaneEffectiveWidthPx,
+      chatMainOuterWidthPx: cowriterChatMainLayoutOuterPx,
+      chatMinRightOuterPx: COWRITER_DESKTOP_CHAT_INLINE_PAD_PX + COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
+    });
+  }, [
+    leftPaneLayoutActive,
+    cowriterLayoutRowWidthPx,
+    cowriterWideTreeActive,
+    cowriterExternalTreeWidth,
+    cowriterPaneEffectiveWidthPx,
+    cowriterChatMainLayoutOuterPx,
+  ]);
+  cowriterGroupPaddingLeftRef.current = cowriterGroupPaddingLeft;
 
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;

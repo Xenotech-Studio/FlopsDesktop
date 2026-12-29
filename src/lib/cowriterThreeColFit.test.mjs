@@ -14,6 +14,7 @@ import {
   resolveExternalTreeWidthPx,
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
+  computeCowriterGroupPaddingLeftPx,
 } from "./cowriterThreeColFit.js";
 import {
   COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
@@ -153,4 +154,68 @@ test("chat content width clamping accounts for optional 9px scrollbar gutter whi
   assert.equal(clampCowriterChatContentMaxWidthPx(600, 512, 10, 9), 483);
   assert.equal(maxCowriterChatContentWidthForMainPx(512, 10, 9), 483);
   assert.equal(cowriterChatMainOuterWidthPx(483, 10, 9), 512);
+});
+
+test("computeCowriterGroupPaddingLeftPx centers 2-col and 3-col visible outer edges and floors cleanly at 16px", () => {
+  // 1) Exact 3-col threshold (1308px: 16 + 270 + 1 + 530 + 12 + 479 = 1308) -> padLeft = 0 (left=16, right=19)
+  assert.equal(
+    computeCowriterGroupPaddingLeftPx({
+      layoutRowWidthPx: 1308,
+      wideTreeActive: true,
+      treeWidthPx: 270,
+      paneWidthPx: 530,
+      chatMainOuterWidthPx: 479,
+    }),
+    0,
+  );
+
+  // 2) Overflow (narrower than min group, e.g. drawer open or tight 2-col) -> never negative, stays 0 (left=16)
+  assert.equal(
+    computeCowriterGroupPaddingLeftPx({
+      layoutRowWidthPx: 1000,
+      wideTreeActive: true,
+      treeWidthPx: 270,
+      paneWidthPx: 530,
+      chatMainOuterWidthPx: 479,
+    }),
+    0,
+  );
+
+  // 3) 2560px wide 3-col (tree=270, pane=530, chat=450 -> chatOuter=479, visibleSpan=1273)
+  // M_L = 16 + padLeft, M_R = 2560 - (M_L + 1273) -> must satisfy M_L === M_R === 643.5
+  const pad3Col2560 = computeCowriterGroupPaddingLeftPx({
+    layoutRowWidthPx: 2560,
+    wideTreeActive: true,
+    treeWidthPx: 270,
+    paneWidthPx: 530,
+    chatMainOuterWidthPx: 479,
+  });
+  const ml3 = 16 + pad3Col2560;
+  const mr3 = 2560 - (ml3 + 270 + 1 + 530 + 12 + 10 + 450);
+  assert.equal(ml3, 643.5);
+  assert.equal(mr3, 643.5);
+
+  // 4) 2560px wide 2-col (pane=600, chat=450 -> chatOuter=479, visibleSpan=1072)
+  // M_L === M_R === 744
+  const pad2Col2560 = computeCowriterGroupPaddingLeftPx({
+    layoutRowWidthPx: 2560,
+    wideTreeActive: false,
+    treeWidthPx: 270,
+    paneWidthPx: 600,
+    chatMainOuterWidthPx: 479,
+  });
+  const ml2 = 16 + pad2Col2560;
+  const mr2 = 2560 - (ml2 + 600 + 12 + 10 + 450);
+  assert.equal(ml2, 744);
+  assert.equal(mr2, 744);
+
+  // 5) Small freeSpace (freeSpace=1 -> clamped to freeSpace so M_R never drops below 19px)
+  const padSmall = computeCowriterGroupPaddingLeftPx({
+    layoutRowWidthPx: 1309,
+    wideTreeActive: true,
+    treeWidthPx: 270,
+    paneWidthPx: 530,
+    chatMainOuterWidthPx: 479,
+  });
+  assert.equal(padSmall, 1); // M_L = 17, M_R = 19
 });
