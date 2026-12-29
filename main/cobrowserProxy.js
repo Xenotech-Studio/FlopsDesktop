@@ -37,7 +37,9 @@ const {
 
 const MODES = new Set(["direct", "proxy", "auto"]);
 
-let deps = { getPartition: () => "persist:flopsbrowser", onChange: () => {} };
+const DEFAULT_SET_PROXY_TIMEOUT_MS = 3000;
+const DIRECT_CONFIG_KEY = JSON.stringify({ mode: "direct" });
+let deps = { getPartition: () => "persist:flopsbrowser", onChange: () => {}, setProxyTimeoutMs: DEFAULT_SET_PROXY_TIMEOUT_MS };
 let state = { mode: "direct", manualSourceId: "" };
 /** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身。 */
 let buttonEnabled = false;
@@ -55,10 +57,32 @@ const ordinaryHolder = {
   preGates: new Set(),
   applyError: "",
   effectiveFailClosed: false,
+  applyNonce: 0,
 };
 // Live ephemeral private sessions (strictly in-memory; never persisted or exposed in publicState).
-// Map<Session, { rules: Array, onSync: Function|null, closed: boolean, lastKey: string, blockedGate: Function|null, preGates: Set<Function>, applyError: string, effectiveFailClosed: boolean }>
+// Map<Session, { rules: Array, onSync: Function|null, closed: boolean, lastKey: string, blockedGate: Function|null, preGates: Set<Function>, applyError: string, effectiveFailClosed: boolean, applyNonce: number }>
 const temporarySessions = new Map();
+
+function effectiveSetProxyTimeoutMs() {
+  const n = Number(deps.setProxyTimeoutMs);
+  return Number.isFinite(n) && n >= 50 ? n : DEFAULT_SET_PROXY_TIMEOUT_MS;
+}
+
+function setProxyWithTimeout(ses, config, timeoutMs = effectiveSetProxyTimeoutMs()) {
+  if (!ses || typeof ses.setProxy !== "function") return Promise.resolve();
+  let timer = null;
+  const timeoutPromise = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error("set_proxy_timeout");
+      err.code = "SET_PROXY_TIMEOUT";
+      reject(err);
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([Promise.resolve().then(() => ses.setProxy(config)), timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 function isWebRequestUrl(details) {
   return /^(?:https?|wss?):/i.test(String(details?.url || ""));
@@ -125,11 +149,38 @@ async function closeSessionConnectionsSafe(ses) {
   } catch (_e) {}
 }
 
+function ordinarySessionUsesProxy(cfg = state, holder = ordinaryHolder) {
+  if (cfg?.mode !== "direct" || desired?.mode !== "direct") return true;
+  if (holder?.lastKey && holder.lastKey !== DIRECT_CONFIG_KEY) return true;
+  return false;
+}
+
+function temporarySessionAffectedByTightening(rec, prevKey, nextSnapshot, cfg = state) {
+  if (!rec || rec.closed) return false;
+  if (cfg?.mode !== "direct" || desired?.mode !== "direct") return true;
+  const nextMap = authorizedSourcesMap(nextSnapshot);
+  let prevMap = new Map();
+  if (prevKey) {
+    try {
+      prevMap = new Map(JSON.parse(prevKey));
+    } catch {
+      return true;
+    }
+  }
+  for (const r of Array.isArray(rec.rules) ? rec.rules : []) {
+    if (!r || !r.target || r.target === "direct") continue;
+    if (!nextMap.has(r.target) || (prevMap.has(r.target) && prevMap.get(r.target) !== nextMap.get(r.target))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Synchronously arm independent per-session request gates BEFORE queuing onto applyQueue
- * whenever revocation / source tightening / unauthenticated state is accepted, so neither
- * ordinary nor any live private session can leak traffic while another session's setProxy
- * is delayed or pending.
+ * whenever revocation / source tightening / unauthenticated state is accepted, ONLY on
+ * sessions actually affected by the revoked/tightened proxy (never aborting unrelated
+ * direct-only sessions or their in-flight direct forms).
  */
 function createPreGateBatch(onlineSnapshot = online, cfg = state) {
   const entries = [];
@@ -155,10 +206,14 @@ function createPreGateBatch(onlineSnapshot = online, cfg = state) {
   };
 
   const ordSes = browserSession();
-  if (ordSes) armFor(ordSes, ordinaryHolder);
+  if (ordSes && ordinarySessionUsesProxy(cfg, ordinaryHolder)) {
+    armFor(ordSes, ordinaryHolder);
+  }
   for (const [ses, rec] of [...temporarySessions.entries()]) {
     if (rec.closed) continue;
-    armFor(ses, rec);
+    if (unauthorizedNeedBlock || temporarySessionAffectedByTightening(rec, lastAuthorizedSourcesKey, onlineSnapshot, cfg)) {
+      armFor(ses, rec);
+    }
   }
   return entries;
 }
@@ -189,12 +244,17 @@ async function applyVerifiedProxyToSession(ses, config, holder, { blockDuringTra
   if (!force && !closeConnections && !holder.blockedGate && !holder.applyError && holder.lastKey === key) {
     return { ok: true, error: "" };
   }
+  const nonce = (holder.applyNonce = (holder.applyNonce || 0) + 1);
   const transitionGate = blockDuringTransition || closeConnections ? installRequestGate(ses, isWebRequestUrl) : null;
   try {
     if (closeConnections) {
       await closeSessionConnectionsSafe(ses);
     }
-    await ses.setProxy(config);
+    await setProxyWithTimeout(ses, config);
+    if (holder.applyNonce !== nonce) {
+      if (transitionGate) { try { transitionGate(); } catch (_e) {} }
+      return { ok: false, stale: true, error: "superseded_apply" };
+    }
     holder.lastKey = key;
     holder.applyError = "";
     holder.effectiveFailClosed = false;
@@ -206,7 +266,8 @@ async function applyVerifiedProxyToSession(ses, config, holder, { blockDuringTra
       try { transitionGate(); } catch (_e) {}
     }
     return { ok: true, error: "" };
-  } catch (_e) {
+  } catch (err) {
+    const timedOut = err?.code === "SET_PROXY_TIMEOUT";
     // Arm persistent request gate BEFORE releasing transitionGate so ZERO requests can escape.
     if (!holder.blockedGate) {
       holder.blockedGate = installRequestGate(ses, isWebRequestUrl);
@@ -214,9 +275,23 @@ async function applyVerifiedProxyToSession(ses, config, holder, { blockDuringTra
     if (transitionGate) {
       try { transitionGate(); } catch (_e2) {}
     }
-    await closeSessionConnectionsSafe(ses);
+    if (closeConnections || !timedOut) {
+      await closeSessionConnectionsSafe(ses);
+    } else {
+      stopSessionWebContentsSafe(ses);
+    }
+    if (timedOut) {
+      // Native setProxy hung past bounded timeout: keep persistent blockedGate armed and unblock queue immediately.
+      holder.lastKey = "";
+      holder.applyError = "proxy_apply_timeout_request_blocked";
+      holder.effectiveFailClosed = true;
+      return { ok: false, failClosed: true, blockedByGate: true, timedOut: true, error: holder.applyError };
+    }
     try {
-      await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+      await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY }, Math.min(effectiveSetProxyTimeoutMs(), 1500));
+      if (holder.applyNonce !== nonce) {
+        return { ok: false, failClosed: true, blockedByGate: Boolean(holder.blockedGate), error: "proxy_apply_failed_fail_closed" };
+      }
       holder.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
       holder.applyError = "proxy_apply_failed_fail_closed";
       holder.effectiveFailClosed = true;
@@ -226,7 +301,7 @@ async function applyVerifiedProxyToSession(ses, config, holder, { blockDuringTra
       }
       return { ok: false, failClosed: true, blockedByGate: false, error: holder.applyError };
     } catch (_e4) {
-      // Double setProxy failure: KEEP holder.blockedGate armed permanently until a verified apply succeeds.
+      // Double setProxy failure (or fallback timeout): KEEP holder.blockedGate armed permanently until a verified apply succeeds.
       holder.lastKey = "";
       holder.applyError = "proxy_apply_failed_request_blocked";
       holder.effectiveFailClosed = true;
@@ -388,7 +463,7 @@ async function applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, { forc
   return res;
 }
 
-async function syncAllTemporarySessions(cfg, onlineSnapshot, { force = false, blockDuringTransition = false, closeConnections = false, notifySessions = true, preGates = null } = {}) {
+async function syncAllTemporarySessions(cfg, onlineSnapshot, { force = false, blockDuringTransition = false, closeConnections = false, notifySessions = true, preGates = null, tightening = false } = {}) {
   let allOk = true;
   let firstError = "";
   for (const [ses, rec] of [...temporarySessions.entries()]) {
@@ -397,12 +472,17 @@ async function syncAllTemporarySessions(cfg, onlineSnapshot, { force = false, bl
       releasePreGatesForHolder(preGates, rec);
       continue;
     }
+    const recAffected = tightening
+      ? temporarySessionAffectedByTightening(rec, lastAuthorizedSourcesKey, onlineSnapshot, cfg)
+      : false;
+    const recClose = closeConnections || recAffected;
+    const recBlock = blockDuringTransition || recAffected;
     let res;
     try {
       res = await applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, {
-        force,
-        blockDuringTransition,
-        closeConnections,
+        force: force || recAffected,
+        blockDuringTransition: recBlock,
+        closeConnections: recClose,
       });
     } finally {
       // Release this session's pre-gate ONLY AFTER verified setProxy or persistent blockedGate is active.
@@ -456,17 +536,17 @@ async function applyOrdinarySession(cfg, onlineSnapshot, { force = false, blockD
 async function applyCurrent({ force = false, cfg = state, onlineSnapshot = online, syncTemporary = true, notifySessions = true, preGates = null } = {}) {
   const tightening = hasAuthorizationTightening(lastAuthorizedSourcesKey, onlineSnapshot);
   const ordinaryConfig = proxyConfigOf(cfg, onlineSnapshot).config;
-  const closeConnections = tightening || isFailClosedConfig(ordinaryConfig);
-  const blockDuringTransition = closeConnections;
+  const ordinaryAffected = isFailClosedConfig(ordinaryConfig) || (tightening && ordinarySessionUsesProxy(cfg, ordinaryHolder));
 
   // Independently apply to ordinary AND all live temporary sessions so an ordinary
-  // setProxy failure or delay can NEVER skip private revocation / fail-closed protection.
+  // setProxy failure or delay can NEVER skip private revocation / fail-closed protection,
+  // while leaving unrelated direct-only sessions and their in-flight forms untouched.
   let ordinaryRes;
   try {
     ordinaryRes = await applyOrdinarySession(cfg, onlineSnapshot, {
       force,
-      blockDuringTransition,
-      closeConnections,
+      blockDuringTransition: ordinaryAffected,
+      closeConnections: ordinaryAffected,
     });
   } finally {
     releasePreGatesForHolder(preGates, ordinaryHolder);
@@ -474,11 +554,12 @@ async function applyCurrent({ force = false, cfg = state, onlineSnapshot = onlin
   let privateRes = { ok: true, error: "" };
   if (syncTemporary) {
     privateRes = await syncAllTemporarySessions(cfg, onlineSnapshot, {
-      force: force || tightening,
-      blockDuringTransition,
-      closeConnections,
+      force,
+      blockDuringTransition: isFailClosedConfig(ordinaryConfig),
+      closeConnections: isFailClosedConfig(ordinaryConfig),
       notifySessions,
       preGates,
+      tightening,
     });
   }
   if (ordinaryRes.ok && privateRes.ok) {
@@ -673,7 +754,11 @@ function changeConfig(next) {
         deps.onApplied?.(context);
       } catch {}
     } else {
-      await applyCurrent({ force: true, cfg: state, syncTemporary: true, notifySessions: true });
+      if (res.error === "proxy_apply_timeout_request_blocked") {
+        await syncAllTemporarySessions(state, online, { force: true, notifySessions: true });
+      } else {
+        await applyCurrent({ force: true, cfg: state, syncTemporary: true, notifySessions: true });
+      }
       if (version === changeVersion) desired = state;
     }
     if (version === changeVersion) deps.onSettled?.();
@@ -767,6 +852,24 @@ function resetOnlineState(connected) {
 
 function isUnauthorizedStatus(status) {
   return status === 401 || status === 403;
+}
+
+/**
+ * Resource/object-level 401 vs 403 handling:
+ * - 401 is always account/session auth failure -> immediate authoritative revocation.
+ * - 403 on resource/object endpoints (e.g. previewShare with wrong share token) may be
+ *   object-level denial, NOT account revocation -> confirm via authoritative syncOnline()
+ *   before ever revoking the user's currently active scheme.
+ */
+async function handleResourceAuthFailure({ gen, seq, key, status, error, includeState = true }) {
+  if (status === 401) {
+    return handleOnlineUnauthorized({ gen, seq, key, status: 401, error });
+  }
+  if (status === 403) {
+    await syncOnline();
+    return { ok: false, status: 403, error, ...(includeState ? { state: publicState() } : {}) };
+  }
+  return { ok: false, status, error, ...(includeState ? { state: publicState() } : {}) };
 }
 
 /** Shared authoritative 401/403 revocation handler for all online entrypoints. */
@@ -989,12 +1092,12 @@ async function createPreference(payload = {}) {
   const res = await onlineClient.create(body);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error, state: publicState() };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: true });
   }
   const pref = normalizeOnlinePreference(res.data.preference);
-  if (pref && seq >= appliedSyncSequence) {
-    appliedSyncSequence = seq;
+  if (pref) {
+    const commitSeq = ++syncSequence;
+    appliedSyncSequence = commitSeq;
     online.owned = [pref, ...online.owned.filter((p) => p.id !== pref.id)];
     if (key) accountCache.write(key, online);
   }
@@ -1004,13 +1107,15 @@ async function createPreference(payload = {}) {
       ok: false,
       preference: pref,
       serverUpdated: true,
+      localSecured: true,
       synced: false,
+      applied: !syncRes?.applyError,
       error: syncRes?.error || "同步失败",
       ...(syncRes?.applyError ? { applyError: syncRes.applyError } : {}),
       state: publicState(),
     };
   }
-  return { ok: true, preference: pref, serverUpdated: true, synced: true, state: publicState() };
+  return { ok: true, preference: pref, serverUpdated: true, localSecured: true, synced: true, applied: true, state: publicState() };
 }
 
 async function updatePreference(id, payload = {}) {
@@ -1022,17 +1127,19 @@ async function updatePreference(id, payload = {}) {
   const res = await onlineClient.update(id, body);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error, state: publicState() };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: true });
   }
   const pref = normalizeOnlinePreference(res.data.preference);
-  let immediateApply = { ok: true, error: "" };
-  if (pref && seq >= appliedSyncSequence) {
-    appliedSyncSequence = seq;
+  let affectsActive = false;
+  let immediateApply = null;
+  if (pref) {
+    // Server-confirmed mutation always establishes a newer commit sequence than pre-commit concurrent GETs.
+    const commitSeq = ++syncSequence;
+    appliedSyncSequence = commitSeq;
     online.owned = online.owned.some((p) => p.id === pref.id)
       ? online.owned.map((p) => (p.id === pref.id ? pref : p))
       : [pref, ...online.owned];
-    const affectsActive =
+    affectsActive =
       online.active.status === "active" &&
       (online.active.preference_id === id || online.active.preference?.id === id);
     if (affectsActive) {
@@ -1041,24 +1148,27 @@ async function updatePreference(id, payload = {}) {
     if (key) accountCache.write(key, online);
     if (affectsActive) {
       const preGates = createPreGateBatch(online, state);
-      immediateApply = await applyOnlineChange(seq, { preGates });
+      immediateApply = await applyOnlineChange(commitSeq, { preGates });
     }
   }
   const syncRes = await syncOnline();
-  if (!immediateApply?.ok || !syncRes?.ok) {
-    const applyError = syncRes?.applyError || (!immediateApply?.ok ? immediateApply?.error || "proxy_apply_failed" : "");
+  const localSecured = affectsActive ? Boolean(immediateApply?.ok) : true;
+  const appliedOk = Boolean(localSecured && !syncRes?.applyError);
+  if (!localSecured || !syncRes?.ok) {
+    const applyError = syncRes?.applyError || (!localSecured ? immediateApply?.error || "proxy_apply_failed" : "");
     return {
       ok: false,
       preference: pref,
       serverUpdated: true,
+      localSecured,
       synced: Boolean(syncRes?.ok),
-      applied: Boolean(immediateApply?.ok && !syncRes?.applyError),
-      error: syncRes?.error || (!immediateApply?.ok ? "代理配置下发失败，已阻断未安全生效的请求" : "同步失败"),
+      applied: appliedOk,
+      error: syncRes?.error || (!localSecured ? "代理配置下发失败，已阻断未安全生效的请求" : "同步失败"),
       ...(applyError ? { applyError } : {}),
       state: publicState(),
     };
   }
-  return { ok: true, preference: pref, serverUpdated: true, synced: true, applied: true, state: publicState() };
+  return { ok: true, preference: pref, serverUpdated: true, localSecured: true, synced: true, applied: true, state: publicState() };
 }
 
 async function deletePreference(id) {
@@ -1068,45 +1178,47 @@ async function deletePreference(id) {
   const res = await onlineClient.remove(id);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error, state: publicState() };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: true });
   }
-  let immediateApply = { ok: true, error: "" };
-  if (seq >= appliedSyncSequence) {
-    appliedSyncSequence = seq;
-    online.owned = online.owned.filter((p) => p.id !== id);
-    const deletedActive = online.active.preference_id === id || online.active.preference?.id === id;
-    if (deletedActive) {
-      // Server confirmed active preference deleted: fail-closed immediately even if follow-up syncOnline fails.
-      online.active = {
-        ...emptyActive(),
-        status: "deleted",
-        has_selection: true,
-        preference_id: id,
-        reason: "preference_deleted",
-      };
-    }
-    if (key) accountCache.write(key, online);
-    if (deletedActive) {
-      const preGates = createPreGateBatch(online, state);
-      immediateApply = await applyOnlineChange(seq, { preGates });
-    }
+  // Server-confirmed deletion is authoritative even if a concurrent GET started after
+  // deletePreference began and observed pre-delete state before DELETE committed.
+  const commitSeq = ++syncSequence;
+  appliedSyncSequence = commitSeq;
+  online.owned = online.owned.filter((p) => p.id !== id);
+  const deletedActive = online.active.preference_id === id || online.active.preference?.id === id;
+  let immediateApply = null;
+  if (deletedActive) {
+    online.active = {
+      ...emptyActive(),
+      status: "deleted",
+      has_selection: true,
+      preference_id: id,
+      reason: "preference_deleted",
+    };
+  }
+  if (key) accountCache.write(key, online);
+  if (deletedActive) {
+    const preGates = createPreGateBatch(online, state);
+    immediateApply = await applyOnlineChange(commitSeq, { preGates });
   }
   const syncRes = await syncOnline();
-  if (!immediateApply?.ok || !syncRes?.ok) {
-    const applyError = syncRes?.applyError || (!immediateApply?.ok ? immediateApply?.error || "proxy_apply_failed" : "");
+  const localSecured = deletedActive ? Boolean(immediateApply?.ok) : true;
+  const appliedOk = Boolean(localSecured && !syncRes?.applyError);
+  if (!localSecured || !syncRes?.ok) {
+    const applyError = syncRes?.applyError || (!localSecured ? immediateApply?.error || "proxy_apply_failed" : "");
     return {
       ok: false,
       deleted: true,
       serverUpdated: true,
+      localSecured,
       synced: Boolean(syncRes?.ok),
-      applied: Boolean(immediateApply?.ok && !syncRes?.applyError),
-      error: syncRes?.error || (!immediateApply?.ok ? "代理配置下发失败，已阻断未安全生效的请求" : "同步失败"),
+      applied: appliedOk,
+      error: syncRes?.error || (!localSecured ? "代理配置下发失败，已阻断未安全生效的请求" : "同步失败"),
       ...(applyError ? { applyError } : {}),
       state: publicState(),
     };
   }
-  return { ok: true, deleted: true, serverUpdated: true, synced: true, applied: true, state: publicState() };
+  return { ok: true, deleted: true, serverUpdated: true, localSecured: true, synced: true, applied: true, state: publicState() };
 }
 
 async function listTokens(id) {
@@ -1116,8 +1228,7 @@ async function listTokens(id) {
   const res = await onlineClient.listTokens(id);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换" };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: false });
   }
   return { ok: true, tokens: Array.isArray(res.data.tokens) ? res.data.tokens : [] };
 }
@@ -1129,8 +1240,7 @@ async function createToken(id, label = "") {
   const res = await onlineClient.createToken(id, label);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换" };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: false });
   }
   const syncRes = await syncOnline();
   if (!syncRes?.ok) {
@@ -1155,8 +1265,7 @@ async function revokeToken(id, tokenId) {
   const res = await onlineClient.revokeToken(id, tokenId);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换" };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: false });
   }
   const syncRes = await syncOnline();
   if (!syncRes?.ok) {
@@ -1180,8 +1289,7 @@ async function previewShare({ preferenceId, shareToken } = {}) {
   const res = await onlineClient.previewShare(preferenceId, shareToken);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换" };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: false });
   }
   return {
     ok: true,
@@ -1199,8 +1307,7 @@ async function activatePreference({ preferenceId, shareToken, approvedAddresses 
   const res = await onlineClient.activate(preferenceId, shareToken, approvedAddresses);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error, state: publicState() };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: true });
   }
   if (seq < appliedSyncSequence) return { ok: false, stale: true, state: publicState() };
   appliedSyncSequence = seq;
@@ -1213,9 +1320,9 @@ async function activatePreference({ preferenceId, shareToken, approvedAddresses 
     online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
     notify();
     notifyAllTemporarySessions();
-    return { ok: false, serverUpdated: true, synced: true, applied: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
+    return { ok: false, serverUpdated: true, localSecured: false, synced: true, applied: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
   }
-  return { ok: true, serverUpdated: true, synced: true, applied: true, active: online.active, state: publicState() };
+  return { ok: true, serverUpdated: true, localSecured: true, synced: true, applied: true, active: online.active, state: publicState() };
 }
 
 /** 接收者显式确认共享方案变更后的新代理地址（绝不改动本机运行模式）。 */
@@ -1226,8 +1333,7 @@ async function approveActiveAddresses({ approvedAddresses } = {}) {
   const res = await onlineClient.approveActiveAddresses(approvedAddresses);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error, state: publicState() };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: true });
   }
   if (seq < appliedSyncSequence) return { ok: false, stale: true, state: publicState() };
   appliedSyncSequence = seq;
@@ -1240,9 +1346,9 @@ async function approveActiveAddresses({ approvedAddresses } = {}) {
     online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
     notify();
     notifyAllTemporarySessions();
-    return { ok: false, serverUpdated: true, synced: true, applied: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
+    return { ok: false, serverUpdated: true, localSecured: false, synced: true, applied: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
   }
-  return { ok: true, serverUpdated: true, synced: true, applied: true, active: online.active, state: publicState() };
+  return { ok: true, serverUpdated: true, localSecured: true, synced: true, applied: true, active: online.active, state: publicState() };
 }
 
 async function deactivatePreference() {
@@ -1252,8 +1358,7 @@ async function deactivatePreference() {
   const res = await onlineClient.deactivate();
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) {
-    if (isUnauthorizedStatus(res.status)) return handleOnlineUnauthorized({ gen, seq, key, status: res.status, error: res.error });
-    return { ok: false, status: res.status, error: res.error, state: publicState() };
+    return handleResourceAuthFailure({ gen, seq, key, status: res.status, error: res.error, includeState: true });
   }
   if (seq < appliedSyncSequence) return { ok: false, stale: true, state: publicState() };
   appliedSyncSequence = seq;
@@ -1266,9 +1371,9 @@ async function deactivatePreference() {
     online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
     notify();
     notifyAllTemporarySessions();
-    return { ok: false, serverUpdated: true, synced: true, applied: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
+    return { ok: false, serverUpdated: true, localSecured: false, synced: true, applied: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
   }
-  return { ok: true, serverUpdated: true, synced: true, applied: true, active: online.active, state: publicState() };
+  return { ok: true, serverUpdated: true, localSecured: true, synced: true, applied: true, active: online.active, state: publicState() };
 }
 
 // ── IPC ──────────────────────────────────────────────────────────────────────
@@ -1503,6 +1608,7 @@ function registerTemporarySession(ses, { onSync = null, validate = null } = {}) 
     preGates: new Set(),
     applyError: "",
     effectiveFailClosed: false,
+    applyNonce: 0,
   };
   // Arm request gate immediately before initial proxy setup completes so zero traffic can escape unconfigured.
   const initGate = installRequestGate(ses, isWebRequestUrl);
@@ -1512,34 +1618,45 @@ function registerTemporarySession(ses, { onSync = null, validate = null } = {}) 
     if (rec.closed || (typeof validate === "function" && !validate())) {
       rec.closed = true;
       temporarySessions.delete(ses);
-      drainHolderPreGates(rec);
       if (typeof ses?.setProxy === "function") {
         try {
-          await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+          await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
+          drainHolderPreGates(rec);
           releaseInit();
         } catch (_e) {
           // Keep initGate armed on failed retirement of aborted session.
+          drainHolderPreGates(rec);
         }
       } else {
+        drainHolderPreGates(rec);
         releaseInit();
       }
       return { ok: false, stale: true };
     }
     if (typeof ses?.setProxy !== "function") {
-      drainHolderPreGates(rec);
+      // Release ONLY initGate; never drain concurrent revocation batch preGates.
       releaseInit();
       return { ok: true };
     }
-    const config = temporaryProxyConfigOf(rec.rules, state, online);
-    const res = await applyVerifiedProxyToSession(ses, config, rec, {
-      force: true,
-      blockDuringTransition: true,
-      closeConnections: false,
-    });
+    // Loop until installed config matches the latest state/online snapshot so a concurrent
+    // revocation accepted during initial setProxy can NEVER leave an old authorized PAC active.
+    let res = { ok: true, error: "" };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const config = temporaryProxyConfigOf(rec.rules, state, online);
+      const expectedKey = JSON.stringify(config);
+      res = await applyVerifiedProxyToSession(ses, config, rec, {
+        force: true,
+        blockDuringTransition: true,
+        closeConnections: attempt > 0,
+      });
+      if (!res.ok) break;
+      if (rec.closed || (typeof validate === "function" && !validate())) break;
+      const latestKey = JSON.stringify(temporaryProxyConfigOf(rec.rules, state, online));
+      if (latestKey === expectedKey) break;
+    }
     if (!res.ok) {
       rec.closed = true;
       temporarySessions.delete(ses);
-      // If fallback also failed, rec.blockedGate is already armed; keep protection intact.
       if (!rec.blockedGate && res.blockedByGate) {
         rec.blockedGate = installRequestGate(ses, isWebRequestUrl);
       }
@@ -1550,16 +1667,18 @@ function registerTemporarySession(ses, { onSync = null, validate = null } = {}) 
     if (rec.closed || (typeof validate === "function" && !validate())) {
       rec.closed = true;
       temporarySessions.delete(ses);
-      drainHolderPreGates(rec);
       try {
-        await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+        await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
+        drainHolderPreGates(rec);
         releaseInit();
       } catch (_e) {
-        // Keep initGate armed permanently if fail-closed setProxy rejects.
+        // Keep initGate armed permanently if fail-closed setProxy rejects/times out.
+        drainHolderPreGates(rec);
       }
       return { ok: false, stale: true };
     }
-    drainHolderPreGates(rec);
+    // CRITICAL: Release ONLY initGate. Never drain rec.preGates belonging to an in-flight
+    // revocation/tightening batch queued behind this registration!
     releaseInit();
     return { ok: true };
   });
@@ -1591,7 +1710,7 @@ function updateTemporarySessionRules(ses, nextRules, { validate = null, target =
       const releaseTxGate = installRequestGate(ses, isWebRequestUrl);
       let applyErr = null;
       try {
-        await ses.setProxy(nextConfig);
+        await setProxyWithTimeout(ses, nextConfig);
       } catch (err) {
         applyErr = err;
       }
@@ -1606,6 +1725,23 @@ function updateTemporarySessionRules(ses, nextRules, { validate = null, target =
         (state.mode === "direct" || Boolean(postPref)) &&
         (!target || target === "direct" || Boolean(postPref && postPref.sources.some((s) => s.id === target)));
       if (applyErr || !leaseValid || !authStillValid) {
+        if (applyErr?.code === "SET_PROXY_TIMEOUT") {
+          // Hung native setProxy: arm persistent blockedGate before releasing txGate and unblock queue immediately.
+          if (!rec.blockedGate) rec.blockedGate = installRequestGate(ses, isWebRequestUrl);
+          rec.lastKey = "";
+          rec.applyError = "proxy_apply_timeout_request_blocked";
+          rec.effectiveFailClosed = true;
+          stopSessionWebContentsSafe(ses);
+          try { releaseTxGate(); } catch (_e) {}
+          try { rec.onSync?.(); } catch (_e) {}
+          return {
+            ok: false,
+            stale: !leaseValid,
+            timedOut: true,
+            reason: "proxy_apply_timeout_request_blocked",
+            error: "proxy_apply_timeout_request_blocked",
+          };
+        }
         // Roll back while releaseTxGate remains armed; close connections if needed.
         const rollbackConfig = temporaryProxyConfigOf(prevRules, state, online);
         const rollbackRes = await applyVerifiedProxyToSession(ses, rollbackConfig, rec, {
@@ -1669,13 +1805,13 @@ function retireTemporarySession(ses) {
       return { ok: true, blockedByGate: false };
     }
     try {
-      await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+      await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
       // Native fail-closed proxy verified installed -> cleanly release gates (detaching webRequest).
       try { existingBlockedGate?.(); } catch (_e) {}
       try { releaseRetireGate(); } catch (_e) {}
       return { ok: true, blockedByGate: false };
     } catch (_e) {
-      // setProxy failed on retirement: KEEP releaseRetireGate permanently armed so ZERO traffic escapes.
+      // setProxy failed or timed out on retirement: KEEP releaseRetireGate permanently armed so ZERO traffic escapes.
       try { existingBlockedGate?.(); } catch (_e2) {}
       return { ok: false, blockedByGate: true, error: "retire_set_proxy_failed_request_blocked" };
     }
@@ -1720,6 +1856,7 @@ module.exports = {
     normalizeConfig,
     proxyConfigOf,
     upsertDomainRules,
+    setProxyTimeoutMs: (ms) => { deps.setProxyTimeoutMs = ms; },
     FAIL_CLOSED_AUTO_PAC,
     FAIL_CLOSED_MANUAL_PROXY,
   },

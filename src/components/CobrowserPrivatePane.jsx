@@ -62,7 +62,9 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
       setError(
         reason === 'proxy_apply_failed_request_blocked'
           ? '代理配置下发与回滚失败，已通过请求拦截阻断未安全生效的流量；请到代理设置恢复。'
-          : reason === 'proxy_apply_failed_fail_closed'
+          : reason === 'proxy_apply_timeout_request_blocked'
+            ? '代理配置下发超时，已通过请求拦截阻断未安全生效的流量；请到代理设置恢复。'
+            : reason === 'proxy_apply_failed_fail_closed'
             ? '代理配置下发与回滚失败，已进入阻断保护状态；请到代理设置恢复。'
             : reason === 'proxy_apply_failed_rolled_back'
               ? '代理配置下发失败，已回滚到原规则，请重试。'

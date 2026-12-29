@@ -96,6 +96,8 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
           result?.reason === 'proxy_apply_failed_rolled_back' ? '代理配置下发失败，已回滚到原规则，请重试。' :
           result?.reason === 'proxy_apply_failed_request_blocked'
             ? '代理配置下发与回滚失败，已通过请求拦截阻断未安全生效的流量；请先打开代理设置恢复后重试。' :
+          result?.reason === 'proxy_apply_timeout_request_blocked'
+            ? '代理配置下发超时，已通过请求拦截阻断未安全生效的流量；请先打开代理设置检查并重试。' :
           result?.reason === 'proxy_apply_failed_fail_closed'
             ? '代理配置下发与回滚失败，已进入阻断保护状态；请先打开代理设置恢复后重试。' :
           '未能应用规则，请重试。'
