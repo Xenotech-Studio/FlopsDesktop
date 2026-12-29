@@ -19,12 +19,27 @@ export const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 180;
 export const COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 270;
 export const THREE_COL_FIT_PANE_MIN_PX = 320;
 export const THREE_COL_FIT_CHAT_CONTENT_MIN_PX = 360;
+export const THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX = 1200;
 export const THREE_COL_FIT_CHAT_INLINE_PAD_PX = 10;
 export const THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX = 9;
 export const THREE_COL_FIT_BASE_LEFT_MARGIN_PX = 16; // matches --chat-doc-composer-inline / top sidebar button
 export const THREE_COL_FIT_TREE_RIGHT_GAP_PX = 1; // matches .cowriter-external-tree-wrap margin-right
 export const THREE_COL_FIT_DOC_RIGHT_GAP_PX = 12; // matches --chat-doc-cowriter-split-gap
 export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) + 28 (16 base left + 12 doc-to-chat split gap)
+
+/**
+ * Proportional workspace auto-expand defaults:
+ *   - Show hanging expand capsule when visible content span is strictly < 60% of visible window row width.
+ *   - Scale all visible regions uniformly until hitting:
+ *       1) available window inner span (`layoutRowWidthPx - 16 - 19`), OR
+ *       2) reasonable total visible width ceiling (`1800px`), OR
+ *       3) any visible region's existing hard max-width cap (tree 600, doc pane 820/880/960 or row-capped flowbase/xwide, chat 1200).
+ */
+export const WORKSPACE_EXPAND_RATIO_THRESHOLD = 0.6;
+export const WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX = 1800;
+export const WORKSPACE_EXPAND_MIN_GAIN_PX = 4;
+export const WORKSPACE_EXPAND_HANGING_GAP_PX = 22;
+export const WORKSPACE_EXPAND_MIN_HANGING_SLOT_PX = 64;
 
 /**
  * Parse a persisted external tree width value from localSettings.
@@ -250,4 +265,199 @@ export function computeCowriterGroupPaddingLeftPx({
   const targetLeft = (freeSpace + baseLeft + minRight) / 2;
   const clampedLeft = Math.max(baseLeft, Math.min(baseLeft + freeSpace, targetLeft));
   return clampedLeft - baseLeft;
+}
+
+/**
+ * Compute one-shot proportional expansion for all currently visible workspace regions
+ * (3-column: tree + pane + chat; 2-column: pane + chat, including CoBrowser / Git / narrow panes).
+ *
+ * All visible regions share the exact same scale factor `k`, stopping immediately when the
+ * first constraint is reached (window physical margins, `maxTotalWidthPx`, or any region's
+ * existing hard cap) so relative proportions are preserved and no region outruns another.
+ */
+export function computeWorkspaceProportionalExpand({
+  layoutRowWidthPx,
+  wideTreeActive,
+  currentTreePx = 0,
+  currentPanePx = 0,
+  currentChatContentPx = 0,
+  maxTreePx = THREE_COL_FIT_TREE_MAX_PX,
+  maxPanePx = 960,
+  maxChatContentPx = THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX,
+  ratioThreshold = WORKSPACE_EXPAND_RATIO_THRESHOLD,
+  maxTotalWidthPx = WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX,
+  minGainPx = WORKSPACE_EXPAND_MIN_GAIN_PX,
+  baseLeftMarginPx = THREE_COL_FIT_BASE_LEFT_MARGIN_PX,
+  treeRightGapPx = THREE_COL_FIT_TREE_RIGHT_GAP_PX,
+  docRightGapPx = THREE_COL_FIT_DOC_RIGHT_GAP_PX,
+  chatInlinePadPx = THREE_COL_FIT_CHAT_INLINE_PAD_PX,
+  chatScrollbarGutterPx = THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX,
+  hangingGapPx = WORKSPACE_EXPAND_HANGING_GAP_PX,
+  minHangingSlotPx = WORKSPACE_EXPAND_MIN_HANGING_SLOT_PX,
+}) {
+  const rowW = Number(layoutRowWidthPx);
+  const paneW = Math.round(Number(currentPanePx));
+  const chatW = Math.round(Number(currentChatContentPx));
+  const treeW = wideTreeActive ? Math.round(Number(currentTreePx)) : 0;
+
+  if (
+    !Number.isFinite(rowW) ||
+    rowW <= 0 ||
+    !Number.isFinite(paneW) ||
+    paneW <= 0 ||
+    !Number.isFinite(chatW) ||
+    chatW <= 0 ||
+    (wideTreeActive && (!Number.isFinite(treeW) || treeW <= 0))
+  ) {
+    return {
+      canExpand: false,
+      occupancyRatio: 1,
+      currentSpanPx: 0,
+      targetSpanPx: 0,
+      treeWidth: treeW,
+      paneWidth: paneW,
+      chatContentMaxPx: chatW,
+      scaleFactor: 1,
+      stopReason: "invalid",
+      hangingSlotWidthPx: 0,
+    };
+  }
+
+  const baseLeft = Math.max(0, Number(baseLeftMarginPx) || 0);
+  const treeGap = wideTreeActive ? Math.max(0, Number(treeRightGapPx) || 0) : 0;
+  const docGap = Math.max(0, Number(docRightGapPx) || 0);
+  const inlinePad = Math.max(0, Number(chatInlinePadPx) || 0);
+  const scrollbarGutter = Math.max(0, Number(chatScrollbarGutterPx) || 0);
+  const minRight = inlinePad + scrollbarGutter;
+
+  const internalGaps = treeGap + docGap + inlinePad;
+  const sumRegions = treeW + paneW + chatW;
+  const currentSpanPx = sumRegions + internalGaps;
+  const occupancyRatio = currentSpanPx / rowW;
+
+  const chatOuterPx = chatW + inlinePad + minRight;
+  const groupPadLeft = computeCowriterGroupPaddingLeftPx({
+    layoutRowWidthPx: rowW,
+    wideTreeActive,
+    treeWidthPx: treeW,
+    paneWidthPx: paneW,
+    chatMainOuterWidthPx: chatOuterPx,
+    baseLeftMarginPx: baseLeft,
+    treeRightGapPx,
+    docRightGapPx: docGap,
+    chatMinRightOuterPx: minRight,
+  });
+  const rightMarginPx = rowW - (baseLeft + groupPadLeft) - currentSpanPx;
+  const hangingSlotWidthPx = Math.floor(rightMarginPx - hangingGapPx - minRight);
+
+  const threshold = Number.isFinite(Number(ratioThreshold))
+    ? Number(ratioThreshold)
+    : WORKSPACE_EXPAND_RATIO_THRESHOLD;
+
+  if (!(occupancyRatio < threshold)) {
+    return {
+      canExpand: false,
+      occupancyRatio,
+      currentSpanPx,
+      targetSpanPx: currentSpanPx,
+      treeWidth: treeW,
+      paneWidth: paneW,
+      chatContentMaxPx: chatW,
+      scaleFactor: 1,
+      stopReason: "above-threshold",
+      hangingSlotWidthPx,
+    };
+  }
+
+  if (hangingSlotWidthPx < minHangingSlotPx) {
+    return {
+      canExpand: false,
+      occupancyRatio,
+      currentSpanPx,
+      targetSpanPx: currentSpanPx,
+      treeWidth: treeW,
+      paneWidth: paneW,
+      chatContentMaxPx: chatW,
+      scaleFactor: 1,
+      stopReason: "no-hanging-room",
+      hangingSlotWidthPx,
+    };
+  }
+
+  const windowMaxSpan = Math.floor(rowW - baseLeft - minRight);
+  const totalCap = Math.max(0, Math.floor(sanitizePositive(maxTotalWidthPx, WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX)));
+  const maxSpan = Math.min(windowMaxSpan, totalCap);
+
+  const treeCap = wideTreeActive
+    ? Math.max(treeW, Math.floor(sanitizePositive(maxTreePx, THREE_COL_FIT_TREE_MAX_PX)))
+    : Infinity;
+  const paneCap = Math.max(paneW, Math.floor(sanitizePositive(maxPanePx, 960)));
+  const chatCap = Math.max(chatW, Math.floor(sanitizePositive(maxChatContentPx, THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX)));
+
+  const kByTotal = (maxSpan - internalGaps) / sumRegions;
+  const kByTree = wideTreeActive ? treeCap / treeW : Infinity;
+  const kByPane = paneCap / paneW;
+  const kByChat = chatCap / chatW;
+
+  const candidates = [
+    { k: kByTotal, reason: windowMaxSpan <= totalCap ? "window" : "total-cap" },
+    { k: kByTree, reason: "tree-cap" },
+    { k: kByPane, reason: "pane-cap" },
+    { k: kByChat, reason: "chat-cap" },
+  ];
+  candidates.sort((a, b) => a.k - b.k);
+  const { k, reason: stopReason } = candidates[0];
+
+  if (!Number.isFinite(k) || k <= 1) {
+    return {
+      canExpand: false,
+      occupancyRatio,
+      currentSpanPx,
+      targetSpanPx: currentSpanPx,
+      treeWidth: treeW,
+      paneWidth: paneW,
+      chatContentMaxPx: chatW,
+      scaleFactor: 1,
+      stopReason,
+      hangingSlotWidthPx,
+    };
+  }
+
+  const nextTree = wideTreeActive ? Math.min(treeCap, Math.floor(treeW * k)) : 0;
+  const nextPane = Math.min(paneCap, Math.floor(paneW * k));
+  const nextChat = Math.min(chatCap, Math.floor(chatW * k));
+  const targetSpanPx = nextTree + nextPane + nextChat + internalGaps;
+  const gainPx = targetSpanPx - currentSpanPx;
+  const grewAny =
+    (wideTreeActive && nextTree > treeW) || nextPane > paneW || nextChat > chatW;
+  const monotonic =
+    (!wideTreeActive || nextTree >= treeW) && nextPane >= paneW && nextChat >= chatW;
+
+  if (!monotonic || !grewAny || gainPx < minGainPx || targetSpanPx > maxSpan) {
+    return {
+      canExpand: false,
+      occupancyRatio,
+      currentSpanPx,
+      targetSpanPx: currentSpanPx,
+      treeWidth: treeW,
+      paneWidth: paneW,
+      chatContentMaxPx: chatW,
+      scaleFactor: 1,
+      stopReason,
+      hangingSlotWidthPx,
+    };
+  }
+
+  return {
+    canExpand: true,
+    occupancyRatio,
+    currentSpanPx,
+    targetSpanPx,
+    treeWidth: nextTree,
+    paneWidth: nextPane,
+    chatContentMaxPx: nextChat,
+    scaleFactor: k,
+    stopReason,
+    hangingSlotWidthPx,
+  };
 }

@@ -15,6 +15,9 @@ import {
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
   computeCowriterGroupPaddingLeftPx,
+  WORKSPACE_EXPAND_RATIO_THRESHOLD,
+  WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX,
+  computeWorkspaceProportionalExpand,
 } from "./cowriterThreeColFit.js";
 import {
   COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
@@ -218,4 +221,121 @@ test("computeCowriterGroupPaddingLeftPx centers 2-col and 3-col visible outer ed
     chatMainOuterWidthPx: 479,
   });
   assert.equal(padSmall, 1); // M_L = 17, M_R = 19
+});
+
+test("computeWorkspaceProportionalExpand enforces strict < 60% threshold (59% / 60% / 61%)", () => {
+  assert.equal(WORKSPACE_EXPAND_RATIO_THRESHOLD, 0.6);
+  assert.equal(WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX, 1800);
+
+  // 3-col span = 180 + 1 + 530 + 12 + 10 + 450 = 1183px
+  // Exact 60% -> rowW = 1183 / 0.6 = 1971.6667
+  const at59 = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 2006, // 1183 / 2006 = 58.97% < 60%
+    wideTreeActive: true,
+    currentTreePx: 180,
+    currentPanePx: 530,
+    currentChatContentPx: 450,
+    maxPanePx: 820,
+  });
+  assert.equal(at59.canExpand, true);
+  assert.ok(at59.occupancyRatio < 0.6);
+
+  // Exact 60.0% (span = 1200, rowW = 2000 -> 0.600) must NOT show
+  const atExact60 = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 2000,
+    wideTreeActive: true,
+    currentTreePx: 200,
+    currentPanePx: 527,
+    currentChatContentPx: 450, // 200 + 527 + 450 + 23 = 1200 -> 1200/2000 = 0.6
+    maxPanePx: 820,
+  });
+  assert.equal(atExact60.occupancyRatio, 0.6);
+  assert.equal(atExact60.canExpand, false);
+
+  const at61 = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 1940, // 1183 / 1940 = 60.98%
+    wideTreeActive: true,
+    currentTreePx: 180,
+    currentPanePx: 530,
+    currentChatContentPx: 450,
+    maxPanePx: 820,
+  });
+  assert.equal(at61.canExpand, false);
+});
+
+test("computeWorkspaceProportionalExpand scales 3-col proportionally to 1800px cap and hides on re-eval even if still < 60%", () => {
+  const first = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 3400, // 4K wide window
+    wideTreeActive: true,
+    currentTreePx: 270,
+    currentPanePx: 530,
+    currentChatContentPx: 450,
+    maxPanePx: 820,
+  });
+  assert.equal(first.canExpand, true);
+  assert.equal(first.stopReason, "total-cap");
+  assert.ok(first.targetSpanPx <= 1800 && first.targetSpanPx >= 1796);
+  // Proportions preserved across all 3 regions
+  const rTree = first.treeWidth / 270;
+  const rPane = first.paneWidth / 530;
+  const rChat = first.chatContentMaxPx / 450;
+  assert.ok(Math.abs(rTree - rPane) < 0.01);
+  assert.ok(Math.abs(rPane - rChat) < 0.01);
+
+  // Immediately re-evaluating on the same 3400px window (still 52.9% < 60%) MUST return canExpand: false!
+  const second = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 3400,
+    wideTreeActive: true,
+    currentTreePx: first.treeWidth,
+    currentPanePx: first.paneWidth,
+    currentChatContentPx: first.chatContentMaxPx,
+    maxPanePx: 820,
+  });
+  assert.ok(second.occupancyRatio < 0.6);
+  assert.equal(second.canExpand, false);
+});
+
+test("computeWorkspaceProportionalExpand stops ALL regions together when any single region hits its hard cap", () => {
+  // Pane (700 -> cap 820, k=1.1714) hits hard cap well before 1800px total cap (k=1.336)
+  const res = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 3000,
+    wideTreeActive: true,
+    currentTreePx: 180,
+    currentPanePx: 700,
+    currentChatContentPx: 450,
+    maxPanePx: 820,
+  });
+  assert.equal(res.canExpand, true);
+  assert.equal(res.stopReason, "pane-cap");
+  assert.equal(res.paneWidth, 820);
+  assert.equal(res.treeWidth, Math.floor(180 * (820 / 700)));
+  assert.equal(res.chatContentMaxPx, Math.floor(450 * (820 / 700)));
+
+  // Re-evaluating after click must return canExpand: false (no single-column drift)
+  const after = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 3000,
+    wideTreeActive: true,
+    currentTreePx: res.treeWidth,
+    currentPanePx: res.paneWidth,
+    currentChatContentPx: res.chatContentMaxPx,
+    maxPanePx: 820,
+  });
+  assert.equal(after.canExpand, false);
+});
+
+test("computeWorkspaceProportionalExpand supports 2-col (CoBrowser/narrowed) and stops at window physical margins when window < 1800px", () => {
+  // 2-col narrowed CoBrowser on 1600px window: 450 + 400 + 22 = 872px (54.5% < 60%)
+  const res = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 1600,
+    wideTreeActive: false,
+    currentTreePx: 0,
+    currentPanePx: 450,
+    currentChatContentPx: 400,
+    maxPanePx: 1212, // 1600 - 28 - 360
+  });
+  assert.equal(res.canExpand, true);
+  assert.equal(res.stopReason, "window");
+  assert.equal(res.treeWidth, 0);
+  assert.ok(res.targetSpanPx <= 1600 - 35 && res.targetSpanPx >= 1600 - 37);
+  assert.ok(Math.abs(res.paneWidth / 450 - res.chatContentMaxPx / 400) < 0.01);
 });

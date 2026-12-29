@@ -18,7 +18,7 @@ import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationRef
 import { useComposerReferences, useConversationReferencePaste, useInsertConversationReference } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Pin } from "lucide-react";
+import { MoveHorizontal, Pin } from "lucide-react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
@@ -224,6 +224,7 @@ import {
   maxCowriterChatContentWidthForMainPx,
   cowriterChatMainOuterWidthPx,
   COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX,
+  COWRITER_CHAT_CONTENT_HARD_MAX_PX,
   COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
   COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
 } from "../lib/cowriterLayoutStorage.js";
@@ -235,6 +236,7 @@ import {
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
   computeCowriterGroupPaddingLeftPx,
+  computeWorkspaceProportionalExpand,
 } from "../lib/cowriterThreeColFit.js";
 import {
   makeCowriterCreateDraftDocId,
@@ -10817,6 +10819,97 @@ function ChatConversationPanel({
   ]);
   cowriterGroupPaddingLeftRef.current = cowriterGroupPaddingLeft;
 
+  /**
+   * 宽屏等比拉宽建议胶囊：仅多区工作区可见（含 CoWriter / CoCoder / CoPlanner / CoBrowser；纯对话不造列），
+   * 当真实可见内容外缘占当前可见窗口行宽严格小于 60% 且仍有合法等比放大空间时，
+   * 在对话区域右上外侧与后台 agent 状态胶囊同一行同高悬挂一次性按钮。
+   */
+  const workspaceProportionalExpand = useMemo(() => {
+    if (!leftPaneVisible || bootPaneSkeletonVisible || workspaceMinimized || conversationDeleted) {
+      return null;
+    }
+    const rowW = cowriterLayoutRowWidthPx;
+    if (rowW <= 0) return null;
+    const clampedUserChatPx = clampCowriterChatContentMaxWidthPx(
+      cowriterChatContentUserPx,
+      0,
+      COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+    );
+    const jsPaneCap = maxCowriterPaneWidthForRow(
+      cowriterFullRowWidthPx,
+      cowriterChromeTextPreset,
+      leftPaneWidthKind,
+    );
+    // 普通文档 small 预设 CSS 为 min(70vw, 820px)，低于 JS 的 0.72×innerWidth，一并纳入上限避免越过 CSS 实宽。
+    const cssSmallVwCap =
+      leftPaneWidthKind !== "flowbase" &&
+      leftPaneWidthKind !== "xwide" &&
+      cowriterChromeTextPreset === "small" &&
+      cowriterFullRowWidthPx > 0
+        ? Math.floor(cowriterFullRowWidthPx * 0.7)
+        : Infinity;
+    const maxPanePx = Math.min(jsPaneCap, cssSmallVwCap);
+    return computeWorkspaceProportionalExpand({
+      layoutRowWidthPx: rowW,
+      wideTreeActive: cowriterWideTreeActive,
+      currentTreePx: cowriterExternalTreeWidth,
+      currentPanePx: cowriterPaneEffectiveWidthPx,
+      currentChatContentPx: clampedUserChatPx,
+      maxTreePx: COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX,
+      maxPanePx,
+      maxChatContentPx: COWRITER_CHAT_CONTENT_HARD_MAX_PX,
+      chatInlinePadPx: COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      chatScrollbarGutterPx: COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
+    });
+  }, [
+    leftPaneVisible,
+    bootPaneSkeletonVisible,
+    workspaceMinimized,
+    conversationDeleted,
+    cowriterLayoutRowWidthPx,
+    cowriterFullRowWidthPx,
+    cowriterWideTreeActive,
+    cowriterExternalTreeWidth,
+    cowriterPaneEffectiveWidthPx,
+    cowriterChatContentUserPx,
+    cowriterChromeTextPreset,
+    leftPaneWidthKind,
+  ]);
+
+  const applyWorkspaceProportionalExpand = useCallback(() => {
+    if (!workspaceProportionalExpand?.canExpand) return;
+    const { treeWidth, paneWidth, chatContentMaxPx } = workspaceProportionalExpand;
+    if (cowriterWideTreeActive && treeWidth > 0) {
+      savedCowriterExternalTreeWidthRef.current = treeWidth;
+      cowriterExternalTreeWidthRef.current = treeWidth;
+      setSavedCowriterExternalTreeWidth(treeWidth);
+      try {
+        lsSet(LS_KEYS.cowriterExternalTreeWidth, treeWidth);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (leftPaneWidthKind === "xwide") {
+      cowriterXwidePaneWidthRef.current = paneWidth;
+      setCowriterXwidePaneWidth(paneWidth);
+      persistCowriterXwidePaneWidthPx(paneWidth);
+    } else if (leftPaneWidthKind === "flowbase") {
+      cowriterFlowbasePaneWidthRef.current = paneWidth;
+      setCowriterFlowbasePaneWidth(paneWidth);
+      persistCowriterFlowbasePaneWidthPx(paneWidth);
+    } else {
+      cowriterPanePinnedRef.current = true;
+      cowriterPaneWidthRef.current = paneWidth;
+      setCowriterPaneWidth(paneWidth);
+      persistCowriterDocPaneWidthPx(paneWidth);
+    }
+    cowriterChatContentUserPxRef.current = chatContentMaxPx;
+    setCowriterChatContentUserPx(chatContentMaxPx);
+    persistCowriterChatContentMaxWidthPx(chatContentMaxPx);
+  }, [workspaceProportionalExpand, cowriterWideTreeActive, leftPaneWidthKind]);
+
+  const showWorkspaceProportionalExpand = Boolean(workspaceProportionalExpand?.canExpand);
+
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;
     // 顶栏左内边距对任一左侧工作区（含首屏 boot 外层骨架）都适用，刷新时不跳动
@@ -12176,6 +12269,26 @@ function ChatConversationPanel({
         </div>
         <CapsuleScrollOverflow />
       </div>
+      {showWorkspaceProportionalExpand ? (
+        <button
+          type="button"
+          className="reply-recommendations__option cowriter-workspace-expand-capsule"
+          style={
+            convSidebarOpenWidthPx > 0
+              ? { "--workspace-expand-viewport-cutoff": `${convSidebarOpenWidthPx}px` }
+              : undefined
+          }
+          onClick={applyWorkspaceProportionalExpand}
+          aria-label={`等比拉宽工作区内容（当前约占窗口 ${Math.round(workspaceProportionalExpand.occupancyRatio * 100)}%）`}
+          title={`当前内容占窗口 ${Math.round(workspaceProportionalExpand.occupancyRatio * 100)}%，点击将各区域等比拉宽至 ${workspaceProportionalExpand.targetSpanPx}px`}
+          data-testid="workspace-proportional-expand-btn"
+          data-occupancy-pct={Math.round(workspaceProportionalExpand.occupancyRatio * 100)}
+          data-stop-reason={workspaceProportionalExpand.stopReason}
+        >
+          <MoveHorizontal size={14} strokeWidth={1.85} aria-hidden />
+          <span className="cowriter-workspace-expand-capsule__label">拉宽</span>
+        </button>
+      ) : null}
       <div className="chat-body-main__stack" ref={composerStackRef}>
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}

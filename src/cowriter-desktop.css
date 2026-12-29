@@ -248,6 +248,66 @@
   opacity: 1;
 }
 
+/* 宽屏比例拉宽悬挂胶囊：位于对话正文列外侧右上方，与后台 agent 状态胶囊（.conversation-status-capsules）
+   严格同行同高（top: 22px, height: 32.6px），复用 .reply-recommendations__option 胶囊外观与阴影，
+   不挤压对话正文、不与状态胶囊或对话右侧拖拽线重叠，也不触发顶部滚动渐变或 padding-top 变化。 */
+.cowriter-workspace-expand-capsule {
+  --workspace-expand-left: calc(
+    var(--chat-cowriter-inline-pad, 10px) +
+      min(
+        var(--chat-content-max-width, 640px),
+        100% - 2 * var(--chat-cowriter-inline-pad, 10px) - var(--chat-main-scrollbar-gutter, 9px)
+      ) + 22px
+  );
+  position: absolute;
+  top: var(--status-top-padding, 22px);
+  left: var(--workspace-expand-left);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--status-chip-height, 32.6px);
+  max-width: max(
+    0px,
+    calc(
+      100% - var(--workspace-expand-left) - var(--chat-cowriter-inline-pad, 10px) -
+        var(--chat-main-scrollbar-gutter, 9px) - var(--workspace-expand-viewport-cutoff, 0px)
+    )
+  );
+  padding: 0 12px;
+  box-sizing: border-box;
+  font-size: var(--conversation-tab-font-size);
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 3px 11px -5px rgb(0 0 0 / 16%), 0 10px 24px -10px rgb(0 0 0 / 19%);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+html[data-theme="dark"] .cowriter-workspace-expand-capsule {
+  box-shadow: 0 3px 11px -5px rgb(0 0 0 / 38%), 0 10px 24px -10px rgb(0 0 0 / 47%);
+}
+
+.cowriter-workspace-expand-capsule:hover,
+.cowriter-workspace-expand-capsule:focus-visible {
+  color: var(--dt-text, var(--color-text-body, #262626));
+}
+
+.cowriter-workspace-expand-capsule:focus-visible {
+  outline: 1.5px solid currentColor;
+  outline-offset: 2px;
+}
+
+.cowriter-workspace-expand-capsule > svg {
+  flex: none;
+}
+
+.cowriter-workspace-expand-capsule__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /*
  * Cowriter：顶缝单独变量（左文档壳 margin-top、右聊天列顶部遮罩实色段）；文档壳左用 --chat-doc-composer-inline、右用 --chat-doc-cowriter-split-gap，底用 --chat-doc-composer-bottom
  */
