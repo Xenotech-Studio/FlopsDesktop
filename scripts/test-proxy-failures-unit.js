@@ -290,5 +290,34 @@ assert.ok(ses.detachCalls.includes('errorOccurred') && ses.detachCalls.includes(
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(privSession.cleared.length, 4);
   assert.deepEqual(f.state().tabs, []);
-  console.log('PASS unit: all review fixes, post-200 timeouts, 503+truncation, mainFrame dedup, blocked-nav/stop, ServiceWorker isolation, listener detach, private ephemeral rules');
+
+  // 10. cobrowserWebRequest.installRequestGate handle isolation & fail-closed behavior
+  const { installRequestGate } = require('../main/cobrowserWebRequest');
+  const gateSes = createMockSession();
+  const samePredicate = d => /^https?:/.test(String(d?.url || ''));
+  const observedUrls = [];
+  const offObs = observeBeforeRequest(gateSes, d => observedUrls.push(d.url));
+  const releaseGate1 = installRequestGate(gateSes, samePredicate);
+  const releaseGate2 = installRequestGate(gateSes, samePredicate);
+  // Releasing gate 1 MUST NOT release gate 2 even though both passed the exact same function reference
+  releaseGate1();
+  let decision = null;
+  gateSes.hooks.beforeRequest({ url: 'https://blocked.test/a' }, res => { decision = res; });
+  assert.deepEqual(decision, { cancel: true }, 'gate 2 must remain armed after gate 1 is released');
+  assert.deepEqual(observedUrls, [], 'blocked requests must not pass to observers');
+  // Throwing predicate must fail closed
+  const releaseThrowGate = installRequestGate(gateSes, () => { throw new Error('boom'); });
+  releaseGate2();
+  decision = null;
+  gateSes.hooks.beforeRequest({ url: 'https://throw-blocked.test/b' }, res => { decision = res; });
+  assert.deepEqual(decision, { cancel: true }, 'throwing gate predicate must fail closed');
+  releaseThrowGate();
+  decision = null;
+  gateSes.hooks.beforeRequest({ url: 'https://allowed.test/c' }, res => { decision = res; });
+  assert.deepEqual(decision, {}, 'after all gates released, requests proceed normally');
+  assert.deepEqual(observedUrls, ['https://allowed.test/c']);
+  offObs();
+  assert.ok(gateSes.detachCalls.includes('beforeRequest'), 'detaches native onBeforeRequest when both observers and gates are empty');
+
+  console.log('PASS unit: all review fixes, post-200 timeouts, 503+truncation, mainFrame dedup, blocked-nav/stop, ServiceWorker isolation, listener detach, private ephemeral rules, request gate isolation');
 })().catch(err => { console.error(err); process.exit(1); });

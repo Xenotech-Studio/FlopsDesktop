@@ -1,10 +1,12 @@
 'use strict';
 
-// Shared per-session Electron webRequest observer dispatcher.
+// Shared per-session Electron webRequest observer & request-gate dispatcher.
 // Electron's session.webRequest.on* methods replace any previously registered
-// listener on the same session; routing read-only observers through one
-// WeakMap-scoped dispatcher prevents silent overwrites and detaches native
-// callbacks when all observers unsubscribe (e.g. disposed private sessions).
+// listener on the same session; routing read-only observers and fail-closed
+// request gates through one WeakMap-scoped dispatcher prevents silent
+// overwrites and detaches native callbacks when no observers or gates remain.
+// Each registration is wrapped in a unique handle object so two independent
+// gates/observers passing the same function reference never collide on removal.
 const dispatchers = new WeakMap();
 
 function getDispatcher(ses) {
@@ -13,6 +15,7 @@ function getDispatcher(ses) {
   if (!d) {
     d = {
       beforeRequest: new Set(),
+      gates: new Set(),
       responseStarted: new Set(),
       completed: new Set(),
       errorOccurred: new Set(),
@@ -28,6 +31,42 @@ function getDispatcher(ses) {
   return d;
 }
 
+function detachBeforeRequestIfEmpty(ses, d) {
+  if (d.beforeRequest.size > 0 || d.gates.size > 0 || !d.installed.beforeRequest) return;
+  d.installed.beforeRequest = false;
+  if (typeof ses?.webRequest?.onBeforeRequest === 'function') {
+    try { ses.webRequest.onBeforeRequest(null); } catch {}
+  }
+}
+
+function ensureBeforeRequestInstalled(ses, d) {
+  if (d.installed.beforeRequest) return;
+  d.installed.beforeRequest = true;
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    let blocked = false;
+    for (const entry of [...d.gates]) {
+      try {
+        if (entry.predicate(details) === true) {
+          blocked = true;
+          break;
+        }
+      } catch {
+        // Fail-closed if a security gate predicate throws unexpectedly.
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) {
+      callback({ cancel: true });
+      return;
+    }
+    for (const entry of [...d.beforeRequest]) {
+      try { entry.fn(details); } catch {}
+    }
+    callback({});
+  });
+}
+
 function detachIfEmpty(ses, d, key, methodName) {
   if (d[key].size > 0 || !d.installed[key]) return;
   d.installed[key] = false;
@@ -39,36 +78,42 @@ function detachIfEmpty(ses, d, key, methodName) {
 function observeBeforeRequest(ses, listener) {
   const d = getDispatcher(ses);
   if (!d || typeof listener !== 'function' || typeof ses.webRequest.onBeforeRequest !== 'function') return () => {};
-  d.beforeRequest.add(listener);
-  if (!d.installed.beforeRequest) {
-    d.installed.beforeRequest = true;
-    ses.webRequest.onBeforeRequest((details, callback) => {
-      for (const fn of [...d.beforeRequest]) {
-        try { fn(details); } catch {}
-      }
-      callback({});
-    });
-  }
+  const entry = { fn: listener };
+  d.beforeRequest.add(entry);
+  ensureBeforeRequestInstalled(ses, d);
   return () => {
-    d.beforeRequest.delete(listener);
-    detachIfEmpty(ses, d, 'beforeRequest', 'onBeforeRequest');
+    d.beforeRequest.delete(entry);
+    detachBeforeRequestIfEmpty(ses, d);
+  };
+}
+
+function installRequestGate(ses, predicate) {
+  const d = getDispatcher(ses);
+  if (!d || typeof predicate !== 'function' || typeof ses.webRequest.onBeforeRequest !== 'function') return () => {};
+  const entry = { predicate };
+  d.gates.add(entry);
+  ensureBeforeRequestInstalled(ses, d);
+  return () => {
+    d.gates.delete(entry);
+    detachBeforeRequestIfEmpty(ses, d);
   };
 }
 
 function observeSimple(ses, key, methodName, listener) {
   const d = getDispatcher(ses);
   if (!d || typeof listener !== 'function' || typeof ses.webRequest[methodName] !== 'function') return () => {};
-  d[key].add(listener);
+  const entry = { fn: listener };
+  d[key].add(entry);
   if (!d.installed[key]) {
     d.installed[key] = true;
     ses.webRequest[methodName](details => {
-      for (const fn of [...d[key]]) {
-        try { fn(details); } catch {}
+      for (const item of [...d[key]]) {
+        try { item.fn(details); } catch {}
       }
     });
   }
   return () => {
-    d[key].delete(listener);
+    d[key].delete(entry);
     detachIfEmpty(ses, d, key, methodName);
   };
 }
@@ -79,6 +124,7 @@ const observeErrorOccurred = (ses, listener) => observeSimple(ses, 'errorOccurre
 
 module.exports = {
   observeBeforeRequest,
+  installRequestGate,
   observeResponseStarted,
   observeCompleted,
   observeErrorOccurred,

@@ -175,6 +175,10 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
           bridge={{
             addProxyConditions: async ({ domains, action }) =>
               (await command('applyProxyFailures', { id: active.id, domains, target: action })) || { ok: false },
+            openTab: async ({ kind, subpage } = {}) =>
+              kind === 'settings' && subpage === 'proxy'
+                ? ((await command('openProxySettings')) || { ok: false })
+                : { ok: false },
           }}
           dismiss={() => void command('proxyFailuresPanel', { open: false })}
         />

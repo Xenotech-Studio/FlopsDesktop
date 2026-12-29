@@ -30,11 +30,16 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
   // Snapshot selection on opening; live errors must not reselect unchecked rows.
   const rows = proxy.failures || [];
   const isEphemeral = proxy.ephemeral === true;
+  const applyFailed = Boolean(proxy.applyError);
   const ephemeralFailClosed = isEphemeral && proxy.failClosed === true;
   const effectiveAuto = proxy.effectiveAuto || { kind: 'online_none', readonly: false, sources: [] };
-  const canEditActive = isEphemeral ? !ephemeralFailClosed : (effectiveAuto.kind === 'online_active' && !effectiveAuto.readonly);
+  const canEditActive = applyFailed
+    ? false
+    : isEphemeral
+      ? !ephemeralFailClosed
+      : (effectiveAuto.kind === 'online_active' && !effectiveAuto.readonly);
   const isReadonly = !isEphemeral && effectiveAuto.kind === 'online_active' && !!effectiveAuto.readonly;
-  const unavailableReason = isEphemeral && !ephemeralFailClosed
+  const baseUnavailableReason = isEphemeral && !ephemeralFailClosed
     ? ''
     : isReadonly
       ? '当前激活的是只读共享方案，不能修改原方案规则。如需自定义，请到代理设置切换到自己的方案。'
@@ -47,6 +52,14 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
             : !canEditActive
               ? '当前尚未激活可编辑的代理方案，请先到代理设置激活或新建方案。'
               : '';
+  const applyFailureReason = applyFailed
+    ? (proxy.blockedByRequestGate
+        ? '代理配置下发失败，已通过请求拦截阻断未安全生效的流量；请到代理设置重试或恢复。'
+        : '代理配置下发失败，已进入阻断保护状态；请到代理设置重试或恢复。')
+    : '';
+  const unavailableReason = applyFailureReason && baseUnavailableReason && effectiveAuto.kind !== 'online_active'
+    ? `${baseUnavailableReason} ${applyFailureReason}`
+    : (applyFailureReason || baseUnavailableReason);
   const defaultAction = canEditActive
     ? (effectiveAuto.sources?.[0]?.id || 'direct')
     : 'direct';
@@ -58,8 +71,15 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
+  const validActions = new Set(['direct', ...(effectiveAuto.sources || []).map(src => src.id)]);
+  const actionAvailable = validActions.has(action);
+
   async function add() {
     if (!canEditActive) return;
+    if (!actionAvailable) {
+      setError('原所选代理来源已失效，未自动切换其他策略；请重新选择目标策略后再应用。');
+      return;
+    }
     setBusy(true); setError('');
     try {
       const result = await bridge.addProxyConditions({ domains: selected, action, source: 'failures', tabId: proxy.failureTabId });
@@ -71,6 +91,9 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
           result?.reason === 'revoked' ? '当前共享方案已失效，请先打开设置恢复。' :
           result?.reason === 'approval_required' ? '共享方案代理地址已变更，请先打开设置确认。' :
           result?.reason === 'no_active_preference' ? '尚未激活代理方案，请先在设置中激活方案。' :
+          result?.reason === 'invalid_source' ? '所选代理来源已移除或失效，请重新选择目标策略。' :
+          result?.reason === 'proxy_apply_failed_request_blocked' || result?.reason === 'proxy_apply_failed_fail_closed'
+            ? '代理配置下发失败，请求已阻断；请先打开代理设置恢复后重试。' :
           '未能应用规则，请重试。'
         );
       }
@@ -95,13 +118,19 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
     </div>
     {canEditActive && (
       <label className="cbchrome-failure-action">对所选域名使用
-        <select aria-label="对所选域名使用" value={action} disabled={busy} onChange={e => setAction(e.target.value)}>
+        <select aria-label="对所选域名使用" value={actionAvailable ? action : ''} disabled={busy} onChange={e => { setAction(e.target.value); setError(''); }}>
+          {!actionAvailable && (
+            <option value="" disabled>原所选代理来源已失效，请重新选择…</option>
+          )}
           {(effectiveAuto.sources || []).map(src => (
             <option key={src.id} value={src.id}>代理（{src.name}）</option>
           ))}
           <option value="direct">直连</option>
         </select>
       </label>
+    )}
+    {canEditActive && !actionAvailable && (
+      <p role="alert">原所选代理来源已移除或失效，未自动切换其他策略；请重新选择目标策略后再应用。</p>
     )}
     <p>{isEphemeral
       ? '仅对本次无痕会话临时生效，不上传服务器、不写入普通配置；关闭最后一个无痕标签后清空。'
@@ -112,7 +141,7 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
       {!canEditActive ? (
         <button className="is-primary" disabled={busy} onClick={() => bridge?.openTab ? void bridge.openTab({ kind: 'settings', subpage: 'proxy' }) : bridge?.setMode?.('settings', 'proxy')}>打开设置…</button>
       ) : (
-        <button className="is-primary" disabled={busy || !selected.length} onClick={add}>{busy ? '应用中…' : '应用'}</button>
+        <button className="is-primary" disabled={busy || !selected.length || !actionAvailable} onClick={add}>{busy ? '应用中…' : '应用'}</button>
       )}
     </div>
   </div>;

@@ -1,10 +1,17 @@
 'use strict';
 // Independent strict real-Electron E2E verification with TWO loopback proxies
-// (PROXY-A and PROXY-B), real wire traffic checks, and all P1/P2 concurrency,
-// fail-closed revocation, lease-rebind rollback, retired session PAC cleanup,
-// dialog key stability across title changes, and stop() preservation scenarios.
+// (PROXY-A and PROXY-B), real wire traffic checks, and all P1/P2 audit scenarios:
+//   1. Ordinary single & double setProxy rejection -> independent private sync + request gate blocks 100% traffic + honest ok=false receipt
+//   2. Private double setProxy rejection (primary + fallback) -> request gate blocks 100% traffic + honest receipt/UI state + retry recovery
+//   3. Private single setProxy rejection on mode switch -> honest ok=false receipt + matching mode context + fail-closed + retry recovery
+//   4. Out-of-order concurrent syncOnline() (stale active after newer revoked) -> stale rejected before mutating memory/cache/PAC
+//   5. Open keep-alive/streaming HTTP connection via PROXY-A across revocation -> closed immediately via closeAllConnections
+//   6. Transactional request gate during lease-rebind race -> ZERO packets escape to PROXY-B before rollback
+//   7. Failed retireTemporarySession setProxy(FAIL_CLOSED) -> permanent retirement gate blocks 100% traffic; new session does not inherit
+//   8. Private openProxySettings command -> closes dialog, switches selected=false, emits cobrowserManagement:open (settings/proxy) with zero private leak
+//   9. Dialog openRevision stability across title updates, close race, stop() preservation, zero disk/API leaks.
 //
-// Run: ./node_modules/.bin/electron scripts/test-proxy-failures-private-sync-electron.cjs --user-data-dir=/tmp/flops-probe-<id>
+// Run: env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy ./node_modules/.bin/electron scripts/test-proxy-failures-private-sync-electron.cjs --user-data-dir=/tmp/flops-probe-<id>
 const { app, BrowserWindow, ipcMain, webContents, session, dialog } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -21,10 +28,10 @@ app.commandLine.appendSwitch(
 );
 Object.defineProperty(app, 'isPackaged', { value: true });
 app.on('window-all-closed', () => {});
-setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 60000).unref();
+setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 75000).unref();
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function until(fn, label, tries = 180) {
+async function until(fn, label, tries = 200) {
   for (let i = 0; i < tries; i += 1) {
     const v = await fn();
     if (v) return v;
@@ -36,8 +43,9 @@ async function until(fn, label, tries = 180) {
 const rawFrom = session.fromPartition.bind(session);
 const partitions = new Map();
 const webReqMethods = ['onBeforeRequest', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'];
-let holdNextSetProxy = null;
-let failNextSetProxy = false;
+let holdBeforeSetProxy = null;
+let holdAfterSetProxy = null;
+let privateSetProxyFaults = 0;
 
 session.fromPartition = (p, o) => {
   const s = rawFrom(p, o);
@@ -54,17 +62,22 @@ session.fromPartition = (p, o) => {
   }
   const origSet = s.setProxy.bind(s);
   s.setProxy = async cfg => {
-    const hold = holdNextSetProxy;
-    if (hold) {
-      holdNextSetProxy = null;
-      await hold(cfg);
+    const before = holdBeforeSetProxy;
+    if (before) {
+      holdBeforeSetProxy = null;
+      await before(cfg);
     }
-    if (failNextSetProxy) {
-      failNextSetProxy = false;
-      throw new Error('injected setProxy failure');
+    if (privateSetProxyFaults > 0) {
+      privateSetProxyFaults -= 1;
+      throw new Error('injected private setProxy failure');
     }
     const r = await origSet(cfg);
     ev.applies.push(cfg.mode || 'fixed_servers');
+    const after = holdAfterSetProxy;
+    if (after) {
+      holdAfterSetProxy = null;
+      await after(cfg);
+    }
     return r;
   };
   for (const m of ['clearStorageData', 'clearCache', 'clearAuthCache', 'closeAllConnections']) {
@@ -85,6 +98,9 @@ app.whenReady().then(async () => {
   let preference;
   let prefStatus = 'active';
   let originPort = 0;
+  let holdNextOnlineResponse = false;
+  let releaseHeldOnlineResponse = null;
+  let heldProxyStreamRes = null;
 
   const origin = http.createServer((req, res) => {
     openSockets.add(req.socket);
@@ -97,7 +113,7 @@ app.whenReady().then(async () => {
       network.push({ via: 'origin', host, path: req.url, method: req.method, body: Buffer.concat(chunks).toString() });
       if (u.pathname === '/api/cobrowser/proxy-preferences') {
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({
+        const body = JSON.stringify({
           ok: true,
           user_id: 'audit',
           owned: [preference],
@@ -111,7 +127,13 @@ app.whenReady().then(async () => {
             unapproved_addresses: [],
             preference: prefStatus === 'active' ? preference : null,
           },
-        }));
+        });
+        if (holdNextOnlineResponse) {
+          holdNextOnlineResponse = false;
+          releaseHeldOnlineResponse = () => res.end(body);
+          return;
+        }
+        res.end(body);
         return;
       }
       if (req.url.startsWith('/api/')) {
@@ -168,6 +190,14 @@ app.whenReady().then(async () => {
     network.push({ via: name, host: u.hostname, path: u.pathname + u.search, method: req.method });
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store');
+    if (name === 'PROXY-A' && u.pathname === '/ping-held-stream') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
+      res.write('OLD-PROXY-FIRST '.repeat(400));
+      heldProxyStreamRes = res;
+      heldResponses.add(res);
+      req.on('close', () => heldResponses.delete(res));
+      return;
+    }
     if (u.pathname.startsWith('/fail')) { res.writeHead(503, { 'Content-Type': 'text/plain' }); res.end('proxy-503'); return; }
     res.writeHead(200, { 'Content-Type': u.pathname.startsWith('/ping') ? 'text/plain' : 'text/html' });
     res.end(u.pathname.startsWith('/ping') ? name : `<title>${u.pathname.slice(1)}</title>`);
@@ -213,9 +243,11 @@ app.whenReady().then(async () => {
   dialog.showMessageBox = async () => ({ response: 1 });
 
   const privateStates = [];
+  const managementOpens = [];
   const origSend = shell.webContents.send.bind(shell.webContents);
   shell.webContents.send = (ch, data) => {
     if (ch === 'cobrowserPrivate:state') privateStates.push(data);
+    if (ch === 'cobrowserManagement:open') managementOpens.push(data);
     return origSend(ch, data);
   };
 
@@ -228,12 +260,22 @@ app.whenReady().then(async () => {
   assert.equal(await proxy.setManualSource('src_a'), true);
 
   const ordinary = session.fromPartition('persist:flopsbrowser');
+  let ordinarySetProxyFaults = 0;
+  const rawOrdSetProxy = ordinary.setProxy.bind(ordinary);
+  ordinary.setProxy = async cfg => {
+    if (ordinarySetProxyFaults > 0) {
+      ordinarySetProxyFaults -= 1;
+      throw new Error('injected ordinary setProxy failure');
+    }
+    return rawOrdSetProxy(cfg);
+  };
   const ordWin = new BrowserWindow({ show: false, webPreferences: { session: ordinary } });
   await ordWin.loadURL(`http://127.0.0.1:${originPort}/ord`);
 
   const url = (h, p) => `http://${h}:${originPort}${p}`;
   const fetchText = (wc, h, p) => wc.executeJavaScript(`fetch(${JSON.stringify(url(h, p))}).then(async r => [r.status, await r.text()]).catch(e => ['ERR', e.message])`);
   const rpc = (s, h) => s.resolveProxy(url(h, '/ping'));
+  const wireFor = prefix => network.filter(x => x.path.startsWith(prefix));
 
   const cid = 'sync-conv';
   let owner = 'owner-1';
@@ -293,81 +335,199 @@ app.whenReady().then(async () => {
   assert.equal((await fetchText(wcA, U, '/ping-base'))[1], 'DIRECT');
   assert.equal((await fetchText(ordWin.webContents, P, '/ping-ord-base'))[1], 'DIRECT');
 
-  // --- P1: Switch ordinary to proxy (src_b) -> private untouched U MUST sync to PROXY-B while D=DIRECT & P=PROXY-A preserved ---
-  assert.equal(await proxy.setMode('proxy'), true);
+  // --- Mode switch & context consistency (MODE_CONTEXT_AFTER_SWITCH) ---
   assert.equal(await proxy.setManualSource('src_b'), true);
-  assert.equal(await rpc(ordinary, U), `PROXY 127.0.0.1:${portB}`);
-  assert.equal(await rpc(privateSession, U), `PROXY 127.0.0.1:${portB}`, 'private untouched domain MUST sync to global PROXY-B');
-  assert.equal(await rpc(privateSession, D), 'DIRECT', 'valid private direct rule preserved');
-  assert.equal(await rpc(privateSession, P), `PROXY 127.0.0.1:${portA}`, 'valid private proxy rule preserved');
+  assert.equal(await proxy.setMode('proxy'), true);
+  assert.equal(proxy.publicState().mode, 'proxy');
+  assert.equal(latestPriv().proxy.mode, 'proxy', 'private shell proxy.mode MUST match new mode immediately after switch');
   assert.equal((await fetchText(wcA, U, '/ping-glob-b'))[1], 'PROXY-B');
   assert.equal((await fetchText(wcA, P, '/ping-glob-b'))[1], 'PROXY-A');
   assert.equal((await fetchText(wcA, D, '/ping-glob-b'))[1], 'DIRECT');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-ord-glob-b'))[1], 'PROXY-B');
 
-  // --- P1: Switch ordinary back to direct -> private untouched U MUST sync back to DIRECT (not stuck on PROXY-B) ---
   assert.equal(await proxy.setMode('direct'), true);
-  assert.equal(await rpc(privateSession, U), 'DIRECT', 'private untouched domain MUST sync back to DIRECT');
+  assert.equal(latestPriv().proxy.mode, 'direct');
   assert.equal((await fetchText(wcA, U, '/ping-glob-direct'))[1], 'DIRECT');
   assert.equal((await fetchText(wcA, P, '/ping-glob-direct'))[1], 'PROXY-A');
 
-  // --- P1: Remove src_a from active preference -> private P MUST fail-closed (PROXY 127.0.0.1:1), NEVER leak to PROXY-A or DIRECT ---
+  // --- Source removal fail-closed ---
   await fetchText(wcA, E, '/fail-e');
   await until(() => privRows(tabA).some(r => r.domain === E), 'E failed');
   assert.equal((await privCmd('applyProxyFailures', { id: tabA, domains: [E], target: 'src_b' })).ok, true);
   preference = { ...preference, revision: preference.revision + 1, sources: [mkSrc('src_b', 'Proxy B', portB)] };
-  await proxy.syncOnline();
-  assert.equal(await rpc(privateSession, P), 'PROXY 127.0.0.1:1', 'removed source src_a MUST fail-closed in private session');
-  assert.equal((await fetchText(wcA, P, '/ping-src-removed'))[0], 'ERR', 'removed source traffic must fail closed on wire');
-  assert.equal(await rpc(privateSession, E), `PROXY 127.0.0.1:${portB}`, 'remaining authorized source src_b still works');
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await rpc(privateSession, P), 'PROXY 127.0.0.1:1');
+  assert.equal((await fetchText(wcA, P, '/ping-src-removed'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-src-removed').filter(x => x.host === P), [], 'ZERO packets for removed source P');
   assert.equal((await fetchText(wcA, E, '/ping-src-removed'))[1], 'PROXY-B');
 
-  // --- P1: Full scheme revocation under auto mode -> entire private session MUST fail-closed ---
-  assert.equal(await proxy.setMode('auto'), true);
-  prefStatus = 'revoked';
-  await proxy.syncOnline();
-  assert.equal(await rpc(ordinary, P), 'PROXY 127.0.0.1:1');
-  assert.equal(await rpc(privateSession, P), 'PROXY 127.0.0.1:1', 'revoked scheme MUST fail-closed P');
-  assert.equal(await rpc(privateSession, E), 'PROXY 127.0.0.1:1', 'revoked scheme MUST fail-closed E');
-  assert.equal(await rpc(privateSession, D), 'PROXY 127.0.0.1:1', 'revoked scheme under auto MUST fail-closed D');
-  assert.equal(await rpc(privateSession, U), 'PROXY 127.0.0.1:1', 'revoked scheme under auto MUST fail-closed U');
-  assert.equal((await fetchText(wcA, E, '/ping-revoked'))[0], 'ERR', 'revoked private traffic must fail closed on wire');
-  assert.equal(latestPriv().proxy.failClosed, true);
-  assert.equal((await privCmd('applyProxyFailures', { id: tabA, domains: [U], target: 'direct' })).ok, false, 'cannot apply rules while fail-closed');
-
-  // Restore active preference with both sources and switch to direct
+  // Restore both sources and switch to auto
   preference = { ...preference, revision: preference.revision + 1, sources: [mkSrc('src_a', 'Proxy A', portA), mkSrc('src_b', 'Proxy B', portB)] };
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await proxy.setMode('auto'), true);
+  assert.equal((await fetchText(wcA, P, '/ping-auto-restored'))[1], 'PROXY-A');
+
+  // --- P1 #2: Out-of-order concurrent syncOnline() (slow active arriving AFTER newer revoked) ---
+  holdNextOnlineResponse = true;
+  const earlierActiveSync = proxy.syncOnline();
+  await until(() => typeof releaseHeldOnlineResponse === 'function', 'held earlier active online response');
+  prefStatus = 'revoked';
+  const newerRevokedSync = await proxy.syncOnline();
+  assert.equal(newerRevokedSync.ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-order-revoked'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-order-revoked'), [], 'ZERO packets while revoked');
+  const releaseFn = releaseHeldOnlineResponse;
+  releaseHeldOnlineResponse = null;
+  releaseFn();
+  const staleRes = await earlierActiveSync;
+  assert.equal(staleRes.ok, false, 'stale earlier active response MUST return ok=false');
+  assert.equal(staleRes.stale, true, 'stale earlier active response MUST be marked stale=true');
+  assert.equal(proxy.publicState().online.active.status, 'revoked', 'revoked state MUST NOT be overwritten by older active reply');
+  assert.equal((await fetchText(wcA, P, '/ping-order-after-stale'))[0], 'ERR');
+  assert.equal((await fetchText(ordWin.webContents, P, '/ping-order-ord-after-stale'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-order-after-stale'), [], 'ZERO private packets after stale active reply');
+  assert.deepEqual(wireFor('/ping-order-ord-after-stale'), [], 'ZERO ordinary packets after stale active reply');
+
+  // --- P1 #5: Private openProxySettings command (from revoked failure dialog) ---
+  assert.equal((await privCmd('proxyFailuresPanel', { open: true })).ok, true);
+  assert.equal(latestPriv().proxyFailuresOpen, true);
+  const openSettingsRes = await privCmd('openProxySettings');
+  assert.equal(openSettingsRes.ok, true);
+  assert.equal(latestPriv().proxyFailuresOpen, false, 'openProxySettings closes dialog');
+  assert.equal(latestPriv().selected, false, 'openProxySettings switches out of private pane to ordinary settings');
+  assert.equal(managementOpens.length, 1);
+  assert.deepEqual(managementOpens[0], { conversationId: cid, kind: 'settings', subpage: 'proxy', origin: '', targetWindowId: null });
+  assert.equal((await privCmd('select', { selected: true })).ok, true);
+
+  // Restore active for stream + fault tests
   prefStatus = 'active';
-  await proxy.syncOnline();
-  assert.equal(await proxy.setMode('direct'), true);
-  assert.equal(await rpc(privateSession, P), `PROXY 127.0.0.1:${portA}`, 'restored source recovers');
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-reauth'))[1], 'PROXY-A');
 
-  // --- P1: setProxy error during sync MUST fail-closed (never silently keep old config) ---
-  failNextSetProxy = true;
-  assert.equal(await proxy.setMode('proxy'), true);
-  assert.equal(await rpc(privateSession, U), 'PROXY 127.0.0.1:1', 'failed setProxy on private session MUST fail-closed');
-  assert.equal(await proxy.setMode('direct'), true);
-  assert.equal(await rpc(privateSession, U), 'DIRECT', 'subsequent successful sync recovers');
+  // --- P1 #1/#3: Open keep-alive / streaming HTTP connection via PROXY-A closed on revocation ---
+  heldProxyStreamRes = null;
+  const firstChunk = await wcA.executeJavaScript(`(async () => {
+    const r = await fetch(${JSON.stringify(url(P, '/ping-held-stream'))});
+    window.__heldReader = r.body.getReader();
+    const first = await window.__heldReader.read();
+    return new TextDecoder().decode(first.value).slice(0, 15);
+  })()`);
+  assert.equal(firstChunk, 'OLD-PROXY-FIRST');
+  assert.ok(heldProxyStreamRes, 'held stream active on PROXY-A');
+  prefStatus = 'revoked';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  try { heldProxyStreamRes.end('OLD-PROXY-AFTER-REVOCATION'); } catch {}
+  const postRevokeStream = await wcA.executeJavaScript(`(async () => {
+    let all = '';
+    for (;;) {
+      const chunk = await window.__heldReader.read();
+      if (chunk.done) return 'DONE:' + all;
+      all += new TextDecoder().decode(chunk.value);
+    }
+  })()`).catch(e => 'ERR:' + e.message);
+  assert.equal(postRevokeStream.includes('OLD-PROXY-AFTER-REVOCATION'), false, `open stream MUST NOT deliver post-revocation data, got: ${postRevokeStream}`);
 
-  // --- P2: Concurrent lease rebind during applyProxyFailures -> atomic rollback, receipt matches live routing ---
+  // Restore active
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-pre-ord-fault'))[1], 'PROXY-A');
+
+  // --- P1 #1a: Ordinary SINGLE setProxy rejection on revocation MUST still sync private & return ok=false ---
+  ordinarySetProxyFaults = 1;
+  prefStatus = 'revoked';
+  const ordSingleSync = await proxy.syncOnline();
+  assert.equal(ordSingleSync.ok, false, 'ordinary setProxy rejection MUST return ok=false');
+  assert.ok(ordSingleSync.applyError, 'ordinary setProxy rejection MUST report applyError');
+  assert.equal((await fetchText(wcA, P, '/ping-ord-single-priv'))[0], 'ERR');
+  assert.equal((await fetchText(ordWin.webContents, P, '/ping-ord-single-ord'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-ord-single-'), [], 'ZERO packets escape when ordinary primary setProxy rejects');
+  assert.equal((await proxy.syncOnline()).ok, true);
+
+  // Restore active
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+
+  // --- P1 #1b: Ordinary DOUBLE consecutive setProxy rejection on revocation -> request gate blocks 100% traffic ---
+  ordinarySetProxyFaults = 2;
+  prefStatus = 'revoked';
+  const ordDoubleSync = await proxy.syncOnline();
+  assert.equal(ordDoubleSync.ok, false);
+  assert.equal(ordDoubleSync.applyError, 'proxy_apply_failed_request_blocked');
+  assert.equal(proxy.publicState().blockedByRequestGate, true);
+  assert.equal((await fetchText(ordWin.webContents, P, '/ping-ord-double-ord'))[0], 'ERR');
+  assert.equal((await fetchText(wcA, P, '/ping-ord-double-priv'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-ord-double-'), [], 'ZERO packets escape even on TWO consecutive ordinary setProxy rejections');
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(proxy.publicState().blockedByRequestGate, false);
+
+  // Restore active
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+
+  // --- P1 #1c: Private DOUBLE consecutive setProxy rejection (primary + fallback) on revocation -> request gate blocks 100% ---
+  privateSetProxyFaults = 2;
+  prefStatus = 'revoked';
+  const privDoubleSync = await proxy.syncOnline();
+  assert.equal(privDoubleSync.ok, false, 'private double setProxy rejection MUST return ok=false');
+  assert.equal(privDoubleSync.applyError, 'proxy_apply_failed_request_blocked');
+  assert.equal(latestPriv().proxy.failClosed, true);
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true);
+  assert.equal(latestPriv().proxy.applyError, 'proxy_apply_failed_request_blocked');
+  assert.equal((await fetchText(wcA, P, '/ping-priv-double'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-priv-double'), [], 'ZERO packets escape even on TWO consecutive private setProxy rejections');
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(latestPriv().proxy.blockedByRequestGate, false);
+  assert.equal(latestPriv().proxy.applyError, '');
+  assert.equal((await fetchText(wcA, P, '/ping-priv-double-retry'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-priv-double-retry'), [], 'still fail-closed while revoked');
+
+  // Restore active & direct
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await proxy.setMode('direct'), true);
+
+  // --- P1 #1d: Private SINGLE setProxy rejection on setMode('proxy') -> honest ok=false + fail-closed + retry recovers ---
+  privateSetProxyFaults = 1;
+  const faultModeOk = await proxy.setMode('proxy');
+  assert.equal(faultModeOk, false, 'setMode MUST return false when private session apply failed');
+  assert.equal(proxy.publicState().mode, 'proxy');
+  assert.equal(latestPriv().proxy.mode, 'proxy');
+  assert.equal(latestPriv().proxy.failClosed, true);
+  assert.equal(latestPriv().proxy.applyError, 'proxy_apply_failed_fail_closed');
+  assert.equal((await fetchText(wcA, P, '/ping-priv-mode-fault'))[0], 'ERR');
+  assert.equal((await fetchText(wcA, U, '/ping-priv-mode-fault'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-priv-mode-fault'), [], 'ZERO packets escape after private setMode apply failure');
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(latestPriv().proxy.applyError, '');
+  assert.equal((await fetchText(wcA, P, '/ping-priv-mode-rec'))[1], 'PROXY-A');
+  assert.equal((await fetchText(wcA, U, '/ping-priv-mode-rec'))[1], 'PROXY-B');
+  assert.equal(await proxy.setMode('direct'), true);
+
+  // --- P1 #3: Transactional request gate during lease-rebind race (ZERO traffic escapes while setProxy(nextConfig) held) ---
   assert.equal(await rpc(privateSession, B), 'DIRECT');
-  let releaseHold, enteredSetProxy = false;
-  holdNextSetProxy = () => { enteredSetProxy = true; return new Promise(r => { releaseHold = r; }); };
+  let releaseAfterNative, enteredAfterNative = false;
+  holdAfterSetProxy = () => { enteredAfterNative = true; return new Promise(r => { releaseAfterNative = r; }); };
   const pendingApply = privCmd('applyProxyFailures', { id: tabB, domains: [B], target: 'src_b' });
-  await until(() => enteredSetProxy, 'apply entered setProxy');
+  await until(() => enteredAfterNative, 'apply entered afterNative');
   owner = 'owner-2';
   assert.equal((await privCmd('bind')).ok, true);
-  releaseHold();
+  // Fire real wire request WHILE uncommitted PROXY-B PAC is natively installed before rollback!
+  const midRace = await fetchText(wcB, B, '/ping-rebind-mid');
+  assert.equal(midRace[0], 'ERR', 'mid-transaction request during lease-rebind race MUST be blocked by tx gate');
+  assert.deepEqual(wireFor('/ping-rebind-mid'), [], 'ZERO packets may escape to PROXY-B during lease-rebind rollback window');
+  releaseAfterNative();
   const leaseRes = await pendingApply;
   assert.equal(leaseRes.ok, false, 'stale owner apply must fail');
   assert.equal(privRows(tabB).some(r => r.domain === B), true, 'uncommitted failure row preserved');
   assert.equal(await rpc(privateSession, B), 'DIRECT', 'live private session MUST roll back to DIRECT on lease race');
+  assert.equal((await fetchText(wcB, B, '/ping-rebind-after'))[1], 'DIRECT');
 
-  // --- P2: Concurrent applyProxyFailures + mode switch serialized cleanly on applyQueue ---
+  // --- Concurrent applyProxyFailures + mode switch serialized cleanly on applyQueue ---
   let releaseModeRace, enteredModeRace = false;
-  holdNextSetProxy = () => { enteredModeRace = true; return new Promise(r => { releaseModeRace = r; }); };
+  holdBeforeSetProxy = () => { enteredModeRace = true; return new Promise(r => { releaseModeRace = r; }); };
   const pApply = privCmd('applyProxyFailures', { id: tabB, domains: [B], target: 'src_b' });
   await until(() => enteredModeRace, 'mode race entered setProxy');
-  const pMode = proxy.setMode('proxy'); // manualSourceId is src_b -> U becomes PROXY-B
+  const pMode = proxy.setMode('proxy');
   releaseModeRace();
   const [resApply, resMode] = await Promise.all([pApply, pMode]);
   assert.equal(resApply.ok, true);
@@ -376,14 +536,13 @@ app.whenReady().then(async () => {
   assert.equal(await rpc(privateSession, U), `PROXY 127.0.0.1:${portB}`);
   assert.equal(await proxy.setMode('direct'), true);
 
-  // --- P2: Last private tab close races with in-flight apply -> retired session PAC wiped (fail-closed) ---
+  // --- Last private tab close races with in-flight apply -> healthy retire detaches cleanly & wipes PAC ---
   await fetchText(wcB, U, '/fail-close-race');
   await until(() => privRows(tabB).some(r => r.domain === U), 'U failed on tabB');
   assert.equal((await privCmd('close', { id: tabA })).ok, true);
   await until(() => latestPriv().tabs.length === 1, 'tabA closed');
   let releaseCloseRace, enteredCloseRace = false;
-  holdNextSetProxy = () => { enteredCloseRace = true; return new Promise(r => { releaseCloseRace = r; }); };
-  // Close last tab directly via wcB.close() while applyProxyFailures is suspended inside setProxy (true dispose vs apply race!)
+  holdBeforeSetProxy = () => { enteredCloseRace = true; return new Promise(r => { releaseCloseRace = r; }); };
   const pApplyDuringClose = privCmd('applyProxyFailures', { id: tabB, domains: [U], target: 'src_a' });
   await until(() => enteredCloseRace, 'close race entered setProxy');
   wcB.close({ waitForBeforeUnload: false });
@@ -391,23 +550,47 @@ app.whenReady().then(async () => {
   releaseCloseRace();
   const closeRaceRes = await pApplyDuringClose;
   assert.equal(closeRaceRes.ok, false, 'apply racing with dispose must fail cleanly');
-  await until(() => latestPriv().tabs.length === 0 && ev.cleanup.length === 4, 'last private tab disposed');
+  await until(() => latestPriv().tabs.length === 0 && ev.applies.at(-1) === 'fixed_servers' && ev.cleanup.includes('clearStorageData'), 'last private tab disposed');
   assert.equal(await rpc(privateSession, P), 'PROXY 127.0.0.1:1', 'retired session PAC MUST be wiped to fail-closed');
   assert.equal(await rpc(privateSession, D), 'PROXY 127.0.0.1:1', 'retired session direct rule MUST be wiped');
+  const retiredWire = await privateSession.fetch(url(P, '/ping-retired-healthy')).then(r => r.text()).catch(e => 'ERR:' + e.message);
+  assert.ok(retiredWire.startsWith('ERR:'));
+  assert.deepEqual(wireFor('/ping-retired-healthy'), [], 'ZERO traffic on healthy retired session');
   for (const m of webReqMethods) {
-    assert.deepEqual(ev.registrations.filter(x => x[0] === m).map(x => x[1]), ['attach', 'detach'], `detached ${m}`);
+    assert.deepEqual(ev.registrations.filter(x => x[0] === m).map(x => x[1]), ['attach', 'detach'], `healthy retire detached ${m} cleanly`);
   }
 
-  // Fresh private session after close has clean routing & empty failures
+  // --- P1 #4: Failed retireTemporarySession setProxy(FAIL_CLOSED) -> permanent gate blocks 100%; new session does not inherit ---
   assert.equal((await privCmd('new')).ok, true);
-  await until(() => latestPriv().tabs.length === 1, 'fresh private tab');
+  await until(() => latestPriv().tabs.length === 1, 'fresh private tab for retire fault');
   const freshEv = [...partitions.values()].at(-1);
   assert.notEqual(freshEv.s, privateSession);
-  assert.equal(await rpc(freshEv.s, P), 'DIRECT');
-  assert.deepEqual(latestPriv().tabs[0].failures, []);
   const freshTabId = latestPriv().active;
+  assert.equal((await privCmd('navigate', { id: freshTabId, url: url('home.review.test', '/retire-fault') })).ok, true);
+  const freshWc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === url('home.review.test', '/retire-fault') && !w.isLoading()), 'freshWc');
+  await fetchText(freshWc, P, '/fail-retire-fault');
+  await until(() => privRows(freshTabId).some(r => r.domain === P), 'fresh P failed');
+  assert.equal((await privCmd('applyProxyFailures', { id: freshTabId, domains: [P], target: 'src_a' })).ok, true);
+  assert.equal((await fetchText(freshWc, P, '/ping-before-retire-fault'))[1], 'PROXY-A');
+  // Inject setProxy failure right when closing the last private tab!
+  privateSetProxyFaults = 1;
   assert.equal((await privCmd('close', { id: freshTabId })).ok, true);
-  await until(() => freshEv.cleanup.length === 4, 'fresh disposed');
+  await until(() => latestPriv().tabs.length === 0 && privateSetProxyFaults === 0 && freshEv.cleanup.includes('clearStorageData'), 'failed retire completed');
+  const failedRetireRes = await freshEv.s.fetch(url(P, '/ping-retire-failed-wire')).then(r => r.text()).catch(e => 'ERR:' + e.message);
+  assert.ok(failedRetireRes.startsWith('ERR:'), `failed retired session MUST block requests, got: ${failedRetireRes}`);
+  assert.deepEqual(wireFor('/ping-retire-failed-wire'), [], 'ZERO packets may escape retired session when setProxy(FAIL_CLOSED) rejects');
+
+  // Opening a brand-new private session MUST NOT inherit the retired session or its permanent gate
+  assert.equal((await privCmd('new')).ok, true);
+  await until(() => latestPriv().tabs.length === 1, 'third fresh session');
+  const thirdEv = [...partitions.values()].at(-1);
+  assert.notEqual(thirdEv.s, freshEv.s);
+  const thirdTabId = latestPriv().active;
+  assert.equal((await privCmd('navigate', { id: thirdTabId, url: url('home.review.test', '/third-clean') })).ok, true);
+  const thirdWc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === url('home.review.test', '/third-clean') && !w.isLoading()), 'thirdWc');
+  assert.equal((await fetchText(thirdWc, P, '/ping-third-clean'))[1], 'DIRECT', 'new session MUST work cleanly without inheriting retired gate');
+  assert.equal((await privCmd('close', { id: thirdTabId })).ok, true);
+  await until(() => latestPriv().tabs.length === 0 && thirdEv.cleanup.includes('clearStorageData'), 'third session disposed');
 
   // --- P2: stop() preservation (pre-stop timeout + already-observed 503 preserved; stop-induced & raw wc.stop() after main completed filtered) ---
   const ordCmd = (name, args = {}) => browser.execCommand(name, args, { origin: 'user', conversationId: 'stop-conv' });
@@ -428,7 +611,6 @@ app.whenReady().then(async () => {
   assert.ok(afterStopRows.some(r => r.domain === 'race-status.test' && r.summary === 'HTTP 503' && r.count === 1), 'already-observed 503 preserved on stop');
   assert.equal(afterStopRows.some(r => r.domain === 'stop-pending.test'), false, 'stop-induced pending image abort filtered');
 
-  // Raw wc.stop() AFTER main document completed MUST filter stalled subresource
   await stopWc.loadURL(url('main-complete.test', '/done'));
   await until(() => !stopWc.isLoading(), 'main-complete loaded');
   await stopWc.executeJavaScript(`const i = new Image(); i.src = ${JSON.stringify(url('raw-stop-image.test', '/stall-raw'))}; void 0`);
@@ -481,13 +663,17 @@ app.whenReady().then(async () => {
   console.log(JSON.stringify({
     pass: true,
     verified: [
-      'dual_proxy_wire_routing_and_global_mode_sync',
+      'dual_proxy_wire_routing_and_global_mode_sync_context_consistent',
       'source_removal_and_scheme_revocation_fail_closed_on_wire',
-      'setproxy_error_fail_closed',
+      'out_of_order_sync_online_stale_active_rejected',
+      'open_keepalive_stream_closed_on_revocation',
+      'ordinary_single_and_double_setproxy_reject_independent_private_sync_and_request_gate',
+      'private_double_setproxy_reject_request_gate_zero_leak_and_retry_recovery',
+      'private_single_setproxy_reject_on_mode_switch_honest_false_receipt_and_recovery',
+      'transactional_request_gate_blocks_traffic_during_lease_rebind_rollback_window',
+      'healthy_retire_clean_detach_and_failed_retire_permanent_request_gate_zero_leak_no_inherit',
+      'private_open_proxy_settings_emits_management_tab_without_private_leak',
       'dialog_openRevision_stable_across_title_changes',
-      'lease_rebind_race_atomic_rollback',
-      'concurrent_apply_and_mode_switch_serialized',
-      'close_race_and_retired_session_pac_wiped_fail_closed',
       'stop_preserves_prior_timeout_and_503_filters_stop_aborts_and_raw_stop_after_complete',
       'zero_private_api_ordinary_and_disk_leaks',
     ],

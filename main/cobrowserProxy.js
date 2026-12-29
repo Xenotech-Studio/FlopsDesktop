@@ -15,9 +15,10 @@
  *       同时永不触碰 defaultSession / flops-business-direct，保证右上角代理菜单与设置页始终可打开恢复。
  */
 
-const { app, session } = require("electron");
+const { app, session, webContents } = require("electron");
 const settings = require("./settings");
 const businessNetwork = require("./businessNetwork");
+const { installRequestGate } = require("./cobrowserWebRequest");
 const failures = require("./cobrowserProxyFailures").createFailureTracker(() => notify());
 const {
   FAIL_CLOSED_AUTO_PAC,
@@ -45,9 +46,130 @@ let routingGeneration = 0;
 let desired = state;
 let changeVersion = 0;
 let applyQueue = Promise.resolve();
+let syncSequence = 0;
+let appliedSyncSequence = 0;
+let lastAuthorizedSourcesKey = "";
+const ordinaryHolder = {
+  lastKey: "",
+  blockedGate: null,
+  applyError: "",
+  effectiveFailClosed: false,
+};
 // Live ephemeral private sessions (strictly in-memory; never persisted or exposed in publicState).
-// Map<Session, { rules: Array, onSync: Function|null, closed: boolean, lastKey: string }>
+// Map<Session, { rules: Array, onSync: Function|null, closed: boolean, lastKey: string, blockedGate: Function|null, applyError: string, effectiveFailClosed: boolean }>
 const temporarySessions = new Map();
+
+function isWebRequestUrl(details) {
+  return /^(?:https?|wss?):/i.test(String(details?.url || ""));
+}
+
+function authorizedSourcesMap(onlineSnapshot = online) {
+  const pref = activeAuthorizedPreference(onlineSnapshot);
+  const map = new Map();
+  if (pref && Array.isArray(pref.sources)) {
+    for (const s of pref.sources) map.set(s.id, s.address);
+  }
+  return map;
+}
+
+function authorizedSourcesKeyOf(onlineSnapshot = online) {
+  const map = authorizedSourcesMap(onlineSnapshot);
+  if (map.size === 0) return "";
+  return JSON.stringify([...map.entries()].sort((a, b) => a[0].localeCompare(b[0])));
+}
+
+function hasAuthorizationTightening(prevKey, nextSnapshot) {
+  const nextKey = authorizedSourcesKeyOf(nextSnapshot);
+  if (!prevKey) return false;
+  if (!nextKey) return true;
+  if (prevKey === nextKey) return false;
+  try {
+    const prevEntries = JSON.parse(prevKey);
+    const nextMap = new Map(JSON.parse(nextKey));
+    for (const [id, addr] of prevEntries) {
+      if (nextMap.get(id) !== addr) return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function isFailClosedConfig(config) {
+  if (!config || typeof config !== "object") return false;
+  if (config.proxyRules === FAIL_CLOSED_MANUAL_PROXY.proxyRules) return true;
+  if (config.mode === "pac_script" && config.pacScript === pacDataUrl(FAIL_CLOSED_AUTO_PAC)) return true;
+  return false;
+}
+
+async function closeSessionConnectionsSafe(ses) {
+  if (!ses) return;
+  try {
+    if (typeof webContents?.getAllWebContents === "function") {
+      for (const wc of webContents.getAllWebContents()) {
+        if (wc && !wc.isDestroyed() && wc.session === ses) {
+          try { wc.stop(); } catch (_e) {}
+        }
+      }
+    }
+  } catch (_e) {}
+  if (typeof ses?.closeAllConnections !== "function") return;
+  try {
+    await ses.closeAllConnections();
+  } catch (_e) {}
+}
+
+async function applyVerifiedProxyToSession(ses, config, holder, { blockDuringTransition = false, closeConnections = false, force = false } = {}) {
+  if (!ses || typeof ses.setProxy !== "function") return { ok: true, error: "" };
+  const key = JSON.stringify(config);
+  if (!force && !closeConnections && !holder.blockedGate && !holder.applyError && holder.lastKey === key) {
+    return { ok: true, error: "" };
+  }
+  const transitionGate = blockDuringTransition || closeConnections ? installRequestGate(ses, isWebRequestUrl) : null;
+  try {
+    if (closeConnections) {
+      await closeSessionConnectionsSafe(ses);
+    }
+    await ses.setProxy(config);
+    holder.lastKey = key;
+    holder.applyError = "";
+    holder.effectiveFailClosed = false;
+    if (holder.blockedGate) {
+      try { holder.blockedGate(); } catch (_e) {}
+      holder.blockedGate = null;
+    }
+    if (transitionGate) {
+      try { transitionGate(); } catch (_e) {}
+    }
+    return { ok: true, error: "" };
+  } catch (_e) {
+    // Arm persistent request gate BEFORE releasing transitionGate so ZERO requests can escape.
+    if (!holder.blockedGate) {
+      holder.blockedGate = installRequestGate(ses, isWebRequestUrl);
+    }
+    if (transitionGate) {
+      try { transitionGate(); } catch (_e2) {}
+    }
+    await closeSessionConnectionsSafe(ses);
+    try {
+      await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+      holder.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
+      holder.applyError = "proxy_apply_failed_fail_closed";
+      holder.effectiveFailClosed = true;
+      if (holder.blockedGate) {
+        try { holder.blockedGate(); } catch (_e3) {}
+        holder.blockedGate = null;
+      }
+      return { ok: false, failClosed: true, blockedByGate: false, error: holder.applyError };
+    } catch (_e4) {
+      // Double setProxy failure: KEEP holder.blockedGate armed permanently until a verified apply succeeds.
+      holder.lastKey = "";
+      holder.applyError = "proxy_apply_failed_request_blocked";
+      holder.effectiveFailClosed = true;
+      return { ok: false, failClosed: true, blockedByGate: true, error: holder.applyError };
+    }
+  }
+}
 
 // ── 账号在线方案状态（按账号严格隔离，内部缓存不可跨账号/不可越过失权或同意边界）──
 let authState = { userId: "", serverBaseUrl: "", accessToken: "", deviceId: "", accountKey: "" };
@@ -191,60 +313,106 @@ function browserSession() {
   }
 }
 
-async function applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, { force = false } = {}) {
-  if (!ses || !rec || rec.closed || typeof ses.setProxy !== "function") return false;
+async function applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, { force = false, blockDuringTransition = false, closeConnections = false } = {}) {
+  if (!ses || !rec || rec.closed || typeof ses.setProxy !== "function") return { ok: true, error: "" };
   const config = temporaryProxyConfigOf(rec.rules, cfg, onlineSnapshot);
-  const key = JSON.stringify(config);
-  if (!force && rec.lastKey === key) return true;
-  try {
-    await ses.setProxy(config);
-    if (rec.closed) return false;
-    rec.lastKey = key;
-    return true;
-  } catch (_e) {
-    // Fail-closed: never silently leave stale or revoked proxy configuration active.
-    try {
-      await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
-      rec.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
-    } catch (_e2) {}
-    return false;
-  }
+  const res = await applyVerifiedProxyToSession(ses, config, rec, {
+    force,
+    blockDuringTransition: blockDuringTransition || isFailClosedConfig(config),
+    closeConnections,
+  });
+  return res;
 }
 
-async function syncAllTemporarySessions(cfg, onlineSnapshot, { force = false } = {}) {
+async function syncAllTemporarySessions(cfg, onlineSnapshot, { force = false, blockDuringTransition = false, closeConnections = false, notifySessions = true } = {}) {
+  let allOk = true;
+  let firstError = "";
   for (const [ses, rec] of [...temporarySessions.entries()]) {
     if (rec.closed) {
       temporarySessions.delete(ses);
       continue;
     }
-    await applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, { force });
-    if (!rec.closed) {
+    const res = await applySingleTemporarySession(ses, rec, cfg, onlineSnapshot, {
+      force,
+      blockDuringTransition,
+      closeConnections,
+    });
+    if (!res.ok) {
+      allOk = false;
+      if (!firstError) firstError = res.error || "proxy_apply_failed";
+    }
+    if (notifySessions && !rec.closed) {
       try {
         rec.onSync?.();
       } catch (_e) {}
     }
   }
+  return { ok: allOk, error: firstError };
 }
 
-async function applyCurrent({ force = false, cfg = state, onlineSnapshot = online } = {}) {
+function notifyAllTemporarySessions() {
+  for (const [ses, rec] of [...temporarySessions.entries()]) {
+    if (rec.closed) {
+      temporarySessions.delete(ses);
+      continue;
+    }
+    try {
+      rec.onSync?.();
+    } catch (_e) {}
+  }
+}
+
+async function applyOrdinarySession(cfg, onlineSnapshot, { force = false, blockDuringTransition = false, closeConnections = false } = {}) {
   const ses = browserSession();
-  if (!ses) return false;
+  if (!ses) return { ok: false, error: "session_unavailable" };
   const { config, pac } = proxyConfigOf(cfg, onlineSnapshot);
   const key = JSON.stringify(config);
-  let ok = true;
-  if (force || applied.key !== key) {
-    try {
-      await ses.setProxy(config);
-      applied = { key, pac };
-      routingGeneration += 1;
-    } catch (_e) {
-      ok = false;
-    }
+  const prevKey = applied.key;
+  const res = await applyVerifiedProxyToSession(ses, config, ordinaryHolder, {
+    force: force || applied.key !== key,
+    blockDuringTransition: blockDuringTransition || isFailClosedConfig(config),
+    closeConnections,
+  });
+  if (res.ok) {
+    applied = { key, pac };
+    if (prevKey !== key || force) routingGeneration += 1;
+  } else {
+    applied = { key: ordinaryHolder.lastKey, pac: "" };
   }
-  if (ok) {
-    await syncAllTemporarySessions(cfg, onlineSnapshot, { force });
+  return res;
+}
+
+async function applyCurrent({ force = false, cfg = state, onlineSnapshot = online, syncTemporary = true, notifySessions = true } = {}) {
+  const tightening = hasAuthorizationTightening(lastAuthorizedSourcesKey, onlineSnapshot);
+  const ordinaryConfig = proxyConfigOf(cfg, onlineSnapshot).config;
+  const closeConnections = tightening || isFailClosedConfig(ordinaryConfig);
+  const blockDuringTransition = closeConnections;
+
+  // Independently apply to ordinary AND all live temporary sessions so an ordinary
+  // setProxy failure can NEVER skip private revocation / fail-closed protection.
+  const ordinaryRes = await applyOrdinarySession(cfg, onlineSnapshot, {
+    force,
+    blockDuringTransition,
+    closeConnections,
+  });
+  let privateRes = { ok: true, error: "" };
+  if (syncTemporary) {
+    privateRes = await syncAllTemporarySessions(cfg, onlineSnapshot, {
+      force: force || tightening,
+      blockDuringTransition,
+      closeConnections,
+      notifySessions,
+    });
   }
-  return ok;
+  if (ordinaryRes.ok && privateRes.ok) {
+    lastAuthorizedSourcesKey = authorizedSourcesKeyOf(onlineSnapshot);
+  }
+  return {
+    ok: ordinaryRes.ok && privateRes.ok,
+    ordinaryOk: ordinaryRes.ok,
+    privateOk: privateRes.ok,
+    error: ordinaryRes.error || privateRes.error || "",
+  };
 }
 
 // ── 对外状态 ─────────────────────────────────────────────────────────────────
@@ -362,6 +530,8 @@ function publicState(tabId = null) {
     mode: state.mode,
     manualSourceId: chosenManual ? chosenManual.id : state.manualSourceId,
     manualSource: chosenManual ? { ...chosenManual } : null,
+    applyError: ordinaryHolder.applyError,
+    blockedByRequestGate: Boolean(ordinaryHolder.blockedGate),
     buttonEnabled,
     failureTabId: tabId,
     failures: failures.list(tabId),
@@ -412,40 +582,48 @@ function changeConfig(next) {
     if (version !== changeVersion) return false;
     await new Promise((resolve) => setTimeout(resolve, 100));
     if (version !== changeVersion) return false;
-    const ok = await applyCurrent({ force: true, cfg: next });
+    const res = await applyCurrent({ force: true, cfg: next, syncTemporary: false });
     if (version !== changeVersion) return false;
-    if (ok) {
+    let finalOk = res.ordinaryOk;
+    if (res.ordinaryOk) {
+      // Commit state BEFORE syncing temporary sessions so temporaryProxyContext()
+      // publishes the matching new mode (never stale pre-switch mode).
       state = next;
       persist();
+      const privRes = await syncAllTemporarySessions(state, online, { force: true, notifySessions: true });
+      finalOk = res.ordinaryOk && privRes.ok;
       try {
         deps.onApplied?.(context);
       } catch {}
     } else {
-      await applyCurrent({ force: true, cfg: state });
+      await applyCurrent({ force: true, cfg: state, syncTemporary: true, notifySessions: true });
       if (version === changeVersion) desired = state;
     }
     if (version === changeVersion) deps.onSettled?.();
     notify();
-    return ok;
+    return finalOk;
   });
   applyQueue = task.catch(() => {});
   return task;
 }
 
 /** 仅当方案变化导致当前有效代理配置变更时重下发（绝不改动 mode，且绝不取消进行中的用户 mode/source 切换）。 */
-function applyOnlineChange() {
+function applyOnlineChange(expectedSeq = null) {
   const task = applyQueue.then(async () => {
+    if (expectedSeq != null && expectedSeq < appliedSyncSequence) {
+      return { ok: false, stale: true, error: "stale_sync" };
+    }
     const context = state.mode !== "direct" ? deps.captureRefresh?.() : null;
     const prevKey = applied.key;
-    const ok = await applyCurrent({ force: false, cfg: state, onlineSnapshot: online });
-    if (ok && applied.key !== prevKey && state.mode !== "direct") {
+    const res = await applyCurrent({ force: false, cfg: state, onlineSnapshot: online, syncTemporary: true, notifySessions: true });
+    if (res.ordinaryOk && applied.key !== prevKey && state.mode !== "direct") {
       try {
         deps.onApplied?.(context);
       } catch {}
     }
     deps.onSettled?.();
     notify();
-    return ok;
+    return res;
   });
   applyQueue = task.catch(() => {});
   return task;
@@ -513,20 +691,23 @@ async function maybeAutoInitializeForAuto() {
   if (autoInitInflight) return autoInitInflight;
 
   const gen = authGeneration;
+  const seq = ++syncSequence;
   const run = (async () => {
     const res = await onlineClient.autoInitialize();
-    if (gen !== authGeneration) return false;
+    if (gen !== authGeneration || seq < appliedSyncSequence) return false;
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
+        appliedSyncSequence = seq;
         online.synced = false;
         online.owned = [];
         online.active = emptyActive();
         accountCache.clear(key);
         online.syncError = res.error || "鉴权失败";
-        await applyOnlineChange();
+        await applyOnlineChange(seq);
       }
       return false;
     }
+    appliedSyncSequence = seq;
     const data = res.data || {};
     online.userId = String(data.user_id || authState.userId || "");
     online.owned = Array.isArray(data.owned) ? data.owned.map(normalizeOnlinePreference).filter(Boolean) : [];
@@ -534,7 +715,13 @@ async function maybeAutoInitializeForAuto() {
     online.synced = true;
     online.syncError = "";
     accountCache.write(key, online);
-    await applyOnlineChange();
+    const applyRes = await applyOnlineChange(seq);
+    if (!applyRes?.ok) {
+      online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
+      notify();
+      notifyAllTemporarySessions();
+      return false;
+    }
     return true;
   })();
   autoInitInflight = run;
@@ -574,17 +761,25 @@ async function setAuth(payload = {}) {
 
   if (!nextKey) {
     authGeneration += 1;
+    appliedSyncSequence = ++syncSequence;
     syncInflight = null;
     autoInitInflight = null;
     if (prevAccountKey) accountCache.clear(prevAccountKey);
     resetOnlineState(false);
-    await applyOnlineChange();
+    const applyRes = await applyOnlineChange(appliedSyncSequence);
+    if (!applyRes?.ok) {
+      online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
+      notify();
+      notifyAllTemporarySessions();
+      return { ok: false, connected: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", state: publicState() };
+    }
     return { ok: true, connected: false, state: publicState() };
   }
 
   if (accountChanged) {
     // 切换账号时立即清空上一个账号的内存态，并仅按新账号 key 读取该账号自身的内部缓存（绝不串账号）。
     authGeneration += 1;
+    appliedSyncSequence = ++syncSequence;
     syncInflight = null;
     autoInitInflight = null;
     resetOnlineState(true);
@@ -594,7 +789,7 @@ async function setAuth(payload = {}) {
       online.owned = cached.owned;
       online.active = cached.active;
     }
-    await applyOnlineChange();
+    await applyOnlineChange(appliedSyncSequence);
   } else if (!credsChanged && online.connected && online.synced && !online.syncError) {
     if (desired.mode === "auto") await maybeAutoInitializeForAuto();
     return { ok: true, connected: true, state: publicState() };
@@ -606,17 +801,23 @@ async function setAuth(payload = {}) {
 async function syncOnline() {
   const key = authState.accountKey;
   if (!key) {
+    appliedSyncSequence = ++syncSequence;
     resetOnlineState(false);
-    await applyOnlineChange();
+    await applyOnlineChange(appliedSyncSequence);
     return { ok: false, error: "未登录", state: publicState() };
   }
   const gen = authGeneration;
+  const seq = ++syncSequence;
   const run = (async () => {
     online.connected = true;
     online.loading = true;
     notify();
     const res = await onlineClient.fetchState();
-    if (gen !== authGeneration) return { ok: false, stale: true, state: publicState() };
+    // Reject stale out-of-order responses BEFORE mutating memory, cache, or PAC.
+    if (gen !== authGeneration || seq < appliedSyncSequence) {
+      return { ok: false, stale: true, state: publicState() };
+    }
+    appliedSyncSequence = seq;
     online.loading = false;
     if (!res.ok) {
       online.synced = false;
@@ -627,8 +828,14 @@ async function syncOnline() {
         accountCache.clear(key);
       }
       online.syncError = res.error || "同步失败";
-      await applyOnlineChange();
-      return { ok: false, status: res.status, error: online.syncError, state: publicState() };
+      const applyRes = await applyOnlineChange(seq);
+      return {
+        ok: false,
+        status: res.status,
+        error: online.syncError,
+        ...(applyRes?.ok ? {} : { applyError: applyRes?.error || "proxy_apply_failed" }),
+        state: publicState(),
+      };
     }
     const data = res.data || {};
     online.userId = String(data.user_id || authState.userId || "");
@@ -637,7 +844,13 @@ async function syncOnline() {
     online.synced = true;
     online.syncError = "";
     accountCache.write(key, online);
-    await applyOnlineChange();
+    const applyRes = await applyOnlineChange(seq);
+    if (!applyRes?.ok) {
+      online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
+      notify();
+      notifyAllTemporarySessions();
+      return { ok: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", state: publicState() };
+    }
     if (desired.mode === "auto" && online.active.status === "none" && online.active.has_selection === false) {
       await maybeAutoInitializeForAuto();
     }
@@ -659,7 +872,10 @@ async function createPreference(payload = {}) {
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
   const pref = normalizeOnlinePreference(res.data.preference);
-  await syncOnline();
+  const syncRes = await syncOnline();
+  if (syncRes?.applyError) {
+    return { ok: false, preference: pref, error: syncRes.error, applyError: syncRes.applyError, state: publicState() };
+  }
   return { ok: true, preference: pref, state: publicState() };
 }
 
@@ -671,7 +887,10 @@ async function updatePreference(id, payload = {}) {
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
   const pref = normalizeOnlinePreference(res.data.preference);
-  await syncOnline();
+  const syncRes = await syncOnline();
+  if (syncRes?.applyError) {
+    return { ok: false, preference: pref, error: syncRes.error, applyError: syncRes.applyError, state: publicState() };
+  }
   return { ok: true, preference: pref, state: publicState() };
 }
 
@@ -680,7 +899,10 @@ async function deletePreference(id) {
   const res = await onlineClient.remove(id);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
-  await syncOnline();
+  const syncRes = await syncOnline();
+  if (syncRes?.applyError) {
+    return { ok: false, deleted: true, error: syncRes.error, applyError: syncRes.applyError, state: publicState() };
+  }
   return { ok: true, deleted: true, state: publicState() };
 }
 
@@ -697,7 +919,10 @@ async function createToken(id, label = "") {
   const res = await onlineClient.createToken(id, label);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换" };
   if (!res.ok) return { ok: false, status: res.status, error: res.error };
-  await syncOnline();
+  const syncRes = await syncOnline();
+  if (syncRes?.applyError) {
+    return { ok: false, token: res.data.token, share_token: res.data.share_token, error: syncRes.error, applyError: syncRes.applyError, state: publicState() };
+  }
   return { ok: true, token: res.data.token, share_token: res.data.share_token, state: publicState() };
 }
 
@@ -706,7 +931,10 @@ async function revokeToken(id, tokenId) {
   const res = await onlineClient.revokeToken(id, tokenId);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换" };
   if (!res.ok) return { ok: false, status: res.status, error: res.error };
-  await syncOnline();
+  const syncRes = await syncOnline();
+  if (syncRes?.applyError) {
+    return { ok: false, token: res.data.token, error: syncRes.error, applyError: syncRes.applyError, state: publicState() };
+  }
   return { ok: true, token: res.data.token, state: publicState() };
 }
 
@@ -726,41 +954,68 @@ async function previewShare({ preferenceId, shareToken } = {}) {
 /** 激活在线方案（绝不偷偷切换当前本机运行模式 direct/proxy/auto）。 */
 async function activatePreference({ preferenceId, shareToken, approvedAddresses } = {}) {
   const gen = authGeneration;
+  const seq = ++syncSequence;
   const key = authState.accountKey;
   const res = await onlineClient.activate(preferenceId, shareToken, approvedAddresses);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
+  if (seq < appliedSyncSequence) return { ok: false, stale: true, state: publicState() };
+  appliedSyncSequence = seq;
   online.active = normalizeActiveState(res.data.active);
   online.syncError = "";
   if (key) accountCache.write(key, online);
-  await applyOnlineChange();
+  const applyRes = await applyOnlineChange(seq);
+  if (!applyRes?.ok) {
+    online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
+    notify();
+    notifyAllTemporarySessions();
+    return { ok: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
+  }
   return { ok: true, active: online.active, state: publicState() };
 }
 
 /** 接收者显式确认共享方案变更后的新代理地址（绝不改动本机运行模式）。 */
 async function approveActiveAddresses({ approvedAddresses } = {}) {
   const gen = authGeneration;
+  const seq = ++syncSequence;
   const key = authState.accountKey;
   const res = await onlineClient.approveActiveAddresses(approvedAddresses);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
+  if (seq < appliedSyncSequence) return { ok: false, stale: true, state: publicState() };
+  appliedSyncSequence = seq;
   online.active = normalizeActiveState(res.data.active);
   online.syncError = "";
   if (key) accountCache.write(key, online);
-  await applyOnlineChange();
+  const applyRes = await applyOnlineChange(seq);
+  if (!applyRes?.ok) {
+    online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
+    notify();
+    notifyAllTemporarySessions();
+    return { ok: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
+  }
   return { ok: true, active: online.active, state: publicState() };
 }
 
 async function deactivatePreference() {
   const gen = authGeneration;
+  const seq = ++syncSequence;
   const key = authState.accountKey;
   const res = await onlineClient.deactivate();
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
+  if (seq < appliedSyncSequence) return { ok: false, stale: true, state: publicState() };
+  appliedSyncSequence = seq;
   online.active = normalizeActiveState(res.data.active);
   online.syncError = "";
   if (key) accountCache.write(key, online);
-  await applyOnlineChange();
+  const applyRes = await applyOnlineChange(seq);
+  if (!applyRes?.ok) {
+    online.syncError = "代理配置下发失败，已阻断未安全生效的请求";
+    notify();
+    notifyAllTemporarySessions();
+    return { ok: false, error: online.syncError, applyError: applyRes?.error || "proxy_apply_failed", active: online.active, state: publicState() };
+  }
   return { ok: true, active: online.active, state: publicState() };
 }
 
@@ -952,18 +1207,23 @@ function temporaryProxyConfigOf(tempRules = [], cfg = state, onlineSnapshot = on
   return { mode: "pac_script", pacScript: pacDataUrl(pac) };
 }
 
-function temporaryProxyContext() {
+function temporaryProxyContext(ses = null) {
   const pref = activeAuthorizedPreference(online);
   const effectiveAuto = buildEffectiveAutoSummary();
   const sources = pref ? pref.sources.map((s) => ({ id: s.id, name: s.name })) : [];
-  const failClosed = state.mode !== "direct" && !pref;
+  const rec = ses ? temporarySessions.get(ses) : null;
+  const policyFailClosed = state.mode !== "direct" && !pref;
+  const applyError = rec?.applyError || "";
+  const failClosed = Boolean(policyFailClosed || rec?.effectiveFailClosed || rec?.blockedGate);
   return {
     mode: state.mode,
     ephemeral: true,
     failClosed,
+    applyError,
+    blockedByRequestGate: Boolean(rec?.blockedGate),
     sources,
     effectiveAuto: {
-      kind: failClosed ? effectiveAuto.kind : "online_active",
+      kind: policyFailClosed ? effectiveAuto.kind : "online_active",
       readonly: false,
       sources,
     },
@@ -977,34 +1237,67 @@ function enqueueProxyTask(fn) {
 }
 
 function registerTemporarySession(ses, { onSync = null, validate = null } = {}) {
-  const rec = { rules: [], onSync: typeof onSync === "function" ? onSync : null, closed: false, lastKey: "" };
+  const rec = {
+    rules: [],
+    onSync: typeof onSync === "function" ? onSync : null,
+    closed: false,
+    lastKey: "",
+    blockedGate: null,
+    applyError: "",
+    effectiveFailClosed: false,
+  };
+  // Arm request gate immediately before initial proxy setup completes so zero traffic can escape unconfigured.
+  const initGate = installRequestGate(ses, isWebRequestUrl);
   temporarySessions.set(ses, rec);
   return enqueueProxyTask(async () => {
+    const releaseInit = () => { try { initGate(); } catch (_e) {} };
     if (rec.closed || (typeof validate === "function" && !validate())) {
       rec.closed = true;
       temporarySessions.delete(ses);
       if (typeof ses?.setProxy === "function") {
-        try { await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY }); } catch (_e) {}
+        try {
+          await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+          releaseInit();
+        } catch (_e) {
+          // Keep initGate armed on failed retirement of aborted session.
+        }
+      } else {
+        releaseInit();
       }
       return { ok: false, stale: true };
     }
-    if (typeof ses?.setProxy !== "function") return { ok: true };
+    if (typeof ses?.setProxy !== "function") {
+      releaseInit();
+      return { ok: true };
+    }
     const config = temporaryProxyConfigOf(rec.rules, state, online);
-    try {
-      await ses.setProxy(config);
-    } catch (_e) {
+    const res = await applyVerifiedProxyToSession(ses, config, rec, {
+      force: true,
+      blockDuringTransition: true,
+      closeConnections: false,
+    });
+    if (!res.ok) {
       rec.closed = true;
       temporarySessions.delete(ses);
-      try { await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY }); } catch (_e2) {}
-      return { ok: false };
+      // If fallback also failed, rec.blockedGate is already armed; keep protection intact.
+      if (!rec.blockedGate && res.blockedByGate) {
+        rec.blockedGate = installRequestGate(ses, isWebRequestUrl);
+      }
+      releaseInit();
+      return { ok: false, error: res.error };
     }
     if (rec.closed || (typeof validate === "function" && !validate())) {
       rec.closed = true;
       temporarySessions.delete(ses);
-      try { await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY }); } catch (_e) {}
+      try {
+        await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
+        releaseInit();
+      } catch (_e) {
+        // Keep initGate armed permanently if fail-closed setProxy rejects.
+      }
       return { ok: false, stale: true };
     }
-    rec.lastKey = JSON.stringify(config);
+    releaseInit();
     return { ok: true };
   });
 }
@@ -1030,40 +1323,47 @@ function updateTemporarySessionRules(ses, nextRules, { validate = null, target =
     const prevRules = rec.rules;
     const nextConfig = temporaryProxyConfigOf(normalized, state, online);
     if (typeof ses?.setProxy === "function") {
+      // Transactional request gate: NO request may escape through an uncommitted PAC
+      // between setProxy(nextConfig) and post-await lease validation / rollback.
+      const releaseTxGate = installRequestGate(ses, isWebRequestUrl);
+      let applyErr = null;
       try {
         await ses.setProxy(nextConfig);
-      } catch (_e) {
-        // Restore prior valid routing on failure; fail-closed if rollback fails.
-        const rollbackConfig = temporaryProxyConfigOf(prevRules, state, online);
-        try {
-          await ses.setProxy(rollbackConfig);
-          rec.lastKey = JSON.stringify(rollbackConfig);
-        } catch (_e2) {
-          try {
-            await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
-            rec.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
-          } catch (_e3) {}
-        }
-        return { ok: false };
+      } catch (err) {
+        applyErr = err;
       }
-      // Atomic post-await validation: if lease changed while setProxy was suspended,
-      // roll back to prior valid PAC so receipt and live routing stay strictly consistent.
       if (rec.closed) {
+        // retireTemporarySession already armed its own gate synchronously before marking closed.
+        try { releaseTxGate(); } catch (_e) {}
         return { ok: false, stale: true };
       }
-      if (typeof validate === "function" && !validate()) {
+      const leaseValid = typeof validate !== "function" || validate();
+      if (applyErr || !leaseValid) {
+        // Roll back while releaseTxGate remains armed; close connections if needed.
         const rollbackConfig = temporaryProxyConfigOf(prevRules, state, online);
-        try {
-          await ses.setProxy(rollbackConfig);
-          rec.lastKey = JSON.stringify(rollbackConfig);
-        } catch (_e) {
-          try {
-            await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
-            rec.lastKey = JSON.stringify(FAIL_CLOSED_MANUAL_PROXY);
-          } catch (_e2) {}
-        }
-        return { ok: false, stale: true };
+        const rollbackRes = await applyVerifiedProxyToSession(ses, rollbackConfig, rec, {
+          force: true,
+          blockDuringTransition: true,
+          closeConnections: true,
+        });
+        try { releaseTxGate(); } catch (_e) {}
+        try { rec.onSync?.(); } catch (_e) {}
+        return {
+          ok: false,
+          stale: !leaseValid,
+          error: rollbackRes.ok ? "" : rollbackRes.error,
+        };
       }
+      rec.rules = normalized;
+      rec.lastKey = JSON.stringify(nextConfig);
+      rec.applyError = "";
+      rec.effectiveFailClosed = false;
+      if (rec.blockedGate) {
+        try { rec.blockedGate(); } catch (_e) {}
+        rec.blockedGate = null;
+      }
+      try { releaseTxGate(); } catch (_e) {}
+      return { ok: true };
     }
     rec.rules = normalized;
     rec.lastKey = JSON.stringify(nextConfig);
@@ -1073,20 +1373,35 @@ function updateTemporarySessionRules(ses, nextRules, { validate = null, target =
 
 function retireTemporarySession(ses) {
   const rec = temporarySessions.get(ses);
+  let existingBlockedGate = null;
   if (rec) {
     rec.closed = true;
     rec.rules = [];
     rec.onSync = null;
+    existingBlockedGate = rec.blockedGate;
+    rec.blockedGate = null;
     temporarySessions.delete(ses);
   }
+  // Synchronously arm retirement gate BEFORE queuing setProxy so ZERO requests can escape
+  // during close race OR permanently if setProxy(FAIL_CLOSED) rejects.
+  const releaseRetireGate = installRequestGate(ses, isWebRequestUrl);
   return enqueueProxyTask(async () => {
-    if (typeof ses?.setProxy !== "function") return true;
-    // Purge private PAC from Chromium's native ProxyResolutionService and fail-closed.
+    await closeSessionConnectionsSafe(ses);
+    if (typeof ses?.setProxy !== "function") {
+      try { existingBlockedGate?.(); } catch (_e) {}
+      try { releaseRetireGate(); } catch (_e) {}
+      return { ok: true, blockedByGate: false };
+    }
     try {
       await ses.setProxy({ ...FAIL_CLOSED_MANUAL_PROXY });
-      return true;
+      // Native fail-closed proxy verified installed -> cleanly release gates (detaching webRequest).
+      try { existingBlockedGate?.(); } catch (_e) {}
+      try { releaseRetireGate(); } catch (_e) {}
+      return { ok: true, blockedByGate: false };
     } catch (_e) {
-      return false;
+      // setProxy failed on retirement: KEEP releaseRetireGate permanently armed so ZERO traffic escapes.
+      try { existingBlockedGate?.(); } catch (_e2) {}
+      return { ok: false, blockedByGate: true, error: "retire_set_proxy_failed_request_blocked" };
     }
   });
 }

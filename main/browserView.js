@@ -12711,7 +12711,8 @@ function registerIpcHandlers(ipcMain) {
     registerProxy: (ses, opts) => cobrowserProxy.registerTemporarySession(ses, opts),
     updateProxyRules: (ses, rules, opts) => cobrowserProxy.updateTemporarySessionRules(ses, rules, opts),
     retireProxy: ses => cobrowserProxy.retireTemporarySession(ses),
-    getProxyContext: () => cobrowserProxy.temporaryProxyContext(),
+    openProxySettings: cid => emitOpenManagementTab({ conversationId: groupKeyOf(cid), kind: 'settings', subpage: 'proxy', origin: '', targetWindowId: null }),
+    getProxyContext: ses => cobrowserProxy.temporaryProxyContext(ses),
     presentationChanged: () => { if (embeddedPrivateBrowser?.blocksOrdinary()) hideChromeView('private-presentation'); applyBounds(); },
   });
   // User-only entry: no browser:command / HTTP bridge / relay route. Private views
