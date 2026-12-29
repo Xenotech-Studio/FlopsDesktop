@@ -225,6 +225,7 @@ import {
   cowriterChatMainOuterWidthPx,
   COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX,
   COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+  COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
 } from "../lib/cowriterLayoutStorage.js";
 import {
   THREE_COL_FIT_TREE_MIN_PX as COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX,
@@ -283,10 +284,9 @@ import {
   resolveMidGenerationPrimaryAction,
 } from "../utils/composerInterjectionShortcut.mjs";
 
-/** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage 与偏置参数（默认/上下限见 cowriterThreeColFit.js） */
+/** 外置目录宽度 localStorage 与内联抽屉宽比（默认/上下限见 cowriterThreeColFit.js） */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
 const COWRITER_INLINE_TREE_MAX_RATIO = 0.86;
-const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 /**
  * 抽屉(全部对话侧栏)开/合的 .conv-sidebar 宽度过渡时长(conversation-sidebar.css = 0.18s)+ 缓冲。
  * 过渡窗口内冻结 .chat-body / .chat-body-main 的逐帧 RO setState，窗口结束后量一次最终宽度提交。
@@ -3277,15 +3277,6 @@ function ChatConversationPanel({
     if (base <= 0) return 0;
     return base;
   }, [cowriterStableRowWidthPx, chatBodyRowWidthPx]);
-  /**
-   * 当前可见行宽（已扣抽屉）= 全宽 - 即时 convSidebarOpenWidthPx。
-   * CSS 侧抽屉开合不改 .chat-body 宽（push-overflow），本减法就是窗口内实际可见的行宽，
-   * 抽屉开合即时一步变化，无 200ms 滞后。group padding（可见区内居中）用它。
-   */
-  const cowriterLayoutRowWidthPx = useMemo(() => {
-    if (cowriterFullRowWidthPx <= 0) return 0;
-    return Math.max(0, cowriterFullRowWidthPx - convSidebarOpenWidthPx);
-  }, [cowriterFullRowWidthPx, convSidebarOpenWidthPx]);
 
   // 首测后把稳定宽度同步一次，之后由 ResizeObserver 的 200ms 防抖接管
   useEffect(() => {
@@ -3596,6 +3587,7 @@ function ChatConversationPanel({
         cowriterChatResizeStartUserPx.current + deltaX,
         mainW > 0 ? mainW : undefined,
         COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+        COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
       );
       cowriterChatContentUserPxRef.current = next;
       setCowriterChatContentUserPx(next);
@@ -10572,6 +10564,7 @@ function ChatConversationPanel({
       cowriterChatContentUserPx,
       chatBodyMainWidthPx,
       COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
     );
   }, [leftPaneLayoutActive, cowriterChatContentUserPx, chatBodyMainWidthPx]);
 
@@ -10581,17 +10574,27 @@ function ChatConversationPanel({
     const cap = maxCowriterChatContentWidthForMainPx(
       chatBodyMainWidthPx,
       COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
     );
     return effectiveCowriterChatContentMaxPx < cap;
-  }, [cowriterVisible, chatBodyMainWidthPx, effectiveCowriterChatContentMaxPx]);
+  }, [leftPaneVisible, chatBodyMainWidthPx, effectiveCowriterChatContentMaxPx]);
 
   const showCowriterChatColumnResizeHandle =
     leftPaneVisible &&
     (cowriterChatContentResizing || cowriterChatColumnResizeHandleEligible);
 
   const cowriterChatMainLayoutOuterPx = useMemo(
-    () => cowriterChatMainOuterWidthPx(effectiveCowriterChatContentMaxPx, COWRITER_DESKTOP_CHAT_INLINE_PAD_PX),
-    [effectiveCowriterChatContentMaxPx],
+    () =>
+      cowriterChatMainOuterWidthPx(
+        clampCowriterChatContentMaxWidthPx(
+          cowriterChatContentUserPx,
+          0,
+          COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+        ),
+        COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+        COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
+      ),
+    [cowriterChatContentUserPx],
   );
 
   const transportPubkeyCacheRef = useRef({ base: "", pem: "" });
@@ -10665,8 +10668,10 @@ function ChatConversationPanel({
   }, [cowriterActiveDocId, cowriterExternalTreeManager]);
 
   /**
-   * 与 FlopsWeb Chat.jsx 一致：外置树阈值与偏置留白。
-   * CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx（正文 max-width + 左右 inline pad）。
+   * 外置目录列阈值：严格按真实物理 CSS 占宽判定（不含任何虚拟预留）。
+   * - DOC_SHELL_MARGIN_H = 28（外置目录左缘 --chat-doc-composer-inline 16px，与顶栏全局侧栏按钮对齐 + 文档↔对话间距 12px）
+   * - TREE_OCCUPY_W = 目录宽 + 1px margin-right（wide-tree 下文档壳 margin-left 为 0）
+   * - CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx（用户聊天正文宽 + 左右 10px inline pad + 9px 滚动条槽）
    */
   const cowriterWideTreeActive = useMemo(() => {
     // 三态泛化：cowriter 为文档树，coplanner/cocoder 为目录侧栏；宽度几何对三者通用，
@@ -10679,8 +10684,8 @@ function ChatConversationPanel({
     }
     const rowW = cowriterFullRowWidthPx;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
-    const DOC_SHELL_MARGIN_H = 40;
-    const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
+    const DOC_SHELL_MARGIN_H = 28;
+    const TREE_OCCUPY_W = cowriterExternalTreeWidth + 1;
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
     return rowW >= totalNeeded;
@@ -10711,6 +10716,7 @@ function ChatConversationPanel({
       currentChatContentPx: cowriterChatContentUserPx,
       maxPanePx: maxCowriterPaneWidthForRow(cowriterFullRowWidthPx, cowriterChromeTextPreset, ""),
       inlinePadPx: COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      scrollbarGutterPx: COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
     });
   }, [
     normalWidthThreeColFitEligible,
@@ -10744,7 +10750,7 @@ function ChatConversationPanel({
   const treeDrawerPinAction = useMemo(() => {
     if (!normalWidthThreeColFitEligible) return null;
     const canFit = Boolean(normalWidthThreeColFit?.canFit);
-    const minRowW = normalWidthThreeColFit?.minRowWidth || 872;
+    const minRowW = normalWidthThreeColFit?.minRowWidth || 858;
     return (
       <button
         type="button"
@@ -10774,25 +10780,9 @@ function ChatConversationPanel({
       ? "capsule"
       : "menu";
 
-  const cowriterGroupPaddingLeft = useMemo(() => {
-    if (!leftPaneLayoutActive) return 0;
-    const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
-    const DOC_SHELL_MARGIN_H = 40;
-    const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
-    const groupW = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
-    const freeSpace = cowriterLayoutRowWidthPx - groupW;
-    if (freeSpace <= 0) return 0;
-    const maxDiff = COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX;
-    if (maxDiff === 0) {
-      return freeSpace / 2;
-    }
-    const threshold = maxDiff * 3;
-    if (freeSpace < threshold) {
-      return freeSpace / 3;
-    } else {
-      return (freeSpace - maxDiff) / 2;
-    }
-  }, [leftPaneLayoutActive, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, cowriterLayoutRowWidthPx, cowriterChatMainLayoutOuterPx]);
+  // 左侧外缘统一与顶栏全局侧栏按钮对齐（--chat-doc-composer-inline: 16px，与 CoBrowser 一致）；
+  // 不再按 1:2 偏置右移，右侧对话列可沿剩余宽度展宽至物理右侧留白（inline pad + 滚动条槽）。
+  const cowriterGroupPaddingLeft = useMemo(() => 0, []);
 
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;

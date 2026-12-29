@@ -215,7 +215,7 @@
     var(--chat-cowriter-inline-pad) +
       min(
         var(--chat-content-max-width),
-        100% - 2 * var(--chat-cowriter-inline-pad)
+        100% - 2 * var(--chat-cowriter-inline-pad) - var(--chat-main-scrollbar-gutter, 9px)
       ) +
       var(--chat-cowriter-resize-handle-gap, 12px)
   );
@@ -273,7 +273,7 @@
   width: var(--cowriter-external-tree-width, 240px);
   min-width: var(--cowriter-external-tree-width, 240px);
   max-width: var(--cowriter-external-tree-width, 240px);
-  margin-left: var(--cowriter-group-padding-left, 0px);
+  margin-left: calc(var(--chat-doc-composer-inline) + var(--cowriter-group-padding-left, 0px));
   margin-top: var(--chat-cowriter-split-top-edge);
   margin-bottom: var(--chat-doc-composer-bottom);
   margin-right: 1px;

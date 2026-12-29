@@ -98,6 +98,8 @@ export const COWRITER_CHAT_CONTENT_MIN_PX = 360;
 export const COWRITER_CHAT_CONTENT_HARD_MAX_PX = 1200;
 /** 须与 cowriter-desktop.css `.chat-body--cowriter` 下 `--chat-cowriter-inline-pad` 一致 */
 export const COWRITER_DESKTOP_CHAT_INLINE_PAD_PX = 10;
+/** 须与 app.css `.chat-area` `--chat-area-scrollbar-gutter` / cowriter-desktop.css `--chat-main-scrollbar-gutter` 一致 */
+export const COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX = 9;
 
 export function readCowriterChatContentMaxWidthFromStorage() {
   try {
@@ -125,11 +127,13 @@ export function clampCowriterChatContentMaxWidthPx(
   userPx,
   mainInnerWidthPx,
   inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+  scrollbarGutterPx = 0,
 ) {
   const min = COWRITER_CHAT_CONTENT_MIN_PX;
+  const gutter = Math.max(0, Number(scrollbarGutterPx) || 0);
   const maxByMain =
     mainInnerWidthPx > 0
-      ? Math.max(0, Math.floor(mainInnerWidthPx - 2 * inlinePadPx))
+      ? Math.max(0, Math.floor(mainInnerWidthPx - 2 * inlinePadPx - gutter))
       : COWRITER_CHAT_CONTENT_HARD_MAX_PX;
   const max = Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
   const x = Math.round(Number(userPx));
@@ -142,17 +146,21 @@ export function clampCowriterChatContentMaxWidthPx(
 export function maxCowriterChatContentWidthForMainPx(
   mainInnerWidthPx,
   inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+  scrollbarGutterPx = 0,
 ) {
   if (mainInnerWidthPx <= 0) return 0;
-  const maxByMain = Math.max(0, Math.floor(mainInnerWidthPx - 2 * inlinePadPx));
+  const gutter = Math.max(0, Number(scrollbarGutterPx) || 0);
+  const maxByMain = Math.max(0, Math.floor(mainInnerWidthPx - 2 * inlinePadPx - gutter));
   return Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
 }
 
 export function cowriterChatMainOuterWidthPx(
   contentMaxPx,
   inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+  scrollbarGutterPx = 0,
 ) {
-  return Math.round(Number(contentMaxPx)) + 2 * inlinePadPx;
+  const gutter = Math.max(0, Math.round(Number(scrollbarGutterPx) || 0));
+  return Math.round(Number(contentMaxPx)) + 2 * inlinePadPx + gutter;
 }
 
 /** 与 cowriter-desktop.css 中 `.chat-body--cowriter .chat-body-main` 期望的最小宽度一致 */

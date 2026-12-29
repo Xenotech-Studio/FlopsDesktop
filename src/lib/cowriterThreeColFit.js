@@ -5,8 +5,8 @@
  * without introducing any separate layout mode:
  *   - Tree width floor: 120px (COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX)
  *   - Pane width floor: 320px (existing clampCowriterPaneWidthPx / CSS min-width)
- *   - Chat content floor: 360px (COWRITER_CHAT_CONTENT_MIN_PX, outer 380px with 2×10px inline pad)
- *   - Wide-tree threshold overhead: 12 (tree extra) + 40 (doc shell margin) = 52px
+ *   - Chat content floor: 360px (COWRITER_CHAT_CONTENT_MIN_PX, outer 389px with 2×10px inline pad + 9px scrollbar gutter)
+ *   - Wide-tree physical overhead: 16 (base left outer margin, aligned with top bar) + 1 (tree margin-right) + 12 (doc-to-chat split gap) = 29px
  *
  * Strictly restricted to normal-width content (`leftPaneWidthBucket === ""`) in
  * `cowriter` and `cocoder` modes; wide ("flowbase") and extra-wide ("xwide") buckets
@@ -20,7 +20,8 @@ export const COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 270;
 export const THREE_COL_FIT_PANE_MIN_PX = 320;
 export const THREE_COL_FIT_CHAT_CONTENT_MIN_PX = 360;
 export const THREE_COL_FIT_CHAT_INLINE_PAD_PX = 10;
-export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 52; // 12 + 40 (matches ChatConversationPanel cowriterWideTreeActive)
+export const THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX = 9;
+export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) + 28 (16 base left + 12 doc-to-chat split gap)
 
 /**
  * Parse a persisted external tree width value from localSettings.
@@ -141,15 +142,17 @@ export function computeNormalThreeColFit({
   currentChatContentPx = 450,
   maxPanePx = 960,
   inlinePadPx = THREE_COL_FIT_CHAT_INLINE_PAD_PX,
+  scrollbarGutterPx = THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX,
   overheadPx = THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX,
 }) {
   const row = Math.floor(Number(rowWidthPx));
   const pad = Math.max(0, Math.round(Number.isFinite(Number(inlinePadPx)) ? Number(inlinePadPx) : THREE_COL_FIT_CHAT_INLINE_PAD_PX));
+  const gutter = Math.max(0, Math.round(Number.isFinite(Number(scrollbarGutterPx)) ? Number(scrollbarGutterPx) : THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX));
   const overhead = Math.max(0, Math.round(sanitizePositive(overheadPx, THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX)));
 
   const minTree = THREE_COL_FIT_TREE_MIN_PX;
   const minPane = THREE_COL_FIT_PANE_MIN_PX;
-  const minChatOuter = THREE_COL_FIT_CHAT_CONTENT_MIN_PX + 2 * pad;
+  const minChatOuter = THREE_COL_FIT_CHAT_CONTENT_MIN_PX + 2 * pad + gutter;
   const minRowWidth = minTree + minPane + minChatOuter + overhead;
 
   if (!Number.isFinite(row) || row < minRowWidth) {
@@ -168,7 +171,7 @@ export function computeNormalThreeColFit({
   const curPane = Math.max(minPane, Math.min(paneCap, Math.round(sanitizePositive(currentPanePx, 530))));
   const curChatOuter = Math.max(
     minChatOuter,
-    Math.round(sanitizePositive(currentChatContentPx, 450)) + 2 * pad,
+    Math.round(sanitizePositive(currentChatContentPx, 450)) + 2 * pad + gutter,
   );
 
   let treeWidth;
@@ -189,7 +192,7 @@ export function computeNormalThreeColFit({
     treeWidth = Math.min(treeWidth, THREE_COL_FIT_TREE_MAX_PX);
   }
 
-  const chatContentMaxPx = Math.max(THREE_COL_FIT_CHAT_CONTENT_MIN_PX, chatOuter - 2 * pad);
+  const chatContentMaxPx = Math.max(THREE_COL_FIT_CHAT_CONTENT_MIN_PX, chatOuter - 2 * pad - gutter);
 
   return {
     canFit: true,

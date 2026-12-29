@@ -5,6 +5,8 @@ import {
   THREE_COL_FIT_TREE_MIN_PX,
   THREE_COL_FIT_PANE_MIN_PX,
   THREE_COL_FIT_CHAT_CONTENT_MIN_PX,
+  THREE_COL_FIT_CHAT_INLINE_PAD_PX,
+  THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX,
   THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX,
   COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX,
   COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX,
@@ -13,9 +15,21 @@ import {
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
 } from "./cowriterThreeColFit.js";
+import {
+  COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+  COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX,
+  clampCowriterChatContentMaxWidthPx,
+  maxCowriterChatContentWidthForMainPx,
+  cowriterChatMainOuterWidthPx,
+} from "./cowriterLayoutStorage.js";
 
 function wideTreeTotalNeeded({ treeWidth, paneWidth, chatContentMaxPx }) {
-  return (treeWidth + 12) + paneWidth + 40 + (chatContentMaxPx + 20);
+  return (
+    (treeWidth + 1) +
+    paneWidth +
+    28 +
+    (chatContentMaxPx + 2 * THREE_COL_FIT_CHAT_INLINE_PAD_PX + THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX)
+  );
 }
 
 test("isNormalWidthThreeColFitEligible allows only normal-width cowriter and cocoder", () => {
@@ -46,10 +60,11 @@ test("computeNormalThreeColFit proportionally shrinks normal widths to trigger e
   assert.ok(rowW - wideTreeTotalNeeded(res) <= 2, "Should utilize available row width tightly");
 });
 
-test("computeNormalThreeColFit respects existing floors at exact minimum 872px", () => {
-  assert.equal(THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX, 52);
+test("computeNormalThreeColFit respects existing floors at exact minimum 858px", () => {
+  assert.equal(THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX, 29);
+  assert.equal(THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX, 9);
   const exact = computeNormalThreeColFit({
-    rowWidthPx: 872,
+    rowWidthPx: 858,
     currentTreePx: 180,
     currentPanePx: 530,
     currentChatContentPx: 450,
@@ -58,11 +73,11 @@ test("computeNormalThreeColFit respects existing floors at exact minimum 872px",
   assert.equal(exact.treeWidth, 120);
   assert.equal(exact.paneWidth, 320);
   assert.equal(exact.chatContentMaxPx, 360);
-  assert.equal(wideTreeTotalNeeded(exact), 872);
+  assert.equal(wideTreeTotalNeeded(exact), 858);
 });
 
-test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 872px cleanly", () => {
-  for (const w of [0, -50, 600, 815, 871]) {
+test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 858px cleanly", () => {
+  for (const w of [0, -50, 600, 815, 857]) {
     const res = computeNormalThreeColFit({
       rowWidthPx: w,
       currentTreePx: 180,
@@ -70,7 +85,7 @@ test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 
       currentChatContentPx: 450,
     });
     assert.equal(res.canFit, false);
-    assert.equal(res.minRowWidth, 872);
+    assert.equal(res.minRowWidth, 858);
     assert.equal(res.treeWidth, 0);
     assert.equal(res.paneWidth, 0);
     assert.equal(res.chatContentMaxPx, 0);
@@ -127,4 +142,15 @@ test("computeNormalThreeColFit works cleanly starting from new 270px Cocoder def
   assert.ok(res.paneWidth >= THREE_COL_FIT_PANE_MIN_PX);
   assert.ok(res.chatContentMaxPx >= THREE_COL_FIT_CHAT_CONTENT_MIN_PX);
   assert.ok(wideTreeTotalNeeded(res) <= rowW);
+});
+
+test("chat content width clamping accounts for optional 9px scrollbar gutter while keeping 3-arg compatibility", () => {
+  assert.equal(COWRITER_DESKTOP_CHAT_INLINE_PAD_PX, 10);
+  assert.equal(COWRITER_DESKTOP_CHAT_SCROLLBAR_GUTTER_PX, 9);
+  // 3-arg legacy behavior preserved
+  assert.equal(clampCowriterChatContentMaxWidthPx(600, 512, 10), 492);
+  // 4-arg physical scrollbar-aware ceiling matches real .chat-area-scroll inner width
+  assert.equal(clampCowriterChatContentMaxWidthPx(600, 512, 10, 9), 483);
+  assert.equal(maxCowriterChatContentWidthForMainPx(512, 10, 9), 483);
+  assert.equal(cowriterChatMainOuterWidthPx(483, 10, 9), 512);
 });
