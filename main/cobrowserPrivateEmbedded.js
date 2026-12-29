@@ -7,6 +7,8 @@ const { installExternalAppNavigation, handleExternalAppPermission, classifyExter
 const { createNavigation, navigationOverlay } = require('./cobrowserNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installFocusComposerKeyRelay } = require('./pageNavigationRelay');
+const { observeBeforeRequest } = require('./cobrowserWebRequest');
+const { createFailureTracker } = require('./cobrowserProxyFailures');
 
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
@@ -27,6 +29,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
       active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
         url: navigationAddress(t.navigation?.snapshot(), t.url),
         navigation: t.navigation?.snapshot() || null, pendingDialog: t.dialogs?.pending || null,
+        failures: g.failures ? g.failures.list(t.id) : [],
         canGoBack: t.wc.navigationHistory.canGoBack(), canGoForward: t.wc.navigationHistory.canGoForward() })) : [],
       permissions: g?.permissions.list() || { requests: [], labels: {} } };
   }
@@ -68,6 +71,8 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     const g = groups.get(cid);
     if (!g || g.closed) return;
     g.closed = true; groups.delete(cid); changed(cid);
+    g.unsubBeforeRequest?.();
+    g.failures?.dispose();
     for (const t of [...g.tabs.values()]) {
       t.dialogs.cancel('session-closed');
       try { if (validHost(t.host)) t.host.contentView.removeChildView(t.view); } catch {}
@@ -132,10 +137,11 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     const ses = session.fromPartition(partition, { cache: false });
     registerDialogPreload(ses);
     const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false };
-    ses.webRequest.onBeforeRequest((details, callback) => {
+    g.unsubBeforeRequest = observeBeforeRequest(ses, details => {
       for (const t of g.tabs.values()) if (t.wc.id === details.webContentsId) t.navigation.request(details);
-      callback({});
     });
+    g.failures = createFailureTracker(() => { if (!g.closed) publish(cid); });
+    g.failures.wire(ses);
     g.permissions = createPermissionManager({ profile: partition,
       allowedPage: wc => !g.closed && [...g.tabs.values()].some(t => t.wc === wc),
       notify: () => changed(cid) });
@@ -154,6 +160,9 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
       if (surfaces.get(cid)?.owner !== owner || !validHost(s.host)) throw Error('unavailable');
       groups.set(cid, g); return g;
     } catch {
+      g.closed = true;
+      g.unsubBeforeRequest?.();
+      g.failures?.dispose();
       await Promise.allSettled([ses.clearStorageData(), ses.clearCache(), ses.closeAllConnections()]);
       throw Error('unavailable');
     }
@@ -174,6 +183,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
       if (!g.closed && !wc.isDestroyed()) changed(g.cid);
     } });
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
+    g.failures?.track(wc, t.id);
     t.navigation = createNavigation(wc, { externalProtocol: url => classifyExternalUrl(url).kind !== 'web', changed: () => { if (!g.closed) changed(g.cid); } });
     if (externalPopupOwner) t.navigation.ownPopup({ close: () => {
       const opener = g.tabs.get(externalPopupOwner.opener.id);

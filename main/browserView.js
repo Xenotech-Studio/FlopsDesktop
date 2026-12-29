@@ -4303,7 +4303,7 @@ function chromeBoundsFor(rect, mode) {
       effectiveAuto.kind !== "online_active" &&
       (proxyState.mode !== "direct" || ["revoked", "deleted", "approval_required"].includes(proxyState.online?.active?.status || ""));
     desiredH = mode === "proxyFailures"
-      ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32
+      ? (w < 360 ? 340 : 270) + Math.min(6, failureRows) * 44
       : CHROME_PROXY_H + (proxyAlert ? 86 : 0) + (hasManualPicker ? 40 : 0) + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0);
   }
   const h = Math.min(desiredH, rect.height);

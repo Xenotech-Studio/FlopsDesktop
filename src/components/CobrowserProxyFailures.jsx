@@ -51,12 +51,16 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
 
   return <div className="cbchrome-menu cbchrome-proxy-failures" role="dialog" aria-label="处理加载失败">
     <h3>处理加载失败</h3>
-    <p>资源加载失败可能由网络、代理服务器或网站本身导致。这里只报告失败，不判断原因；请自行选择。</p>
+    <p>这里按实际观测状态列出网络错误、HTTP 错误响应与已中止请求，不自动判断原因；请勾选需要处理的域名。</p>
     {unavailableReason && <p role="alert">{unavailableReason}</p>}
     <div className="cbchrome-failure-list">
       {rows.map(row => <label key={row.domain}>
         <input type="checkbox" checked={selected.includes(row.domain)} disabled={busy || !canEditActive} onChange={e => setSelected(ids => e.target.checked ? [...ids, row.domain] : ids.filter(id => id !== row.domain))} />
-        <span title={row.pattern}>{row.pattern}</span><small>{row.count} 次</small>
+        <span className="cbchrome-failure-main">
+          <span className="cbchrome-failure-pattern" title={row.pattern}>{row.pattern}</span>
+          {row.summary && <small className="cbchrome-failure-detail" title={row.summary}>{row.summary}</small>}
+        </span>
+        <small>{row.count} 次</small>
       </label>)}
       {!rows.length && <p>暂无待处理的加载失败。</p>}
     </div>

@@ -355,9 +355,11 @@ const CSS = `
 .cbchrome-proxy-failures { width: calc(100% - 56px); padding: 16px; display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 56px); box-sizing: border-box; overflow: auto; }
 .cbchrome-proxy-failures h3 { margin: 0; font-size: 15px; }
 .cbchrome-proxy-failures p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--cbchrome-muted); }
-.cbchrome-failure-list { overflow: auto; max-height: 192px; flex-shrink: 1; min-height: 32px; }
-.cbchrome-failure-list label { display: flex; align-items: center; gap: 8px; min-height: 32px; }
-.cbchrome-failure-list span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-failure-list { overflow: auto; max-height: 220px; flex-shrink: 1; min-height: 32px; }
+.cbchrome-failure-list label { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 3px 0; }
+.cbchrome-failure-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cbchrome-failure-pattern { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-failure-detail { font-size: 11px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cbchrome-failure-list small { color: var(--cbchrome-muted); white-space: nowrap; }
 .cbchrome-failure-action { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .cbchrome-failure-action select { min-width: 0; max-width: 100%; border: 0; padding: 6px; border-radius: 6px; color: inherit; background: var(--cbchrome-bg-muted); }
@@ -559,6 +561,14 @@ export default function CobrowserChromeRoot() {
     } catch (_e) {}
   }, [bridge, present?.activeProxyDomain]);
   const proxyFailureCount = (proxy.failures || []).reduce((sum, row) => sum + Math.max(0, Number(row.count) || 0), 0);
+  const proxyFailuresOnlyAborted =
+    (proxy.failures || []).length > 0 &&
+    (proxy.failures || []).every(
+      (row) => row.counts && (row.counts.network || 0) === 0 && (row.counts.http || 0) === 0 && (row.counts.aborted || 0) > 0,
+    );
+  const proxyFailureMenuLabel = proxyFailuresOnlyAborted
+    ? `${proxyFailureCount} 个资源已中止（待确认）`
+    : `${proxyFailureCount} 个资源加载失败`;
   const effectiveAuto = proxy.effectiveAuto || { kind: "online_none", readonly: false, sources: [], rules: [] };
   const activeOnline = proxy.online?.active || { status: "none" };
   const manualSource = proxy.manualSource || null;
@@ -953,7 +963,7 @@ export default function CobrowserChromeRoot() {
               </select>
             </label>
           ) : null}
-          {!!proxy.failures?.length && <button className="cbchrome-item" onClick={() => bridge?.setMode?.('proxyFailures')}>{proxyFailureCount} 个资源加载失败</button>}
+          {!!proxy.failures?.length && <button className="cbchrome-item" onClick={() => bridge?.setMode?.('proxyFailures')}>{proxyFailureMenuLabel}</button>}
           {proxy.mode === 'auto' && present.activeProxyDomain && effectiveAuto.kind === "online_active" ? (
             effectiveAuto.readonly ? (
               <div className="cbchrome-domain-choice" title="只读共享方案不可修改原规则">

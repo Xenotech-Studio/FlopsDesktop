@@ -1,4 +1,5 @@
 'use strict';
+const { observeBeforeRequest } = require('./cobrowserWebRequest');
 // No tab creation, selection, visibility, playback, cache or connection mutation.
 function createProxyRefresh({ current, alive, eligible, reload }) {
   const pages = new Map(), sessions = new WeakSet();
@@ -10,14 +11,13 @@ function createProxyRefresh({ current, alive, eligible, reload }) {
     if (!sessions.has(wc.session)) {
       sessions.add(wc.session);
       // Observe the method before DNS/connect can fail; leave requests unchanged.
-      wc.session.webRequest.onBeforeRequest((details, callback) => {
+      observeBeforeRequest(wc.session, details => {
         const r = pages.get(details.webContentsId);
         r?.win.navigation?.request(details);
         if (r && details.resourceType === 'mainFrame' && details.url === r.url) {
           // Fail closed if concurrent requests leave any doubt about replay safety.
           if (r.method !== 'POST' && r.method !== 'UNSAFE') r.method = details.method === 'GET' ? 'GET' : 'UNSAFE';
         }
-        callback({});
       });
     }
     wc.on('did-start-navigation', d => {
