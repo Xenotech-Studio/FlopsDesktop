@@ -80,8 +80,8 @@ function evaluatePanelSwitcher({
 }
 
 test('narrow screen hiding sidebar switches all 4 modes to icon capsule tab bar', () => {
-  // Exact threshold: (240 + 12) + 520 + 40 + 450 + 40 = 1302
-  const threshold = 240 + 12 + 520 + 40 + 450 + 40;
+  // Exact threshold: (240 + 12) + 520 + 40 + 450 = 1262
+  const threshold = 240 + 12 + 520 + 40 + 450;
 
   const scenarios = [
     { name: 'cowriter normal doc', chatLayoutMode: 'cowriter', cowriterDocKind: 'document' },
@@ -102,7 +102,7 @@ test('narrow screen hiding sidebar switches all 4 modes to icon capsule tab bar'
 });
 
 test('wide screen threshold preserves external sidebar for cowriter/coplanner/cocoder and capsule for cobrowser', () => {
-  const threshold = 240 + 12 + 520 + 40 + 450 + 40;
+  const threshold = 240 + 12 + 520 + 40 + 450;
 
   for (const chatLayoutMode of ['cowriter', 'coplanner', 'cocoder']) {
     const justBelow = evaluatePanelSwitcher({ chatLayoutMode, rowW: threshold - 1 });

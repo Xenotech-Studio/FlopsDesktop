@@ -10681,9 +10681,8 @@ function ChatConversationPanel({
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
-    const SAFE_PADDING = 40;
     const totalNeeded =
-      TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
+      TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
     return rowW >= totalNeeded;
   }, [cobrowserVisible, leftPaneVisible, bootDocSkeletonVisible, cowriterExternalTreeResizing, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
   cowriterWideTreeActiveRef.current = cowriterWideTreeActive;
@@ -10745,7 +10744,7 @@ function ChatConversationPanel({
   const treeDrawerPinAction = useMemo(() => {
     if (!normalWidthThreeColFitEligible) return null;
     const canFit = Boolean(normalWidthThreeColFit?.canFit);
-    const minRowW = normalWidthThreeColFit?.minRowWidth || 912;
+    const minRowW = normalWidthThreeColFit?.minRowWidth || 872;
     return (
       <button
         type="button"

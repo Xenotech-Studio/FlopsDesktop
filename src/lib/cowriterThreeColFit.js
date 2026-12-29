@@ -6,7 +6,7 @@
  *   - Tree width floor: 120px (COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX)
  *   - Pane width floor: 320px (existing clampCowriterPaneWidthPx / CSS min-width)
  *   - Chat content floor: 360px (COWRITER_CHAT_CONTENT_MIN_PX, outer 380px with 2×10px inline pad)
- *   - Wide-tree threshold overhead: 12 (tree extra) + 40 (doc shell margin) + 40 (safe padding) = 92px
+ *   - Wide-tree threshold overhead: 12 (tree extra) + 40 (doc shell margin) = 52px
  *
  * Strictly restricted to normal-width content (`leftPaneWidthBucket === ""`) in
  * `cowriter` and `cocoder` modes; wide ("flowbase") and extra-wide ("xwide") buckets
@@ -20,7 +20,7 @@ export const COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 270;
 export const THREE_COL_FIT_PANE_MIN_PX = 320;
 export const THREE_COL_FIT_CHAT_CONTENT_MIN_PX = 360;
 export const THREE_COL_FIT_CHAT_INLINE_PAD_PX = 10;
-export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 92; // 12 + 40 + 40 (matches ChatConversationPanel cowriterWideTreeActive)
+export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 52; // 12 + 40 (matches ChatConversationPanel cowriterWideTreeActive)
 
 /**
  * Parse a persisted external tree width value from localSettings.

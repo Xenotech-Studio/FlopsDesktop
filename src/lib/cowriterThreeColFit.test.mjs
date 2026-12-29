@@ -15,7 +15,7 @@ import {
 } from "./cowriterThreeColFit.js";
 
 function wideTreeTotalNeeded({ treeWidth, paneWidth, chatContentMaxPx }) {
-  return (treeWidth + 12) + paneWidth + 40 + (chatContentMaxPx + 20) + 40;
+  return (treeWidth + 12) + paneWidth + 40 + (chatContentMaxPx + 20);
 }
 
 test("isNormalWidthThreeColFitEligible allows only normal-width cowriter and cocoder", () => {
@@ -46,9 +46,10 @@ test("computeNormalThreeColFit proportionally shrinks normal widths to trigger e
   assert.ok(rowW - wideTreeTotalNeeded(res) <= 2, "Should utilize available row width tightly");
 });
 
-test("computeNormalThreeColFit respects existing floors at exact minimum 912px", () => {
+test("computeNormalThreeColFit respects existing floors at exact minimum 872px", () => {
+  assert.equal(THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX, 52);
   const exact = computeNormalThreeColFit({
-    rowWidthPx: 912,
+    rowWidthPx: 872,
     currentTreePx: 180,
     currentPanePx: 530,
     currentChatContentPx: 450,
@@ -57,11 +58,11 @@ test("computeNormalThreeColFit respects existing floors at exact minimum 912px",
   assert.equal(exact.treeWidth, 120);
   assert.equal(exact.paneWidth, 320);
   assert.equal(exact.chatContentMaxPx, 360);
-  assert.equal(wideTreeTotalNeeded(exact), 912);
+  assert.equal(wideTreeTotalNeeded(exact), 872);
 });
 
-test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 912px cleanly", () => {
-  for (const w of [0, -50, 600, 815, 911]) {
+test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 872px cleanly", () => {
+  for (const w of [0, -50, 600, 815, 871]) {
     const res = computeNormalThreeColFit({
       rowWidthPx: w,
       currentTreePx: 180,
@@ -69,7 +70,7 @@ test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 
       currentChatContentPx: 450,
     });
     assert.equal(res.canFit, false);
-    assert.equal(res.minRowWidth, 912);
+    assert.equal(res.minRowWidth, 872);
     assert.equal(res.treeWidth, 0);
     assert.equal(res.paneWidth, 0);
     assert.equal(res.chatContentMaxPx, 0);

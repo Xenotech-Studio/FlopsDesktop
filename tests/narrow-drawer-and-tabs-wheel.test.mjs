@@ -76,7 +76,7 @@ test('wide-tree lock stays stable while dragging inline drawer or external sideb
     cowriterWideTreeActive;
   `;
 
-  // Row width 1280 with treeWidth 160 would normally fit wide tree (160+12+520+40+450+40 = 1222 <= 1280),
+  // Row width 1280 with treeWidth 160 would normally fit wide tree (160+12+520+40+450 = 1182 <= 1280),
   // but while actively dragging the inline drawer (locked false), wide-tree must NOT flip mid-drag.
   const lockedFalse = vm.runInNewContext(script, {
     useMemo: (fn) => fn(),
