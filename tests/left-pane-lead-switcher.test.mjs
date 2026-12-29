@@ -14,12 +14,19 @@ assert(bucketStart >= 0 && bucketEnd > bucketStart, 'production leftPaneWidthBuc
 const bucketSource = panelSource.slice(bucketStart, bucketEnd);
 
 const wideTreeStart = panelSource.indexOf('  const cowriterWideTreeActive = useMemo(() => {');
-const wideTreeEnd = panelSource.indexOf('  const cowriterGroupPaddingLeft = useMemo(', wideTreeStart);
+const wideTreeEnd = panelSource.indexOf('  cowriterWideTreeActiveRef.current = cowriterWideTreeActive;', wideTreeStart);
 assert(
   wideTreeStart >= 0 && wideTreeEnd > wideTreeStart,
-  'production cowriterWideTreeActive & leftPaneLeadSwitcher block must exist',
+  'production cowriterWideTreeActive block must exist',
 );
-const decisionBlock = panelSource.slice(wideTreeStart, wideTreeEnd);
+const leadSwitcherStart = panelSource.indexOf('  const leftPaneLeadSwitcher =', wideTreeEnd);
+const leadSwitcherEnd = panelSource.indexOf('  const cowriterGroupPaddingLeft = useMemo(', leadSwitcherStart);
+assert(
+  leadSwitcherStart >= 0 && leadSwitcherEnd > leadSwitcherStart,
+  'production leftPaneLeadSwitcher block must exist',
+);
+const decisionBlock =
+  panelSource.slice(wideTreeStart, wideTreeEnd) + '\n' + panelSource.slice(leadSwitcherStart, leadSwitcherEnd);
 
 function evaluatePanelSwitcher({
   chatLayoutMode,

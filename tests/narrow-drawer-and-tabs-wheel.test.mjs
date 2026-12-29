@@ -67,7 +67,8 @@ test('wide-tree lock stays stable while dragging inline drawer or external sideb
   const bucketStart = panelSource.indexOf('function leftPaneWidthBucket(');
   const bucketEnd = panelSource.indexOf('\n}\n', bucketStart) + 3;
   const wideTreeStart = panelSource.indexOf('  const cowriterWideTreeActive = useMemo(() => {');
-  const wideTreeEnd = panelSource.indexOf('  const cowriterGroupPaddingLeft = useMemo(', wideTreeStart);
+  const wideTreeEnd = panelSource.indexOf('  cowriterWideTreeActiveRef.current = cowriterWideTreeActive;', wideTreeStart);
+  assert(wideTreeStart >= 0 && wideTreeEnd > wideTreeStart, 'cowriterWideTreeActive memo block must exist');
   const script = `
     ${panelSource.slice(bucketStart, bucketEnd)}
     const leftPaneWidthKind = leftPaneWidthBucket({ chatLayoutMode: "cowriter", cowriterDocKind: "document", cowriterDocWide: false, cocoderActiveGitTab: false, cocoderActiveLensTab: false }) || "";
