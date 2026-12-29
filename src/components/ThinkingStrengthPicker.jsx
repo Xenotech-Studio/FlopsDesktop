@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { SPEED_MODES } from "../hooks/useSpeedPreference.js";
 
@@ -74,6 +74,7 @@ export default function ThinkingStrengthPicker({
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useRef(null);
+  const popupRef = useRef(null);
   const filteredOptions = filterStrengthOptions(options);
   const hasGranular =
     Array.isArray(options) && options.some((s) => GRANULAR_STRENGTHS.includes(s));
@@ -105,6 +106,22 @@ export default function ThinkingStrengthPicker({
       document.removeEventListener("keydown", onKey);
     };
   }, [isOpen]);
+
+  useLayoutEffect(() => {
+    const menu = popupRef.current;
+    if (!isOpen || !menu) return undefined;
+    const clamp = () => {
+      menu.style.transform = "";
+      const bounds = menu.getBoundingClientRect();
+      const shift = bounds.left < 8 ? 8 - bounds.left
+        : bounds.right > window.innerWidth - 8 ? window.innerWidth - 8 - bounds.right : 0;
+      const rounded = Math.round(shift);
+      menu.style.transform = rounded ? `translateX(${rounded}px)` : "";
+    };
+    clamp();
+    window.addEventListener("resize", clamp);
+    return () => window.removeEventListener("resize", clamp);
+  }, [isOpen, hasThinking, filteredSpeedOptions.length, hasFallback]);
 
   const rowClassName = `model-row${extraClassName ? ` ${extraClassName}` : ""}`;
 
@@ -177,7 +194,7 @@ export default function ThinkingStrengthPicker({
           </svg>
         </button>
         {isOpen ? (
-          <div className="model-menu thinking-strength-menu" role="listbox" aria-label={menuAriaLabel}>
+          <div ref={popupRef} className="model-menu thinking-strength-menu" role="listbox" aria-label={menuAriaLabel}>
             {hasThinking ? (
               <div className="thinking-strength-menu__section" role="group" aria-label="思考强度">
                 {showSpeedSection ? (

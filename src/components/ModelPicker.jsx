@@ -30,13 +30,19 @@ export default function ModelPicker({
   const listRef = useRef(null);
   useLayoutEffect(() => {
     const menu = listRef.current;
-    if (!isOpen || !menu) return;
-    // 设置页的菜单比触发按钮宽；把左右边缘限制在视口内。
-    menu.style.transform = "";
-    const bounds = menu.getBoundingClientRect();
-    const shift = bounds.left < 8 ? 8 - bounds.left
-      : bounds.right > window.innerWidth - 8 ? window.innerWidth - 8 - bounds.right : 0;
-    menu.style.transform = `translateX(${shift}px)`;
+    if (!isOpen || !menu) return undefined;
+    // 设置页与窄对话栏里的菜单可能比触发按钮宽；把左右边缘限制在视口内。
+    const clamp = () => {
+      menu.style.transform = "";
+      const bounds = menu.getBoundingClientRect();
+      const shift = bounds.left < 8 ? 8 - bounds.left
+        : bounds.right > window.innerWidth - 8 ? window.innerWidth - 8 - bounds.right : 0;
+      const rounded = Math.round(shift);
+      menu.style.transform = rounded ? `translateX(${rounded}px)` : "";
+    };
+    clamp();
+    window.addEventListener("resize", clamp);
+    return () => window.removeEventListener("resize", clamp);
   }, [isOpen, options]);
   useEscClaim(isOpen);
   useEffect(() => {
@@ -93,6 +99,7 @@ export default function ModelPicker({
           disabled={disabled}
           type="button"
           className="model-trigger"
+          title={selectedModelLabel || undefined}
           onClick={() => onOpenChange(!isOpen)}
           aria-haspopup="listbox"
           aria-expanded={isOpen}

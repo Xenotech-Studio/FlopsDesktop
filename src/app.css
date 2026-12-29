@@ -3421,10 +3421,17 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar[data-top-bar-belo
   margin-top: 2px;
   margin-bottom: 0;
   padding: 0 0 0 15px;
+  gap: 0 12px;
 }
 
 .chat-composer-chrome .chat-composer-model-agent-row > .composer-model-agent-inline {
-  display: contents;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0 16px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .chat-composer-chrome .chat-composer-model-agent-row > .chat-composer-trailing-widgets {
@@ -3832,7 +3839,8 @@ button.context-ring-extreme-btn--disabled {
 }
 
 .composer-model-agent-inline > .agent-picker-row {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   color: #525252;
@@ -3842,13 +3850,14 @@ button.context-ring-extreme-btn--disabled {
 
 /* 模型与 Agent 紧接排列；覆盖 .model-row 的 width:100% 与左侧 padding */
 .composer-model-agent-inline > .model-row {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: none;
   width: auto;
   margin: 0;
   padding: 0;
   padding-left: 0;
+  align-items: center;
   align-self: center;
 }
 
@@ -7314,14 +7323,14 @@ html[data-theme="dark"] .coding-agent-section {
   margin-top: -2px;
 }
 
-/* 欢迎页：模型后紧接 Agent（同一行、左起顺排，不两端对齐） */
+/* 欢迎页 / 对话底栏：模型、思考档位、Agent 与右侧状态图标保持单行，窄宽优先适度截断不换行 */
 .chat-composer-model-agent-row {
   display: flex;
   flex-direction: row;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-start;
-  gap: 10px 16px;
+  gap: 0 16px;
   width: 100%;
   max-width: 640px;
   align-self: center;
@@ -7334,7 +7343,9 @@ html[data-theme="dark"] .coding-agent-section {
 }
 
 .chat-composer-model-agent-row .agent-picker-row {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   color: #525252;
@@ -7344,7 +7355,8 @@ html[data-theme="dark"] .coding-agent-section {
 
 /* 欢迎页：Tab 切换 agent 时轻微横向摆动 */
 .chat-composer-model-agent-row .welcome-agent-picker-shake {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   transform-origin: center center;
@@ -7388,13 +7400,63 @@ html[data-theme="dark"] .coding-agent-section {
 
 /* 覆盖 .model-row 的 width:100%，否则模型独占一行；与 Agent 紧挨 */
 .chat-composer-model-agent-row > .model-row-empty {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: none;
   width: auto;
   margin: 0;
   padding: 0;
   padding-left: 0;
+  align-items: center;
+}
+
+/* 窄宽单行截断链：仅在文本节点做 ellipsis，祖先保留 overflow:visible 以免裁切弹出的 .model-menu 与焦点环 */
+.chat-composer-model-agent-row .composer-model-agent-inline > .model-row,
+.chat-composer-model-agent-row .composer-model-agent-inline > .agent-picker-row,
+.chat-composer-model-agent-row > .model-row-empty,
+.chat-composer-model-agent-row > .welcome-agent-picker-shake {
+  min-width: clamp(0px, calc((100% - 32px) / 3), 36px);
+}
+
+.chat-composer-model-agent-row .model-select-wrap {
+  flex: 0 1 auto;
+  min-width: min(36px, 100%);
+  max-width: 100%;
+}
+
+.chat-composer-model-agent-row .model-row:has(.speed-fallback-hint) {
+  min-width: clamp(0px, calc((100% - 32px) / 2), 84px);
+}
+
+.chat-composer-model-agent-row .model-trigger {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-composer-model-agent-row .model-value {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-composer-model-agent-row .speed-fallback-hint {
+  flex: 0 2 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 6px;
+}
+
+.chat-composer-model-agent-row .speed-fallback-hint > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-composer-model-agent-row .speed-fallback-hint__dismiss {
+  flex-shrink: 0;
 }
 
 .model-select-wrap {
