@@ -2532,20 +2532,166 @@ function ChatConversationPanel({
    *  attach_only 会在首次连接时把该标的重新标上，自愈，不需要存。
    *  **声明必须留在 cocoderTerminals memo（下方）之前** —— 那个 memo 在渲染期同步读它。 */
   const [cocoderExitedTermKeys, setCocoderExitedTermKeys] = useState([]);
+  /** 瞬态：已结束终端的执行端目录诊断信息 { [key]: { cwdStatus, lastCwd, reason } }（绝不写入云端布局）。 */
+  const [cocoderTermGoneInfo, setCocoderTermGoneInfo] = useState({});
   /** 本次会话里**亲手新建**过的 termId 集合 —— 只有它们才允许执行端 create（其余一律 attach_only）。
    *  从布局恢复出来的 tab 不在这里面：它们的 session 可能早没了，照旧 create 会给用户一个同 id 的
    *  空壳 shell（历史没了、cwd 回默认）。与 cwd map 同款：瞬态、不持久化。 */
   const cocoderTermCreatableRef = useRef(new Set());
-  /** 会话已建立 → 收回这个 termId 的创建通行证。跨挂载只许创建一次：不然切走左栏再切回来
-   *  （重挂载）时它又拿到通行证，PTY 若在这期间死了就会静默复活出一个空壳，老毛病复发。 */
+  /** 瞬态：重新激活新 termId 时带给首连 term_open 的 { reopenFrom, requireCwd }。 */
+  const cocoderTermReactivateRef = useRef({});
+  /** 瞬态：等待执行端 term_ready 验证通过后再落库云端 layout 的激活映射：
+   *  nextKey -> { oldKey, oldTermId, oldName, nextTermId }。
+   *  未通过前绝不写入云端 layout；若 cwd_required 立即回滚回 oldKey；若另一端抢先激活并经 SSE 换掉 oldKey 则 kill 孤儿 shell。 */
+  const cocoderTermPendingReactivateRef = useRef({});
+  const persistCocoderLayoutRef = useRef(null);
+  /** 会话已建立 → 收回这个 termId 的创建通行证；若是待验证的重新激活，此时才正式持久化到云端 layout。 */
   const forgetCocoderTerminalCreatable = useCallback((termId) => {
     const t = String(termId || "").trim();
-    if (t) cocoderTermCreatableRef.current.delete(t);
+    if (!t) return;
+    cocoderTermCreatableRef.current.delete(t);
+    delete cocoderTermReactivateRef.current[t];
+    const pendingEntries = Object.entries(cocoderTermPendingReactivateRef.current);
+    for (const [pendingKey, meta] of pendingEntries) {
+      if (meta?.nextTermId !== t) continue;
+      delete cocoderTermPendingReactivateRef.current[pendingKey];
+      if (cocoderTermKeysRef.current.includes(pendingKey)) {
+        persistCocoderLayoutRef.current?.(
+          cocoderOpenProjectIdsRef.current,
+          cocoderActiveProjectIdRef.current,
+          cocoderOpenFileKeysRef.current,
+          cocoderActiveFileKeyRef.current,
+        );
+      } else {
+        // 已被另一端 SSE 抢先替代或 tab 已关闭 → 及时销毁本端孤儿 shell
+        killTerminalClient(t);
+      }
+    }
   }, []);
-  const markCocoderTerminalExited = useCallback((key) => {
+  const markCocoderTerminalExited = useCallback((key, info = null) => {
     const k = String(key || "").trim();
     if (!k) return;
     setCocoderExitedTermKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
+    if (info && typeof info === "object") {
+      setCocoderTermGoneInfo((prev) => ({
+        ...prev,
+        [k]: {
+          cwdStatus: String(info.cwdStatus || ""),
+          lastCwd: String(info.lastCwd || ""),
+          reason: String(info.reason || ""),
+        },
+      }));
+    }
+  }, []);
+  const handleCocoderTerminalCwdRequired = useCallback((key, info = null) => {
+    const k = String(key || "").trim();
+    if (!k) return null;
+    const tid = parseTerminalKey(k)?.termId;
+    if (tid) {
+      cocoderTermCreatableRef.current.delete(tid);
+      delete cocoderTermReactivateRef.current[tid];
+      delete cocoderTermCwdRef.current[tid];
+    }
+    const pending = cocoderTermPendingReactivateRef.current[k];
+    if (pending) {
+      delete cocoderTermPendingReactivateRef.current[k];
+      const oldKey = pending.oldKey;
+      const curKeys = cocoderTermKeysRef.current;
+      const nextKeys = curKeys.includes(k)
+        ? curKeys.map((x) => (x === k ? oldKey : x))
+        : curKeys;
+      const { [k]: currentName, ...restNames } = cocoderTermNamesRef.current;
+      const restoredName = currentName || pending.oldName || "";
+      const nextNames = { ...restNames };
+      if (restoredName) nextNames[oldKey] = restoredName;
+      cocoderTermKeysRef.current = nextKeys;
+      setCocoderTermKeys(nextKeys);
+      cocoderTermNamesRef.current = nextNames;
+      setCocoderTermNames(nextNames);
+      if (cocoderActiveTermKeyRef.current === k) {
+        cocoderActiveTermKeyRef.current = oldKey;
+        setCocoderActiveTermKey(oldKey);
+      }
+      setCocoderExitedTermKeys((prev) => {
+        const cleaned = prev.filter((x) => x !== k);
+        return cleaned.includes(oldKey) ? cleaned : [...cleaned, oldKey];
+      });
+      setCocoderTermGoneInfo((prev) => {
+        const next = { ...prev };
+        delete next[k];
+        next[oldKey] = {
+          cwdStatus: String(info?.cwdStatus || "missing"),
+          lastCwd: String(info?.lastCwd || ""),
+          reason: "cwd_required",
+        };
+        return next;
+      });
+      const oldParsed = parseTerminalKey(oldKey);
+      return {
+        key: oldKey,
+        deviceId: oldParsed?.deviceId || "",
+        termId: pending.oldTermId || oldParsed?.termId || "",
+        name: restoredName || "终端",
+      };
+    }
+    setCocoderExitedTermKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
+    setCocoderTermGoneInfo((prev) => ({
+      ...prev,
+      [k]: {
+        cwdStatus: String(info?.cwdStatus || "missing"),
+        lastCwd: String(info?.lastCwd || ""),
+        reason: "cwd_required",
+      },
+    }));
+    return null;
+  }, []);
+  const handleCocoderTerminalAlreadyReactivated = useCallback((key, info = null) => {
+    const k = String(key || "").trim();
+    const activeTermId = String(info?.activeTermId || "").trim();
+    if (!k) return;
+    const parsed = parseTerminalKey(k);
+    const tid = parsed?.termId;
+    if (tid) {
+      cocoderTermCreatableRef.current.delete(tid);
+      delete cocoderTermReactivateRef.current[tid];
+      delete cocoderTermCwdRef.current[tid];
+    }
+    const pending = cocoderTermPendingReactivateRef.current[k];
+    delete cocoderTermPendingReactivateRef.current[k];
+    if (!parsed?.deviceId || !activeTermId) return;
+    const winnerKey = terminalKeyFor(parsed.deviceId, activeTermId);
+    const curKeys = cocoderTermKeysRef.current;
+    // 若 SSE 尚未到达，将本端落选 pending key 原位换成胜出 winnerKey（attach_only，不重复落库）；
+    // 若 SSE 已把 winnerKey 写进列表，则直接摘除落选 key 避免重复 tab。
+    let nextKeys;
+    if (curKeys.includes(winnerKey)) {
+      nextKeys = curKeys.filter((x) => x !== k);
+    } else if (curKeys.includes(k)) {
+      nextKeys = curKeys.map((x) => (x === k ? winnerKey : x));
+    } else {
+      return;
+    }
+    const { [k]: currentName, ...restNames } = cocoderTermNamesRef.current;
+    const nextNames = { ...restNames };
+    const preservedName = nextNames[winnerKey] || currentName || pending?.oldName || "";
+    if (preservedName) nextNames[winnerKey] = preservedName;
+    cocoderTermKeysRef.current = nextKeys;
+    setCocoderTermKeys(nextKeys);
+    cocoderTermNamesRef.current = nextNames;
+    setCocoderTermNames(nextNames);
+    setCocoderExitedTermKeys((prev) => prev.filter((x) => x !== k && x !== winnerKey && x !== pending?.oldKey));
+    setCocoderTermGoneInfo((prev) => {
+      if (!(k in prev) && !(winnerKey in prev) && !(pending?.oldKey && pending.oldKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[k];
+      delete next[winnerKey];
+      if (pending?.oldKey) delete next[pending.oldKey];
+      return next;
+    });
+    if (cocoderActiveTermKeyRef.current === k) {
+      cocoderActiveTermKeyRef.current = winnerKey;
+      setCocoderActiveTermKey(winnerKey);
+    }
   }, []);
   /** 预览 tab（VS Code 风格）：树中单击以临时方式打开的 tab 的 key（null=无），标签斜体。同一时刻至多一个，
    *  再单击别的文件原位替换；双击 tab 标题 / 编辑内容 / 双击树节点（不带 preview 再开）→ 转常驻（置 null）。 */
@@ -2676,8 +2822,12 @@ function ChatConversationPanel({
       const activeFile = af && files.includes(af) ? af : files[0] || null;
       const pv = String(cocoderPreviewFileKeyRef.current || "").trim();
       // 终端面板激活项：落库裸 key（不带 ||name 后缀，hydrate 侧拆完名字后比对的也是裸 key）。
-      const at = String(cocoderActiveTermKeyRef.current || "").trim();
-      const activeTerm = at && cocoderTermKeysRef.current.includes(at) ? at : null;
+      // 未通过 term_ready 验证的 pending 激活项在序列化时映射回 oldKey，避免未生效的 termId 泄漏到云端 layout。
+      const pendingMap = cocoderTermPendingReactivateRef.current;
+      const persistedTermKeys = cocoderTermKeysRef.current.map((k) => pendingMap[k]?.oldKey || k);
+      const atRaw = String(cocoderActiveTermKeyRef.current || "").trim();
+      const atMapped = (atRaw && pendingMap[atRaw]?.oldKey) || atRaw;
+      const activeTerm = atMapped && persistedTermKeys.includes(atMapped) ? atMapped : null;
       Promise.resolve(
         patchLayoutTracked({
           conversation_id: cid,
@@ -2689,7 +2839,12 @@ function ChatConversationPanel({
           // 终端显示名编码进落库 key（term:...||name），内存 key 保持裸格式。
           open_files: [
             ...files,
-            ...cocoderTermKeysRef.current.map((k) => terminalKeyWithName(k, cocoderTermNamesRef.current[k])),
+            ...cocoderTermKeysRef.current.map((k) => {
+              const p = pendingMap[k];
+              const persistedKey = p?.oldKey || k;
+              const persistedName = cocoderTermNamesRef.current[k] || p?.oldName;
+              return terminalKeyWithName(persistedKey, persistedName);
+            }),
             // 对话级偏好走 pref: 哨兵条目（默认 edit 不落，见 cocoderLayoutPrefs.js）
             ...(cocoderMdDefaultViewRef.current === "preview" ? [cocoderPrefKey("md_default_view", "preview")] : []),
           ],
@@ -2703,6 +2858,7 @@ function ChatConversationPanel({
     },
     [panelId],
   );
+  persistCocoderLayoutRef.current = persistCocoderLayout;
   /** md 默认视图偏好变更（来自任一 md 文件工具栏的预览切换）：同值短路，否则同步 ref + 落库。 */
   const handleCocoderMdViewModeChange = useCallback(
     (mode) => {
@@ -2802,16 +2958,19 @@ function ChatConversationPanel({
     () =>
       cocoderTermKeys.map((k, i) => {
         const t = parseTerminalKey(k);
+        const gone = cocoderTermGoneInfo[k];
         return {
           key: k,
           deviceId: t?.deviceId || "",
           termId: t?.termId || "",
           name: cocoderTermNames[k] || (i > 0 ? `终端 ${i + 1}` : "终端"),
-          // 会话已经没了（进程退出 / attach_only 撞空）：tab 置灰，点它问是否新开一个。
+          // 会话已经没了（进程退出 / attach_only 撞空 / Core 重启对账）：tab 置灰，点它触发重新激活。
           exited: cocoderExitedTermKeys.includes(k),
+          cwdStatus: gone?.cwdStatus || "",
+          lastCwd: gone?.lastCwd || "",
         };
       }),
-    [cocoderTermKeys, cocoderTermNames, cocoderExitedTermKeys],
+    [cocoderTermKeys, cocoderTermNames, cocoderExitedTermKeys, cocoderTermGoneInfo],
   );
   const cocoderDeviceLabels = useMemo(() => {
     const m = {};
@@ -3734,15 +3893,46 @@ function ChatConversationPanel({
         ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null,
       );
       // 终端面板：激活项按 active_term 恢复（须仍在列表里，否则退回第一个）。同步写 ref，供紧随其后的 persist 读新值。
-      setCocoderTermKeys(ccTerms);
-      cocoderTermKeysRef.current = ccTerms;
-      setCocoderTermNames(ccSplit.names);
-      cocoderTermNamesRef.current = ccSplit.names;
+      let resolvedTerms = [...ccTerms];
+      let resolvedNames = { ...ccSplit.names };
       const ccActiveTermRaw = String(layout.cocoder?.active_term || "").trim();
-      const ccActiveTerm =
-        (ccActiveTermRaw && ccTerms.includes(ccActiveTermRaw) ? ccActiveTermRaw : ccTerms[0]) || null;
-      setCocoderActiveTermKey(ccActiveTerm);
-      cocoderActiveTermKeyRef.current = ccActiveTerm;
+      let resolvedActiveTerm =
+        (ccActiveTermRaw && resolvedTerms.includes(ccActiveTermRaw) ? ccActiveTermRaw : resolvedTerms[0]) || null;
+      if (hydrate) {
+        for (const meta of Object.values(cocoderTermPendingReactivateRef.current)) {
+          if (meta?.nextTermId) killTerminalClient(meta.nextTermId);
+        }
+        cocoderTermPendingReactivateRef.current = {};
+        cocoderTermReactivateRef.current = {};
+        setCocoderExitedTermKeys([]);
+        setCocoderTermGoneInfo({});
+      } else {
+        for (const [pendingKey, meta] of Object.entries(cocoderTermPendingReactivateRef.current)) {
+          if (resolvedTerms.includes(pendingKey)) {
+            delete cocoderTermPendingReactivateRef.current[pendingKey];
+          } else if (resolvedTerms.includes(meta.oldKey)) {
+            resolvedTerms = resolvedTerms.map((x) => (x === meta.oldKey ? pendingKey : x));
+            const preservedName = cocoderTermNamesRef.current[pendingKey] || resolvedNames[meta.oldKey] || meta.oldName;
+            delete resolvedNames[meta.oldKey];
+            if (preservedName) resolvedNames[pendingKey] = preservedName;
+            if (resolvedActiveTerm === meta.oldKey) resolvedActiveTerm = pendingKey;
+          } else {
+            delete cocoderTermPendingReactivateRef.current[pendingKey];
+            if (meta?.nextTermId) {
+              cocoderTermCreatableRef.current.delete(meta.nextTermId);
+              delete cocoderTermReactivateRef.current[meta.nextTermId];
+              delete cocoderTermCwdRef.current[meta.nextTermId];
+              killTerminalClient(meta.nextTermId);
+            }
+          }
+        }
+      }
+      setCocoderTermKeys(resolvedTerms);
+      cocoderTermKeysRef.current = resolvedTerms;
+      setCocoderTermNames(resolvedNames);
+      cocoderTermNamesRef.current = resolvedNames;
+      setCocoderActiveTermKey(resolvedActiveTerm);
+      cocoderActiveTermKeyRef.current = resolvedActiveTerm;
       // 预览 tab 恢复（须仍在 open_files 里，否则视为无预览）。同步写 ref，供紧随其后的 persist 读新值。
       const ccPreviewRaw = String(layout.cocoder?.preview_file || "").trim();
       const ccPreview = ccPreviewRaw && ccFiles.includes(ccPreviewRaw) ? ccPreviewRaw : null;
@@ -3908,13 +4098,44 @@ function ChatConversationPanel({
         const afRaw = String(layout.active_file || "").trim();
         setCocoderOpenFileKeys(files);
         setCocoderActiveFileKey(files.length ? (afRaw && files.includes(afRaw) ? afRaw : files[0]) : null);
-        setCocoderTermKeys(terms);
-        cocoderTermKeysRef.current = terms;
-        setCocoderTermNames(termSplit.names);
-        cocoderTermNamesRef.current = termSplit.names;
-        // 终端激活项（单模式 delta 里也可带）：须仍在列表里，否则退回第一个。
+        let resolvedTerms = [...terms];
+        let resolvedNames = { ...termSplit.names };
         const atRaw = String(layout.active_term || "").trim();
-        const activeTerm = (atRaw && terms.includes(atRaw) ? atRaw : terms[0]) || null;
+        let activeTerm = (atRaw && resolvedTerms.includes(atRaw) ? atRaw : resolvedTerms[0]) || null;
+        if (hydrate) {
+          for (const meta of Object.values(cocoderTermPendingReactivateRef.current)) {
+            if (meta?.nextTermId) killTerminalClient(meta.nextTermId);
+          }
+          cocoderTermPendingReactivateRef.current = {};
+          cocoderTermReactivateRef.current = {};
+          setCocoderExitedTermKeys([]);
+          setCocoderTermGoneInfo({});
+        } else {
+          for (const [pendingKey, meta] of Object.entries(cocoderTermPendingReactivateRef.current)) {
+            if (resolvedTerms.includes(pendingKey)) {
+              delete cocoderTermPendingReactivateRef.current[pendingKey];
+            } else if (resolvedTerms.includes(meta.oldKey)) {
+              resolvedTerms = resolvedTerms.map((x) => (x === meta.oldKey ? pendingKey : x));
+              const preservedName = cocoderTermNamesRef.current[pendingKey] || resolvedNames[meta.oldKey] || meta.oldName;
+              delete resolvedNames[meta.oldKey];
+              if (preservedName) resolvedNames[pendingKey] = preservedName;
+              if (activeTerm === meta.oldKey) activeTerm = pendingKey;
+            } else {
+              delete cocoderTermPendingReactivateRef.current[pendingKey];
+              if (meta?.nextTermId) {
+                cocoderTermCreatableRef.current.delete(meta.nextTermId);
+                delete cocoderTermReactivateRef.current[meta.nextTermId];
+                delete cocoderTermCwdRef.current[meta.nextTermId];
+                killTerminalClient(meta.nextTermId);
+              }
+            }
+          }
+        }
+        setCocoderTermKeys(resolvedTerms);
+        cocoderTermKeysRef.current = resolvedTerms;
+        setCocoderTermNames(resolvedNames);
+        cocoderTermNamesRef.current = resolvedNames;
+        // 终端激活项（单模式 delta 里也可带）：须仍在列表里，否则退回第一个。
         setCocoderActiveTermKey(activeTerm);
         cocoderActiveTermKeyRef.current = activeTerm;
         // 预览 tab（须仍在 open_files 里）。同步写 ref，供后续 persist 读到新值。
@@ -4016,6 +4237,10 @@ function ChatConversationPanel({
       setCoplannerActiveProjectId(null);
       setCocoderOpenProjectIds([]);
       setCocoderActiveProjectId(null);
+      setCocoderExitedTermKeys([]);
+      setCocoderTermGoneInfo({});
+      cocoderTermReactivateRef.current = {};
+      cocoderTermPendingReactivateRef.current = {};
       setCowriterFocusAnchor(null);
       setCowriterPendingSubdocTab(null);
       createDocFromMdSettledRef.current = new Set();
@@ -4032,6 +4257,10 @@ function ChatConversationPanel({
     setCoplannerActiveProjectId(null);
     setCocoderOpenProjectIds([]);
     setCocoderActiveProjectId(null);
+    setCocoderExitedTermKeys([]);
+    setCocoderTermGoneInfo({});
+    cocoderTermReactivateRef.current = {};
+    cocoderTermPendingReactivateRef.current = {};
     setCowriterFocusAnchor(null);
     setCowriterPendingSubdocTab(null);
     createDocFromMdSettledRef.current = new Set();
@@ -4546,6 +4775,10 @@ function ChatConversationPanel({
     cocoderTermNamesRef.current = {};
     setCocoderActiveTermKey(null);
     cocoderActiveTermKeyRef.current = null;
+    setCocoderExitedTermKeys([]);
+    setCocoderTermGoneInfo({});
+    cocoderTermReactivateRef.current = {};
+    cocoderTermPendingReactivateRef.current = {};
     setCocoderPreviewFileKey(null);
     cocoderPreviewFileKeyRef.current = null;
     setCocoderExpandedKeys([]);
@@ -5071,9 +5304,17 @@ function ChatConversationPanel({
       const idx = prev.indexOf(k);
       if (idx < 0) return;
       killTerminalClient(parseTerminalKey(k)?.termId);
+      delete cocoderTermPendingReactivateRef.current[k];
       const list = prev.filter((x) => x !== k);
       cocoderTermKeysRef.current = list;
       setCocoderTermKeys(list);
+      setCocoderExitedTermKeys((s) => s.filter((x) => x !== k));
+      setCocoderTermGoneInfo((prev) => {
+        if (!(k in prev)) return prev;
+        const next = { ...prev };
+        delete next[k];
+        return next;
+      });
       if (k in cocoderTermNamesRef.current) {
         const { [k]: _dropped, ...restNames } = cocoderTermNamesRef.current;
         cocoderTermNamesRef.current = restNames;
@@ -5102,36 +5343,53 @@ function ChatConversationPanel({
    *  cwd 无法恢复（初始 cwd 只在瞬态 map 里，且 shell 后来 cd 去哪儿执行端也不跟踪），
    *  新终端落在执行端默认工作目录 —— 这点在确认框文案里讲明。 */
   const restartCocoderTerminal = useCallback(
-    (key) => {
+    (key, opts = {}) => {
       const k = String(key || "").trim();
       const parsed = parseTerminalKey(k);
       const prev = cocoderTermKeysRef.current;
       const idx = prev.indexOf(k);
       if (!parsed?.deviceId || idx < 0) return;
-      const nextKey = terminalKeyFor(parsed.deviceId, newTerminalId());
-      cocoderTermCreatableRef.current.add(parseTerminalKey(nextKey).termId);
+      // 已处于重新激活验证中的 tab 忽略重复点击，避免并发启动多个 shell。
+      if (cocoderTermPendingReactivateRef.current[k]) return;
+      const nextTermId = newTerminalId();
+      const nextKey = terminalKeyFor(parsed.deviceId, nextTermId);
+      const chosenCwd = String(opts?.cwd || "").trim();
+      if (chosenCwd) cocoderTermCwdRef.current[nextTermId] = chosenCwd;
+      else delete cocoderTermCwdRef.current[nextTermId];
+      cocoderTermReactivateRef.current[nextTermId] = {
+        reopenFrom: String(opts?.reopenFrom || parsed.termId || "").trim(),
+        requireCwd: opts?.requireCwd !== false,
+      };
+      cocoderTermCreatableRef.current.add(nextTermId);
       const list = prev.map((x) => (x === k ? nextKey : x));
       // 名字跟着搬过去（用户可能已经改过名），旧 key 的名字条目一并清掉
       const { [k]: oldName, ...restNames } = cocoderTermNamesRef.current;
       const nextNames = { ...restNames };
       if (oldName) nextNames[nextKey] = oldName;
+      cocoderTermPendingReactivateRef.current[nextKey] = {
+        oldKey: k,
+        oldTermId: parsed.termId,
+        oldName: oldName || "",
+        nextTermId,
+      };
       cocoderTermKeysRef.current = list;
       setCocoderTermKeys(list);
       cocoderTermNamesRef.current = nextNames;
       setCocoderTermNames(nextNames);
       setCocoderExitedTermKeys((s) => s.filter((x) => x !== k));
+      setCocoderTermGoneInfo((prevInfo) => {
+        if (!(k in prevInfo)) return prevInfo;
+        const next = { ...prevInfo };
+        delete next[k];
+        return next;
+      });
       if (cocoderActiveTermKeyRef.current === k || !cocoderActiveTermKeyRef.current) {
         cocoderActiveTermKeyRef.current = nextKey;
         setCocoderActiveTermKey(nextKey);
       }
-      persistCocoderLayout(
-        cocoderOpenProjectIdsRef.current,
-        cocoderActiveProjectIdRef.current,
-        cocoderOpenFileKeysRef.current,
-        cocoderActiveFileKeyRef.current,
-      );
+      // 先等待执行端 term_ready 验证目录与启动成功，再在 forgetCocoderTerminalCreatable 中持久化云端 layout。
     },
-    [persistCocoderLayout],
+    [],
   );
 
   /** tab 拖拽重排：把 openFiles[fromIndex] 移到插入位 toIndex（0..len，按原数组计）。
@@ -12055,8 +12313,11 @@ function ChatConversationPanel({
             onRenameTerminal={renameCocoderTerminal}
             onRestartTerminal={restartCocoderTerminal}
             onTerminalSessionGone={markCocoderTerminalExited}
+            onTerminalCwdRequired={handleCocoderTerminalCwdRequired}
+            onTerminalAlreadyReactivated={handleCocoderTerminalAlreadyReactivated}
             onTerminalEstablished={forgetCocoderTerminalCreatable}
             terminalCwds={cocoderTermCwdRef.current}
+            terminalReactivateMeta={cocoderTermReactivateRef.current}
             terminalCreatableIds={cocoderTermCreatableRef.current}
             expandedKeys={cocoderExpandedKeys}
             onExpandedChange={handleCocoderExpandedChange}

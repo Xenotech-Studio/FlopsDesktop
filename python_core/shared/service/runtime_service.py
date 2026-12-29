@@ -11299,12 +11299,15 @@ class RuntimeService:
             _ = stream_sender, meta_sender, task, arguments
             return build_local_powershell_help_result()
         if tool_name == "local_terminal_read":
-            # 只读回看用户自己开着的交互式终端（Cocoder 终端面板）。这条分支**不碰 PTY 写端**
-            # ——要往终端里写输入是另一个工具（local_terminal_send），能力位也分开。
             a = arguments if isinstance(arguments, dict) else {}
             tid = str(a.get("term_id") or "").strip()
             if not tid:
                 return {"ok": False, "error": "term_id is required"}
+            from ...executor.terminal_cwd import make_owner_scope as _term_scope
+            _scope = _term_scope(
+                shared_dispatch=bool(a.get("_shared_dispatch")),
+                actor_user_id=str(a.get("_actor_user_id") or ""),
+            )
             return get_terminal_manager().read_scrollback(
                 tid,
                 str(a.get("mode") or "tail"),
@@ -11314,15 +11317,18 @@ class RuntimeService:
                 nth_from_end=a.get("nth_from_end") or 1,
                 before=a.get("before"),
                 after=a.get("after"),
+                owner_scope=_scope,
             )
         if tool_name == "local_terminal_list":
-            _ = arguments
-            terminals = get_terminal_manager().list_sessions()
+            a = arguments if isinstance(arguments, dict) else {}
+            from ...executor.terminal_cwd import make_owner_scope as _term_scope
+            _scope = _term_scope(
+                shared_dispatch=bool(a.get("_shared_dispatch")),
+                actor_user_id=str(a.get("_actor_user_id") or ""),
+            )
+            terminals = get_terminal_manager().list_sessions(owner_scope=_scope)
             return {"ok": True, "count": len(terminals), "terminals": terminals}
         if tool_name == "local_terminal_send":
-            # 往交互终端写输入 —— 语义等价于替用户按键（含 \x03 这类控制字符）。默认写完就返回，
-            # 不等命令跑完：产生的输出照旧由会话读线程实时广播到用户屏幕上，要看结果用
-            # local_terminal_read 回看；传 read_after_ms 则多等一会儿把新增输出一并回带。
             a = arguments if isinstance(arguments, dict) else {}
             tid = str(a.get("term_id") or "").strip()
             if not tid:
@@ -11330,21 +11336,41 @@ class RuntimeService:
             data = a.get("data")
             if not isinstance(data, str):
                 return {"ok": False, "error": "data is required (string)"}
-            return get_terminal_manager().write_input(tid, data, read_after_ms=a.get("read_after_ms"))
+            from ...executor.terminal_cwd import make_owner_scope as _term_scope
+            _scope = _term_scope(
+                shared_dispatch=bool(a.get("_shared_dispatch")),
+                actor_user_id=str(a.get("_actor_user_id") or ""),
+            )
+            return get_terminal_manager().write_input(
+                tid, data, read_after_ms=a.get("read_after_ms"), owner_scope=_scope
+            )
         if tool_name == "local_terminal_open":
-            # agent 自己开一个长驻交互终端（与 UI 无关：无头执行端上同样成立）。
-            # cwd 沿用 local_* 家族的解析口径（相对路径按 workspace_root 拼、越界按配置拦），
-            # 与 local_exec_command 一致 —— 起点一致，模型不用为两个工具记两套路径规则。
-            # 这是「少踩错目录」的护栏而非安全边界：交互 shell 起来之后自己 cd 哪儿都行。
             a = arguments if isinstance(arguments, dict) else {}
+            shared = bool(a.get("_shared_dispatch"))
+            from ...executor.terminal_cwd import make_owner_scope as _term_scope
+            _scope = _term_scope(
+                shared_dispatch=shared,
+                actor_user_id=str(a.get("_actor_user_id") or ""),
+            )
+            resolved_cwd = (
+                self._resolve_subagent_cwd_for_payload(str(a.get("cwd") or ""), a)
+                if shared
+                else self._resolve_workspace_path(str(a.get("cwd") or ""))
+            )
             return get_terminal_manager().open_session(
-                cwd=str(self._resolve_workspace_path(str(a.get("cwd") or ""))),
+                cwd=str(resolved_cwd),
                 cols=a.get("cols"),
                 rows=a.get("rows"),
+                owner_scope=_scope,
             )
         if tool_name == "local_terminal_close":
             a = arguments if isinstance(arguments, dict) else {}
-            return get_terminal_manager().close_session(str(a.get("term_id") or ""))
+            from ...executor.terminal_cwd import make_owner_scope as _term_scope
+            _scope = _term_scope(
+                shared_dispatch=bool(a.get("_shared_dispatch")),
+                actor_user_id=str(a.get("_actor_user_id") or ""),
+            )
+            return get_terminal_manager().close_session(str(a.get("term_id") or ""), owner_scope=_scope)
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_search_files":
@@ -11888,7 +11914,22 @@ class RuntimeService:
                 _no_session_log_ts = None
                 device = self._device_info()
                 capabilities = self._get_executor_capabilities_list()
-                get_terminal_manager().configure(default_cwd=device.get("workspace_root") or "")
+                def _terminal_path_policy() -> Tuple[Optional[Path], bool]:
+                    cfg = self.config_store.load()
+                    return self._workspace_root(), bool(cfg.get("allow_paths_outside_workspace", False))
+
+                _term_db_dir = getattr(self.config_store, "_file", None)
+                _term_db_path = (
+                    Path(_term_db_dir).parent / "terminal_cwd.db"
+                    if _term_db_dir is not None
+                    else SESSION_FILE.parent / "terminal_cwd.db"
+                )
+                get_terminal_manager().configure(
+                    default_cwd=device.get("workspace_root") or "",
+                    device_id=device.get("device_id") or "local",
+                    path_policy=_terminal_path_policy,
+                    state_db_path=_term_db_path,
+                )
 
                 # 加密对话后台任务：注册 blob→wire 转换器，task_finished 时把 K_user-包裹的
                 # k_conv_blob / k_agent_blob 现场解出再用 server transport.pub 包成 wire 回传，
@@ -11976,7 +12017,7 @@ class RuntimeService:
                         set_async_event_sender=get_bg_task_registry().set_async_event_sender,
                         resolve_file_path=self._resolve_workspace_path,
                         on_terminal_message=get_terminal_manager().handle_message,
-                        set_terminal_event_sender=get_terminal_manager().set_sender,
+                        set_terminal_event_sender=get_terminal_manager().bind_ws_sender,
                         on_portfwd_control=self._handle_portfwd_control,
                         get_connection_config=self._executor_connection_config,
                         on_state=self._update_executor_connection_state,

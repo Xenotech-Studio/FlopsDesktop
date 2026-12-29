@@ -107,6 +107,8 @@ run(py, [
   "--hidden-import=yaml",
   "--hidden-import=appdirs",
   "--hidden-import=packaging",
+  // POSIX PTY 单线程 exec trampoline（runtime.py --pty-exec 分派入口）
+  "--hidden-import=python_core.executor.pty_exec",
   runtimeSource,
 ]);
 

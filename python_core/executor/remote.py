@@ -1098,6 +1098,10 @@ class ExecutorRemote:
                     # 先登记在内存，撤权可在工作线程实际注册任务前清掉它。
                     _kce = data.get("k_conv_escrow")
                     arguments.pop("_k_conv_escrow", None)
+                    arguments.pop("_actor_user_id", None)
+                    _actor_uid = str(data.get("actor_user_id") or "").strip()
+                    if _actor_uid and tool_name.startswith("local_terminal_"):
+                        arguments = {**arguments, "_actor_user_id": _actor_uid}
                     if task_id and isinstance(_kce, str) and _kce.strip() and tool_name in {
                         "local_exec_command", "local_codex_agent", "local_claude_agent",
                         "local_cursor_agent", "local_agy_agent",

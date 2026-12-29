@@ -327,18 +327,27 @@ def _win_error(fn: str) -> OSError:
 
 def _snapshot_children() -> Dict[int, List[int]]:
     """全系统进程快照 → {父 pid: [子 pid, ...]}。取不到快照返回空表（调用方据此什么都不做）。"""
+    children, _names = _snapshot_process_tree()
+    return children
+
+
+def _snapshot_process_tree() -> tuple[Dict[int, List[int]], Dict[int, str]]:
+    """全系统进程快照 → ({父 pid: [子 pid, ...]}, {pid: exe_name_lower})。"""
     snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not snap or snap == _INVALID_HANDLE_VALUE:
-        return {}
+        return {}, {}
     try:
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
         children: Dict[int, List[int]] = {}
+        names: Dict[int, str] = {}
         ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
-            children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            pid = int(entry.th32ProcessID)
+            children.setdefault(int(entry.th32ParentProcessID), []).append(pid)
+            names[pid] = str(entry.szExeFile or "").strip().lower()
             ok = _k32.Process32NextW(snap, ctypes.byref(entry))
-        return children
+        return children, names
     finally:
         _k32.CloseHandle(snap)
 
@@ -405,9 +414,28 @@ class ConPTY:
         self._hthread = hthread
         self._hjob = hjob  # Job 对象：close 时级联杀 conhost + shell
         self.pid = pid  # conhost pid
+        self._shell_pid: Optional[int] = None
         self._exit_code: Optional[int] = None
         self._closed = False
         self._lock = threading.Lock()
+
+    def shell_pid(self) -> Optional[int]:
+        """Return the direct child shell PID launched by headless conhost, if alive."""
+        children, names = _snapshot_process_tree()
+        if not children:
+            return None
+        direct = children.get(int(self.pid), ())
+        if not direct:
+            return None
+        if self._shell_pid and self._shell_pid in direct:
+            return self._shell_pid
+        known_shells = ("pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe", "zsh.exe")
+        for pid in direct:
+            if names.get(pid, "") in known_shells:
+                self._shell_pid = int(pid)
+                return self._shell_pid
+        self._shell_pid = int(direct[0])
+        return self._shell_pid
 
     # ---- 工厂 ----
 

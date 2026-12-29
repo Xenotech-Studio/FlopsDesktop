@@ -17,8 +17,10 @@
   用户点开即 ``_attach`` 重放全部 scrollback。
 
 跨平台 PTY 后端：
-- POSIX（Linux/macOS）：``pty.fork`` + 原生 ``fcntl``/``termios``/``select``；shell 拿到控制终端
-  （job control / Ctrl+C 语义完整）。
+- POSIX（Linux/macOS）：``pty.openpty()`` + 单线程 exec trampoline（``executor/pty_exec.py`` / 冻结态 ``--pty-exec``）
+  经纯 C ``subprocess.Popen(..., start_new_session=True, close_fds=True)`` 启动，在单线程子进程里完成
+  ``setsid`` + ``open(slave_path, O_RDWR)`` + ``ioctl(TIOCSCTTY)`` + ``dup2(0/1/2)`` + ``os.execv``；
+  兼具完整控制终端（``/dev/tty`` / job control / Ctrl-C / Ctrl-Z / SIGWINCH）与多线程父进程零 fork 死锁。
 - Windows：``executor/conpty.py`` —— 纯 ctypes 直调 Win10 1809+ 的 ConPTY API
   （``CreatePseudoConsole`` + ``CreateProcessW``/``STARTUPINFOEX``），零外部依赖。阻塞 ``read()``
   在会话读线程里泵输出、``write()`` 送输入、``resize()`` 改窗口大小。
@@ -39,8 +41,20 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .pty_exec import sanitize_frozen_env
+from .terminal_cwd import (
+    TerminalCwdStore,
+    classify_windows_shell_name,
+    extract_osc_cwds,
+    has_child_processes,
+    has_ssh_descendant,
+    make_owner_scope,
+    probe_process_cwd,
+    validate_terminal_cwd,
+)
 from .terminal_text import decode_scrollback, normalize_text
 
 _IS_POSIX = os.name == "posix"
@@ -148,12 +162,16 @@ class _TerminalSession:
         rows: int,
         cwd: str = "",
         conpty: Optional[Any] = None,
+        owner_scope: str = "owner",
+        is_windows_powershell: bool = False,
     ) -> None:
         self.term_id = term_id
         # 会话由谁发起："user"=客户端连 WS 开的（Cocoder 终端面板）；"agent"=local_terminal_open
         # 开的（由 open_session 在 spawn 后改写这一位）。provenance，**不随后续 attach 变**：
         # 配额、TTL、close 权限都按它判。
         self.origin = "user"
+        # 归属隔离域："owner" 或 "shared:<actor_user_id>"；用于防跨账号读取/重激活 cwd。
+        self.owner_scope = owner_scope or "owner"
         # 是否被真客户端 attach 过。agent 建的会话一旦被用户接管，TTL 就按普通会话算
         #（否则「用户接手用着、关掉 tab、几小时后回来」会发现 shell 被短 TTL 收走了）。
         self.adopted = False
@@ -163,11 +181,23 @@ class _TerminalSession:
         # Windows: conpty.ConPTY 句柄（read/write/resize/close）。POSIX 恒为 None。
         # conpty is not None 即「这是 Windows 会话」，全程作后端判据，不再散落平台开关。
         self.conpty = conpty
+        self.proc: Optional[Any] = None
         self.cols = cols
         self.rows = rows
-        # spawn 时的初始工作目录。shell 起来之后 cd 到哪儿这边不跟踪（要跟踪得解析提示符，不可靠），
-        # 只作为「这个终端大概在干什么」的线索回给模型。
+        # 初始与实时本机工作目录：POSIX 经 /proc 或 psutil 持续采样更新；Windows cmd.exe 经 PEB，
+        # PowerShell 依赖被动 OSC 9;9 / OSC 7（未配置 OSC 且有用户输入后标 cwd_reliable=False）。
+        self.initial_cwd = cwd
         self.cwd = cwd
+        self.cwd_source = "initial"
+        self.cwd_reliable = True
+        self.is_windows_powershell = is_windows_powershell
+        self.had_input = False
+        self.osc_seen = False
+        self.osc_tail = b""
+        self.input_submit_seq = 0
+        self.sampled_after_submit_seq = 0
+        self._input_line_buf = bytearray()
+        self.explicit_close = False
         self.scrollback = bytearray()
         # 环形缓冲是否已经丢过更早的字节。read_scrollback 要如实告诉模型「前面还有，但取不回来了」，
         # 否则它会把缓冲区开头当成会话开头去推理。
@@ -199,20 +229,68 @@ class TerminalManager:
 
     def __init__(self) -> None:
         self._sessions: Dict[str, _TerminalSession] = {}
+        self._opening_events: Dict[str, threading.Event] = {}
+        # 并发重激活原子门控：(owner_scope, reopen_from_term_id) -> 胜出的活/在途 term_id；
+        # 避免双客户端同时点同一死 tab 派生多个孤儿 shell，同时严格按 owner_scope 与旧终端 ID 隔离。
+        self._reactivation_claims: Dict[Tuple[str, str], str] = {}
         self._lock = threading.Lock()
         self._sender: Optional[Callable[[Dict[str, Any]], None]] = None
         self._default_cwd = ""
+        self._device_id = "local"
+        self._path_policy: Optional[Callable[[], Tuple[Optional[Path], bool]]] = None
+        self._cwd_store: Optional[TerminalCwdStore] = None
+        self._cwd_store_path: Optional[Path] = None
         self._sweeper_started = False
-        # 已退出会话的墓碑：term_id → {cwd, scrollback(尾部), evicted, exited_at}。
-        # 用户引用了某个终端片段、随后关了那个终端，模型再来读时不该只拿到一句「没了」——
-        # 留最后一段输出（构建失败的报错往往就在这儿）。按 FIFO 限量，不做长期保存。
+        self._sampler_started = False
+        self._pending_sample_ids: set[str] = set()
+        self._pending_sample_lock = threading.Lock()
+        # 已退出会话的墓碑：term_id → {cwd, scrollback(尾部), evicted, exited_at, owner_scope}。
         self._tombstones: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
-    def configure(self, *, default_cwd: str) -> None:
+    def configure(
+        self,
+        *,
+        default_cwd: str,
+        device_id: Optional[str] = None,
+        path_policy: Optional[Callable[[], Tuple[Optional[Path], bool]]] = None,
+        state_db_path: Optional[Path] = None,
+    ) -> None:
         self._default_cwd = (default_cwd or "").strip()
+        if device_id is not None and str(device_id).strip():
+            self._device_id = str(device_id).strip()
+        if path_policy is not None:
+            self._path_policy = path_policy
+        if state_db_path is not None:
+            target = Path(state_db_path)
+            with self._lock:
+                if self._cwd_store_path != target:
+                    old = self._cwd_store
+                    try:
+                        self._cwd_store = TerminalCwdStore(target)
+                        self._cwd_store_path = target
+                    except Exception as exc:
+                        print(f"[terminal] failed to initialize cwd store ({exc}); continuing without persistence", file=sys.stderr)
+                        self._cwd_store = None
+                        self._cwd_store_path = None
+                    if old is not None:
+                        old.close()
 
     def set_sender(self, sender: Optional[Callable[[Dict[str, Any]], None]]) -> None:
-        self._sender = sender
+        with self._lock:
+            self._sender = sender
+
+    def bind_ws_sender(self, sender: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+        """Bind/unbind the executor WebSocket sender (used by RuntimeService/remote.py).
+
+        When transitioning from disconnected (None) to connected, emits ``term_snapshot`` so the
+        server reconciles existing client terminal routes against actual live sessions on this Core.
+        """
+        with self._lock:
+            prev = self._sender
+            self._sender = sender
+            live_ids = [s.term_id for s in self._sessions.values() if not s.exited]
+        if sender is not None and prev is None:
+            self._send({"type": "term_snapshot", "live_term_ids": live_ids})
 
     def _send(self, payload: Dict[str, Any]) -> None:
         sender = self._sender
@@ -223,13 +301,240 @@ class TerminalManager:
         except Exception:
             pass
 
-    def _send_error(self, term_id: str, error: str, code: str = "") -> None:
-        """错误回包。``code`` 是给客户端做**分支**用的机器可读标记（如 session_gone），
+    def _send_error(self, term_id: str, error: str, code: str = "", **extra: Any) -> None:
+        """错误回包。``code`` 是给客户端做**分支**用的机器可读标记（如 session_gone / cwd_required），
         没有它客户端只能靠匹配英文文案来区分「该提示用户」和「该刷红字」。"""
         payload: Dict[str, Any] = {"type": "term_error", "term_id": term_id, "error": error}
         if code:
             payload["code"] = code
+        for k, v in extra.items():
+            if v is not None:
+                payload[k] = v
         self._send(payload)
+
+    def _current_path_policy(self) -> Tuple[Optional[Path], bool]:
+        cb = self._path_policy
+        if cb is not None:
+            try:
+                ws, allow = cb()
+                return (Path(ws) if ws is not None else None), bool(allow)
+            except Exception:
+                return None, False
+        if self._default_cwd:
+            return Path(self._default_cwd), True
+        return None, True
+
+    def _persist_session_cwd(self, sess: _TerminalSession) -> None:
+        store = self._cwd_store
+        if store is None or sess.explicit_close:
+            return
+        with sess.lock:
+            initial_cwd = sess.initial_cwd
+            last_cwd = sess.cwd
+            source = sess.cwd_source
+            reliable = sess.cwd_reliable
+            scope = sess.owner_scope
+        try:
+            store.upsert(
+                device_id=self._device_id,
+                term_id=sess.term_id,
+                owner_scope=scope,
+                initial_cwd=initial_cwd,
+                last_cwd=last_cwd,
+                cwd_source=source,
+                cwd_reliable=reliable,
+            )
+        except Exception:
+            pass
+
+    def _delete_persisted_cwd(self, term_id: str, *, owner_scope: str) -> None:
+        store = self._cwd_store
+        if store is None or not term_id:
+            return
+        try:
+            store.delete(device_id=self._device_id, term_id=term_id, owner_scope=owner_scope)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _msg_scope(data: Dict[str, Any]) -> Tuple[bool, str, str]:
+        shared_dispatch = bool(data.get("shared_dispatch"))
+        actor_user_id = str(data.get("actor_user_id") or "").strip()
+        return shared_dispatch, actor_user_id, make_owner_scope(
+            shared_dispatch=shared_dispatch, actor_user_id=actor_user_id
+        )
+
+    def _get_live_for_scope(self, term_id: str, owner_scope: str) -> Tuple[Optional[_TerminalSession], bool]:
+        """Return ``(sess, access_denied)`` verifying strict ``owner_scope`` match."""
+        sess = self._get_live(term_id)
+        if sess is None:
+            return None, False
+        if sess.owner_scope != owner_scope:
+            return None, True
+        return sess, False
+
+    def _inspect_reactivation_cwd(
+        self,
+        term_id: str,
+        *,
+        shared_dispatch: bool = False,
+        actor_user_id: str = "",
+    ) -> Dict[str, Any]:
+        """Inspect persisted last reliable cwd for ``term_id`` under caller's authorization scope.
+
+        Never leaks an unauthorized path to a shared grantee.
+        """
+        scope = make_owner_scope(shared_dispatch=shared_dispatch, actor_user_id=actor_user_id)
+        store = self._cwd_store
+        rec = store.get(device_id=self._device_id, term_id=term_id, owner_scope=scope) if store is not None else None
+        if rec is None:
+            return {"cwd_status": "missing", "last_cwd": "", "resolved_cwd": ""}
+
+        ws_root, allow_outside = self._current_path_policy()
+        raw_last = str(rec.get("last_cwd") or "").strip()
+        raw_init = str(rec.get("initial_cwd") or "").strip()
+        reliable = bool(rec.get("cwd_reliable", True))
+
+        if not reliable:
+            # Windows PowerShell without OSC or fast exit before post-submit sample:
+            # cannot claim last_cwd is accurate; prompt user to confirm/select directory.
+            hint = ""
+            if raw_init and str(rec.get("cwd_source") or "") == "unverified_win_ps":
+                h_status, h_resolved = validate_terminal_cwd(
+                    raw_init,
+                    workspace_root=ws_root,
+                    allow_outside=allow_outside,
+                    shared_dispatch=shared_dispatch,
+                )
+                if h_status == "valid":
+                    hint = h_resolved
+            return {"cwd_status": "unverified", "last_cwd": hint, "resolved_cwd": ""}
+
+        if str(rec.get("cwd_source") or "") == "deleted":
+            # Kernel confirmed the directory was deleted while shell was inside:
+            # never silently fall back to an older directory.
+            if shared_dispatch:
+                return {"cwd_status": "invalid", "last_cwd": "", "resolved_cwd": ""}
+            if not allow_outside and ws_root is not None:
+                st_del, _ = validate_terminal_cwd(
+                    raw_last,
+                    workspace_root=ws_root,
+                    allow_outside=False,
+                    shared_dispatch=False,
+                )
+                if st_del == "unauthorized":
+                    return {"cwd_status": "unauthorized", "last_cwd": "", "resolved_cwd": ""}
+            return {"cwd_status": "invalid", "last_cwd": raw_last, "resolved_cwd": ""}
+
+        candidate = raw_last or raw_init
+        if not candidate:
+            return {"cwd_status": "missing", "last_cwd": "", "resolved_cwd": ""}
+
+        status, resolved = validate_terminal_cwd(
+            candidate,
+            workspace_root=ws_root,
+            allow_outside=allow_outside,
+            shared_dispatch=shared_dispatch,
+        )
+        if status == "valid":
+            return {"cwd_status": "valid", "last_cwd": resolved, "resolved_cwd": resolved}
+        if status == "unauthorized":
+            # Never disclose out-of-workspace path to shared grantees.
+            return {"cwd_status": "unauthorized", "last_cwd": "", "resolved_cwd": ""}
+        # invalid (moved/deleted/unreadable): expose recorded path only to owner for clarity.
+        return {
+            "cwd_status": "invalid",
+            "last_cwd": "" if shared_dispatch else candidate,
+            "resolved_cwd": "",
+        }
+
+    def _sample_session_cwd(self, sess: _TerminalSession) -> bool:
+        if sess.exited or sess.explicit_close:
+            return False
+        with sess.lock:
+            submit_seq_before = sess.input_submit_seq
+        probed, source = probe_process_cwd(sess.pid, conpty=sess.conpty)
+        probe_pid = sess.conpty.shell_pid() if (sess.conpty is not None and hasattr(sess.conpty, "shell_pid")) else sess.pid
+        # Only mark the submitted command line as sampled when the root shell has NO live child
+        # processes; otherwise a slow command (e.g. `sleep 1.2; cd dir_b; exit`) is still running
+        # and the pre-cd directory must NOT be treated as a reliable post-command sample on exit.
+        shell_idle = not has_child_processes(int(probe_pid or 0))
+        if source == "deleted":
+            changed = False
+            with sess.lock:
+                if sess.exited:
+                    return False
+                if shell_idle:
+                    sess.sampled_after_submit_seq = max(sess.sampled_after_submit_seq, submit_seq_before)
+                target = probed or sess.cwd
+                if sess.cwd_source != "deleted" or sess.cwd != target or not sess.cwd_reliable:
+                    sess.cwd = target
+                    sess.cwd_source = "deleted"
+                    sess.cwd_reliable = True
+                    changed = True
+            if changed:
+                self._persist_session_cwd(sess)
+            return True
+        if not probed:
+            return False
+        if source == "win_ps_peb":
+            return False
+        if source == "proc":
+            changed = False
+            with sess.lock:
+                if sess.exited:
+                    return False
+                if shell_idle:
+                    sess.sampled_after_submit_seq = max(sess.sampled_after_submit_seq, submit_seq_before)
+                if probed != sess.cwd or sess.cwd_source != "proc" or not sess.cwd_reliable:
+                    sess.cwd = probed
+                    sess.cwd_source = "proc"
+                    sess.cwd_reliable = True
+                    changed = True
+            if changed:
+                self._persist_session_cwd(sess)
+            return True
+        return False
+
+    def _schedule_cwd_sample(self, term_id: str) -> None:
+        if not term_id:
+            return
+        with self._pending_sample_lock:
+            if term_id in self._pending_sample_ids:
+                return
+            self._pending_sample_ids.add(term_id)
+
+        def _worker() -> None:
+            try:
+                for delay in (0.05, 0.25, 0.85, 1.8):
+                    time.sleep(delay)
+                    sess = self._get_live(term_id)
+                    if sess is None:
+                        return
+                    self._sample_session_cwd(sess)
+            finally:
+                with self._pending_sample_lock:
+                    self._pending_sample_ids.discard(term_id)
+
+        threading.Thread(target=_worker, name=f"term-cwd-{term_id[:8]}", daemon=True).start()
+
+    def _ensure_cwd_sampler(self) -> None:
+        with self._lock:
+            if self._sampler_started:
+                return
+            self._sampler_started = True
+        threading.Thread(target=self._cwd_sampler_loop, name="term-cwd-sampler", daemon=True).start()
+
+    def _cwd_sampler_loop(self) -> None:
+        while True:
+            time.sleep(3.0)
+            with self._lock:
+                live = [s for s in self._sessions.values() if not s.exited]
+            for s in live:
+                try:
+                    self._sample_session_cwd(s)
+                except Exception:
+                    pass
 
     # ---- 消息入口（remote.py recv 循环内联调用，处理必须快） ----
 
@@ -246,9 +551,9 @@ class TerminalManager:
             elif mtype == "term_resize":
                 self._handle_resize(term_id, data)
             elif mtype == "term_detach":
-                self._handle_detach(term_id)
+                self._handle_detach(term_id, data)
             elif mtype == "term_kill":
-                self._handle_kill(term_id)
+                self._handle_kill(term_id, data)
         except Exception as e:
             self._send_error(term_id, f"terminal internal error: {e}")
 
@@ -260,100 +565,516 @@ class TerminalManager:
             return
         cols = max(2, min(500, int(data.get("cols") or 80)))
         rows = max(2, min(300, int(data.get("rows") or 24)))
-        with self._lock:
-            sess = self._sessions.get(term_id)
-        if sess is not None and not sess.exited:
-            self._attach(sess, cols, rows)
-            return
-        if data.get("attach_only"):
-            # **只许 attach，不许新建。** 客户端从布局里恢复出来的 tab 走这条路：它手里的 term_id
-            # 只是一条 UI 记录，session 可能早就没了（被 local_terminal_close 关掉、shell 自己
-            # exit、或 detached TTL 回收）。此时若照旧 create，用户会拿到一个**同 id 但全新**的
-            # 空壳 shell —— 画面干净、历史没了、cwd 退回默认目录，看起来像"终端还在但莫名其妙
-            # 变了个样"。宁可如实说没了，让客户端把 tab 标成已结束、由用户决定要不要新开一个。
-            self._send_error(term_id, "terminal session has ended (nothing to attach to)", code="session_gone")
-            return
-        cwd = str(data.get("cwd") or "").strip() or self._default_cwd or os.path.expanduser("~")
-        if not os.path.isdir(cwd):
-            cwd = os.path.expanduser("~")
-        with self._lock:
-            alive = sum(1 for s in self._sessions.values() if not s.exited)
-            if alive >= _MAX_SESSIONS:
-                self._send_error(term_id, f"Too many terminal sessions on this executor (max {_MAX_SESSIONS}).")
+        shared_dispatch, actor_user_id, owner_scope = self._msg_scope(data)
+        reopen_from = str(data.get("reopen_from") or "").strip()
+        require_cwd = bool(data.get("require_cwd")) or bool(reopen_from)
+
+        while True:
+            with self._lock:
+                sess = self._sessions.get(term_id)
+                ev = self._opening_events.get(term_id)
+            if sess is not None and not sess.exited:
+                if sess.owner_scope != owner_scope:
+                    self._send_error(
+                        term_id,
+                        "terminal session belongs to another user scope",
+                        code="access_denied",
+                        owner_scope=owner_scope,
+                    )
+                    return
+                self._attach(sess, cols, rows)
                 return
+            if ev is not None:
+                ev.wait(timeout=3.0)
+                continue
+            break
+
+        if data.get("attach_only"):
+            info = self._inspect_reactivation_cwd(
+                term_id, shared_dispatch=shared_dispatch, actor_user_id=actor_user_id
+            )
+            self._send_error(
+                term_id,
+                "terminal session has ended (nothing to attach to)",
+                code="session_gone",
+                owner_scope=owner_scope,
+                cwd_status=info["cwd_status"],
+                last_cwd=info["last_cwd"],
+            )
+            return
+
+        # Early check before cwd validation: if another client in the same owner_scope already
+        # reactivated reopen_from (or is currently spawning it), converge onto that winner
+        # instead of prompting for cwd or spawning a duplicate orphan shell.
+        if reopen_from:
+            early_claim_key = (owner_scope, reopen_from)
+            while True:
+                wait_ev_early: Optional[threading.Event] = None
+                with self._lock:
+                    winner_tid = self._reactivation_claims.get(early_claim_key)
+                    if winner_tid and winner_tid != term_id:
+                        if winner_tid in self._opening_events:
+                            wait_ev_early = self._opening_events[winner_tid]
+                        else:
+                            winner_sess = self._sessions.get(winner_tid)
+                            if winner_sess is not None and not winner_sess.exited:
+                                self._send_error(
+                                    term_id,
+                                    "terminal was already reactivated by another client",
+                                    code="already_reactivated",
+                                    owner_scope=owner_scope,
+                                    active_term_id=winner_tid,
+                                )
+                                return
+                            self._reactivation_claims.pop(early_claim_key, None)
+                if wait_ev_early is None:
+                    break
+                wait_ev_early.wait(timeout=3.0)
+
+        ws_root, allow_outside = self._current_path_policy()
+        must_contain = bool(shared_dispatch) or (not bool(allow_outside))
+        raw_cwd = str(data.get("cwd") or "").strip()
+        cwd = ""
+        if require_cwd:
+            if raw_cwd:
+                status, resolved = validate_terminal_cwd(
+                    raw_cwd,
+                    workspace_root=ws_root,
+                    allow_outside=allow_outside,
+                    shared_dispatch=shared_dispatch,
+                )
+                if status != "valid":
+                    self._send_error(
+                        term_id,
+                        "chosen working directory is unavailable or unauthorized",
+                        code="cwd_required",
+                        owner_scope=owner_scope,
+                        cwd_status=status,
+                        last_cwd="" if (shared_dispatch or status == "unauthorized") else raw_cwd,
+                    )
+                    return
+                cwd = resolved
+            elif reopen_from:
+                info = self._inspect_reactivation_cwd(
+                    reopen_from, shared_dispatch=shared_dispatch, actor_user_id=actor_user_id
+                )
+                if info["cwd_status"] != "valid" or not info["resolved_cwd"]:
+                    self._send_error(
+                        term_id,
+                        "last terminal working directory is missing, invalid, or unauthorized",
+                        code="cwd_required",
+                        owner_scope=owner_scope,
+                        cwd_status=info["cwd_status"],
+                        last_cwd=info["last_cwd"],
+                    )
+                    return
+                cwd = info["resolved_cwd"]
+            else:
+                self._send_error(
+                    term_id,
+                    "working directory is required to reactivate terminal",
+                    code="cwd_required",
+                    owner_scope=owner_scope,
+                    cwd_status="missing",
+                    last_cwd="",
+                )
+                return
+        else:
+            if raw_cwd:
+                status, resolved = validate_terminal_cwd(
+                    raw_cwd,
+                    workspace_root=ws_root,
+                    allow_outside=allow_outside,
+                    shared_dispatch=shared_dispatch,
+                )
+                if status == "valid":
+                    cwd = resolved
+                elif status == "unauthorized":
+                    self._send_error(
+                        term_id,
+                        "working directory is outside authorized workspace root",
+                        code="cwd_required",
+                        owner_scope=owner_scope,
+                        cwd_status="unauthorized",
+                        last_cwd="",
+                    )
+                    return
+                elif must_contain:
+                    self._send_error(
+                        term_id,
+                        "working directory is unavailable",
+                        code="cwd_required",
+                        owner_scope=owner_scope,
+                        cwd_status="invalid",
+                        last_cwd="",
+                    )
+                    return
+                else:
+                    cwd = self._default_cwd or os.path.expanduser("~")
+            else:
+                default_cand = self._default_cwd or (str(ws_root) if ws_root is not None else "")
+                if must_contain:
+                    status, resolved = validate_terminal_cwd(
+                        default_cand,
+                        workspace_root=ws_root,
+                        allow_outside=allow_outside,
+                        shared_dispatch=shared_dispatch,
+                    )
+                    if status != "valid":
+                        self._send_error(
+                            term_id,
+                            "workspace root is unavailable or unauthorized",
+                            code="cwd_required",
+                            owner_scope=owner_scope,
+                            cwd_status=status,
+                            last_cwd="",
+                        )
+                        return
+                    cwd = resolved
+                else:
+                    cwd = default_cand or os.path.expanduser("~")
+                    if not os.path.isdir(cwd):
+                        cwd = os.path.expanduser("~")
+
+        open_ev = threading.Event()
+        claim_key: Optional[Tuple[str, str]] = (owner_scope, reopen_from) if reopen_from else None
+        claimed = False
+        while True:
+            wait_ev: Optional[threading.Event] = None
+            with self._lock:
+                existing = self._sessions.get(term_id)
+                if existing is not None and not existing.exited:
+                    if existing.owner_scope != owner_scope:
+                        self._send_error(
+                            term_id,
+                            "terminal session belongs to another user scope",
+                            code="access_denied",
+                            owner_scope=owner_scope,
+                        )
+                        return
+                    self._attach(existing, cols, rows)
+                    return
+                if term_id in self._opening_events:
+                    wait_ev = self._opening_events[term_id]
+                elif claim_key is not None:
+                    winner_tid = self._reactivation_claims.get(claim_key)
+                    if winner_tid and winner_tid != term_id:
+                        if winner_tid in self._opening_events:
+                            wait_ev = self._opening_events[winner_tid]
+                        else:
+                            winner_sess = self._sessions.get(winner_tid)
+                            if winner_sess is not None and not winner_sess.exited:
+                                self._send_error(
+                                    term_id,
+                                    "terminal was already reactivated by another client",
+                                    code="already_reactivated",
+                                    owner_scope=owner_scope,
+                                    active_term_id=winner_tid,
+                                )
+                                return
+                            # Stale claim whose session already exited -> allow fresh claim.
+                            self._reactivation_claims.pop(claim_key, None)
+                if wait_ev is None:
+                    alive = sum(1 for s in self._sessions.values() if not s.exited)
+                    if alive >= _MAX_SESSIONS:
+                        self._send_error(
+                            term_id,
+                            f"Too many terminal sessions on this executor (max {_MAX_SESSIONS}).",
+                            owner_scope=owner_scope,
+                        )
+                        return
+                    self._opening_events[term_id] = open_ev
+                    if claim_key is not None:
+                        self._reactivation_claims[claim_key] = term_id
+                        claimed = True
+                    break
+            wait_ev.wait(timeout=3.0)
         try:
             sess = self._spawn(term_id, cwd, cols, rows)
+            sess.owner_scope = owner_scope
         except Exception as e:
-            self._send_error(term_id, f"Failed to spawn shell: {e}")
+            with self._lock:
+                self._opening_events.pop(term_id, None)
+                if claimed and claim_key is not None and self._reactivation_claims.get(claim_key) == term_id:
+                    self._reactivation_claims.pop(claim_key, None)
+            open_ev.set()
+            self._send_error(term_id, f"Failed to spawn shell: {e}", owner_scope=owner_scope)
             return
         with self._lock:
             self._sessions[term_id] = sess
+            self._opening_events.pop(term_id, None)
+        open_ev.set()
+        self._persist_session_cwd(sess)
         self._ensure_sweeper()
-        self._send({"type": "term_ready", "term_id": term_id, "replay": False, "cwd": cwd})
+        self._ensure_cwd_sampler()
+        self._send(
+            {
+                "type": "term_ready",
+                "term_id": term_id,
+                "replay": False,
+                "has_replay_output": False,
+                "cwd": sess.cwd,
+                "owner_scope": sess.owner_scope,
+            }
+        )
         threading.Thread(target=self._reader_loop, args=(sess,), name=f"term-reader-{term_id[:8]}", daemon=True).start()
 
     def _attach(self, sess: _TerminalSession, cols: int, rows: int) -> None:
         with sess.lock:
             sess.attached = True
             sess.detached_at = None
-            # 真客户端接上来了：agent 建的会话从此按普通会话的 TTL/配额算（见 adopted 注释）。
             sess.adopted = True
             replay = bytes(sess.scrollback)
-            self._send({"type": "term_ready", "term_id": sess.term_id, "replay": True})
+            cur_cwd = sess.cwd
+            self._send(
+                {
+                    "type": "term_ready",
+                    "term_id": sess.term_id,
+                    "replay": True,
+                    "has_replay_output": bool(replay),
+                    "cwd": cur_cwd,
+                    "owner_scope": sess.owner_scope,
+                }
+            )
             if replay:
                 self._send(
                     {
                         "type": "term_output",
                         "term_id": sess.term_id,
                         "data_b64": base64.b64encode(replay).decode("ascii"),
+                        "owner_scope": sess.owner_scope,
                     }
                 )
         self._apply_winsize(sess, cols, rows)
 
-    def _spawn(self, term_id: str, cwd: str, cols: int, rows: int) -> _TerminalSession:
+    def _spawn(
+        self,
+        term_id: str,
+        cwd: str,
+        cols: int,
+        rows: int,
+        *,
+        owner_scope: str = "owner",
+    ) -> _TerminalSession:
         if _IS_WINDOWS:
-            return self._spawn_windows(term_id, cwd, cols, rows)
-        return self._spawn_posix(term_id, cwd, cols, rows)
+            return self._spawn_windows(term_id, cwd, cols, rows, owner_scope=owner_scope)
+        return self._spawn_posix(term_id, cwd, cols, rows, owner_scope=owner_scope)
 
-    def _spawn_posix(self, term_id: str, cwd: str, cols: int, rows: int) -> _TerminalSession:
+    def _spawn_posix(
+        self,
+        term_id: str,
+        cwd: str,
+        cols: int,
+        rows: int,
+        *,
+        owner_scope: str = "owner",
+    ) -> _TerminalSession:
+        import fcntl  # POSIX only
         import pty  # POSIX only
+        import select  # POSIX only
+        import subprocess
+        import termios  # POSIX only
 
         env = dict(os.environ)
+        if getattr(sys, "frozen", False):
+            # Strip parent PyInstaller _MEIPASS loader mutation BEFORE spawning the frozen
+            # trampoline so the child bootloader records the user's true original loader state
+            # (unset vs "" vs custom value) instead of parent's _internal directory.
+            sanitize_frozen_env(env)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         argv = _default_shell_argv()
-        pid, master_fd = pty.fork()
-        if pid == 0:
+        master_fd = -1
+        slave_fd = -1
+        ready_r = -1
+        ready_w = -1
+
+        try:
+            master_fd, slave_fd = pty.openpty()
+            slave_path = os.ttyname(slave_fd)
+            ready_r, ready_w = os.pipe()
+            # Set initial PTY window size before shell startup so the shell sees exact cols/rows immediately.
             try:
-                os.chdir(cwd)
+                fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            except OSError:
+                pass
+
+            if getattr(sys, "frozen", False):
+                helper_argv = [sys.executable, "--pty-exec", slave_path, str(ready_w), "--", *argv]
+            else:
+                trampoline_path = str(Path(__file__).resolve().with_name("pty_exec.py"))
+                helper_argv = [sys.executable, "-I", trampoline_path, slave_path, str(ready_w), "--", *argv]
+
+            # Launch the minimal single-threaded trampoline via pure-C fork_exec (NO preexec_fn,
+            # NO pty.fork() in multi-threaded parent -> zero lock deadlocks, zero FD leaks).
+            # The trampoline opens slave_path, acquires ctty via TIOCSCTTY, binds 0/1/2, and
+            # execv()s the target shell in-place (so proc.pid IS the real shell PID).
+            proc = subprocess.Popen(
+                helper_argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(ready_w,),
+            )
+        except Exception:
+            for fd in (ready_r, ready_w, slave_fd, master_fd):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            raise
+
+        # Close parent's write end of the CLOEXEC readiness pipe; keep slave_fd open until the
+        # trampoline has opened slave_path and exec'd the shell (prevents startup EIO on master_fd).
+        try:
+            os.close(ready_w)
+        except OSError:
+            pass
+
+        err_buf = bytearray()
+        deadline = time.time() + 10.0
+        timed_out = False
+        try:
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                rlist, _, _ = select.select([ready_r], [], [], min(remaining, 0.2))
+                if not rlist:
+                    continue
+                chunk = os.read(ready_r, 4096)
+                if not chunk:
+                    break
+                err_buf.extend(chunk)
+                if len(err_buf) >= 4096:
+                    break
+        finally:
+            try:
+                os.close(ready_r)
+            except OSError:
+                pass
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+
+        # If trampoline crashed silently before writing to ready_w (e.g. missing shared lib,
+        # broken frozen binary, or SIGSEGV), proc.poll() already reports a non-zero exit code.
+        early_rc = proc.poll() if (not timed_out and not err_buf) else None
+        if timed_out or err_buf or (early_rc is not None and early_rc != 0):
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
             except Exception:
                 pass
             try:
-                os.execve(argv[0], argv, env)
-            except Exception:
-                os._exit(127)
-            os._exit(127)
-        sess = _TerminalSession(term_id, pid, master_fd, cols, rows, cwd=cwd)
+                os.close(master_fd)
+            except OSError:
+                pass
+            if timed_out:
+                detail = "pty trampoline timed out"
+            elif err_buf:
+                detail = err_buf.decode("utf-8", errors="replace").strip()
+            else:
+                detail = f"pty trampoline exited immediately with code {early_rc}"
+            raise RuntimeError(f"failed to spawn POSIX PTY shell: {detail}")
+
+        sess = _TerminalSession(term_id, proc.pid, master_fd, cols, rows, cwd=cwd, owner_scope=owner_scope)
+        sess.proc = proc
         self._apply_winsize(sess, cols, rows)
         return sess
 
-    def _spawn_windows(self, term_id: str, cwd: str, cols: int, rows: int) -> _TerminalSession:
+    def _spawn_windows(
+        self,
+        term_id: str,
+        cwd: str,
+        cols: int,
+        rows: int,
+        *,
+        owner_scope: str = "owner",
+    ) -> _TerminalSession:
         from .conpty import ConPTY  # Windows-only；纯 ctypes 直调 ConPTY，零外部依赖
 
         env = dict(os.environ)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         argv = _default_windows_shell_argv()
+        is_ps = classify_windows_shell_name(argv[0] if argv else "") == "powershell"
         # ConPTY 起初大小 spawn 时即定；后续 term_resize 走 ResizePseudoConsole。
         proc = ConPTY.spawn(argv, cwd=cwd, env=env, cols=cols, rows=rows)
-        return _TerminalSession(term_id, proc.pid, -1, cols, rows, cwd=cwd, conpty=proc)
+        return _TerminalSession(
+            term_id,
+            proc.pid,
+            -1,
+            cols,
+            rows,
+            cwd=cwd,
+            conpty=proc,
+            owner_scope=owner_scope,
+            is_windows_powershell=is_ps,
+        )
 
     # ---- PTY 输出泵：恒写 scrollback；attach 时批量外送（25ms/4KB 合并降低 WS 消息数） ----
+
+    def _observe_osc_cwd(self, sess: _TerminalSession, chunk: bytes) -> None:
+        """Passively observe local OSC 7 / OSC 9;9 cwd notifications on Windows ConPTY only.
+
+        On Linux/macOS, kernel proc cwd is authoritative and stdout OSC must NEVER overwrite it
+        (prevents remote SSH / arbitrary stdout escape sequences from poisoning local cwd).
+        """
+        if not chunk or sess.conpty is None:
+            return
+        with sess.lock:
+            combined = sess.osc_tail + chunk
+            last_esc = combined.rfind(b"\x1b]")
+            if last_esc >= 0:
+                tail_slice = combined[last_esc:]
+                if b"\x07" not in tail_slice and b"\x1b\\" not in tail_slice and len(tail_slice) <= 512:
+                    sess.osc_tail = tail_slice
+                else:
+                    sess.osc_tail = b""
+            else:
+                sess.osc_tail = b""
+        candidates = extract_osc_cwds(combined, is_windows=True)
+        if not candidates:
+            return
+        root_pid = sess.conpty.shell_pid() if hasattr(sess.conpty, "shell_pid") else sess.pid
+        if root_pid and has_ssh_descendant(int(root_pid)):
+            return
+        latest = candidates[-1]
+        if not os.path.isdir(latest):
+            return
+        changed = False
+        with sess.lock:
+            if sess.exited:
+                return
+            sess.osc_seen = True
+            sess.sampled_after_submit_seq = max(sess.sampled_after_submit_seq, sess.input_submit_seq)
+            if latest != sess.cwd or sess.cwd_source != "osc" or not sess.cwd_reliable:
+                sess.cwd = latest
+                sess.cwd_source = "osc"
+                sess.cwd_reliable = True
+                changed = True
+        if changed:
+            self._persist_session_cwd(sess)
 
     def _emit_chunk(self, sess: _TerminalSession, chunk: bytes) -> None:
         """恒写 scrollback；仅当有客户端 attach 时经 WS 外送。两个后端的输出统一走这里。"""
         if not chunk:
             return
+        self._observe_osc_cwd(sess, chunk)
         with sess.lock:
             sess.append_scrollback(chunk)
             if sess.attached:
@@ -362,6 +1083,7 @@ class TerminalManager:
                         "type": "term_output",
                         "term_id": sess.term_id,
                         "data_b64": base64.b64encode(chunk).decode("ascii"),
+                        "owner_scope": sess.owner_scope,
                     }
                 )
 
@@ -388,15 +1110,18 @@ class TerminalManager:
 
         try:
             while True:
+                fd = sess.master_fd
+                if fd < 0:
+                    break
                 try:
-                    ready, _, _ = select.select([sess.master_fd], [], [], _FLUSH_INTERVAL_SEC)
+                    ready, _, _ = select.select([fd], [], [], _FLUSH_INTERVAL_SEC)
                 except (OSError, ValueError):
                     break
                 if not ready:
                     flush()
                     continue
                 try:
-                    data = os.read(sess.master_fd, _READ_CHUNK)
+                    data = os.read(fd, _READ_CHUNK)
                 except BlockingIOError:
                     # 写路径临时置了 O_NONBLOCK（见 _write_bytes），撞上这一瞬的空读。
                     # 这不是 EOF，不能据此收会话——下一轮 select 再来。
@@ -427,6 +1152,11 @@ class TerminalManager:
                 self._emit_chunk(sess, data)
 
     def _reap(self, sess: _TerminalSession) -> None:
+        if not sess.explicit_close:
+            try:
+                self._sample_session_cwd(sess)
+            except Exception:
+                pass
         exit_code: Optional[int] = None
         if sess.conpty is not None:
             proc = sess.conpty
@@ -440,26 +1170,45 @@ class TerminalManager:
             except Exception:
                 pass
         else:
-            try:
-                _, status = os.waitpid(sess.pid, 0)
-                if os.WIFEXITED(status):
-                    exit_code = os.WEXITSTATUS(status)
-                elif os.WIFSIGNALED(status):
-                    exit_code = 128 + os.WTERMSIG(status)
-            except ChildProcessError:
-                exit_code = None
-            try:
-                os.close(sess.master_fd)
-            except OSError:
-                pass
+            if sess.proc is not None:
+                try:
+                    rc = sess.proc.wait()
+                    exit_code = (128 + (-rc)) if rc < 0 else rc
+                except Exception:
+                    exit_code = None
+            elif sess.pid > 0:
+                try:
+                    _, status = os.waitpid(sess.pid, 0)
+                    if os.WIFEXITED(status):
+                        exit_code = os.WEXITSTATUS(status)
+                    elif os.WIFSIGNALED(status):
+                        exit_code = 128 + os.WTERMSIG(status)
+                except ChildProcessError:
+                    exit_code = None
+            self._close_master_fd(sess)
         with sess.lock:
             sess.exited = True
+            if (
+                not sess.explicit_close
+                and sess.input_submit_seq > sess.sampled_after_submit_seq
+                and sess.cwd_source != "deleted"
+            ):
+                sess.cwd_reliable = False
+                sess.cwd_source = "unverified_fast_exit"
             tail = bytes(sess.scrollback[-_TOMBSTONE_MAX_BYTES:])
             evicted = sess.evicted or len(sess.scrollback) > _TOMBSTONE_MAX_BYTES
             cwd = sess.cwd
+            scope = sess.owner_scope
+            explicit_close = sess.explicit_close
+        if explicit_close:
+            self._delete_persisted_cwd(sess.term_id, owner_scope=scope)
+        else:
+            self._persist_session_cwd(sess)
         with self._lock:
             if self._sessions.get(sess.term_id) is sess:
                 del self._sessions[sess.term_id]
+            for ck in [k for k, v in self._reactivation_claims.items() if v == sess.term_id]:
+                self._reactivation_claims.pop(ck, None)
             self._tombstones.pop(sess.term_id, None)
             self._tombstones[sess.term_id] = {
                 "cwd": cwd,
@@ -467,10 +1216,25 @@ class TerminalManager:
                 "evicted": evicted,
                 "exit_code": exit_code,
                 "exited_at": time.time(),
+                "owner_scope": scope,
             }
             while len(self._tombstones) > _TOMBSTONE_MAX_SESSIONS:
                 self._tombstones.popitem(last=False)
-        self._send({"type": "term_exit", "term_id": sess.term_id, "exit_code": exit_code})
+        shared_flag = scope.startswith("shared:")
+        actor_uid = scope[len("shared:") :] if shared_flag else ""
+        info = self._inspect_reactivation_cwd(
+            sess.term_id, shared_dispatch=shared_flag, actor_user_id=actor_uid
+        )
+        self._send(
+            {
+                "type": "term_exit",
+                "term_id": sess.term_id,
+                "exit_code": exit_code,
+                "owner_scope": scope,
+                "cwd_status": info["cwd_status"],
+                "last_cwd": info["last_cwd"],
+            }
+        )
 
     # ---- input / resize / detach / kill ----
 
@@ -575,16 +1339,69 @@ class TerminalManager:
                     except (OSError, ValueError):
                         pass
 
+    def _note_input_written(self, sess: _TerminalSession, raw: bytes) -> None:
+        mark_unverified = False
+        submitted = False
+        with sess.lock:
+            sess.had_input = True
+            for b in raw:
+                if b in (0x0D, 0x0A):
+                    submitted = True
+                    line = bytes(sess._input_line_buf).strip()
+                    sess._input_line_buf.clear()
+                    is_bare_exit = line in (b"", b"exit", b"logout")
+                    if not is_bare_exit:
+                        sess.input_submit_seq += 1
+                        if sess.is_windows_powershell and not sess.osc_seen and sess.cwd_reliable:
+                            sess.cwd_reliable = False
+                            sess.cwd_source = "unverified_win_ps"
+                            mark_unverified = True
+                elif b in (0x03, 0x15):
+                    sess._input_line_buf.clear()
+                elif b in (0x7F, 0x08):
+                    if sess._input_line_buf:
+                        del sess._input_line_buf[-1:]
+                elif b == 0x04:
+                    pass
+                else:
+                    if len(sess._input_line_buf) < 64:
+                        sess._input_line_buf.append(b)
+        if mark_unverified:
+            self._persist_session_cwd(sess)
+        if submitted:
+            self._schedule_cwd_sample(sess.term_id)
+
     def _handle_input(self, term_id: str, data: Dict[str, Any]) -> None:
-        sess = self._get_live(term_id)
+        shared_dispatch, actor_user_id, owner_scope = self._msg_scope(data)
+        sess, denied = self._get_live_for_scope(term_id, owner_scope)
+        if denied:
+            self._send_error(
+                term_id,
+                "terminal session belongs to another user scope",
+                code="access_denied",
+                owner_scope=owner_scope,
+            )
+            return
         if sess is None:
-            self._send_error(term_id, "terminal session not found (maybe exited)")
+            info = self._inspect_reactivation_cwd(
+                term_id, shared_dispatch=shared_dispatch, actor_user_id=actor_user_id
+            )
+            self._send_error(
+                term_id,
+                "terminal session not found (maybe exited)",
+                code="session_gone",
+                owner_scope=owner_scope,
+                cwd_status=info["cwd_status"],
+                last_cwd=info["last_cwd"],
+            )
             return
         try:
             raw = base64.b64decode(str(data.get("data_b64") or ""))
         except Exception:
             return
-        self._write_bytes(sess, raw)
+        written = self._write_bytes(sess, raw)
+        if written > 0:
+            self._note_input_written(sess, raw)
 
     # ---- 工具入口：agent 自己开/关交互终端（local_terminal_open / local_terminal_close）----
     #
@@ -599,6 +1416,8 @@ class TerminalManager:
         cwd: str = "",
         cols: Optional[int] = None,
         rows: Optional[int] = None,
+        *,
+        owner_scope: str = "owner",
     ) -> Dict[str, Any]:
         """agent 主动开一个长驻交互式终端，返回新 term_id。
 
@@ -646,11 +1465,14 @@ class TerminalManager:
             return {"ok": False, "error": f"failed to spawn shell: {e}"}
         # 读线程还没起、也还没进 _sessions，此刻改状态没有并发写者。
         sess.origin = "agent"
+        sess.owner_scope = owner_scope or "owner"
         sess.attached = False
         sess.detached_at = time.time()
         with self._lock:
             self._sessions[term_id] = sess
+        self._persist_session_cwd(sess)
         self._ensure_sweeper()
+        self._ensure_cwd_sampler()
         threading.Thread(
             target=self._reader_loop, args=(sess,), name=f"term-reader-{term_id[:8]}", daemon=True
         ).start()
@@ -664,7 +1486,7 @@ class TerminalManager:
             "origin": "agent",
         }
 
-    def close_session(self, term_id: str) -> Dict[str, Any]:
+    def close_session(self, term_id: str, *, owner_scope: str = "owner") -> Dict[str, Any]:
         """关掉一个终端会话（local_terminal_close 的执行端实现）。
 
         **任何来源的会话都能关**，包括用户自己在 Cocoder 里开的那些 —— 与用户点 tab 上的 X
@@ -682,8 +1504,11 @@ class TerminalManager:
         tid = str(term_id or "").strip()
         if not tid:
             return {"ok": False, "error": "term_id is required"}
-        sess = self._get_live(tid)
+        sess, denied = self._get_live_for_scope(tid, owner_scope or "owner")
+        if denied:
+            return {"ok": False, "term_id": tid, "error": "terminal session belongs to another user scope"}
         if sess is None:
+            self._delete_persisted_cwd(tid, owner_scope=owner_scope or "owner")
             return {
                 "ok": True,
                 "term_id": tid,
@@ -692,6 +1517,8 @@ class TerminalManager:
                 "message": "terminal session is already gone (exited, killed or never existed)",
             }
         origin = sess.origin
+        sess.explicit_close = True
+        self._delete_persisted_cwd(tid, owner_scope=sess.owner_scope)
         self._kill_session(sess)
         return {"ok": True, "term_id": tid, "alive": False, "closed": True, "origin": origin}
 
@@ -717,7 +1544,14 @@ class TerminalManager:
             "truncated": truncated,
         }
 
-    def write_input(self, term_id: str, data: str, read_after_ms: Optional[int] = None) -> Dict[str, Any]:
+    def write_input(
+        self,
+        term_id: str,
+        data: str,
+        read_after_ms: Optional[int] = None,
+        *,
+        owner_scope: str = "owner",
+    ) -> Dict[str, Any]:
         """把一段文本原样写进某终端的 PTY —— 语义上**等价于用户在那个终端里敲了这些键**。
 
         与 WS 的 ``term_input`` 走同一条写路径（``_write_bytes``），所以行为完全一致：
@@ -744,10 +1578,15 @@ class TerminalManager:
                 "term_id": tid,
                 "error": f"data too large: {len(raw)} bytes (max {_INPUT_MAX_BYTES})",
             }
-        sess = self._get_live(tid)
+        sess, denied = self._get_live_for_scope(tid, owner_scope or "owner")
+        if denied:
+            return {"ok": False, "term_id": tid, "error": "terminal session belongs to another user scope"}
         if sess is None:
             with self._lock:
-                known = tid in self._sessions or tid in self._tombstones
+                known = (
+                    (tid in self._sessions and self._sessions[tid].owner_scope == (owner_scope or "owner"))
+                    or (tid in self._tombstones and str(self._tombstones[tid].get("owner_scope") or "owner") == (owner_scope or "owner"))
+                )
             return {
                 "ok": False,
                 "term_id": tid,
@@ -763,6 +1602,8 @@ class TerminalManager:
         with sess.lock:
             mark = sess.produced
         written = self._write_bytes(sess, raw)
+        if written > 0:
+            self._note_input_written(sess, raw)
         if written < len(raw):
             return {
                 "ok": False,
@@ -803,26 +1644,58 @@ class TerminalManager:
             pass
 
     def _handle_resize(self, term_id: str, data: Dict[str, Any]) -> None:
-        sess = self._get_live(term_id)
+        _, _, owner_scope = self._msg_scope(data)
+        sess, denied = self._get_live_for_scope(term_id, owner_scope)
+        if denied:
+            self._send_error(
+                term_id,
+                "terminal session belongs to another user scope",
+                code="access_denied",
+                owner_scope=owner_scope,
+            )
+            return
         if sess is None:
             return
         cols = max(2, min(500, int(data.get("cols") or sess.cols)))
         rows = max(2, min(300, int(data.get("rows") or sess.rows)))
         self._apply_winsize(sess, cols, rows)
 
-    def _handle_detach(self, term_id: str) -> None:
-        sess = self._get_live(term_id)
-        if sess is None:
+    def _handle_detach(self, term_id: str, data: Optional[Dict[str, Any]] = None) -> None:
+        _, _, owner_scope = self._msg_scope(data or {})
+        sess, denied = self._get_live_for_scope(term_id, owner_scope)
+        if denied or sess is None:
             return
         with sess.lock:
             sess.attached = False
             sess.detached_at = time.time()
 
-    def _handle_kill(self, term_id: str) -> None:
-        sess = self._get_live(term_id)
+    def _handle_kill(self, term_id: str, data: Optional[Dict[str, Any]] = None) -> None:
+        _, _, owner_scope = self._msg_scope(data or {})
+        sess, denied = self._get_live_for_scope(term_id, owner_scope)
+        if denied:
+            self._send_error(
+                term_id,
+                "terminal session belongs to another user scope",
+                code="access_denied",
+                owner_scope=owner_scope,
+            )
+            return
+        self._delete_persisted_cwd(term_id, owner_scope=owner_scope)
         if sess is None:
             return
+        sess.explicit_close = True
         self._kill_session(sess)
+
+    @staticmethod
+    def _close_master_fd(sess: _TerminalSession) -> None:
+        with sess.lock:
+            fd = sess.master_fd
+            sess.master_fd = -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _kill_session(self, sess: _TerminalSession) -> None:
         if sess.conpty is not None:
@@ -852,11 +1725,8 @@ class TerminalManager:
                 pass
 
         threading.Thread(target=_force_kill, daemon=True).start()
-        # 关 master 让 reader_loop 尽快 EIO 退出并走 _reap（waitpid + term_exit）
-        try:
-            os.close(sess.master_fd)
-        except OSError:
-            pass
+        # 关 master 让 reader_loop 尽快 EIO 退出并走 _reap（waitpid + term_exit）；原子置 -1 防止双重 close 误关复用 FD
+        self._close_master_fd(sess)
 
     # ---- 只读回看（local_terminal_read / local_terminal_list 的执行端实现）----
     #
@@ -864,19 +1734,18 @@ class TerminalManager:
     # 写入是另一条明确的路（上面的 write_input / local_terminal_send），别把两者混在一起——
     # 读路径不需要写权限，保持它碰不到写端，"回看"就永远不会变成"注入"。
 
-    def _snapshot(self, term_id: str):
-        """取某 term 的 (raw_bytes, alive, cwd, evicted, exit_code)；活会话优先，其次墓碑。
-
-        找不到 → (b"", False, "", False, None)。**不抛异常、不返回错误串**：会话没了是正常状态
-        （用户关了 tab / TTL 回收），调用方据 alive 如实转述即可。
-        """
+    def _snapshot(self, term_id: str, *, owner_scope: str = "owner"):
+        """取某 term 的 (raw_bytes, alive, cwd, evicted, exit_code)；活会话优先，其次墓碑（严格校验 owner_scope）。"""
+        scope = owner_scope or "owner"
         with self._lock:
             sess = self._sessions.get(term_id)
             tomb = self._tombstones.get(term_id)
         if sess is not None and not sess.exited:
+            if sess.owner_scope != scope:
+                return b"", False, "", False, None
             with sess.lock:
                 return bytes(sess.scrollback), True, sess.cwd, sess.evicted, None
-        if tomb is not None:
+        if tomb is not None and str(tomb.get("owner_scope") or "owner") == scope:
             return tomb["scrollback"], False, tomb["cwd"], bool(tomb["evicted"]), tomb.get("exit_code")
         return b"", False, "", False, None
 
@@ -901,6 +1770,7 @@ class TerminalManager:
         nth_from_end: int = 1,
         before: Optional[int] = None,
         after: Optional[int] = None,
+        owner_scope: str = "owner",
     ) -> Dict[str, Any]:
         """把某终端的 scrollback 解码成文本行返回。
 
@@ -913,7 +1783,39 @@ class TerminalManager:
         同一段文本重复出现时用 ``nth_from_end`` 选（1 = 最靠后那次）。
         """
         tid = str(term_id or "").strip()
-        raw, alive, cwd, evicted, exit_code = self._snapshot(tid)
+        scope = owner_scope or "owner"
+        with self._lock:
+            _sess_check = self._sessions.get(tid)
+            _tomb_check = self._tombstones.get(tid)
+        if _sess_check is not None and not _sess_check.exited and _sess_check.owner_scope != scope:
+            return {
+                "ok": False,
+                "term_id": tid,
+                "alive": False,
+                "cwd": "",
+                "total_lines": 0,
+                "evicted": False,
+                "lines": [],
+                "truncated": False,
+                "error": "terminal session belongs to another user scope",
+            }
+        if (
+            (_sess_check is None or _sess_check.exited)
+            and _tomb_check is not None
+            and str(_tomb_check.get("owner_scope") or "owner") != scope
+        ):
+            return {
+                "ok": False,
+                "term_id": tid,
+                "alive": False,
+                "cwd": "",
+                "total_lines": 0,
+                "evicted": False,
+                "lines": [],
+                "truncated": False,
+                "error": "terminal session belongs to another user scope",
+            }
+        raw, alive, cwd, evicted, exit_code = self._snapshot(tid, owner_scope=scope)
         all_lines = decode_scrollback(raw)
         total = len(all_lines)
         out: Dict[str, Any] = {
@@ -999,10 +1901,11 @@ class TerminalManager:
                     break  # 同一起点不再试更长的组合，换下一个起点
         return -1
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
-        """当前存在的终端会话概览（不含已退出的墓碑）。只读，不影响任何会话。"""
+    def list_sessions(self, *, owner_scope: str = "owner") -> List[Dict[str, Any]]:
+        """当前存在的终端会话概览（不含已退出的墓碑，按 owner_scope 隔离）。只读，不影响任何会话。"""
+        scope = owner_scope or "owner"
         with self._lock:
-            sessions = [s for s in self._sessions.values() if not s.exited]
+            sessions = [s for s in self._sessions.values() if not s.exited and s.owner_scope == scope]
         out: List[Dict[str, Any]] = []
         for s in sessions:
             with s.lock:

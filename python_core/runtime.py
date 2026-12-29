@@ -16,6 +16,9 @@ if __name__ == "__main__":
         sys.path.insert(0, str(_root))
     # This entry also exists in frozen builds: never start a second service just
     # to query a CLI catalog, and never require an external Python installation.
+    if sys.argv[1:2] == ["--pty-exec"]:
+        from python_core.executor.pty_exec import main as pty_exec_main
+        raise SystemExit(pty_exec_main(sys.argv[2:]))
     if sys.argv[1:2] == ["--subagent-model-catalog"]:
         from python_core.executor.cli_models import main as catalog_main
         catalog_main(sys.argv[2:])
