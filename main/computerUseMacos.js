@@ -38,6 +38,7 @@ function createMacosComputerUseBackend(deps = {}) {
   let addonError = null;
   let eventCallbackRegistered = false;
   let destroyed = false;
+  let activeCheckboxToken = null;
   let monitorOpSeq = 0;
   let listenerFaultSeq = 0;
   let pendingStart = null; // { seq, explicitReset, faultSeq, started, promise }
@@ -466,7 +467,18 @@ function createMacosComputerUseBackend(deps = {}) {
     };
   }
 
+  function isDirectUiBusy() {
+    return activeCheckboxToken !== null;
+  }
+
   function requireInputReady() {
+    if (activeCheckboxToken !== null) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous macOS AX direct UI operation has not yet settled; refusing concurrent desktop input.",
+      };
+    }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
     const perms = readPermissionsReadOnly();
@@ -568,6 +580,172 @@ function createMacosComputerUseBackend(deps = {}) {
     return ready.addon.pressKey(keyCode, modifierMask);
   }
 
+  function setCheckboxState(payload = {}) {
+    if (destroyed) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    if (typeof payload.shouldAbort === "function" && payload.shouldAbort()) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS AX setCheckboxState aborted before dispatch.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    if (activeCheckboxToken !== null) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous macOS AX setCheckboxState native call has not yet settled; refusing overlapping execution.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    const ready = requireInputReady();
+    if (!ready.ok) {
+      return Promise.resolve({
+        ...ready,
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    if (typeof ready.addon.setCheckboxState !== "function") {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "unsupported_operation",
+        error: "Loaded macOS computer_use.node does not support setCheckboxState; rebuild native addon.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    const timeoutMs = Math.max(200, Math.min(3000, Math.round(Number(payload.timeoutMs) || 1500)));
+    const nativeArgs = {
+      pid: payload.pid,
+      expectedForegroundPid: Number.isInteger(Number(payload.expectedForegroundPid)) ? Number(payload.expectedForegroundPid) : 0,
+      windowTitle: payload.window_title || "",
+      windowIdentifier: payload.window_identifier || "",
+      elementIdentifier: payload.element_identifier || "",
+      elementTitle: payload.element_title || "",
+      expectedChecked: Boolean(payload.expectedChecked),
+      targetChecked: Boolean(payload.targetChecked),
+      timeoutMs,
+    };
+    const jsTimeoutMs = timeoutMs + 1500;
+    const myToken = {};
+    activeCheckboxToken = myToken;
+    const releaseMyToken = () => {
+      if (activeCheckboxToken === myToken) {
+        activeCheckboxToken = null;
+      }
+    };
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        // Actively signal native cancel so a queued or pre-dispatch AX worker cannot late-dispatch after timeout (P0-2)
+        // Keep activeCheckboxToken pinned until callPromise actually settles (S1A & B1)!
+        try {
+          cancelActive("timeout");
+        } catch (_e) {
+          /* ignore */
+        }
+        resolve({
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: `macOS AX setCheckboxState timed out after ${jsTimeoutMs}ms; cancel signaled, side effects cannot be ruled out and must not be retried blindly.`,
+          dispatched: true,
+          changed: null,
+          actualChecked: null,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+        });
+      }, jsTimeoutMs);
+
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(ready.addon.setCheckboxState(nativeArgs));
+      } catch (error) {
+        releaseMyToken();
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            actualChecked: null,
+            outcomeState: "unknown",
+            sideEffectPossible: true,
+            retrySafe: false,
+          });
+        }
+        return;
+      }
+
+      callPromise.then(
+        (res) => {
+          releaseMyToken();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+            resolve({
+              ok: false,
+              errorCode: "outcome_unknown",
+              error: res?.error || "macOS AX setCheckboxState returned without verifiable dispatched proof.",
+              dispatched: true,
+              changed: null,
+              actualChecked: null,
+              outcomeState: "unknown",
+              sideEffectPossible: true,
+              retrySafe: false,
+            });
+            return;
+          }
+          resolve(res);
+        },
+        (error) => {
+          releaseMyToken();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            actualChecked: null,
+            outcomeState: "unknown",
+            sideEffectPossible: true,
+            retrySafe: false,
+          });
+        },
+      );
+    });
+  }
+
   function destroy() {
     destroyed = true;
     pendingStart = null;
@@ -603,6 +781,8 @@ function createMacosComputerUseBackend(deps = {}) {
     scrollMouse,
     typeText,
     pressKey,
+    setCheckboxState,
+    isDirectUiBusy,
     destroy,
   };
 }

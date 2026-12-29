@@ -45,15 +45,20 @@ function createWindowsComputerUseBackend(deps = {}) {
     now = () => Date.now(),
     daemonStartupTimeoutMs = 2500,
     statusCacheTtlMs = 10000,
-    runHelper = (exePath, args) =>
+    runHelper = (exePath, args, timeoutMs = 4000) =>
       execFileSync(exePath, args, {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 4000,
+        timeout: Math.max(4000, Number(timeoutMs) || 4000),
         maxBuffer: 1024 * 1024,
       }),
   } = deps;
 
+  let destroyed = false;
+  let cancelEpoch = 0;
+  let stopSeq = 0;
+  let checkboxTokenSeq = 0;
+  let checkboxInFlight = null; // { reqId, procState, token } — stays active across JS timeout until daemon replies or process exits/stops
   let daemonProc = null;
   let daemonProcState = null;
   let daemonReady = false;
@@ -115,8 +120,12 @@ function createWindowsComputerUseBackend(deps = {}) {
     }
   }
 
+  function isDirectUiBusy() {
+    return Boolean(checkboxInFlight && daemonProcState && checkboxInFlight.procState === daemonProcState);
+  }
+
   function handleDaemonLine(line, procState) {
-    if (procState !== daemonProcState) return;
+    if (procState !== daemonProcState || procState.stopping) return;
     const trimmed = String(line || "").trim();
     if (!trimmed) return;
     let msg;
@@ -172,6 +181,10 @@ function createWindowsComputerUseBackend(deps = {}) {
       return;
     }
 
+    if (checkboxInFlight && checkboxInFlight.procState === procState && msg.id != null && String(msg.id) === checkboxInFlight.reqId) {
+      checkboxInFlight = null;
+    }
+
     if (msg.id != null && pendingReqs.has(String(msg.id))) {
       const entry = pendingReqs.get(String(msg.id));
       pendingReqs.delete(String(msg.id));
@@ -187,6 +200,14 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function ensureDaemonStarted() {
+    if (destroyed) {
+      return Promise.resolve({
+        ok: false,
+        listenerHealthy: false,
+        errorCode: "cancelled",
+        error: "Windows Computer Use backend has been destroyed.",
+      });
+    }
     if (!useDaemon) {
       return Promise.resolve({ ok: true, mode: "oneshot" });
     }
@@ -262,7 +283,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       }, daemonStartupTimeoutMs);
 
       proc.stdout?.on("data", (chunk) => {
-        if (daemonProcState !== procState) return;
+        if (procState.stopping || daemonProcState !== procState) return;
         daemonStdoutBuf += String(chunk || "");
         let nl = daemonStdoutBuf.indexOf("\n");
         while (nl >= 0) {
@@ -309,6 +330,9 @@ function createWindowsComputerUseBackend(deps = {}) {
         daemonProcState = null;
         daemonReady = false;
         daemonFaulted = true;
+        if (checkboxInFlight && checkboxInFlight.procState === procState) {
+          checkboxInFlight = null;
+        }
         rejectAllPending("input_listener_unavailable", "Windows Computer Use helper daemon exited unexpectedly.");
         try {
           onDaemonEvent?.({ event: "listener_fault", errorCode: "input_listener_unavailable" });
@@ -332,6 +356,9 @@ function createWindowsComputerUseBackend(deps = {}) {
         daemonProcState = null;
         daemonReady = false;
         daemonFaulted = true;
+        if (checkboxInFlight && checkboxInFlight.procState === procState) {
+          checkboxInFlight = null;
+        }
         rejectAllPending("helper_exec_failed", err?.message || String(err));
         try {
           onDaemonEvent?.({ event: "listener_fault", errorCode: "helper_exec_failed" });
@@ -348,44 +375,81 @@ function createWindowsComputerUseBackend(deps = {}) {
     return myStartPromise;
   }
 
-  function sendDaemonCommand(args, timeoutMs = 8000, { allowWhenFaulted = false } = {}) {
-    const startStep = allowWhenFaulted && daemonProc && !daemonProc.killed && daemonReady
+  function writeDaemonCommandNow(args, timeoutMs, { beforeWrite = null, trackCheckboxInFlight = false } = {}) {
+    if (
+      !daemonProc ||
+      daemonProc.killed ||
+      !daemonProcState ||
+      daemonProcState.stopping ||
+      daemonProcState.proc !== daemonProc ||
+      !daemonProc.stdin ||
+      daemonProc.stdin.destroyed
+    ) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "input_listener_unavailable",
+        error: "Windows Computer Use helper daemon stdin unavailable.",
+      });
+    }
+    if (typeof beforeWrite === "function") {
+      const abortResult = beforeWrite();
+      if (abortResult) {
+        return Promise.resolve(abortResult);
+      }
+    }
+    const reqId = String(++daemonSeq);
+    const cmd = String(args[0] || "");
+    const targetProcState = daemonProcState;
+    const myToken = trackCheckboxInFlight ? ++checkboxTokenSeq : 0;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingReqs.delete(reqId);
+        resolve({
+          ok: false,
+          errorCode: "helper_timeout",
+          error: `Windows Computer Use daemon command '${cmd}' timed out after ${timeoutMs}ms.`,
+        });
+      }, timeoutMs);
+      pendingReqs.set(reqId, { resolve, timer, cmd });
+      if (trackCheckboxInFlight) {
+        checkboxInFlight = { reqId, procState: targetProcState, token: myToken };
+      }
+      const line = [reqId, ...args.map((a) => String(a).replace(/[\t\r\n]/g, " "))].join("\t") + "\n";
+      try {
+        daemonProc.stdin.write(line);
+      } catch (err) {
+        clearTimeout(timer);
+        pendingReqs.delete(reqId);
+        if (trackCheckboxInFlight && checkboxInFlight && checkboxInFlight.token === myToken && checkboxInFlight.reqId === reqId) {
+          checkboxInFlight = null;
+        }
+        resolve({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
+      }
+    });
+  }
+
+  function sendDaemonCommand(args, timeoutMs = 8000, { allowWhenFaulted = false, writeSyncIfReady = false, beforeWrite = null, trackCheckboxInFlight = false } = {}) {
+    if (
+      writeSyncIfReady &&
+      daemonProc &&
+      !daemonProc.killed &&
+      daemonProcState &&
+      !daemonProcState.stopping &&
+      daemonProcState.proc === daemonProc &&
+      daemonReady
+    ) {
+      return writeDaemonCommandNow(args, timeoutMs, { beforeWrite, trackCheckboxInFlight });
+    }
+    const startStep = allowWhenFaulted && daemonProc && !daemonProc.killed && daemonProcState && !daemonProcState.stopping && daemonReady
       ? Promise.resolve({ ok: true, mode: "daemon" })
       : ensureDaemonStarted();
     return startStep.then((started) => {
       if (!started.ok) return started;
-      if (!daemonProc || daemonProc.killed || !daemonProc.stdin || daemonProc.stdin.destroyed) {
-        return {
-          ok: false,
-          errorCode: "input_listener_unavailable",
-          error: "Windows Computer Use helper daemon stdin unavailable.",
-        };
-      }
-      const reqId = String(++daemonSeq);
-      const cmd = String(args[0] || "");
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          pendingReqs.delete(reqId);
-          resolve({
-            ok: false,
-            errorCode: "helper_timeout",
-            error: `Windows Computer Use daemon command '${cmd}' timed out after ${timeoutMs}ms.`,
-          });
-        }, timeoutMs);
-        pendingReqs.set(reqId, { resolve, timer, cmd });
-        const line = [reqId, ...args.map((a) => String(a).replace(/[\t\r\n]/g, " "))].join("\t") + "\n";
-        try {
-          daemonProc.stdin.write(line);
-        } catch (err) {
-          clearTimeout(timer);
-          pendingReqs.delete(reqId);
-          resolve({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
-        }
-      });
+      return writeDaemonCommandNow(args, timeoutMs, { beforeWrite, trackCheckboxInFlight });
     });
   }
 
-  function invokeHelperSync(args) {
+  function invokeHelperSync(args, timeoutMs = 4000) {
     const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
     if (!resolved.exists) {
       return {
@@ -395,7 +459,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       };
     }
     try {
-      const stdout = String(runHelper(resolved.path, args) || "").trim();
+      const stdout = String(runHelper(resolved.path, args, timeoutMs) || "").trim();
       const parsed = JSON.parse(stdout || "{}");
       if (parsed && typeof parsed === "object") {
         return parsed;
@@ -422,6 +486,20 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function invokeCommand(args, timeoutMs = 8000) {
+    if (destroyed) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "Windows Computer Use backend has been destroyed.",
+      };
+    }
+    if (isDirectUiBusy()) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous Windows UIA direct UI operation has not yet settled; refusing concurrent desktop input.",
+      };
+    }
     const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
     if (!resolved.exists) {
       return {
@@ -431,9 +509,27 @@ function createWindowsComputerUseBackend(deps = {}) {
       };
     }
     if (useDaemon) {
-      return sendDaemonCommand(args, timeoutMs);
+      return sendDaemonCommand(args, timeoutMs, {
+        beforeWrite: () => {
+          if (destroyed) {
+            return {
+              ok: false,
+              errorCode: "cancelled",
+              error: "Windows Computer Use backend has been destroyed.",
+            };
+          }
+          if (isDirectUiBusy()) {
+            return {
+              ok: false,
+              errorCode: "control_busy",
+              error: "Previous Windows UIA direct UI operation has not yet settled; refusing concurrent desktop input.",
+            };
+          }
+          return null;
+        },
+      });
     }
-    return invokeHelperSync(args);
+    return invokeHelperSync(args, timeoutMs);
   }
 
   function formatStatusFromRaw(res) {
@@ -498,6 +594,13 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function getStatus({ forceRefresh = false } = {}) {
+    if (destroyed) {
+      return formatStatusFromRaw({
+        ok: false,
+        errorCode: "cancelled",
+        error: "Windows Computer Use backend has been destroyed.",
+      });
+    }
     if (useDaemon && daemonProc && !daemonProc.killed && cachedDaemonStatus) {
       // Trigger non-blocking background refresh so sync callers stay fast
       void sendDaemonCommand(["status"], 2000).catch(() => {});
@@ -514,6 +617,14 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   async function startMonitor(options = {}) {
+    if (destroyed) {
+      return {
+        ok: false,
+        listenerHealthy: false,
+        errorCode: "cancelled",
+        error: "Windows Computer Use backend has been destroyed.",
+      };
+    }
     if (!useDaemon) return { ok: true, listenerHealthy: true };
     const explicitReset = Boolean(options && options.explicitReset === true);
     if (daemonFaulted && !explicitReset) {
@@ -541,7 +652,11 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function stopMonitor() {
+    cancelEpoch += 1;
+    stopSeq += 1;
     daemonStartPromise = null;
+    checkboxInFlight = null;
+    cachedDaemonStatus = null;
     if (!daemonProcState) {
       daemonProc = null;
       daemonReady = false;
@@ -568,15 +683,17 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function cancelActive(reason = "cancelled") {
-    if (useDaemon && daemonProc && !daemonProc.killed) {
-      return sendDaemonCommand(["cancel"], 2000, { allowWhenFaulted: true }).then((res) => ({ ok: true, ...res, reason }));
+    cancelEpoch += 1;
+    if (useDaemon && daemonProc && !daemonProc.killed && daemonProcState && !daemonProcState.stopping) {
+      return sendDaemonCommand(["cancel"], 2000, { allowWhenFaulted: true, writeSyncIfReady: true }).then((res) => ({ ok: true, ...res, reason }));
     }
     return { ok: true, cancelSignaled: true, releaseDeferred: false, releasedInputs: [], reason };
   }
 
   function emergencyRelease(reason = "emergency_stop") {
-    if (useDaemon && daemonProc && !daemonProc.killed) {
-      return sendDaemonCommand(["emergency-release"], 2000, { allowWhenFaulted: true }).then((res) => ({ ok: Boolean(res?.ok !== false), ...res, reason }));
+    cancelEpoch += 1;
+    if (useDaemon && daemonProc && !daemonProc.killed && daemonProcState && !daemonProcState.stopping) {
+      return sendDaemonCommand(["emergency-release"], 2000, { allowWhenFaulted: true, writeSyncIfReady: true }).then((res) => ({ ok: Boolean(res?.ok !== false), ...res, reason }));
     }
     return { ok: true, releasedInputs: [], reason };
   }
@@ -706,7 +823,195 @@ function createWindowsComputerUseBackend(deps = {}) {
     return invokeCommand(["press", String(keyCode), String(modifierMask)]);
   }
 
+  function setCheckboxState(payload = {}) {
+    if (destroyed) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "cancelled",
+        error: "Windows Computer Use backend has been destroyed.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    if (!resolved.exists) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "native_helper_missing",
+        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      });
+    }
+    const timeoutMs = Math.max(200, Math.min(3000, Math.round(Number(payload.timeoutMs) || 1500)));
+    // Capture synchronous cancellation/lifecycle/deadline snapshot BEFORE any async handoff (S3A/S3B/S3C)
+    const startCancelEpoch = cancelEpoch;
+    const startStopSeq = stopSeq;
+    const deadlineMs = now() + timeoutMs;
+
+    const makePreAbort = (code, error) => ({
+      ok: false,
+      errorCode: code,
+      error,
+      dispatched: false,
+      changed: false,
+      actualChecked: null,
+      outcomeState: "rejected_before_dispatch",
+      sideEffectPossible: false,
+      retrySafe: true,
+    });
+
+    const checkBeforeWrite = () => {
+      if (destroyed) {
+        return makePreAbort("cancelled", "Windows Computer Use backend was destroyed before writing set-checkbox-b64.");
+      }
+      if (cancelEpoch !== startCancelEpoch || stopSeq !== startStopSeq) {
+        return makePreAbort("cancelled", "Windows setCheckboxState was cancelled/stopped before writing to daemon stdin.");
+      }
+      if (typeof payload.shouldAbort === "function" && payload.shouldAbort()) {
+        return makePreAbort("cancelled", "Windows setCheckboxState was aborted by controller before writing to daemon stdin.");
+      }
+      if (now() >= deadlineMs) {
+        return makePreAbort("operation_timeout", "Windows setCheckboxState expired before writing to daemon stdin.");
+      }
+      if (isDirectUiBusy()) {
+        return makePreAbort("control_busy", "Previous Windows UIA set-checkbox-b64 request has not yet settled; refusing overlapping execution.");
+      }
+      if (useDaemon && cachedDaemonStatus && cachedDaemonStatus.directUiCheckboxSupported !== true) {
+        return makePreAbort("unsupported_operation", "Loaded Windows computer-use.exe does not advertise directUiCheckboxSupported; rebuild Windows helper.");
+      }
+      return null;
+    };
+
+    const immediateAbort = checkBeforeWrite();
+    if (immediateAbort) {
+      return Promise.resolve(immediateAbort);
+    }
+
+    const encodeStr = (s) => Buffer.from(String(s || ""), "utf8").toString("base64");
+    const kvLines = [
+      `pid=${Number(payload.pid) || 0}`,
+      `expected_foreground_pid=${Number(payload.expectedForegroundPid) || 0}`,
+      `window_native_handle=${Number(payload.window_native_handle) || 0}`,
+      `expected_checked=${payload.expectedChecked ? 1 : 0}`,
+      `target_checked=${payload.targetChecked ? 1 : 0}`,
+      `timeout_ms=${timeoutMs}`,
+      `window_title_b64=${encodeStr(payload.window_title)}`,
+      `window_identifier_b64=${encodeStr(payload.window_identifier)}`,
+      `element_identifier_b64=${encodeStr(payload.element_identifier)}`,
+      `element_title_b64=${encodeStr(payload.element_title)}`,
+    ].join("\n");
+    const b64 = Buffer.from(kvLines, "utf8").toString("base64");
+
+    const finalize = (res) => {
+      if (
+        res &&
+        res.ok === false &&
+        res.errorCode === "invalid_arguments" &&
+        typeof res.error === "string" &&
+        res.error.toLowerCase().includes("unsupported command")
+      ) {
+        return makePreAbort(
+          "unsupported_operation",
+          "Loaded Windows computer-use.exe does not support set-checkbox-b64; rebuild Windows helper.",
+        );
+      }
+      if (res && res.errorCode === "helper_timeout") {
+        // Actively signal cancel synchronously to prevent late Toggle() after JS timeout (P0-2 & S1B)
+        try {
+          void Promise.resolve(cancelActive("timeout")).catch(() => {});
+        } catch (_e) {
+          /* ignore */
+        }
+        return {
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: `Windows UIA setCheckboxState timed out after ${timeoutMs + 2000}ms; cancel signaled, side effects cannot be ruled out and must not be retried blindly.`,
+          dispatched: true,
+          changed: null,
+          actualChecked: null,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+        };
+      }
+      // Strict fail-closed (P0-1 & S2A/B/C): once command was written to helper/daemon, ANY reply without explicit
+      // boolean res.dispatched (e.g., daemon exit/crash, stopMonitor rejectAllPending, exec failure)
+      // MUST resolve as outcome_unknown (dispatched: true, sideEffectPossible: true, retrySafe: false).
+      if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+        return {
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: res?.error || "Windows UIA setCheckboxState ended without verifiable pre-dispatch proof; side effects cannot be ruled out.",
+          dispatched: true,
+          changed: null,
+          actualChecked: null,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+        };
+      }
+      return res;
+    };
+
+    if (!useDaemon) {
+      return Promise.resolve()
+        .then(() => {
+          const pre = checkBeforeWrite();
+          if (pre) return pre;
+          return invokeHelperSync(["set-checkbox-b64", b64], timeoutMs + 2000);
+        })
+        .then(finalize, (error) => ({
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: error?.message || String(error),
+          dispatched: true,
+          changed: null,
+          actualChecked: null,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+        }));
+    }
+
+    return ensureDaemonStarted().then((started) => {
+      if (!started.ok) {
+        return {
+          ...started,
+          dispatched: false,
+          changed: false,
+          actualChecked: null,
+          outcomeState: "rejected_before_dispatch",
+          sideEffectPossible: false,
+          retrySafe: true,
+        };
+      }
+      const pre = checkBeforeWrite();
+      if (pre) return pre;
+      return sendDaemonCommand(["set-checkbox-b64", b64], timeoutMs + 2000, {
+        writeSyncIfReady: true,
+        beforeWrite: checkBeforeWrite,
+        trackCheckboxInFlight: true,
+      }).then(finalize, (error) => ({
+        ok: false,
+        errorCode: "outcome_unknown",
+        error: error?.message || String(error),
+        dispatched: true,
+        changed: null,
+        actualChecked: null,
+        outcomeState: "unknown",
+        sideEffectPossible: true,
+        retrySafe: false,
+      }));
+    });
+  }
+
   function destroy() {
+    destroyed = true;
     // terminateChild sends emergency-release + shutdown with 600ms grace before force-kill
     stopMonitor();
   }
@@ -726,6 +1031,8 @@ function createWindowsComputerUseBackend(deps = {}) {
     scrollMouse,
     typeText,
     pressKey,
+    setCheckboxState,
+    isDirectUiBusy,
     destroy,
   };
 }

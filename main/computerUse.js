@@ -13,6 +13,7 @@ const {
   normalizeScrollDeltas,
   normalizeTypeText,
   normalizeDragDuration,
+  normalizeSetCheckboxArgs,
   collectDisplays,
   computeDisplayTopologyHash,
   resolveDisplay,
@@ -49,6 +50,7 @@ function createComputerUseController(deps = {}) {
     hudAutoHideMs = HUD_AUTO_HIDE_MS,
     cursorAutoHideMs = CURSOR_AUTO_HIDE_MS,
     screenshotComposeDelayMs = DEFAULT_SCREENSHOT_COMPOSE_DELAY_MS,
+    experimentalDirectUiEnabled = false,
     now = () => Date.now(),
   } = deps;
 
@@ -561,7 +563,7 @@ function createComputerUseController(deps = {}) {
   }
 
   function showHudActivity(label, targetDisplay) {
-    if (destroyed || !supported || typeof BrowserWindow !== "function") return;
+    if (destroyed || !supported || !readEnabledSetting() || typeof BrowserWindow !== "function") return;
     const bounds = computeHudBounds(targetDisplay);
     const dark = Boolean(effectiveAppearanceIsDark());
 
@@ -605,7 +607,7 @@ function createComputerUseController(deps = {}) {
         clearHudTimer();
       });
       hudWindow.webContents?.once?.("did-finish-load", () => {
-        if (!hudWindow || hudWindow.isDestroyed?.() || !lastHudPayload) return;
+        if (destroyed || !readEnabledSetting() || !hudWindow || hudWindow.isDestroyed?.() || !lastHudPayload) return;
         try {
           hudWindow.webContents.send("computer-use:hud:update", lastHudPayload);
         } catch (_e) {
@@ -848,6 +850,19 @@ function createComputerUseController(deps = {}) {
       ...(res.preemptKind ? { preempt_kind: res.preemptKind } : {}),
       ...(Array.isArray(res.releasedInputs) ? { released_inputs: res.releasedInputs } : {}),
       ...(res.releaseIncomplete ? { release_incomplete: true } : {}),
+      ...(typeof res.dispatched === "boolean" ? { dispatched: res.dispatched } : {}),
+      ...(typeof res.side_effect_possible === "boolean" ? { side_effect_possible: res.side_effect_possible } : {}),
+      ...(typeof res.retry_safe === "boolean" ? { retry_safe: res.retry_safe } : {}),
+      ...(res.outcome_state != null ? { outcome_state: res.outcome_state } : {}),
+      ...(res.changed !== undefined ? { changed: res.changed } : {}),
+      ...(res.actual_checked !== undefined ? { actual_checked: res.actual_checked } : {}),
+      ...(res.expected_checked !== undefined ? { expected_checked: res.expected_checked } : {}),
+      ...(res.target_checked !== undefined ? { target_checked: res.target_checked } : {}),
+      ...(res.dispatch_error_code ? { dispatch_error_code: res.dispatch_error_code } : {}),
+      ...(res.matched_target ? { matched_target: res.matched_target } : {}),
+      ...(res.foreground_changed !== undefined ? { foreground_changed: res.foreground_changed } : {}),
+      ...(res.foreground_window_before !== undefined ? { foreground_window_before: res.foreground_window_before } : {}),
+      ...(res.foreground_window_after !== undefined ? { foreground_window_after: res.foreground_window_after } : {}),
     };
   }
 
@@ -874,13 +889,45 @@ function createComputerUseController(deps = {}) {
       };
     }
 
+    // Block all subsequent mouse/keyboard/checkbox actions BEFORE HUD, AI cursor, or backend invocation
+    // while a previously timed-out direct UI operation has not yet drained/settled (B1).
+    if (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "前序桌面控件操作尚未排空完成，已拒绝新的桌面控制操作。",
+        frame_generation: getFrameGeneration(),
+      };
+    }
+
     const myTask = { taskId: tid, command, startedAt: now(), cancelled: false, cancelReason: "" };
     const startGlobalCancelEpoch = globalCancelEpoch;
     activeInputTask = myTask;
     broadcastState();
     try {
       const gate = await requireInputSafetyGates(args);
-      if (!gate.ok) return gate;
+      if (!gate.ok) {
+        if (gate.errorCode === "stale_frame_generation") {
+          if (!readEnabledSetting()) {
+            return {
+              ok: false,
+              errorCode: "computer_use_not_enabled",
+              error: "目标桌面端已在等待安全门禁期间关闭「桌面控制（Computer Use）」开关，已拦截本次输入。",
+              frame_generation: getFrameGeneration(),
+            };
+          }
+          if (myTask.cancelled || globalCancelEpoch !== startGlobalCancelEpoch || (tid && cancelledTaskIds.has(tid))) {
+            const cancelCode = myTask.cancelReason === "session_locked" ? "session_locked" : "cancelled";
+            return {
+              ok: false,
+              errorCode: cancelCode,
+              error: `Desktop control task was aborted (${myTask.cancelReason || "cancelled"}) while awaiting safety gates.`,
+              frame_generation: getFrameGeneration(),
+            };
+          }
+        }
+        return gate;
+      }
 
       // Re-check enabled state & global/per-task cancellation that may have arrived while awaiting safety gates (P0-A)
       if (!readEnabledSetting()) {
@@ -1192,6 +1239,301 @@ function createComputerUseController(deps = {}) {
     };
   }
 
+  function normalizeDirectCheckboxBackendResult(raw, parsed) {
+    // Strict fail-closed invariant (P0-1): NEVER infer dispatched=false from an error code whitelist.
+    // Only an explicit boolean raw.dispatched === false proves pre-dispatch rejection; anything else
+    // (dropped reply, daemon crash/stop, napi_cancelled, timeout, exception) MUST be treated as outcome_unknown.
+    if (!raw || typeof raw !== "object" || typeof raw.dispatched !== "boolean") {
+      return {
+        ok: false,
+        errorCode: "outcome_unknown",
+        error: raw?.error || "Direct checkbox operation ended without verifiable pre-dispatch proof; outcome is unknown and must not be retried blindly.",
+        dispatched: true,
+        changed: null,
+        actual_checked: null,
+        expected_checked: parsed.expected_checked,
+        target_checked: parsed.target_checked,
+        outcome_state: "unknown",
+        side_effect_possible: true,
+        retry_safe: false,
+      };
+    }
+
+    const code = raw.errorCode || raw.error_code || "";
+    const dispatched = raw.dispatched;
+    const actualChecked = typeof raw.actualChecked === "boolean"
+      ? raw.actualChecked
+      : (typeof raw.actual_checked === "boolean" ? raw.actual_checked : null);
+    const alreadyAtTarget = Boolean(raw.alreadyInTargetState || raw.already_in_target_state);
+    const sideEffectPossible = dispatched ? true : Boolean(raw.sideEffectPossible ?? raw.side_effect_possible ?? false);
+    const retrySafe = dispatched ? false : Boolean(raw.retrySafe ?? raw.retry_safe ?? true);
+    const matchedTarget = raw.matchedTarget || raw.matched_target || null;
+    const dispatchErrorCode = raw.dispatchErrorCode || raw.dispatch_error_code || null;
+
+    if (raw.ok) {
+      if (!dispatched && alreadyAtTarget) {
+        return {
+          ok: true,
+          dispatched: false,
+          changed: false,
+          already_in_target_state: true,
+          actual_checked: actualChecked !== null ? actualChecked : parsed.target_checked,
+          expected_checked: parsed.expected_checked,
+          target_checked: parsed.target_checked,
+          outcome_state: "already_in_target_state",
+          side_effect_possible: false,
+          retry_safe: true,
+          ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+        };
+      }
+      if (!dispatched) {
+        return {
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: "Direct checkbox backend returned ok=true with dispatched=false without already_in_target_state proof.",
+          dispatched: true,
+          changed: null,
+          actual_checked: actualChecked,
+          expected_checked: parsed.expected_checked,
+          target_checked: parsed.target_checked,
+          outcome_state: "unknown",
+          side_effect_possible: true,
+          retry_safe: false,
+          ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+        };
+      }
+      // Enforce strict post-dispatch readback confirmation: never claim ok without verified target state.
+      if (actualChecked !== parsed.target_checked) {
+        return {
+          ok: false,
+          errorCode: actualChecked === null ? "outcome_unknown" : "post_state_mismatch",
+          error: actualChecked === null
+            ? "Checkbox action was dispatched but post-state could not be confirmed; state is unknown and must not be retried blindly."
+            : `Checkbox action was dispatched but readback state (${actualChecked}) did not match target_checked (${parsed.target_checked}).`,
+          dispatched: true,
+          changed: actualChecked === null ? null : actualChecked !== parsed.expected_checked,
+          actual_checked: actualChecked,
+          expected_checked: parsed.expected_checked,
+          target_checked: parsed.target_checked,
+          outcome_state: actualChecked === null ? "unknown" : "post_state_mismatch",
+          side_effect_possible: true,
+          retry_safe: false,
+          ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+        };
+      }
+      return {
+        ok: true,
+        dispatched: true,
+        changed: true,
+        already_in_target_state: false,
+        actual_checked: actualChecked,
+        expected_checked: parsed.expected_checked,
+        target_checked: parsed.target_checked,
+        outcome_state: raw.outcomeState || raw.outcome_state || "verified",
+        side_effect_possible: true,
+        retry_safe: false,
+        ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+      };
+    }
+
+    const normalizedCode = code || (dispatched ? "outcome_unknown" : "backend_error");
+    const outcomeState = raw.outcomeState || raw.outcome_state || (dispatched ? "unknown" : "rejected_before_dispatch");
+    const changed = raw.changed !== undefined
+      ? raw.changed
+      : (dispatched ? (actualChecked === null ? null : actualChecked !== parsed.expected_checked) : false);
+
+    return {
+      ok: false,
+      errorCode: normalizedCode,
+      error: raw.error || "Direct checkbox state operation failed.",
+      dispatched,
+      changed,
+      actual_checked: actualChecked,
+      expected_checked: parsed.expected_checked,
+      target_checked: parsed.target_checked,
+      outcome_state: outcomeState,
+      side_effect_possible: sideEffectPossible,
+      retry_safe: retrySafe,
+      ...(dispatchErrorCode ? { dispatch_error_code: dispatchErrorCode } : {}),
+      ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+      ...(raw.retryAfterMs != null ? { retryAfterMs: raw.retryAfterMs } : {}),
+      ...(raw.preemptKind ? { preemptKind: raw.preemptKind } : {}),
+    };
+  }
+
+  async function sampleForegroundWindowBestEffort() {
+    try {
+      if (typeof backend?.getForegroundWindow === "function") {
+        return (await backend.getForegroundWindow()) || null;
+      }
+      return getBackendStatus()?.foregroundWindow || null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /**
+   * Internal default-OFF experimental vertical slice: set a pinned standard checkbox to an explicit boolean state
+   * via public platform accessibility APIs (macOS AX / Windows UIA), without system mouse/keyboard input or fallback.
+   * Never exposed via public HTTP /exec or IPC.
+   */
+  async function experimentalSetCheckboxState(rawArgs = {}, meta = {}) {
+    if (!experimentalDirectUiEnabled) {
+      return {
+        ok: false,
+        errorCode: "experimental_direct_ui_disabled",
+        error: "Experimental direct UI operations are disabled by default.",
+        dispatched: false,
+        side_effect_possible: false,
+        retry_safe: true,
+      };
+    }
+
+    const auth = requireAuthorized();
+    if (!auth.ok) {
+      return {
+        ...auth,
+        dispatched: false,
+        side_effect_possible: false,
+        retry_safe: true,
+      };
+    }
+
+    if (typeof backend?.setCheckboxState !== "function") {
+      return {
+        ok: false,
+        errorCode: "unsupported_operation",
+        error: "Current computer-use backend does not implement direct checkbox state setting.",
+        dispatched: false,
+        side_effect_possible: false,
+        retry_safe: true,
+      };
+    }
+
+    const parsed = normalizeSetCheckboxArgs(rawArgs);
+    if (!parsed.ok) {
+      return {
+        ...parsed,
+        dispatched: false,
+        side_effect_possible: false,
+        retry_safe: true,
+      };
+    }
+
+    if (platform === "darwin" && !parsed.target.window_title && !parsed.target.window_identifier) {
+      return {
+        ok: false,
+        errorCode: "missing_target_identity",
+        error: "macOS public AX requires target.window_title or target.window_identifier to pin the target window.",
+        dispatched: false,
+        side_effect_possible: false,
+        retry_safe: true,
+      };
+    }
+
+    const primary = resolveDisplay(screen, null);
+    const disp = primary.ok ? primary.display : null;
+    const taskId = meta?.taskId || rawArgs?.task_id || "";
+    const gateArgs = {
+      expected_frame_generation: parsed.expected_frame_generation,
+      expected_foreground_pid: parsed.expected_foreground_pid,
+    };
+
+    const startToggleGen = toggleGen;
+    const startGlobalCancelEpoch = globalCancelEpoch;
+    const result = await runGuardedInput("experimental_set_checkbox", gateArgs, disp, taskId, async () => {
+      const fgBefore = await sampleForegroundWindowBestEffort();
+      const shouldAbort = () => (
+        destroyed ||
+        !readEnabledSetting() ||
+        toggleGen !== startToggleGen ||
+        globalCancelEpoch !== startGlobalCancelEpoch ||
+        Boolean(activeInputTask && activeInputTask.cancelled) ||
+        Boolean(taskId && cancelledTaskIds.has(String(taskId).trim()))
+      );
+      // Re-check enabled/cancel state right before showing HUD & entering native call (P1-3 & S3B/S3C)
+      if (shouldAbort()) {
+        hideHud();
+        const code = !readEnabledSetting() ? "computer_use_not_enabled" : "cancelled";
+        return {
+          ok: false,
+          errorCode: code,
+          error: !readEnabledSetting()
+            ? "目标桌面端已关闭「桌面控制（Computer Use）」开关，已拦截本次复选框操作。"
+            : "复选框操作在进入平台执行前已被取消。",
+          dispatched: false,
+          changed: false,
+          actual_checked: null,
+          expected_checked: parsed.expected_checked,
+          target_checked: parsed.target_checked,
+          outcome_state: "rejected_before_dispatch",
+          side_effect_possible: false,
+          retry_safe: true,
+          foreground_window_before: fgBefore,
+          foreground_window_after: fgBefore,
+          foreground_changed: false,
+        };
+      }
+
+      recordActivity("experimental_set_checkbox", parsed, disp);
+      let raw;
+      try {
+        raw = await backend.setCheckboxState({
+          ...parsed.target,
+          expectedForegroundPid: parsed.expected_foreground_pid,
+          expectedChecked: parsed.expected_checked,
+          targetChecked: parsed.target_checked,
+          timeoutMs: parsed.timeout_ms,
+          shouldAbort,
+        });
+      } catch (error) {
+        raw = {
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: error?.message || String(error),
+          dispatched: true,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+        };
+      }
+      const normalized = normalizeDirectCheckboxBackendResult(raw, parsed);
+      const fgAfter = await sampleForegroundWindowBestEffort();
+      const beforePid = Number.isInteger(fgBefore?.pid) && fgBefore.pid > 0 ? fgBefore.pid : null;
+      const afterPid = Number.isInteger(fgAfter?.pid) && fgAfter.pid > 0 ? fgAfter.pid : null;
+      normalized.foreground_window_before = fgBefore;
+      normalized.foreground_window_after = fgAfter;
+      normalized.foreground_changed = (beforePid !== null && afterPid !== null) ? (beforePid !== afterPid) : null;
+
+      if (normalized.dispatched) {
+        // Any dispatched UI operation may have mutated UI state; advance frame generation so callers re-observe.
+        bumpFrameGeneration("experimental_set_checkbox_dispatched");
+        if (!readEnabledSetting()) {
+          hideHud();
+        } else if (!normalized.ok) {
+          recordActivity("experimental_set_checkbox_uncertain", parsed, disp, {
+            phase: "uncertain",
+            errorCode: normalized.errorCode,
+          });
+        }
+      } else {
+        // Pre-dispatch no-op / rejection must not leave an active "setting checkbox" HUD lingering on screen.
+        hideHud();
+      }
+      return normalized;
+    });
+
+    if (result && typeof result === "object" && result.dispatched === undefined) {
+      return {
+        ...result,
+        dispatched: false,
+        side_effect_possible: false,
+        retry_safe: true,
+      };
+    }
+    return result;
+  }
+
   function verifyBridgeToken(req, token) {
     const providedToken = String(req.headers["x-flops-computer-use-token"] || "");
     if (!providedToken || providedToken.length !== token.length) {
@@ -1403,6 +1745,7 @@ function createComputerUseController(deps = {}) {
     setEnabled: writeEnabledSetting,
     cancelActiveInput,
     execCommand,
+    experimentalSetCheckboxState,
     registerIpcHandlers,
     destroy,
   };

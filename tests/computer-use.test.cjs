@@ -1532,3 +1532,1409 @@ test("macOS startMonitor preserves queued explicitReset across concurrent routin
     env.backend.destroy();
   }
 });
+
+test("Experimental direct checkbox vertical slice: default-OFF, isolated from HTTP /exec, strict target pinning, full safety gates, single dispatch, and uncertain-outcome semantics", async () => {
+  const { EventEmitter } = require("node:events");
+
+  // 0. Protocol validator strict checks
+  assert.equal(proto.normalizeSetCheckboxArgs(null).errorCode, "invalid_arguments");
+  assert.equal(
+    proto.normalizeSetCheckboxArgs({
+      target_checked: "true",
+      expected_checked: false,
+      expected_frame_generation: "g:1",
+      expected_foreground_pid: 100,
+      target: { pid: 200, window_title: "Prefs", element_title: "Enable" },
+    }).errorCode,
+    "invalid_arguments",
+  );
+  assert.equal(
+    proto.normalizeSetCheckboxArgs({
+      target_checked: true,
+      expected_checked: false,
+      expected_frame_generation: "",
+      expected_foreground_pid: 100,
+      target: { pid: 200, window_title: "Prefs", element_title: "Enable" },
+    }).errorCode,
+    "missing_frame_generation",
+  );
+  assert.equal(
+    proto.normalizeSetCheckboxArgs({
+      target_checked: true,
+      expected_checked: false,
+      expected_frame_generation: "g:1",
+      target: { pid: 200, window_title: "Prefs", element_title: "Enable" },
+    }).errorCode,
+    "missing_foreground_pid",
+  );
+  assert.equal(
+    proto.normalizeSetCheckboxArgs({
+      target_checked: true,
+      expected_checked: false,
+      expected_frame_generation: "g:1",
+      expected_foreground_pid: 100,
+      target: { pid: 200, element_title: "Enable" },
+    }).errorCode,
+    "missing_target_identity",
+  );
+  assert.equal(
+    proto.normalizeSetCheckboxArgs({
+      target_checked: true,
+      expected_checked: false,
+      expected_frame_generation: "g:1",
+      expected_foreground_pid: 100,
+      target: { pid: 200, window_title: "Prefs" },
+    }).errorCode,
+    "missing_target_identity",
+  );
+
+  // 1. Default-OFF controller refuses experimentalSetCheckboxState even when master switch is ON
+  {
+    const defaultCtrl = createComputerUseController({
+      platform: "darwin",
+      screen: makeFakeScreen(),
+      settings: {
+        readWindowCloseSetting: () => ({ computerUseEnabled: true }),
+        writeWindowCloseSetting: () => {},
+      },
+      backendOverride: {
+        getStatus: () => ({ nativeAvailable: true, accessibility: { granted: true }, screenRecording: { granted: true }, listenerHealthy: true }),
+        setCheckboxState: async () => { throw new Error("must not be called when feature is OFF"); },
+      },
+    });
+    const denied = await defaultCtrl.experimentalSetCheckboxState({
+      target_checked: true,
+      expected_checked: false,
+      expected_frame_generation: defaultCtrl.getFrameGeneration(),
+      expected_foreground_pid: 1111,
+      target: { pid: 2222, window_title: "Settings", element_identifier: "chk_auto" },
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.errorCode, "experimental_direct_ui_disabled");
+    assert.equal(denied.dispatched, false);
+    assert.equal(denied.side_effect_possible, false);
+    defaultCtrl.destroy();
+  }
+
+  // 2. Enabled internal controller: full safety gates, HUD visibility, no cursor overlay, no mouse/key fallback,
+  //    HTTP /exec isolation, already-at-target no-op, single dispatch, and uncertain/error outcome handling
+  let storedEnabled = true;
+  let listenerHealthy = true;
+  let faultListenerLost = false;
+  let cooldownRemainingMs = 0;
+  let foregroundWindow = { pid: 1111, app_name: "UserEditor", title: "Draft" };
+  let nextBackendResult = null;
+  let nextBackendThrows = false;
+  let gateHoldResolve = null;
+  let mouseOrKeyFallbackCalls = 0;
+  const checkboxCalls = [];
+  const hudPayloads = [];
+  const cursorPayloads = [];
+  const activities = [];
+
+  class FakeWindow {
+    constructor() {
+      this._destroyed = false;
+      this._finish = [];
+      this.webContents = {
+        isDestroyed: () => this._destroyed,
+        once: (ev, fn) => { if (ev === "did-finish-load") this._finish.push(fn); },
+        send: (ch, payload) => {
+          if (ch === "computer-use:hud:update") hudPayloads.push(payload);
+          if (ch === "computer-use:cursor:update") cursorPayloads.push(payload);
+        },
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setContentProtection() {}
+    setBounds() {}
+    loadFile() { for (const fn of this._finish.splice(0)) fn(); }
+    on() {}
+    showInactive() {}
+    hide() {}
+    destroy() { this._destroyed = true; }
+  }
+
+  const fakeMainWindow = {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (ch, payload) => {
+        if (ch === "computer-use:activity") activities.push(payload);
+      },
+    },
+  };
+
+  const ctrl = createComputerUseController({
+    BrowserWindow: FakeWindow,
+    screen: makeFakeScreen(),
+    powerMonitor: new EventEmitter(),
+    getMainWindow: () => fakeMainWindow,
+    platform: "darwin",
+    experimentalDirectUiEnabled: true,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: storedEnabled }),
+      writeWindowCloseSetting: (p) => { storedEnabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: {
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true, status: "granted" },
+        screenRecording: { granted: true, status: "granted" },
+        listenerHealthy,
+        faultListenerLost,
+        cooldownRemainingMs,
+        controlEpoch: 1,
+        foregroundWindow,
+      }),
+      startMonitor: async () => {
+        if (gateHoldResolve === "hold") {
+          await new Promise((r) => { gateHoldResolve = r; });
+        }
+        return listenerHealthy ? { ok: true, listenerHealthy: true } : { ok: false, errorCode: "input_listener_unavailable" };
+      },
+      stopMonitor: async () => ({ ok: true }),
+      getForegroundWindow: async () => foregroundWindow,
+      cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      moveMouse: () => { mouseOrKeyFallbackCalls += 1; return { ok: true }; },
+      clickMouse: () => { mouseOrKeyFallbackCalls += 1; return { ok: true }; },
+      pressKey: () => { mouseOrKeyFallbackCalls += 1; return { ok: true }; },
+      typeText: () => { mouseOrKeyFallbackCalls += 1; return { ok: true }; },
+      setCheckboxState: async (payload) => {
+        checkboxCalls.push(payload);
+        if (nextBackendThrows) {
+          nextBackendThrows = false;
+          throw new Error("simulated AX worker crash");
+        }
+        return nextBackendResult;
+      },
+      destroy: () => {},
+    },
+  });
+
+  const info = await ctrl.startBridgeServer();
+  try {
+    // 2a. Public HTTP /exec MUST NOT expose experimental_set_checkbox even when experimentalDirectUiEnabled=true
+    const httpRes = await httpJson(`${info.url}/exec`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Flops-Computer-Use-Token": info.token },
+      body: {
+        command: "experimental_set_checkbox",
+        args: {
+          target_checked: true,
+          expected_checked: false,
+          expected_frame_generation: ctrl.getFrameGeneration(),
+          expected_foreground_pid: 1111,
+          target: { pid: 2222, window_title: "Prefs", element_identifier: "chk_1" },
+        },
+      },
+    });
+    assert.equal(httpRes.status, 200);
+    assert.equal(httpRes.body.result.ok, false);
+    assert.equal(httpRes.body.result.errorCode, "unknown_command");
+    assert.equal(checkboxCalls.length, 0);
+
+    const makeValidArgs = (overrides = {}) => ({
+      target_checked: true,
+      expected_checked: false,
+      expected_frame_generation: ctrl.getFrameGeneration(),
+      expected_foreground_pid: 1111, // Note: foreground PID (1111) can differ from background target PID (2222)
+      target: {
+        pid: 2222,
+        window_title: "Target App Preferences",
+        element_identifier: "enable_sync_checkbox",
+        element_title: "Enable Sync",
+      },
+      ...overrides,
+    });
+
+    // 2b. macOS rejects handle-only window identity (no public CGWindowID lookup)
+    const macHandleOnly = await ctrl.experimentalSetCheckboxState(
+      makeValidArgs({ target: { pid: 2222, window_native_handle: 12345, element_title: "Enable Sync" } }),
+    );
+    assert.equal(macHandleOnly.ok, false);
+    assert.equal(macHandleOnly.errorCode, "missing_target_identity");
+    assert.equal(macHandleOnly.dispatched, false);
+
+    // 2c. Master switch OFF -> blocked before dispatch
+    storedEnabled = false;
+    const whenDisabled = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(whenDisabled.ok, false);
+    assert.equal(whenDisabled.errorCode, "computer_use_not_enabled");
+    assert.equal(whenDisabled.dispatched, false);
+    assert.equal(checkboxCalls.length, 0);
+    storedEnabled = true;
+
+    // 2d. Listener fault -> blocked fail-closed
+    listenerHealthy = false;
+    faultListenerLost = true;
+    const whenFaulted = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(whenFaulted.ok, false);
+    assert.equal(whenFaulted.errorCode, "input_listener_unavailable");
+    assert.equal(whenFaulted.dispatched, false);
+    listenerHealthy = true;
+    faultListenerLost = false;
+
+    // 2e. User cooldown -> blocked
+    cooldownRemainingMs = 900;
+    const whenCooldown = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(whenCooldown.ok, false);
+    assert.equal(whenCooldown.errorCode, "user_cooldown_active");
+    assert.equal(whenCooldown.dispatched, false);
+    cooldownRemainingMs = 0;
+
+    // 2f. Stale generation & foreground mismatch -> blocked
+    const staleRes = await ctrl.experimentalSetCheckboxState(makeValidArgs({ expected_frame_generation: "stale:0" }));
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.errorCode, "stale_frame_generation");
+    assert.equal(staleRes.dispatched, false);
+
+    foregroundWindow = { pid: 9999, app_name: "Other", title: "Other" };
+    const wrongFocus = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(wrongFocus.ok, false);
+    assert.equal(wrongFocus.errorCode, "foreground_window_changed");
+    assert.equal(wrongFocus.dispatched, false);
+    foregroundWindow = { pid: 1111, app_name: "UserEditor", title: "Draft" };
+
+    // 2g. Cancel during gate await -> blocked before backend call
+    gateHoldResolve = "hold";
+    const cancelPending = ctrl.experimentalSetCheckboxState(makeValidArgs(), { taskId: "cb-cancel-1" });
+    await ctrl.cancelActiveInput("", "ws_disconnected");
+    if (typeof gateHoldResolve === "function") gateHoldResolve();
+    const cancelRes = await cancelPending;
+    assert.equal(cancelRes.ok, false);
+    assert.equal(cancelRes.errorCode, "cancelled");
+    assert.equal(cancelRes.dispatched, false);
+    assert.equal(checkboxCalls.length, 0);
+
+    // 2h. Already in target state -> no dispatch, ok: true, side_effect_possible: false, HUD visible, no cursor overlay
+    nextBackendResult = {
+      ok: true,
+      dispatched: false,
+      changed: false,
+      alreadyInTargetState: true,
+      actualChecked: true,
+      expectedChecked: true,
+      targetChecked: true,
+      sideEffectPossible: false,
+      retrySafe: true,
+      outcomeState: "already_in_target_state",
+    };
+    const alreadyRes = await ctrl.experimentalSetCheckboxState(
+      makeValidArgs({ expected_checked: true, target_checked: true }),
+    );
+    assert.equal(alreadyRes.ok, true);
+    assert.equal(alreadyRes.dispatched, false);
+    assert.equal(alreadyRes.changed, false);
+    assert.equal(alreadyRes.already_in_target_state, true);
+    assert.equal(alreadyRes.actual_checked, true);
+    assert.equal(alreadyRes.side_effect_possible, false);
+    assert.equal(checkboxCalls.length, 1);
+    assert.ok(hudPayloads.some((p) => /复选框/.test(p.label)));
+    assert.equal(cursorPayloads.filter((p) => p.visible === true).length, 0, "direct UI checkbox must not display AI mouse cursor");
+
+    // 2i. Verified single-dispatch transition (false -> true): advances frame_generation, side_effect_possible: true, retry_safe: false
+    const genBeforeDispatch = ctrl.getFrameGeneration();
+    nextBackendResult = {
+      ok: true,
+      dispatched: true,
+      changed: true,
+      alreadyInTargetState: false,
+      actualChecked: true,
+      expectedChecked: false,
+      targetChecked: true,
+      sideEffectPossible: true,
+      retrySafe: false,
+      outcomeState: "verified",
+      matchedTarget: { pid: 2222, windowTitle: "Target App Preferences", elementIdentifier: "enable_sync_checkbox", role: "AXCheckBox" },
+    };
+    const okSet = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(okSet.ok, true);
+    assert.equal(okSet.dispatched, true);
+    assert.equal(okSet.changed, true);
+    assert.equal(okSet.actual_checked, true);
+    assert.equal(okSet.outcome_state, "verified");
+    assert.equal(okSet.side_effect_possible, true);
+    assert.equal(okSet.retry_safe, false);
+    assert.notEqual(ctrl.getFrameGeneration(), genBeforeDispatch);
+    assert.equal(checkboxCalls.length, 2, "must dispatch exactly once, never retry");
+
+    // 2j. Pre-dispatch backend rejections (disabled / unsupported / ambiguous / state mismatch) -> dispatched: false
+    for (const code of ["control_disabled", "unsupported_control", "unsupported_checkbox_state", "target_ambiguous", "checkbox_state_mismatch"]) {
+      nextBackendResult = {
+        ok: false,
+        errorCode: code,
+        error: `simulated ${code}`,
+        dispatched: false,
+        changed: false,
+        actualChecked: code === "checkbox_state_mismatch" ? true : null,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+      };
+      const rej = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+      assert.equal(rej.ok, false);
+      assert.equal(rej.errorCode, code);
+      assert.equal(rej.dispatched, false);
+      assert.equal(rej.side_effect_possible, false);
+    }
+
+    // 2k. Dispatch returned error YET readback observed target state -> never mask error, never retry, mark side_effect_possible: true
+    const callsBeforeErrEffect = checkboxCalls.length;
+    nextBackendResult = {
+      ok: false,
+      errorCode: "dispatch_error_effect_observed",
+      error: "AXPress returned kAXErrorCannotComplete yet readback observed true",
+      dispatched: true,
+      changed: true,
+      actualChecked: true,
+      dispatchErrorCode: "kAXErrorCannotComplete",
+      sideEffectPossible: true,
+      retrySafe: false,
+      outcomeState: "dispatch_error_effect_observed",
+    };
+    const errEffect = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(errEffect.ok, false);
+    assert.equal(errEffect.errorCode, "dispatch_error_effect_observed");
+    assert.equal(errEffect.dispatched, true);
+    assert.equal(errEffect.actual_checked, true);
+    assert.equal(errEffect.dispatch_error_code, "kAXErrorCannotComplete");
+    assert.equal(errEffect.side_effect_possible, true);
+    assert.equal(errEffect.retry_safe, false);
+    assert.equal(checkboxCalls.length, callsBeforeErrEffect + 1, "must NOT retry after dispatch error");
+
+    // 2l. Dispatch happened but readback failed -> outcome_unknown, actual_checked: null, side_effect_possible: true
+    nextBackendResult = {
+      ok: false,
+      errorCode: "outcome_unknown",
+      error: "readback failed",
+      dispatched: true,
+      changed: null,
+      actualChecked: null,
+      sideEffectPossible: false, // Even if a buggy backend tried to claim no side effect, controller MUST enforce true!
+      retrySafe: true,
+      outcomeState: "unknown",
+    };
+    const unknownRes = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(unknownRes.ok, false);
+    assert.equal(unknownRes.errorCode, "outcome_unknown");
+    assert.equal(unknownRes.dispatched, true);
+    assert.equal(unknownRes.actual_checked, null);
+    assert.equal(unknownRes.outcome_state, "unknown");
+    assert.equal(unknownRes.side_effect_possible, true, "controller must never promise zero side effects after dispatch");
+    assert.equal(unknownRes.retry_safe, false, "controller must never mark dispatched failure retry_safe");
+
+    // 2m. Backend claims ok: true WITHOUT verified actualChecked === target_checked -> controller rejects fail-closed!
+    nextBackendResult = { ok: true, dispatched: true, actualChecked: null };
+    const unverifiedOk = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(unverifiedOk.ok, false);
+    assert.equal(unverifiedOk.errorCode, "outcome_unknown");
+    assert.equal(unverifiedOk.dispatched, true);
+    assert.equal(unverifiedOk.side_effect_possible, true);
+
+    // 2n. Backend throws -> normalized to outcome_unknown, dispatched: true, side_effect_possible: true
+    nextBackendThrows = true;
+    const thrownRes = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(thrownRes.ok, false);
+    assert.equal(thrownRes.errorCode, "outcome_unknown");
+    assert.equal(thrownRes.dispatched, true);
+    assert.equal(thrownRes.side_effect_possible, true);
+    assert.equal(thrownRes.retry_safe, false);
+
+    // 2o. P0-1: Missing explicit dispatched boolean on ANY error (even 'cancelled' or 'input_listener_unavailable')
+    //     MUST fail-closed to outcome_unknown (dispatched: true, retry_safe: false) — NEVER guessed false!
+    for (const ambiguousCode of ["cancelled", "input_listener_unavailable", "helper_exec_failed"]) {
+      nextBackendResult = { ok: false, errorCode: ambiguousCode, error: `simulated ${ambiguousCode} without dispatched proof` };
+      const ambig = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+      assert.equal(ambig.ok, false);
+      assert.equal(ambig.errorCode, "outcome_unknown");
+      assert.equal(ambig.dispatched, true, `missing dispatched on ${ambiguousCode} must never guess false`);
+      assert.equal(ambig.side_effect_possible, true);
+      assert.equal(ambig.retry_safe, false);
+    }
+
+    // 2p. P1-4: Post-dispatch tri-state indeterminate diagnostic preserved (ok: false, dispatched: true, retry_safe: false)
+    nextBackendResult = {
+      ok: false,
+      errorCode: "post_state_unsupported_indeterminate",
+      error: "Checkbox transitioned to mixed/indeterminate after single dispatch.",
+      dispatched: true,
+      changed: null,
+      actualChecked: null,
+      sideEffectPossible: true,
+      retrySafe: false,
+      outcomeState: "post_state_unsupported_indeterminate",
+    };
+    const triRes = await ctrl.experimentalSetCheckboxState(makeValidArgs());
+    assert.equal(triRes.ok, false);
+    assert.equal(triRes.errorCode, "post_state_unsupported_indeterminate");
+    assert.equal(triRes.outcome_state, "post_state_unsupported_indeterminate");
+    assert.equal(triRes.dispatched, true);
+    assert.equal(triRes.side_effect_possible, true);
+    assert.equal(triRes.retry_safe, false);
+
+    // 2q. P1-2: Foreground change observation recorded on BOTH success and failure (foreground_changed: true/false)
+    let fgCallIndex = 0;
+    const origGetFg = ctrl.getStateSnapshot; // keep reference
+    assert.ok(origGetFg);
+    assert.equal(okSet.foreground_changed, false);
+    assert.equal(unknownRes.foreground_changed, false);
+
+    // 2r. P1-3: HUD does NOT pop back up after setEnabled(false) during gate
+    const hudCountBeforeDisable = hudPayloads.length;
+    gateHoldResolve = "hold";
+    const disabledDuringGateP = ctrl.experimentalSetCheckboxState(makeValidArgs(), { taskId: "cb-hud-disable" });
+    ctrl.setEnabled(false);
+    if (typeof gateHoldResolve === "function") gateHoldResolve();
+    const disabledDuringGateRes = await disabledDuringGateP;
+    assert.equal(disabledDuringGateRes.ok, false);
+    assert.equal(disabledDuringGateRes.errorCode, "computer_use_not_enabled");
+    assert.equal(disabledDuringGateRes.dispatched, false);
+    assert.equal(hudPayloads.length, hudCountBeforeDisable, "HUD must not pop up after disable");
+    assert.equal(fgCallIndex, 0);
+
+    assert.equal(mouseOrKeyFallbackCalls, 0, "direct checkbox vertical slice must NEVER fall back to mouse/keyboard input");
+    assert.ok(activities.some((a) => a.command === "experimental_set_checkbox"));
+    assert.ok(activities.some((a) => a.command === "experimental_set_checkbox_uncertain"));
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Platform adapters for direct checkbox state: macOS AX preflight/timeout/feature-detect & Windows UIA daemon NDJSON/timeout", async () => {
+  const { EventEmitter } = require("node:events");
+
+  function decodeWinCheckboxPayload(b64) {
+    const raw = Buffer.from(b64, "base64").toString("utf8");
+    const out = {};
+    for (const line of raw.split("\n")) {
+      const idx = line.indexOf("=");
+      if (idx <= 0) continue;
+      const k = line.slice(0, idx);
+      const v = line.slice(idx + 1);
+      if (k.endsWith("_b64")) {
+        out[k.slice(0, -4)] = v ? Buffer.from(v, "base64").toString("utf8") : "";
+      } else if (k === "expected_checked" || k === "target_checked") {
+        out[k] = v === "1";
+      } else {
+        out[k] = Number(v);
+      }
+    }
+    return out;
+  }
+
+  // 1. macOS backend adapter: Accessibility gate, missing native export gate, forwarding, JS timeout -> cancelActive + control_busy until settle
+  {
+    let axGranted = false;
+    let mode = "ok";
+    let macCancelCount = 0;
+    let releaseHangingMac = null;
+    const nativePayloads = [];
+    const macBackend = createMacosComputerUseBackend({
+      loadAddon: () => ({
+        abiVersion: 2,
+        setEventCallback: () => ({ ok: true }),
+        getStatus: () => ({
+          ok: true,
+          abiVersion: 2,
+          accessibilityGranted: axGranted,
+          screenRecordingGranted: true,
+          listenerHealthy: true,
+          faultListenerLost: false,
+          secureInputActive: false,
+          sessionLocked: false,
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        cancelActive: () => {
+          macCancelCount += 1;
+          return { ok: true, cancelSignaled: true, releasedInputs: [] };
+        },
+        setCheckboxState: (args) => {
+          nativePayloads.push(args);
+          if (mode === "hang") {
+            return new Promise((resolve) => {
+              releaseHangingMac = resolve;
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            dispatched: true,
+            changed: true,
+            alreadyInTargetState: false,
+            actualChecked: args.targetChecked,
+            expectedChecked: args.expectedChecked,
+            targetChecked: args.targetChecked,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "verified",
+          });
+        },
+      }),
+    });
+
+    const denied = await macBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      element_identifier: "chk_1",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.errorCode, "accessibility_denied");
+    assert.equal(denied.dispatched, false);
+    assert.equal(nativePayloads.length, 0);
+
+    axGranted = true;
+    const okRes = await macBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      window_identifier: "win_prefs",
+      element_identifier: "chk_1",
+      element_title: "Auto Save",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.dispatched, true);
+    assert.equal(okRes.actualChecked, true);
+    assert.deepEqual(nativePayloads[0], {
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      windowTitle: "Prefs",
+      windowIdentifier: "win_prefs",
+      elementIdentifier: "chk_1",
+      elementTitle: "Auto Save",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+
+    // Outdated binary lacking setCheckboxState export fails closed with unsupported_operation
+    const legacyMacBackend = createMacosComputerUseBackend({
+      loadAddon: () => ({
+        abiVersion: 2,
+        setEventCallback: () => ({ ok: true }),
+        getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+      }),
+    });
+    const unsupported = await legacyMacBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      element_title: "Auto Save",
+      expectedChecked: false,
+      targetChecked: true,
+    });
+    assert.equal(unsupported.ok, false);
+    assert.equal(unsupported.errorCode, "unsupported_operation");
+    assert.equal(unsupported.dispatched, false);
+
+    // Hanging native setCheckboxState triggers JS timeout -> cancelActive() + outcome_unknown + blocks op2 with control_busy until settle
+    mode = "hang";
+    const timedOutMac = await macBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      element_identifier: "chk_1",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(timedOutMac.ok, false);
+    assert.equal(timedOutMac.errorCode, "outcome_unknown");
+    assert.equal(timedOutMac.dispatched, true);
+    assert.equal(timedOutMac.sideEffectPossible, true);
+    assert.equal(timedOutMac.retrySafe, false);
+    assert.equal(macCancelCount, 1, "macOS JS timeout must actively invoke cancelActive");
+
+    const blockedOp2 = await macBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      element_identifier: "chk_1",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(blockedOp2.ok, false);
+    assert.equal(blockedOp2.errorCode, "control_busy");
+    assert.equal(blockedOp2.dispatched, false);
+    assert.equal(nativePayloads.length, 2, "must not call native setCheckboxState while op1 is unsettled");
+
+    // Once hanging op1 settles, op3 succeeds cleanly (positive control)
+    mode = "ok";
+    releaseHangingMac({ ok: false, dispatched: true, outcomeState: "unknown", sideEffectPossible: true, retrySafe: false });
+    await Promise.resolve();
+    const okAfterDrain = await macBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      element_identifier: "chk_1",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(okAfterDrain.ok, true);
+    assert.equal(okAfterDrain.dispatched, true);
+
+    // Destroyed macOS backend rejects cleanly
+    macBackend.destroy();
+    const afterDestroy = await macBackend.setCheckboxState({
+      pid: 2222,
+      expectedForegroundPid: 1111,
+      window_title: "Prefs",
+      element_title: "Auto Save",
+      expectedChecked: false,
+      targetChecked: true,
+    });
+    assert.equal(afterDestroy.ok, false);
+    assert.equal(afterDestroy.errorCode, "cancelled");
+    assert.equal(afterDestroy.dispatched, false);
+  }
+
+  // 2. Windows backend adapter: base64 UTF-8 wire encoding, timeout -> cancel + control_busy, legacy helper mapping, and destroyed guard
+  {
+    const decodedPayloads = [];
+    const writtenCmds = [];
+    let winMode = "ok"; // "ok" | "drop" | "legacy_unsupported"
+    let lastDroppedId = null;
+    let activeProc = null;
+    class CheckboxWinProc extends EventEmitter {
+      constructor() {
+        super();
+        activeProc = this;
+        this.killed = false;
+        this.stdout = new EventEmitter();
+        this.stdin = {
+          destroyed: false,
+          write: (line) => {
+            const parts = line.trim().split("\t");
+            const [id, cmd, b64] = parts;
+            writtenCmds.push(cmd);
+            if (cmd === "status") {
+              setImmediate(() => {
+                this.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, directUiCheckboxSupported: true, controlEpoch: 1 } })}\n`);
+              });
+            } else if (cmd === "cancel") {
+              setImmediate(() => {
+                this.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, cancelSignaled: true, releasedInputs: [] } })}\n`);
+              });
+            } else if (cmd === "set-checkbox-b64") {
+              const payload = decodeWinCheckboxPayload(b64);
+              decodedPayloads.push(payload);
+              if (winMode === "drop") {
+                lastDroppedId = id;
+                return;
+              }
+              if (winMode === "legacy_unsupported") {
+                setImmediate(() => {
+                  this.stdout.emit("data", `${JSON.stringify({ id, result: { ok: false, errorCode: "invalid_arguments", error: "unsupported command or argument count" } })}\n`);
+                });
+                return;
+              }
+              setImmediate(() => {
+                this.stdout.emit(
+                  "data",
+                  `${JSON.stringify({
+                    id,
+                    result: {
+                      ok: true,
+                      dispatched: true,
+                      changed: true,
+                      alreadyInTargetState: false,
+                      actualChecked: payload.target_checked,
+                      expectedChecked: payload.expected_checked,
+                      targetChecked: payload.target_checked,
+                      sideEffectPossible: true,
+                      retrySafe: false,
+                      outcomeState: "verified",
+                    },
+                  })}\n`,
+                );
+              });
+            }
+          },
+          end: () => { this.stdin.destroyed = true; },
+        };
+        setImmediate(() => {
+          this.stdout.emit(
+            "data",
+            `${JSON.stringify({ event: "ready", status: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, directUiCheckboxSupported: true, controlEpoch: 1 } })}\n`,
+          );
+        });
+      }
+      kill() { this.killed = true; }
+    }
+
+    const winBackend = createWindowsComputerUseBackend({
+      fsImpl: { existsSync: () => true },
+      useDaemon: true,
+      spawnImpl: () => new CheckboxWinProc(),
+    });
+
+    try {
+      const okWin = await winBackend.setCheckboxState({
+        pid: 4321,
+        expectedForegroundPid: 1111,
+        window_title: "系统设置\t偏好",
+        window_identifier: "WinSettings",
+        window_native_handle: 65536,
+        element_identifier: "chk_dark_mode",
+        element_title: "深色模式",
+        expectedChecked: false,
+        targetChecked: true,
+        timeoutMs: 300,
+      });
+      assert.equal(okWin.ok, true);
+      assert.equal(okWin.dispatched, true);
+      assert.equal(okWin.actualChecked, true);
+      assert.equal(decodedPayloads.length, 1);
+      assert.equal(decodedPayloads[0].pid, 4321);
+      assert.equal(decodedPayloads[0].expected_foreground_pid, 1111);
+      assert.equal(decodedPayloads[0].window_title, "系统设置\t偏好");
+      assert.equal(decodedPayloads[0].element_title, "深色模式");
+      assert.equal(decodedPayloads[0].window_native_handle, 65536);
+      assert.equal(decodedPayloads[0].expected_checked, false);
+      assert.equal(decodedPayloads[0].target_checked, true);
+
+      // Legacy Windows helper returning invalid_arguments: unsupported command -> unsupported_operation, dispatched: false
+      winMode = "legacy_unsupported";
+      const legacyRes = await winBackend.setCheckboxState({
+        pid: 4321,
+        expectedForegroundPid: 1111,
+        window_title: "系统设置",
+        element_identifier: "chk_dark_mode",
+        expectedChecked: false,
+        targetChecked: true,
+        timeoutMs: 200,
+      });
+      assert.equal(legacyRes.ok, false);
+      assert.equal(legacyRes.errorCode, "unsupported_operation");
+      assert.equal(legacyRes.dispatched, false);
+
+      // Timeout during Windows UIA call MUST send cancel, normalize to outcome_unknown, and block op2 with control_busy
+      winMode = "drop";
+      const timedOutWin = await winBackend.setCheckboxState({
+        pid: 4321,
+        expectedForegroundPid: 1111,
+        window_title: "系统设置",
+        element_identifier: "chk_dark_mode",
+        expectedChecked: true,
+        targetChecked: false,
+        timeoutMs: 200,
+      });
+      assert.equal(timedOutWin.ok, false);
+      assert.equal(timedOutWin.errorCode, "outcome_unknown");
+      assert.equal(timedOutWin.dispatched, true);
+      assert.equal(timedOutWin.sideEffectPossible, true);
+      assert.equal(timedOutWin.retrySafe, false);
+      assert.ok(writtenCmds.includes("cancel"), "Windows JS timeout must send cancel to daemon");
+
+      const busyWin = await winBackend.setCheckboxState({
+        pid: 4321,
+        expectedForegroundPid: 1111,
+        window_title: "系统设置",
+        element_identifier: "chk_dark_mode",
+        expectedChecked: true,
+        targetChecked: false,
+        timeoutMs: 200,
+      });
+      assert.equal(busyWin.ok, false);
+      assert.equal(busyWin.errorCode, "control_busy");
+      assert.equal(busyWin.dispatched, false);
+
+      // Once late reply arrives for timed-out req, next call succeeds (positive control)
+      winMode = "ok";
+      activeProc.stdout.emit("data", `${JSON.stringify({ id: lastDroppedId, result: { ok: false, dispatched: true, outcomeState: "unknown" } })}\n`);
+      const recoveredWin = await winBackend.setCheckboxState({
+        pid: 4321,
+        expectedForegroundPid: 1111,
+        window_title: "系统设置",
+        element_identifier: "chk_dark_mode",
+        expectedChecked: false,
+        targetChecked: true,
+        timeoutMs: 200,
+      });
+      assert.equal(recoveredWin.ok, true);
+      assert.equal(recoveredWin.dispatched, true);
+    } finally {
+      winBackend.destroy();
+    }
+
+    // Destroyed Windows backend rejects without respawning daemon
+    const afterWinDestroy = await winBackend.setCheckboxState({
+      pid: 4321,
+      expectedForegroundPid: 1111,
+      window_title: "系统设置",
+      element_identifier: "chk_dark_mode",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(afterWinDestroy.ok, false);
+    assert.equal(afterWinDestroy.errorCode, "cancelled");
+    assert.equal(afterWinDestroy.dispatched, false);
+  }
+});
+
+test("Windows direct checkbox pre-write cancel/disable gates (S2/S3) and positive dispatch control", async () => {
+  const { EventEmitter } = require("node:events");
+  const makeStatus = () => ({
+    ok: true,
+    platform: "win32",
+    pid: 999,
+    sessionId: 1,
+    elevated: false,
+    foregroundElevated: false,
+    inputDesktopAccessible: true,
+    daemonMode: true,
+    listenerHealthy: true,
+    hooksInstalled: true,
+    rawInputInstalled: true,
+    faultListenerLost: false,
+    directUiCheckboxSupported: true,
+    controlEpoch: 1,
+    cooldownRemainingMs: 0,
+    foregroundWindow: { pid: 4242, app_name: "PinnedApp.exe", title: "Pinned Window", window_id: 101 },
+  });
+
+  class WinProc extends EventEmitter {
+    constructor(onWrite) {
+      super();
+      this.killed = false;
+      this.stdout = new EventEmitter();
+      this.stdin = {
+        destroyed: false,
+        write: (line) => { onWrite(line, this); return true; },
+        end: () => { this.stdin.destroyed = true; },
+      };
+    }
+    emitJson(obj) { this.stdout.emit("data", `${JSON.stringify(obj)}\n`); }
+    kill() { this.killed = true; }
+  }
+
+  // 1. Positive control + S2A (daemon exit after stdin write -> outcome_unknown, dispatched: true, retry_safe: false)
+  {
+    let exitOnCheckbox = false;
+    let checkboxWrites = 0;
+    let enabled = true;
+    const winBackend = createWindowsComputerUseBackend({
+      fsImpl: { existsSync: () => true },
+      useDaemon: true,
+      spawnImpl: () => {
+        const proc = new WinProc((line, p) => {
+          const [id, cmd] = line.trim().split("\t");
+          if (cmd === "status") setImmediate(() => p.emitJson({ id, result: makeStatus() }));
+          else if (cmd === "foreground") setImmediate(() => p.emitJson({ id, result: { ok: true, foregroundWindow: makeStatus().foregroundWindow } }));
+          else if (cmd === "set-checkbox-b64") {
+            checkboxWrites += 1;
+            if (exitOnCheckbox) {
+              setImmediate(() => p.emit("exit", 1, null));
+            } else {
+              setImmediate(() => p.emitJson({ id, result: { ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified", sideEffectPossible: true, retrySafe: false } }));
+            }
+          }
+        });
+        setImmediate(() => proc.emitJson({ event: "ready", status: makeStatus() }));
+        return proc;
+      },
+    });
+    const ctrl = createComputerUseController({
+      screen: makeFakeScreen(),
+      platform: "win32",
+      experimentalDirectUiEnabled: true,
+      settings: {
+        readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+        writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+      },
+      backendOverride: winBackend,
+    });
+    try {
+      const okPos = await ctrl.experimentalSetCheckboxState({
+        target: { pid: 4242, window_title: "Pinned Window", element_identifier: "chk_ok" },
+        expected_checked: false,
+        target_checked: true,
+        expected_frame_generation: ctrl.getFrameGeneration(),
+        expected_foreground_pid: 4242,
+      });
+      assert.equal(okPos.ok, true);
+      assert.equal(okPos.dispatched, true);
+      assert.equal(okPos.foreground_changed, false);
+      assert.equal(checkboxWrites, 1);
+
+      exitOnCheckbox = true;
+      const crashRes = await ctrl.experimentalSetCheckboxState({
+        target: { pid: 4242, window_title: "Pinned Window", element_identifier: "chk_ok" },
+        expected_checked: false,
+        target_checked: true,
+        expected_frame_generation: ctrl.getFrameGeneration(),
+        expected_foreground_pid: 4242,
+      });
+      assert.equal(crashRes.ok, false);
+      assert.equal(crashRes.errorCode, "outcome_unknown");
+      assert.equal(crashRes.dispatched, true);
+      assert.equal(crashRes.side_effect_possible, true);
+      assert.equal(crashRes.retry_safe, false);
+    } finally {
+      ctrl.destroy();
+    }
+  }
+
+  // 2. S3A (cancelActive while awaiting daemon ready) -> never writes set-checkbox-b64
+  {
+    const cmds = [];
+    const winBackend = createWindowsComputerUseBackend({
+      fsImpl: { existsSync: () => true },
+      useDaemon: true,
+      spawnImpl: () => {
+        const proc = new WinProc((line, p) => {
+          const [id, cmd] = line.trim().split("\t");
+          cmds.push(cmd);
+          if (cmd === "cancel") setImmediate(() => p.emitJson({ id, result: { ok: true, cancelSignaled: true, releasedInputs: [] } }));
+        });
+        setTimeout(() => proc.emitJson({ event: "ready", status: makeStatus() }), 25);
+        return proc;
+      },
+    });
+    try {
+      const reqP = winBackend.setCheckboxState({
+        pid: 4242,
+        expectedForegroundPid: 4242,
+        window_title: "Pinned Window",
+        element_identifier: "chk_ok",
+        expectedChecked: false,
+        targetChecked: true,
+        timeoutMs: 300,
+      });
+      await Promise.resolve();
+      const cancelP = winBackend.cancelActive("user_cancel");
+      const [reqRes] = await Promise.all([reqP, cancelP]);
+      assert.equal(reqRes.ok, false);
+      assert.equal(reqRes.errorCode, "cancelled");
+      assert.equal(reqRes.dispatched, false);
+      assert.equal(cmds.includes("set-checkbox-b64"), false);
+    } finally {
+      winBackend.destroy();
+    }
+  }
+});
+
+test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until drained, stale reply cannot clear new lock, Windows destroy/legacy/stop-old-proc guards", async () => {
+  const { EventEmitter } = require("node:events");
+
+  class SpyWindow {
+    constructor(hudOut, cursorOut) {
+      this._destroyed = false;
+      this._finish = [];
+      this.webContents = {
+        isDestroyed: () => this._destroyed,
+        once: (ev, fn) => { if (ev === "did-finish-load") this._finish.push(fn); },
+        send: (ch, payload) => {
+          if (ch === "computer-use:hud:update") hudOut.push(payload);
+          if (ch === "computer-use:cursor:update") cursorOut.push(payload);
+        },
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setContentProtection() {}
+    setBounds() {}
+    loadFile() { for (const fn of this._finish.splice(0)) fn(); }
+    on() {}
+    showInactive() {}
+    hide() {}
+    destroy() { this._destroyed = true; }
+  }
+
+  // 1. B1 macOS: timed-out unsettled checkbox blocks controller & direct adapter mouse/key/checkbox with ZERO HUD/cursor/native calls,
+  //    preserves read-only/cancel/release/emergency-stop, and recovers cleanly once drained.
+  {
+    const hudEvents = [];
+    const cursorEvents = [];
+    let resolveSlowCheckbox = null;
+    let nativeMouseKeyCalls = 0;
+    let nativeCheckboxCalls = 0;
+    let enabled = true;
+
+    const macBackend = createMacosComputerUseBackend({
+      systemPreferences: { isTrustedAccessibilityClient: () => true, getMediaAccessStatus: () => "granted" },
+      loadAddon: () => ({
+        abiVersion: 2,
+        setEventCallback: () => ({ ok: true }),
+        getStatus: () => ({
+          ok: true,
+          abiVersion: 2,
+          accessibilityGranted: true,
+          screenRecordingGranted: true,
+          listenerHealthy: true,
+          faultListenerLost: false,
+          sessionLocked: false,
+          secureInputActive: false,
+          cooldownRemainingMs: 0,
+          controlEpoch: 1,
+          foregroundWindow: { pid: 4242, app_name: "App", title: "Win" },
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+        moveMouse: () => { nativeMouseKeyCalls += 1; return { ok: true }; },
+        clickMouse: () => { nativeMouseKeyCalls += 1; return { ok: true }; },
+        pressKey: () => { nativeMouseKeyCalls += 1; return { ok: true }; },
+        setCheckboxState: () => {
+          nativeCheckboxCalls += 1;
+          if (nativeCheckboxCalls === 1) {
+            return new Promise((r) => { resolveSlowCheckbox = r; });
+          }
+          return Promise.resolve({
+            ok: true,
+            dispatched: true,
+            changed: true,
+            actualChecked: true,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "verified",
+          });
+        },
+      }),
+    });
+
+    class MacSpyWin extends SpyWindow {
+      constructor() { super(hudEvents, cursorEvents); }
+    }
+    const ctrl = createComputerUseController({
+      BrowserWindow: MacSpyWin,
+      screen: makeFakeScreen(),
+      platform: "darwin",
+      experimentalDirectUiEnabled: true,
+      settings: {
+        readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+        writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+      },
+      backendOverride: macBackend,
+    });
+
+    try {
+      const op1 = await ctrl.experimentalSetCheckboxState({
+        target: { pid: 4242, window_title: "Win", element_identifier: "chk_1" },
+        expected_checked: false,
+        target_checked: true,
+        expected_frame_generation: ctrl.getFrameGeneration(),
+        expected_foreground_pid: 4242,
+        timeout_ms: 200,
+      });
+      assert.equal(op1.ok, false);
+      assert.equal(op1.errorCode, "outcome_unknown");
+      assert.equal(macBackend.isDirectUiBusy(), true);
+
+      const hudBefore = hudEvents.length;
+      const cursorBefore = cursorEvents.length;
+
+      // Controller mouse/key/checkbox ALL blocked BEFORE HUD, AI cursor, or native calls
+      const cClick = await ctrl.execCommand("mouse_click", { x: 100, y: 100 });
+      const cMove = await ctrl.execCommand("mouse_move", { x: 120, y: 120 });
+      const cKey = await ctrl.execCommand("press_key", { key: "Enter" });
+      const cCb = await ctrl.experimentalSetCheckboxState({
+        target: { pid: 4242, window_title: "Win", element_identifier: "chk_1" },
+        expected_checked: false,
+        target_checked: true,
+        expected_frame_generation: ctrl.getFrameGeneration(),
+        expected_foreground_pid: 4242,
+      });
+      for (const r of [cClick, cMove, cKey, cCb]) {
+        assert.equal(r.ok, false);
+        assert.equal(r.errorCode, "control_busy");
+      }
+      assert.equal(hudEvents.length, hudBefore, "blocked input must NOT pop HUD");
+      assert.equal(cursorEvents.length, cursorBefore, "blocked input must NOT show AI cursor");
+
+      // Direct adapter mouse/key calls ALSO rejected
+      assert.equal(macBackend.moveMouse({ globalLogicalX: 10, globalLogicalY: 10 }).errorCode, "control_busy");
+      assert.equal(macBackend.clickMouse({ globalLogicalX: 10, globalLogicalY: 10 }, { buttonIndex: 0, clickCount: 1, modifierMask: 0 }).errorCode, "control_busy");
+      assert.equal(macBackend.pressKey({ keyCode: 0x24, modifierMask: 0 }).errorCode, "control_busy");
+      assert.equal(nativeMouseKeyCalls, 0);
+      assert.equal(nativeCheckboxCalls, 1);
+
+      // Read-only & cancel/release channels stay unblocked
+      assert.equal((await ctrl.execCommand("screen_info", {})).ok, true);
+      assert.equal(macBackend.getStatus().nativeAvailable, true);
+      assert.equal(macBackend.cancelActive("probe").ok, true);
+      assert.equal((await macBackend.emergencyRelease("probe")).ok, true);
+
+      // Drain slow checkbox -> positive control: mouse_click & checkbox both succeed
+      resolveSlowCheckbox({ ok: false, dispatched: true, outcomeState: "unknown", sideEffectPossible: true, retrySafe: false });
+      await Promise.resolve();
+      assert.equal(macBackend.isDirectUiBusy(), false);
+      assert.equal((await ctrl.execCommand("mouse_click", { x: 100, y: 100 })).ok, true);
+      assert.equal(nativeMouseKeyCalls, 1);
+      const okCbAfter = await ctrl.experimentalSetCheckboxState({
+        target: { pid: 4242, window_title: "Win", element_identifier: "chk_1" },
+        expected_checked: false,
+        target_checked: true,
+        expected_frame_generation: ctrl.getFrameGeneration(),
+        expected_foreground_pid: 4242,
+      });
+      assert.equal(okCbAfter.ok, true);
+      assert.equal(nativeCheckboxCalls, 2);
+    } finally {
+      ctrl.destroy();
+    }
+  }
+
+  // 2. B1 Windows: timeout interlock blocks mouse/key/HUD/cursor with ZERO stdin writes, stale id cannot clear lock, drain recovers
+  {
+    const hudEvents = [];
+    const cursorEvents = [];
+    let proc = null;
+    let firstCheckboxId = null;
+    let enabled = true;
+    const makeNewStatus = () => ({
+      ok: true,
+      platform: "win32",
+      pid: 999,
+      sessionId: 1,
+      elevated: false,
+      foregroundElevated: false,
+      inputDesktopAccessible: true,
+      daemonMode: true,
+      listenerHealthy: true,
+      hooksInstalled: true,
+      rawInputInstalled: true,
+      faultListenerLost: false,
+      directUiCheckboxSupported: true,
+      controlEpoch: 1,
+      cooldownRemainingMs: 0,
+      foregroundWindow: { pid: 4242, app_name: "App.exe", title: "Win", window_id: 101 },
+    });
+
+    const winBackend = createWindowsComputerUseBackend({
+      fsImpl: { existsSync: () => true },
+      useDaemon: true,
+      spawnImpl: () => {
+        const p = new EventEmitter();
+        p.killed = false;
+        p.stdout = new EventEmitter();
+        p.written = [];
+        p.stdin = {
+          destroyed: false,
+          write: (line) => {
+            p.written.push(line);
+            const [id, cmd] = line.trim().split("\t");
+            if (cmd === "status") setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: makeNewStatus() })}\n`));
+            else if (cmd === "foreground") setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, foregroundWindow: makeNewStatus().foregroundWindow } })}\n`));
+            else if (cmd === "cancel") setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, cancelSignaled: true, releasedInputs: [] } })}\n`));
+            else if (cmd === "click" || cmd === "move" || cmd === "press") {
+              setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true } })}\n`));
+            } else if (cmd === "set-checkbox-b64") {
+              if (!firstCheckboxId) {
+                firstCheckboxId = id; // hold without replying -> triggers JS timeout
+              } else {
+                setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified", sideEffectPossible: true, retrySafe: false } })}\n`));
+              }
+            }
+          },
+          end: () => { p.stdin.destroyed = true; },
+        };
+        p.kill = () => { p.killed = true; };
+        proc = p;
+        setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ event: "ready", status: makeNewStatus() })}\n`));
+        return p;
+      },
+    });
+
+    class WinSpyWin extends SpyWindow {
+      constructor() { super(hudEvents, cursorEvents); }
+    }
+    const ctrl = createComputerUseController({
+      BrowserWindow: WinSpyWin,
+      screen: makeFakeScreen(),
+      platform: "win32",
+      experimentalDirectUiEnabled: true,
+      settings: {
+        readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+        writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+      },
+      backendOverride: winBackend,
+    });
+
+    try {
+      const op1 = await ctrl.experimentalSetCheckboxState({
+        target: { pid: 4242, window_title: "Win", element_identifier: "chk_1" },
+        expected_checked: false,
+        target_checked: true,
+        expected_frame_generation: ctrl.getFrameGeneration(),
+        expected_foreground_pid: 4242,
+        timeout_ms: 200,
+      });
+      assert.equal(op1.ok, false);
+      assert.equal(op1.errorCode, "outcome_unknown");
+      assert.equal(winBackend.isDirectUiBusy(), true);
+
+      const writesBefore = proc.written.length;
+      const hudBefore = hudEvents.length;
+      const cursorBefore = cursorEvents.length;
+
+      // Controller & direct adapter mouse/key calls ALL rejected with control_busy and ZERO new stdin writes
+      assert.equal((await ctrl.execCommand("mouse_click", { x: 50, y: 50 })).errorCode, "control_busy");
+      assert.equal((await ctrl.execCommand("type", { text: "abc" })).errorCode, "control_busy");
+      assert.equal((await winBackend.moveMouse({ globalPhysicalX: 10, globalPhysicalY: 10 })).errorCode, "control_busy");
+      assert.equal((await winBackend.pressKey({ keyCode: 0x0d, modifierMask: 0 })).errorCode, "control_busy");
+      assert.equal(proc.written.length, writesBefore, "blocked mouse/key calls must write ZERO lines to daemon stdin");
+      assert.equal(hudEvents.length, hudBefore);
+      assert.equal(cursorEvents.length, cursorBefore);
+
+      // Unrelated stale reply ID MUST NOT clear checkboxInFlight lock
+      proc.stdout.emit("data", `${JSON.stringify({ id: "99999", result: { ok: true } })}\n`);
+      assert.equal(winBackend.isDirectUiBusy(), true);
+      assert.equal((await winBackend.moveMouse({ globalPhysicalX: 10, globalPhysicalY: 10 })).errorCode, "control_busy");
+
+      // Matching late reply drains lock -> positive control succeeds
+      proc.stdout.emit("data", `${JSON.stringify({ id: firstCheckboxId, result: { ok: false, dispatched: true, outcomeState: "unknown" } })}\n`);
+      assert.equal(winBackend.isDirectUiBusy(), false);
+      assert.equal((await ctrl.execCommand("mouse_click", { x: 50, y: 50 })).ok, true);
+    } finally {
+      ctrl.destroy();
+    }
+  }
+
+  // 3. B2 Windows: destroy() prevents ANY re-spawn; old helper omitting directUiCheckboxSupported blocked pre-flight;
+  //    stopMonitor() while old process has not exited prevents cross-write & stale stdout/exit cannot clear new lock.
+  {
+    let spawnCount = 0;
+    const procs = [];
+    const makeProc = (includeCheckboxCap) => {
+      spawnCount += 1;
+      const p = new EventEmitter();
+      p.killed = false;
+      p.stdout = new EventEmitter();
+      p.written = [];
+      p.lastCheckboxId = null;
+      p.stdin = {
+        destroyed: false,
+        write: (line) => {
+          p.written.push(line);
+          const [id, cmd] = line.trim().split("\t");
+          if (cmd === "status") {
+            const st = { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1, ...(includeCheckboxCap ? { directUiCheckboxSupported: true } : {}) };
+            setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: st })}\n`));
+          } else if (cmd === "set-checkbox-b64") {
+            p.lastCheckboxId = id;
+          } else if (cmd === "cancel") {
+            setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ id, result: { ok: true, cancelSignaled: true, releasedInputs: [] } })}\n`));
+          }
+        },
+        end: () => { p.stdin.destroyed = true; },
+      };
+      p.kill = () => { p.killed = true; };
+      procs.push(p);
+      const readyStatus = { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1, ...(includeCheckboxCap ? { directUiCheckboxSupported: true } : {}) };
+      setImmediate(() => p.stdout.emit("data", `${JSON.stringify({ event: "ready", status: readyStatus })}\n`));
+      return p;
+    };
+
+    // 3a. Legacy helper omitting directUiCheckboxSupported -> blocked pre-flight with ZERO set-checkbox-b64 written
+    const legacyWin = createWindowsComputerUseBackend({
+      fsImpl: { existsSync: () => true },
+      useDaemon: true,
+      spawnImpl: () => makeProc(false),
+    });
+    const legacyOut = await legacyWin.setCheckboxState({
+      pid: 4242,
+      expectedForegroundPid: 4242,
+      window_title: "Win",
+      element_identifier: "chk_1",
+      expectedChecked: false,
+      targetChecked: true,
+      timeoutMs: 200,
+    });
+    assert.equal(legacyOut.ok, false);
+    assert.equal(legacyOut.errorCode, "unsupported_operation");
+    assert.equal(legacyOut.dispatched, false);
+    assert.equal(procs[0].written.some((w) => w.includes("set-checkbox-b64")), false, "legacy helper without directUiCheckboxSupported must be rejected pre-flight");
+
+    // 3b. destroy() prevents re-spawning daemon on startMonitor / moveMouse / setCheckboxState / getStatus
+    const spawnsBeforeDestroy = spawnCount;
+    legacyWin.destroy();
+    assert.equal((await legacyWin.startMonitor({ explicitReset: true })).errorCode, "cancelled");
+    assert.equal((await legacyWin.moveMouse({ globalPhysicalX: 1, globalPhysicalY: 1 })).errorCode, "cancelled");
+    assert.equal((await legacyWin.setCheckboxState({ pid: 1, window_title: "W", element_title: "E", expectedChecked: false, targetChecked: true })).errorCode, "cancelled");
+    assert.equal(legacyWin.getStatus().nativeAvailable, false);
+    assert.equal(spawnCount, spawnsBeforeDestroy, "destroy() must never re-spawn daemon");
+
+    // 3c. stopMonitor() while old proc1 has NOT exited yet -> no cross-writes to proc1 & old proc1 stdout/exit cannot clear proc2 lock
+    const freshProcs = [];
+    const winIso = createWindowsComputerUseBackend({
+      fsImpl: { existsSync: () => true },
+      useDaemon: true,
+      spawnImpl: () => {
+        const p = makeProc(true);
+        freshProcs.push(p);
+        return p;
+      },
+    });
+    try {
+      const p1Req = winIso.setCheckboxState({
+        pid: 4242,
+        expectedForegroundPid: 4242,
+        window_title: "Win",
+        element_identifier: "chk_1",
+        expectedChecked: false,
+        targetChecked: true,
+        timeoutMs: 300,
+      });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.ok(freshProcs[0].lastCheckboxId, "proc1 received set-checkbox-b64");
+
+      // Stop proc1 WITHOUT emitting exit on proc1 (old process still alive!)
+      winIso.stopMonitor();
+      const r1Stopped = await p1Req;
+      assert.equal(r1Stopped.errorCode, "outcome_unknown");
+      assert.equal(r1Stopped.dispatched, true);
+      const proc1WritesAfterStop = freshProcs[0].written.length;
+
+      // Start proc2 with new in-flight checkbox
+      const p2Req = winIso.setCheckboxState({
+        pid: 4242,
+        expectedForegroundPid: 4242,
+        window_title: "Win",
+        element_identifier: "chk_2",
+        expectedChecked: false,
+        targetChecked: true,
+        timeoutMs: 300,
+      });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      const proc2 = freshProcs[1];
+      assert.ok(proc2.lastCheckboxId, "proc2 received set-checkbox-b64");
+      assert.equal(winIso.isDirectUiBusy(), true);
+
+      // Late stdout matching proc2's reqId + exit emitted by OLD proc1 MUST NOT clear proc2's lock or receive any new writes
+      freshProcs[0].stdout.emit("data", `${JSON.stringify({ id: proc2.lastCheckboxId, result: { ok: true, dispatched: true, actualChecked: true } })}\n`);
+      freshProcs[0].emit("exit", 0);
+      assert.equal(winIso.isDirectUiBusy(), true, "old proc1 stdout/exit must NOT clear proc2 lock");
+      assert.equal(freshProcs[0].written.length, proc1WritesAfterStop, "old proc1 must NEVER receive cross-writes after stopMonitor");
+
+      // Real reply from proc2 resolves p2Req and clears lock cleanly
+      proc2.stdout.emit("data", `${JSON.stringify({ id: proc2.lastCheckboxId, result: { ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified", sideEffectPossible: true, retrySafe: false } })}\n`);
+      const r2Ok = await p2Req;
+      assert.equal(r2Ok.ok, true);
+      assert.equal(winIso.isDirectUiBusy(), false);
+    } finally {
+      winIso.destroy();
+    }
+  }
+});

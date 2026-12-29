@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -95,6 +96,15 @@ std::atomic<uint64_t> gCancelSeq{0};
 std::atomic<bool> gCancelRequested{false};
 std::atomic<bool> gInjectionActive{false};
 std::atomic<bool> gAnyPhysicalMouseDeltaDuringAction{false};
+
+enum class DirectDispatchPhase : int {
+  PreDispatch = 0,
+  AbortedBeforeDispatch = 1,
+  Dispatched = 2,
+};
+std::atomic<bool> gCheckboxInFlight{false};
+std::mutex gCheckboxPhaseMutex;
+std::shared_ptr<std::atomic<int>> gActiveCheckboxPhase;
 
 std::atomic<int64_t> gPreemptedUntilMs{0};
 std::atomic<int64_t> gLastPreemptWallMs{0};
@@ -942,6 +952,28 @@ struct WorkerResult {
   bool hasMonitorFields = false;
   bool listenerHealthy = false;
   bool faultListenerLost = false;
+
+  // Direct AX checkbox result fields
+  bool hasCheckboxFields = false;
+  bool cbDispatched = false;
+  bool cbHasChanged = false;
+  bool cbChanged = false;
+  bool cbAlreadyInTargetState = false;
+  bool cbHasActualChecked = false;
+  bool cbActualChecked = false;
+  bool cbExpectedChecked = false;
+  bool cbTargetChecked = false;
+  bool cbSideEffectPossible = false;
+  bool cbRetrySafe = true;
+  std::string cbOutcomeState;
+  std::string cbDispatchErrorCode;
+  bool cbHasMatchedTarget = false;
+  int32_t cbMatchedPid = 0;
+  std::string cbMatchedWindowTitle;
+  std::string cbMatchedWindowIdentifier;
+  std::string cbMatchedElementTitle;
+  std::string cbMatchedElementIdentifier;
+  std::string cbMatchedRole;
 };
 
 WorkerResult MakeWorkerError(const std::string& code, const std::string& msg) {
@@ -961,9 +993,13 @@ WorkerResult MakeWorkerAbort(uint64_t myEpoch, std::vector<std::string> released
   return r;
 }
 
-bool PreflightWorker(WorkerResult* outErr, uint64_t expectedCancelSeq) {
+bool PreflightWorker(WorkerResult* outErr, uint64_t expectedCancelSeq, bool skipCheckboxInFlightCheck = false) {
   if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
     *outErr = MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
+    return false;
+  }
+  if (!skipCheckboxInFlightCheck && gCheckboxInFlight.load(std::memory_order_acquire)) {
+    *outErr = MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
     return false;
   }
   if (!AXIsProcessTrusted()) {
@@ -1164,6 +1200,43 @@ napi_value MakeOkResult(napi_env env) {
   return obj;
 }
 
+void AttachCheckboxResultProps(napi_env env, napi_value obj, const WorkerResult& r) {
+  if (!r.hasCheckboxFields) return;
+  SetPropBool(env, obj, "dispatched", r.cbDispatched);
+  if (r.cbHasChanged) {
+    SetPropBool(env, obj, "changed", r.cbChanged);
+  } else {
+    napi_value nullVal;
+    napi_get_null(env, &nullVal);
+    napi_set_named_property(env, obj, "changed", nullVal);
+  }
+  SetPropBool(env, obj, "alreadyInTargetState", r.cbAlreadyInTargetState);
+  if (r.cbHasActualChecked) {
+    SetPropBool(env, obj, "actualChecked", r.cbActualChecked);
+  } else {
+    napi_value nullVal;
+    napi_get_null(env, &nullVal);
+    napi_set_named_property(env, obj, "actualChecked", nullVal);
+  }
+  SetPropBool(env, obj, "expectedChecked", r.cbExpectedChecked);
+  SetPropBool(env, obj, "targetChecked", r.cbTargetChecked);
+  SetPropBool(env, obj, "sideEffectPossible", r.cbSideEffectPossible);
+  SetPropBool(env, obj, "retrySafe", r.cbRetrySafe);
+  if (!r.cbOutcomeState.empty()) SetPropString(env, obj, "outcomeState", r.cbOutcomeState);
+  if (!r.cbDispatchErrorCode.empty()) SetPropString(env, obj, "dispatchErrorCode", r.cbDispatchErrorCode);
+  if (r.cbHasMatchedTarget) {
+    napi_value m;
+    napi_create_object(env, &m);
+    SetPropInt32(env, m, "pid", r.cbMatchedPid);
+    SetPropString(env, m, "windowTitle", r.cbMatchedWindowTitle);
+    SetPropString(env, m, "windowIdentifier", r.cbMatchedWindowIdentifier);
+    SetPropString(env, m, "elementTitle", r.cbMatchedElementTitle);
+    SetPropString(env, m, "elementIdentifier", r.cbMatchedElementIdentifier);
+    SetPropString(env, m, "role", r.cbMatchedRole);
+    napi_set_named_property(env, obj, "matchedTarget", m);
+  }
+}
+
 napi_value WorkerResultToJs(napi_env env, const WorkerResult& r) {
   if (r.isAbort) {
     napi_value obj;
@@ -1195,6 +1268,7 @@ napi_value WorkerResultToJs(napi_env env, const WorkerResult& r) {
     }
     SetPropInt64(env, obj, "controlEpoch", static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire)));
     napi_set_named_property(env, obj, "releasedInputs", MakeStringArray(env, r.releasedInputs));
+    AttachCheckboxResultProps(env, obj, r);
     return obj;
   }
 
@@ -1209,6 +1283,7 @@ napi_value WorkerResultToJs(napi_env env, const WorkerResult& r) {
       SetPropBool(env, obj, "listenerHealthy", r.listenerHealthy);
       SetPropBool(env, obj, "faultListenerLost", r.faultListenerLost);
     }
+    AttachCheckboxResultProps(env, obj, r);
     return obj;
   }
 
@@ -1239,6 +1314,7 @@ napi_value WorkerResultToJs(napi_env env, const WorkerResult& r) {
   if (!r.releasedInputs.empty()) {
     napi_set_named_property(env, obj, "releasedInputs", MakeStringArray(env, r.releasedInputs));
   }
+  AttachCheckboxResultProps(env, obj, r);
   return obj;
 }
 
@@ -1535,9 +1611,17 @@ napi_value GetForegroundWindowApi(napi_env env, napi_callback_info /*info*/) {
 }
 
 napi_value CancelActive(napi_env env, napi_callback_info /*info*/) {
-  gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-  gCancelRequested.store(true, std::memory_order_release);
-  gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+  {
+    std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
+    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+    gCancelRequested.store(true, std::memory_order_release);
+    gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+    if (gActiveCheckboxPhase) {
+      int expected = static_cast<int>(DirectDispatchPhase::PreDispatch);
+      gActiveCheckboxPhase->compare_exchange_strong(
+          expected, static_cast<int>(DirectDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+    }
+  }
   std::vector<std::string> released;
   bool releaseDeferred = false;
   {
@@ -1558,9 +1642,17 @@ napi_value CancelActive(napi_env env, napi_callback_info /*info*/) {
 }
 
 napi_value EmergencyRelease(napi_env env, napi_callback_info /*info*/) {
-  gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-  gCancelRequested.store(true, std::memory_order_release);
-  gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+  {
+    std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
+    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+    gCancelRequested.store(true, std::memory_order_release);
+    gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+    if (gActiveCheckboxPhase) {
+      int expected = static_cast<int>(DirectDispatchPhase::PreDispatch);
+      gActiveCheckboxPhase->compare_exchange_strong(
+          expected, static_cast<int>(DirectDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+    }
+  }
 
   return ScheduleAsyncWork(env, "computer_use_emergency_release", [](uint64_t) -> WorkerResult {
     WorkerResult r;
@@ -1594,6 +1686,9 @@ napi_value MoveMouse(napi_env env, napi_callback_info info) {
     std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
     if (!lock.owns_lock()) {
       return MakeWorkerError("control_busy", "Another desktop control input action is currently in progress.");
+    }
+    if (gCheckboxInFlight.load(std::memory_order_seq_cst)) {
+      return MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
     }
     if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
       return MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
@@ -1668,6 +1763,9 @@ napi_value ClickMouse(napi_env env, napi_callback_info info) {
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
           return MakeWorkerError("control_busy", "Another desktop control input action is currently in progress.");
+        }
+        if (gCheckboxInFlight.load(std::memory_order_seq_cst)) {
+          return MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
         }
         if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
           return MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
@@ -1843,6 +1941,9 @@ napi_value DragMouse(napi_env env, napi_callback_info info) {
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
           return MakeWorkerError("control_busy", "Another desktop control input action is currently in progress.");
+        }
+        if (gCheckboxInFlight.load(std::memory_order_seq_cst)) {
+          return MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
         }
         if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
           return MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
@@ -2050,6 +2151,9 @@ napi_value ScrollMouse(napi_env env, napi_callback_info info) {
         if (!lock.owns_lock()) {
           return MakeWorkerError("control_busy", "Another desktop control input action is currently in progress.");
         }
+        if (gCheckboxInFlight.load(std::memory_order_seq_cst)) {
+          return MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
+        }
         if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
           return MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
         }
@@ -2162,6 +2266,9 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
         std::unique_lock<std::mutex> lock(gInjectMutex, std::try_to_lock);
         if (!lock.owns_lock()) {
           return MakeWorkerError("control_busy", "Another desktop control input action is currently in progress.");
+        }
+        if (gCheckboxInFlight.load(std::memory_order_seq_cst)) {
+          return MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
         }
         if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
           return MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
@@ -2350,6 +2457,9 @@ napi_value PressKey(napi_env env, napi_callback_info info) {
         if (!lock.owns_lock()) {
           return MakeWorkerError("control_busy", "Another desktop control input action is currently in progress.");
         }
+        if (gCheckboxInFlight.load(std::memory_order_seq_cst)) {
+          return MakeWorkerError("control_busy", "Another direct UI desktop control action is currently in progress.");
+        }
         if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
           return MakeWorkerAbort(gControlEpoch.load(std::memory_order_acquire), {});
         }
@@ -2395,9 +2505,873 @@ napi_value PressKey(napi_env env, napi_callback_info info) {
       });
 }
 
+// ---- Public macOS AX Direct Checkbox Set-by-Target-State (No CGEvent / No Fallback) ----
+
+template <typename T>
+struct ScopedCFRef {
+  T ref = nullptr;
+  ScopedCFRef() = default;
+  explicit ScopedCFRef(T r) : ref(r) {}
+  ScopedCFRef(const ScopedCFRef&) = delete;
+  ScopedCFRef& operator=(const ScopedCFRef&) = delete;
+  ScopedCFRef(ScopedCFRef&& other) noexcept : ref(other.ref) { other.ref = nullptr; }
+  ScopedCFRef& operator=(ScopedCFRef&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ref = other.ref;
+      other.ref = nullptr;
+    }
+    return *this;
+  }
+  ~ScopedCFRef() { reset(); }
+  void reset(T next = nullptr) {
+    if (ref) CFRelease(ref);
+    ref = next;
+  }
+  explicit operator bool() const { return ref != nullptr; }
+};
+
+std::string AxErrorToString(AXError err) {
+  switch (err) {
+    case kAXErrorSuccess: return "kAXErrorSuccess";
+    case kAXErrorFailure: return "kAXErrorFailure";
+    case kAXErrorIllegalArgument: return "kAXErrorIllegalArgument";
+    case kAXErrorInvalidUIElement: return "kAXErrorInvalidUIElement";
+    case kAXErrorInvalidUIElementObserver: return "kAXErrorInvalidUIElementObserver";
+    case kAXErrorCannotComplete: return "kAXErrorCannotComplete";
+    case kAXErrorAttributeUnsupported: return "kAXErrorAttributeUnsupported";
+    case kAXErrorActionUnsupported: return "kAXErrorActionUnsupported";
+    case kAXErrorNotificationUnsupported: return "kAXErrorNotificationUnsupported";
+    case kAXErrorNotImplemented: return "kAXErrorNotImplemented";
+    case kAXErrorNotificationAlreadyRegistered: return "kAXErrorNotificationAlreadyRegistered";
+    case kAXErrorNotificationNotRegistered: return "kAXErrorNotificationNotRegistered";
+    case kAXErrorAPIDisabled: return "kAXErrorAPIDisabled";
+    case kAXErrorNoValue: return "kAXErrorNoValue";
+    case kAXErrorParameterizedAttributeUnsupported: return "kAXErrorParameterizedAttributeUnsupported";
+    case kAXErrorNotEnoughPrecision: return "kAXErrorNotEnoughPrecision";
+    default: return "kAXError(" + std::to_string(static_cast<int>(err)) + ")";
+  }
+}
+
+void ApplyAxRemainingTimeout(AXUIElementRef el, int64_t deadlineMs) {
+  if (!el) return;
+  const int64_t remMs = std::max<int64_t>(150, deadlineMs - NowMs());
+  const float secs = std::clamp(static_cast<float>(remMs) / 1000.0f, 0.15f, 1.5f);
+  AXUIElementSetMessagingTimeout(el, secs);
+}
+
+bool CopyAxStringAttr(AXUIElementRef el, CFStringRef attr, std::string* out) {
+  if (!el || !out) return false;
+  CFTypeRef raw = nullptr;
+  if (AXUIElementCopyAttributeValue(el, attr, &raw) != kAXErrorSuccess || !raw) {
+    return false;
+  }
+  ScopedCFRef<CFTypeRef> guard(raw);
+  if (CFGetTypeID(raw) != CFStringGetTypeID()) return false;
+  CFStringRef str = static_cast<CFStringRef>(raw);
+  const CFIndex len = CFStringGetLength(str);
+  const CFIndex maxBytes = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+  std::string buf(static_cast<size_t>(std::max<CFIndex>(1, maxBytes)), '\0');
+  if (!CFStringGetCString(str, buf.data(), maxBytes, kCFStringEncodingUTF8)) {
+    return false;
+  }
+  buf.resize(std::strlen(buf.c_str()));
+  *out = std::move(buf);
+  return true;
+}
+
+bool CopyAxBoolAttr(AXUIElementRef el, CFStringRef attr, bool* out) {
+  if (!el || !out) return false;
+  CFTypeRef raw = nullptr;
+  if (AXUIElementCopyAttributeValue(el, attr, &raw) != kAXErrorSuccess || !raw) {
+    return false;
+  }
+  ScopedCFRef<CFTypeRef> guard(raw);
+  if (CFGetTypeID(raw) != CFBooleanGetTypeID()) return false;
+  *out = CFBooleanGetValue(static_cast<CFBooleanRef>(raw)) ? true : false;
+  return true;
+}
+
+bool CopyAxCheckboxValue(AXUIElementRef el, bool* outChecked, bool* outUnsupportedState) {
+  if (outUnsupportedState) *outUnsupportedState = false;
+  if (!el || !outChecked) return false;
+  CFTypeRef raw = nullptr;
+  const AXError err = AXUIElementCopyAttributeValue(el, kAXValueAttribute, &raw);
+  if (err != kAXErrorSuccess || !raw) return false;
+  ScopedCFRef<CFTypeRef> guard(raw);
+  const CFTypeID tid = CFGetTypeID(raw);
+  if (tid == CFBooleanGetTypeID()) {
+    *outChecked = CFBooleanGetValue(static_cast<CFBooleanRef>(raw)) ? true : false;
+    return true;
+  }
+  if (tid == CFNumberGetTypeID()) {
+    int32_t v = -1;
+    if (CFNumberGetValue(static_cast<CFNumberRef>(raw), kCFNumberSInt32Type, &v)) {
+      if (v == 0) {
+        *outChecked = false;
+        return true;
+      }
+      if (v == 1) {
+        *outChecked = true;
+        return true;
+      }
+    }
+    // Reject mixed (2) or non-boolean numeric states fail-closed
+    if (outUnsupportedState) *outUnsupportedState = true;
+    return false;
+  }
+  if (outUnsupportedState) *outUnsupportedState = true;
+  return false;
+}
+
+bool AxSupportsAction(AXUIElementRef el, CFStringRef actionName) {
+  if (!el || !actionName) return false;
+  CFArrayRef actions = nullptr;
+  if (AXUIElementCopyActionNames(el, &actions) != kAXErrorSuccess || !actions) {
+    return false;
+  }
+  ScopedCFRef<CFArrayRef> guard(actions);
+  const CFIndex count = CFArrayGetCount(actions);
+  for (CFIndex i = 0; i < count; ++i) {
+    CFTypeRef item = CFArrayGetValueAtIndex(actions, i);
+    if (item && CFGetTypeID(item) == CFStringGetTypeID() &&
+        CFEqual(static_cast<CFStringRef>(item), actionName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ReadJsOptionalStringProp(napi_env env, napi_value obj, const char* key, std::string* out) {
+  napi_value val = nullptr;
+  if (napi_get_named_property(env, obj, key, &val) != napi_ok || !val) return false;
+  napi_valuetype vt = napi_undefined;
+  napi_typeof(env, val, &vt);
+  if (vt == napi_undefined || vt == napi_null) {
+    *out = "";
+    return true;
+  }
+  if (vt != napi_string) return false;
+  size_t len = 0;
+  if (napi_get_value_string_utf8(env, val, nullptr, 0, &len) != napi_ok) return false;
+  std::string s(len, '\0');
+  if (len > 0) {
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, val, s.data(), len + 1, &copied) != napi_ok) return false;
+  }
+  *out = std::move(s);
+  return true;
+}
+
+bool ReadJsRequiredBoolProp(napi_env env, napi_value obj, const char* key, bool* out) {
+  napi_value val = nullptr;
+  if (napi_get_named_property(env, obj, key, &val) != napi_ok || !val) return false;
+  napi_valuetype vt = napi_undefined;
+  napi_typeof(env, val, &vt);
+  if (vt != napi_boolean) return false;
+  return napi_get_value_bool(env, val, out) == napi_ok;
+}
+
+WorkerResult MakeCheckboxPreDispatchError(
+    const std::string& code,
+    const std::string& msg,
+    bool expectedChecked,
+    bool targetChecked,
+    bool hasActual = false,
+    bool actualChecked = false) {
+  WorkerResult r = MakeWorkerError(code, msg);
+  r.hasCheckboxFields = true;
+  r.cbDispatched = false;
+  r.cbHasChanged = true;
+  r.cbChanged = false;
+  r.cbAlreadyInTargetState = false;
+  r.cbHasActualChecked = hasActual;
+  r.cbActualChecked = actualChecked;
+  r.cbExpectedChecked = expectedChecked;
+  r.cbTargetChecked = targetChecked;
+  r.cbSideEffectPossible = false;
+  r.cbRetrySafe = true;
+  r.cbOutcomeState = "rejected_before_dispatch";
+  return r;
+}
+
+napi_value MakeCheckboxSyncPreError(napi_env env, const std::string& code, const std::string& msg) {
+  napi_value obj = MakeErrorResult(env, code, msg);
+  SetPropBool(env, obj, "dispatched", false);
+  SetPropBool(env, obj, "changed", false);
+  SetPropBool(env, obj, "alreadyInTargetState", false);
+  napi_value nullVal;
+  napi_get_null(env, &nullVal);
+  napi_set_named_property(env, obj, "actualChecked", nullVal);
+  SetPropBool(env, obj, "sideEffectPossible", false);
+  SetPropBool(env, obj, "retrySafe", true);
+  SetPropString(env, obj, "outcomeState", "rejected_before_dispatch");
+  return obj;
+}
+
+napi_value SetCheckboxState(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  if (argc < 1) {
+    return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "invalid_arguments", "setCheckboxState requires an options object"));
+  }
+  napi_valuetype vt = napi_undefined;
+  napi_typeof(env, argv[0], &vt);
+  if (vt != napi_object) {
+    return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "invalid_arguments", "setCheckboxState argument must be an object"));
+  }
+
+  napi_value pidVal = nullptr;
+  int32_t pid = 0;
+  if (napi_get_named_property(env, argv[0], "pid", &pidVal) != napi_ok ||
+      napi_get_value_int32(env, pidVal, &pid) != napi_ok || pid <= 0) {
+    return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "invalid_arguments", "setCheckboxState requires positive integer pid"));
+  }
+
+  int32_t expectedForegroundPid = 0;
+  napi_value fgPidVal = nullptr;
+  if (napi_get_named_property(env, argv[0], "expectedForegroundPid", &fgPidVal) == napi_ok && fgPidVal) {
+    napi_valuetype fvt = napi_undefined;
+    napi_typeof(env, fgPidVal, &fvt);
+    if (fvt == napi_number) {
+      int32_t parsedFgPid = 0;
+      if (napi_get_value_int32(env, fgPidVal, &parsedFgPid) == napi_ok && parsedFgPid > 0) {
+        expectedForegroundPid = parsedFgPid;
+      }
+    }
+  }
+  if (expectedForegroundPid <= 0) {
+    return ResolvedPromise(
+        env,
+        MakeCheckboxSyncPreError(env, "missing_foreground_pid", "macOS AX setCheckboxState requires positive expectedForegroundPid"));
+  }
+
+  std::string windowTitle;
+  std::string windowIdentifier;
+  std::string elementIdentifier;
+  std::string elementTitle;
+  bool expectedChecked = false;
+  bool targetChecked = false;
+  if (!ReadJsOptionalStringProp(env, argv[0], "windowTitle", &windowTitle) ||
+      !ReadJsOptionalStringProp(env, argv[0], "windowIdentifier", &windowIdentifier) ||
+      !ReadJsOptionalStringProp(env, argv[0], "elementIdentifier", &elementIdentifier) ||
+      !ReadJsOptionalStringProp(env, argv[0], "elementTitle", &elementTitle) ||
+      !ReadJsRequiredBoolProp(env, argv[0], "expectedChecked", &expectedChecked) ||
+      !ReadJsRequiredBoolProp(env, argv[0], "targetChecked", &targetChecked)) {
+    return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "invalid_arguments", "Invalid setCheckboxState target or boolean fields"));
+  }
+  if (windowTitle.empty() && windowIdentifier.empty()) {
+    return ResolvedPromise(
+        env,
+        MakeCheckboxSyncPreError(env, "missing_target_identity", "macOS AX setCheckboxState requires windowTitle or windowIdentifier"));
+  }
+  if (elementIdentifier.empty() && elementTitle.empty()) {
+    return ResolvedPromise(
+        env,
+        MakeCheckboxSyncPreError(env, "missing_target_identity", "macOS AX setCheckboxState requires elementIdentifier or elementTitle"));
+  }
+
+  int32_t timeoutMs = 1500;
+  napi_value timeoutVal = nullptr;
+  if (napi_get_named_property(env, argv[0], "timeoutMs", &timeoutVal) == napi_ok && timeoutVal) {
+    napi_valuetype tvt = napi_undefined;
+    napi_typeof(env, timeoutVal, &tvt);
+    if (tvt == napi_number) {
+      int32_t parsedTimeout = 1500;
+      if (napi_get_value_int32(env, timeoutVal, &parsedTimeout) == napi_ok) {
+        timeoutMs = std::clamp(parsedTimeout, 200, 3000);
+      }
+    }
+  }
+
+  // Capture absolute deadline and control epoch BEFORE enqueueing to libuv worker pool (P0-2 & P0-3)
+  const int64_t deadlineMs = NowMs() + timeoutMs;
+  const uint64_t enqueueEpoch = gControlEpoch.load(std::memory_order_acquire);
+
+  return ScheduleAsyncWork(
+      env,
+      "computer_use_set_checkbox",
+      [pid, expectedForegroundPid, windowTitle, windowIdentifier, elementIdentifier, elementTitle,
+       expectedChecked, targetChecked, deadlineMs, enqueueEpoch](uint64_t expectedCancelSeq) -> WorkerResult {
+        // 0. Check cancel/epoch/deadline BEFORE touching any OS API or lock
+        if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+          return MakeCheckboxPreDispatchError(
+              "cancelled",
+              "Direct checkbox operation was cancelled prior to execution.",
+              expectedChecked,
+              targetChecked);
+        }
+        if (NowMs() >= deadlineMs) {
+          return MakeCheckboxPreDispatchError(
+              "operation_timeout",
+              "Direct checkbox operation expired in worker queue before execution.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        // Single-flight atomic guard (does NOT hold gInjectMutex across cross-process AX IPC so EmergencyRelease/CleanupAtExit never block!)
+        bool expectedIdle = false;
+        if (!gCheckboxInFlight.compare_exchange_strong(expectedIdle, true, std::memory_order_seq_cst)) {
+          return MakeCheckboxPreDispatchError(
+              "control_busy",
+              "Another direct UI checkbox operation is still in progress.",
+              expectedChecked,
+              targetChecked);
+        }
+        struct CheckboxInFlightGuard {
+          ~CheckboxInFlightGuard() {
+            gCheckboxInFlight.store(false, std::memory_order_release);
+          }
+        } inFlightGuard;
+
+        // Non-blocking check against active mouse/keyboard injection (immediately releases gInjectMutex)
+        {
+          std::unique_lock<std::mutex> injectProbe(gInjectMutex, std::try_to_lock);
+          if (!injectProbe.owns_lock() || gInjectionActive.load(std::memory_order_acquire)) {
+            return MakeCheckboxPreDispatchError(
+                "control_busy",
+                "Another desktop control input action is currently in progress.",
+                expectedChecked,
+                targetChecked);
+          }
+        }
+
+        WorkerResult preErr;
+        if (!PreflightWorker(&preErr, expectedCancelSeq, true)) {
+          preErr.hasCheckboxFields = true;
+          preErr.cbDispatched = false;
+          preErr.cbHasChanged = true;
+          preErr.cbChanged = false;
+          preErr.cbExpectedChecked = expectedChecked;
+          preErr.cbTargetChecked = targetChecked;
+          preErr.cbSideEffectPossible = false;
+          preErr.cbRetrySafe = true;
+          preErr.cbOutcomeState = "rejected_before_dispatch";
+          return preErr;
+        }
+
+        auto phase = std::make_shared<std::atomic<int>>(static_cast<int>(DirectDispatchPhase::PreDispatch));
+        {
+          std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
+          if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+            return MakeCheckboxPreDispatchError(
+                "cancelled",
+                "Direct checkbox operation was cancelled before registering phase.",
+                expectedChecked,
+                targetChecked);
+          }
+          gActiveCheckboxPhase = phase;
+        }
+        struct ActivePhaseGuard {
+          std::shared_ptr<std::atomic<int>> mine;
+          ~ActivePhaseGuard() {
+            std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
+            if (gActiveCheckboxPhase == mine) {
+              gActiveCheckboxPhase.reset();
+            }
+          }
+        } phaseGuard{phase};
+
+        // Do NOT reset gCancelRequested here (P0-3): always check expectedCancelSeq & enqueueEpoch directly!
+        auto checkPreDispatchAbort = [&](WorkerResult* outAbort) -> bool {
+          if (gFaultListenerLost.load(std::memory_order_acquire) || !IsMonitorHealthyNow()) {
+            *outAbort = MakeCheckboxPreDispatchError(
+                "input_listener_unavailable",
+                "macOS physical input monitor faulted before checkbox dispatch.",
+                expectedChecked,
+                targetChecked);
+            return true;
+          }
+          if (gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq ||
+              phase->load(std::memory_order_acquire) == static_cast<int>(DirectDispatchPhase::AbortedBeforeDispatch)) {
+            *outAbort = MakeCheckboxPreDispatchError(
+                "cancelled",
+                "Direct checkbox operation was cancelled before dispatch.",
+                expectedChecked,
+                targetChecked);
+            return true;
+          }
+          if (gControlEpoch.load(std::memory_order_acquire) != enqueueEpoch) {
+            if (gPreemptedUntilMs.load(std::memory_order_acquire) > NowMs()) {
+              *outAbort = MakeCheckboxPreDispatchError(
+                  "interrupted_by_user",
+                  "Physical user input detected before checkbox dispatch; aborted cleanly.",
+                  expectedChecked,
+                  targetChecked);
+            } else {
+              *outAbort = MakeCheckboxPreDispatchError(
+                  "cancelled",
+                  "Control epoch changed before checkbox dispatch; aborted cleanly.",
+                  expectedChecked,
+                  targetChecked);
+            }
+            return true;
+          }
+          const SessionState sess = QuerySessionState();
+          if (!sess.onConsole || sess.screenLocked) {
+            *outAbort = MakeCheckboxPreDispatchError(
+                "session_locked",
+                "macOS GUI session became locked before checkbox dispatch.",
+                expectedChecked,
+                targetChecked);
+            return true;
+          }
+          if (IsSecureEventInputEnabled()) {
+            *outAbort = MakeCheckboxPreDispatchError(
+                "secure_input_active",
+                "macOS Secure Event Input became active before checkbox dispatch.",
+                expectedChecked,
+                targetChecked);
+            return true;
+          }
+          if (NowMs() >= deadlineMs) {
+            *outAbort = MakeCheckboxPreDispatchError(
+                "operation_timeout",
+                "Timed out locating/verifying macOS AX checkbox before dispatch.",
+                expectedChecked,
+                targetChecked);
+            return true;
+          }
+          return false;
+        };
+
+        // 1. Resolve pinned application & unique window via public AX API
+        ScopedCFRef<AXUIElementRef> appEl(AXUIElementCreateApplication(static_cast<pid_t>(pid)));
+        if (!appEl) {
+          return MakeCheckboxPreDispatchError(
+              "target_not_found",
+              "Failed to create AXUIElement for target PID.",
+              expectedChecked,
+              targetChecked);
+        }
+        ApplyAxRemainingTimeout(appEl.ref, deadlineMs);
+
+        CFTypeRef rawWindows = nullptr;
+        const AXError winErr = AXUIElementCopyAttributeValue(appEl.ref, kAXWindowsAttribute, &rawWindows);
+        if (winErr == kAXErrorAPIDisabled) {
+          return MakeCheckboxPreDispatchError(
+              "accessibility_denied",
+              "macOS Accessibility API is disabled for this process.",
+              expectedChecked,
+              targetChecked);
+        }
+        if (winErr != kAXErrorSuccess || !rawWindows || CFGetTypeID(rawWindows) != CFArrayGetTypeID()) {
+          if (rawWindows) CFRelease(rawWindows);
+          return MakeCheckboxPreDispatchError(
+              "window_not_found",
+              "Unable to enumerate AXWindows for target PID (" + AxErrorToString(winErr) + ").",
+              expectedChecked,
+              targetChecked);
+        }
+        ScopedCFRef<CFArrayRef> windowsArr(static_cast<CFArrayRef>(rawWindows));
+
+        ScopedCFRef<AXUIElementRef> matchedWindow;
+        std::string matchedWinTitle;
+        std::string matchedWinId;
+        int matchedWinCount = 0;
+
+        const CFIndex totalWindows = CFArrayGetCount(windowsArr.ref);
+        const bool windowSearchTruncated = totalWindows > 64;
+        const CFIndex winCount = std::min<CFIndex>(totalWindows, 64);
+        for (CFIndex i = 0; i < winCount; ++i) {
+          WorkerResult abortRes;
+          if (checkPreDispatchAbort(&abortRes)) return abortRes;
+
+          CFTypeRef item = CFArrayGetValueAtIndex(windowsArr.ref, i);
+          if (!item || CFGetTypeID(item) != AXUIElementGetTypeID()) continue;
+          AXUIElementRef winEl = static_cast<AXUIElementRef>(item);
+          ApplyAxRemainingTimeout(winEl, deadlineMs);
+
+          std::string role;
+          if (!CopyAxStringAttr(winEl, kAXRoleAttribute, &role) || role != "AXWindow") continue;
+
+          std::string wTitle;
+          std::string wId;
+          CopyAxStringAttr(winEl, kAXTitleAttribute, &wTitle);
+          CopyAxStringAttr(winEl, kAXIdentifierAttribute, &wId);
+
+          if (!windowTitle.empty() && wTitle != windowTitle) continue;
+          if (!windowIdentifier.empty() && wId != windowIdentifier) continue;
+
+          matchedWinCount += 1;
+          if (matchedWinCount == 1) {
+            CFRetain(winEl);
+            matchedWindow.reset(winEl);
+            matchedWinTitle = std::move(wTitle);
+            matchedWinId = std::move(wId);
+          } else {
+            return MakeCheckboxPreDispatchError(
+                "window_ambiguous",
+                "Multiple AXWindow elements matched the supplied window identity anchors; refusing ambiguous target.",
+                expectedChecked,
+                targetChecked);
+          }
+        }
+
+        if (windowSearchTruncated) {
+          return MakeCheckboxPreDispatchError(
+              matchedWindow ? "window_ambiguous" : "target_search_truncated",
+              matchedWindow
+                  ? "AXWindows enumeration was truncated at safety limit (64); cannot prove target window is unique."
+                  : "AXWindows enumeration was truncated at safety limit (64) before locating target window.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        if (!matchedWindow) {
+          return MakeCheckboxPreDispatchError(
+              "window_not_found",
+              "No AXWindow in target PID matched the pinned window identity.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        // 2. Bounded BFS within pinned window to locate a unique standard AXCheckBox
+        constexpr size_t kMaxAxNodes = 1500;
+        constexpr int kMaxAxDepth = 16;
+        struct WalkItem {
+          ScopedCFRef<AXUIElementRef> el;
+          int depth = 0;
+        };
+        std::deque<WalkItem> queue;
+        CFRetain(matchedWindow.ref);
+        queue.push_back(WalkItem{ScopedCFRef<AXUIElementRef>(matchedWindow.ref), 0});
+
+        ScopedCFRef<AXUIElementRef> matchedCheckbox;
+        std::string matchedElTitle;
+        std::string matchedElId;
+        int matchedCheckboxCount = 0;
+        int matchedNonCheckboxCount = 0;
+        size_t visited = 0;
+        bool treeSearchTruncated = false;
+
+        while (!queue.empty() && visited < kMaxAxNodes) {
+          WorkerResult abortRes;
+          if (checkPreDispatchAbort(&abortRes)) return abortRes;
+
+          WalkItem cur = std::move(queue.front());
+          queue.pop_front();
+          visited += 1;
+          ApplyAxRemainingTimeout(cur.el.ref, deadlineMs);
+
+          std::string eId;
+          std::string eTitle;
+          if (!elementIdentifier.empty()) CopyAxStringAttr(cur.el.ref, kAXIdentifierAttribute, &eId);
+          if (!elementTitle.empty()) CopyAxStringAttr(cur.el.ref, kAXTitleAttribute, &eTitle);
+
+          const bool idMatch = elementIdentifier.empty() || (eId == elementIdentifier);
+          const bool titleMatch = elementTitle.empty() || (eTitle == elementTitle);
+          if (idMatch && titleMatch) {
+            std::string role;
+            CopyAxStringAttr(cur.el.ref, kAXRoleAttribute, &role);
+            if (role == "AXCheckBox") {
+              matchedCheckboxCount += 1;
+              if (matchedCheckboxCount == 1) {
+                CFRetain(cur.el.ref);
+                matchedCheckbox.reset(cur.el.ref);
+                if (elementTitle.empty()) CopyAxStringAttr(cur.el.ref, kAXTitleAttribute, &eTitle);
+                if (elementIdentifier.empty()) CopyAxStringAttr(cur.el.ref, kAXIdentifierAttribute, &eId);
+                matchedElTitle = std::move(eTitle);
+                matchedElId = std::move(eId);
+              } else {
+                return MakeCheckboxPreDispatchError(
+                    "target_ambiguous",
+                    "Multiple AXCheckBox elements matched the pinned element identity; refusing ambiguous target.",
+                    expectedChecked,
+                    targetChecked);
+              }
+            } else if (!role.empty() && role != "AXWindow") {
+              matchedNonCheckboxCount += 1;
+            }
+          }
+
+          CFTypeRef rawChildren = nullptr;
+          if (AXUIElementCopyAttributeValue(cur.el.ref, kAXChildrenAttribute, &rawChildren) == kAXErrorSuccess &&
+              rawChildren && CFGetTypeID(rawChildren) == CFArrayGetTypeID()) {
+            ScopedCFRef<CFArrayRef> children(static_cast<CFArrayRef>(rawChildren));
+            const CFIndex cCount = CFArrayGetCount(children.ref);
+            if (cCount > 0 && cur.depth >= kMaxAxDepth) {
+              treeSearchTruncated = true;
+            } else {
+              for (CFIndex i = 0; i < cCount; ++i) {
+                if ((visited + queue.size()) >= kMaxAxNodes) {
+                  treeSearchTruncated = true;
+                  break;
+                }
+                CFTypeRef ch = CFArrayGetValueAtIndex(children.ref, i);
+                if (!ch || CFGetTypeID(ch) != AXUIElementGetTypeID()) continue;
+                CFRetain(ch);
+                queue.push_back(WalkItem{ScopedCFRef<AXUIElementRef>(static_cast<AXUIElementRef>(ch)), cur.depth + 1});
+              }
+            }
+          } else if (rawChildren) {
+            CFRelease(rawChildren);
+          }
+        }
+        if (!queue.empty()) {
+          treeSearchTruncated = true;
+        }
+
+        if (treeSearchTruncated) {
+          return MakeCheckboxPreDispatchError(
+              matchedCheckbox ? "target_ambiguous" : "target_search_truncated",
+              matchedCheckbox
+                  ? "AX tree traversal was truncated at node/depth safety limit; cannot prove matched checkbox is unique."
+                  : "AX tree traversal was truncated at node/depth safety limit before target checkbox was found.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        if (!matchedCheckbox) {
+          if (matchedNonCheckboxCount > 0) {
+            return MakeCheckboxPreDispatchError(
+                "unsupported_control",
+                "Matched element is not a standard macOS AXCheckBox.",
+                expectedChecked,
+                targetChecked);
+          }
+          return MakeCheckboxPreDispatchError(
+              "target_not_found",
+              "No AXCheckBox in the pinned window matched the element identity.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        // 3. Strict standard checkbox validation: role, subrole, enabled, AXPress support, boolean value
+        ApplyAxRemainingTimeout(matchedCheckbox.ref, deadlineMs);
+
+        std::string subrole;
+        if (CopyAxStringAttr(matchedCheckbox.ref, kAXSubroleAttribute, &subrole) &&
+            (subrole == "AXSwitch" || subrole == "AXToggle")) {
+          return MakeCheckboxPreDispatchError(
+              "unsupported_control",
+              "Control subrole '" + subrole + "' is not a standard checkbox.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        bool isEnabled = false;
+        if (!CopyAxBoolAttr(matchedCheckbox.ref, kAXEnabledAttribute, &isEnabled) || !isEnabled) {
+          return MakeCheckboxPreDispatchError(
+              "control_disabled",
+              "Target AXCheckBox is disabled or enabled state could not be confirmed.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        if (!AxSupportsAction(matchedCheckbox.ref, kAXPressAction)) {
+          return MakeCheckboxPreDispatchError(
+              "unsupported_control",
+              "Target AXCheckBox does not advertise public kAXPressAction.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        bool currentChecked = false;
+        bool unsupportedState = false;
+        if (!CopyAxCheckboxValue(matchedCheckbox.ref, &currentChecked, &unsupportedState)) {
+          return MakeCheckboxPreDispatchError(
+              "unsupported_checkbox_state",
+              unsupportedState
+                  ? "Target AXCheckBox has mixed/indeterminate or non-boolean AXValue; refusing operation."
+                  : "Unable to read current AXValue of target AXCheckBox.",
+              expectedChecked,
+              targetChecked);
+        }
+
+        auto fillMatchedMeta = [&](WorkerResult& r) {
+          r.cbHasMatchedTarget = true;
+          r.cbMatchedPid = pid;
+          r.cbMatchedWindowTitle = matchedWinTitle;
+          r.cbMatchedWindowIdentifier = matchedWinId;
+          r.cbMatchedElementTitle = matchedElTitle;
+          r.cbMatchedElementIdentifier = matchedElId;
+          r.cbMatchedRole = "AXCheckBox";
+        };
+
+        if (currentChecked != expectedChecked) {
+          WorkerResult r = MakeCheckboxPreDispatchError(
+              "checkbox_state_mismatch",
+              "Current checkbox state does not match expected_checked; re-observe before retrying.",
+              expectedChecked,
+              targetChecked,
+              true,
+              currentChecked);
+          fillMatchedMeta(r);
+          return r;
+        }
+
+        if (currentChecked == targetChecked) {
+          WorkerResult r;
+          r.ok = true;
+          r.hasCheckboxFields = true;
+          r.cbDispatched = false;
+          r.cbHasChanged = true;
+          r.cbChanged = false;
+          r.cbAlreadyInTargetState = true;
+          r.cbHasActualChecked = true;
+          r.cbActualChecked = currentChecked;
+          r.cbExpectedChecked = expectedChecked;
+          r.cbTargetChecked = targetChecked;
+          r.cbSideEffectPossible = false;
+          r.cbRetrySafe = true;
+          r.cbOutcomeState = "already_in_target_state";
+          fillMatchedMeta(r);
+          return r;
+        }
+
+        // 4. Final pre-dispatch gate re-check + foreground PID re-verification + atomic CAS arbitration (P0-2/P0-3/P1-2)
+        {
+          WorkerResult abortRes;
+          if (checkPreDispatchAbort(&abortRes)) {
+            fillMatchedMeta(abortRes);
+            return abortRes;
+          }
+          const ForegroundWindowInfo fgNow = QueryForegroundWindow();
+          if (!fgNow.valid || fgNow.pid <= 0) {
+            WorkerResult fgErr = MakeCheckboxPreDispatchError(
+                "foreground_window_unavailable",
+                "Unable to re-verify foreground window PID immediately before macOS AX checkbox dispatch.",
+                expectedChecked,
+                targetChecked);
+            fillMatchedMeta(fgErr);
+            return fgErr;
+          }
+          if (fgNow.pid != expectedForegroundPid) {
+            WorkerResult fgErr = MakeCheckboxPreDispatchError(
+                "foreground_window_changed",
+                "Foreground window PID changed before macOS AX checkbox dispatch; aborted cleanly.",
+                expectedChecked,
+                targetChecked);
+            fillMatchedMeta(fgErr);
+            return fgErr;
+          }
+        }
+
+        bool canDispatch = false;
+        {
+          std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
+          if (gCancelSeq.load(std::memory_order_acquire) == expectedCancelSeq &&
+              gControlEpoch.load(std::memory_order_acquire) == enqueueEpoch &&
+              !gFaultListenerLost.load(std::memory_order_acquire) &&
+              IsMonitorHealthyNow() &&
+              NowMs() < deadlineMs) {
+            int expectedPhase = static_cast<int>(DirectDispatchPhase::PreDispatch);
+            canDispatch = phase->compare_exchange_strong(
+                expectedPhase, static_cast<int>(DirectDispatchPhase::Dispatched), std::memory_order_acq_rel);
+          }
+        }
+        if (!canDispatch) {
+          WorkerResult abortRes;
+          if (!checkPreDispatchAbort(&abortRes)) {
+            abortRes = MakeCheckboxPreDispatchError(
+                "cancelled",
+                "Direct checkbox operation lost pre-dispatch arbitration to cancel/timeout.",
+                expectedChecked,
+                targetChecked);
+          }
+          fillMatchedMeta(abortRes);
+          return abortRes;
+        }
+
+        // 5. Single AXPress dispatch (NEVER retried, NEVER CGEvent fallback)
+        ApplyAxRemainingTimeout(matchedCheckbox.ref, deadlineMs);
+        const AXError actErr = AXUIElementPerformAction(matchedCheckbox.ref, kAXPressAction);
+
+        // 6. Bounded post-dispatch readback (even when actErr != kAXErrorSuccess, because the action may have taken effect!)
+        const int64_t readbackEndMs = std::min<int64_t>(deadlineMs, NowMs() + 250);
+        bool readOk = false;
+        bool readChecked = false;
+        bool readUnsupported = false;
+        while (true) {
+          ApplyAxRemainingTimeout(matchedCheckbox.ref, std::max<int64_t>(deadlineMs, NowMs() + 200));
+          readUnsupported = false;
+          if (CopyAxCheckboxValue(matchedCheckbox.ref, &readChecked, &readUnsupported)) {
+            readOk = true;
+            if (readChecked == targetChecked) break;
+          } else if (readUnsupported) {
+            readOk = false;
+            break;
+          }
+          if (NowMs() >= readbackEndMs) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+
+        WorkerResult r;
+        r.hasCheckboxFields = true;
+        r.cbDispatched = true;
+        r.cbAlreadyInTargetState = false;
+        r.cbExpectedChecked = expectedChecked;
+        r.cbTargetChecked = targetChecked;
+        // Never promise zero side effects after dispatching an action
+        r.cbSideEffectPossible = true;
+        r.cbRetrySafe = false;
+        fillMatchedMeta(r);
+
+        if (actErr != kAXErrorSuccess) {
+          r.cbDispatchErrorCode = AxErrorToString(actErr);
+        }
+
+        if (readOk) {
+          r.cbHasActualChecked = true;
+          r.cbActualChecked = readChecked;
+          r.cbHasChanged = true;
+          r.cbChanged = (readChecked != expectedChecked);
+          if (actErr == kAXErrorSuccess && readChecked == targetChecked) {
+            r.ok = true;
+            r.cbOutcomeState = "verified";
+          } else if (actErr != kAXErrorSuccess && readChecked == targetChecked) {
+            r.ok = false;
+            r.errorCode = "dispatch_error_effect_observed";
+            r.error = "AXPress returned " + AxErrorToString(actErr) +
+                      ", yet readback observed target state; do not retry blindly.";
+            r.cbOutcomeState = "dispatch_error_effect_observed";
+          } else if (actErr != kAXErrorSuccess) {
+            r.ok = false;
+            r.errorCode = "dispatch_failed";
+            r.error = "AXPress returned " + AxErrorToString(actErr) +
+                      " and readback did not reach target state; side effects cannot be ruled out.";
+            r.cbOutcomeState = "dispatch_failed_readback_unchanged";
+          } else {
+            r.ok = false;
+            r.errorCode = "post_state_mismatch";
+            r.error = "AXPress succeeded but post-dispatch readback did not match target_checked; do not retry blindly.";
+            r.cbOutcomeState = "post_state_mismatch";
+          }
+        } else if (readUnsupported) {
+          r.ok = false;
+          r.errorCode = "post_state_unsupported_indeterminate";
+          r.error = "AXPress was dispatched and checkbox transitioned to unsupported mixed/indeterminate AXValue; do not retry blindly.";
+          r.cbHasActualChecked = false;
+          r.cbHasChanged = false;
+          r.cbOutcomeState = "post_state_unsupported_indeterminate";
+        } else {
+          r.ok = false;
+          r.errorCode = "outcome_unknown";
+          r.error = actErr == kAXErrorSuccess
+                        ? "AXPress was dispatched but post-dispatch state could not be confirmed; outcome is unknown."
+                        : "AXPress returned " + AxErrorToString(actErr) +
+                              " and post-dispatch state could not be confirmed; action may have taken effect.";
+          r.cbHasActualChecked = false;
+          r.cbHasChanged = false;
+          r.cbOutcomeState = "unknown";
+        }
+        return r;
+      });
+}
+
 void CleanupAtExit(void* /*arg*/) {
-  gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-  gCancelRequested.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
+    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+    gCancelRequested.store(true, std::memory_order_release);
+    if (gActiveCheckboxPhase) {
+      int expected = static_cast<int>(DirectDispatchPhase::PreDispatch);
+      gActiveCheckboxPhase->compare_exchange_strong(
+          expected, static_cast<int>(DirectDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+    }
+  }
   {
     std::lock_guard<std::mutex> lk(gInjectMutex);
     EmergencyReleaseLedgerLocked();
@@ -2432,6 +3406,7 @@ napi_value Init(napi_env env, napi_value exports) {
       {"scrollMouse", nullptr, ScrollMouse, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"typeText", nullptr, TypeText, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"pressKey", nullptr, PressKey, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setCheckboxState", nullptr, SetCheckboxState, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;

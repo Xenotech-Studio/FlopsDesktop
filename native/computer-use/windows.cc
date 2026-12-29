@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <uiautomation.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +17,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -256,11 +261,8 @@ bool IsInputDesktopAccessible() {
   return true;
 }
 
-bool IsWindowProcessElevated(HWND hwnd) {
-  if (!hwnd) return false;
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid == 0) return false;
+bool IsPidElevated(DWORD pid) {
+  if (pid == 0) return true;
   if (pid == GetCurrentProcessId()) {
     return IsCurrentProcessElevated();
   }
@@ -279,6 +281,14 @@ bool IsWindowProcessElevated(HWND hwnd) {
   CloseHandle(token);
   CloseHandle(proc);
   return ok ? (elevation.TokenIsElevated != 0) : true;
+}
+
+bool IsWindowProcessElevated(HWND hwnd) {
+  if (!hwnd) return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0) return false;
+  return IsPidElevated(pid);
 }
 
 bool IsTargetWindowUipiBlocked(HWND hwnd) {
@@ -851,7 +861,12 @@ std::string MakeAbortJson(uint64_t myEpoch, const ReleaseReport& rep) {
   return MakeErrorJson("cancelled", "Desktop control operation was cancelled and all held inputs were released.", extra.str());
 }
 
-std::string PreflightDaemonCheck() {
+std::atomic<int> gActiveUiaWorkers{0};
+
+std::string PreflightDaemonCheck(bool skipUiaWorkerCheck = false) {
+  if (!skipUiaWorkerCheck && gActiveUiaWorkers.load(std::memory_order_acquire) >= 1) {
+    return MakeErrorJson("control_busy", "A direct UIA operation is still draining; refusing concurrent desktop control.");
+  }
   if (!IsInputDesktopAccessible()) {
     return MakeErrorJson("input_desktop_unavailable", "Windows interactive input desktop is locked or unavailable.");
   }
@@ -922,12 +937,1005 @@ std::string BuildStatusJson() {
       << ",\"mouseOwnEchoCount\":" << mouseEcho
       << ",\"keyOwnEchoCount\":" << keyEcho
       << ",\"ownEchoCount\":" << (mouseEcho + keyEcho)
+      << ",\"directUiCheckboxSupported\":true"
       << ",\"foregroundWindow\":" << ForegroundWindowJson(fg)
       << "}";
   return oss.str();
 }
 
-std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t expectedCancelSeq = 0, bool checkCancelSeq = false) {
+// ---- Public Windows UIA Direct Checkbox Set-by-Target-State (No SendInput / No Fallback) ----
+
+template <typename T>
+struct ComPtr {
+  T* ptr = nullptr;
+  ComPtr() = default;
+  explicit ComPtr(T* p) : ptr(p) {}
+  ComPtr(const ComPtr&) = delete;
+  ComPtr& operator=(const ComPtr&) = delete;
+  ComPtr(ComPtr&& other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
+  ComPtr& operator=(ComPtr&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr = other.ptr;
+      other.ptr = nullptr;
+    }
+    return *this;
+  }
+  ~ComPtr() { reset(); }
+  void reset(T* next = nullptr) {
+    if (ptr) ptr->Release();
+    ptr = next;
+  }
+  T** put() {
+    reset();
+    return &ptr;
+  }
+  void** put_void() {
+    reset();
+    return reinterpret_cast<void**>(&ptr);
+  }
+  T* operator->() const { return ptr; }
+  explicit operator bool() const { return ptr != nullptr; }
+};
+
+struct ScopedBstr {
+  BSTR val = nullptr;
+  ScopedBstr() = default;
+  ScopedBstr(const ScopedBstr&) = delete;
+  ScopedBstr& operator=(const ScopedBstr&) = delete;
+  ~ScopedBstr() { reset(); }
+  void reset() {
+    if (val) SysFreeString(val);
+    val = nullptr;
+  }
+  BSTR* put() {
+    reset();
+    return &val;
+  }
+};
+
+std::string BstrToUtf8(BSTR b) {
+  if (!b) return "";
+  const UINT len = SysStringLen(b);
+  if (len == 0) return "";
+  return WideToUtf8(std::wstring(b, len));
+}
+
+std::string HResultToHex(HRESULT hr) {
+  std::ostringstream oss;
+  oss << "0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
+      << static_cast<uint32_t>(hr);
+  return oss.str();
+}
+
+struct CheckboxRequest {
+  DWORD pid = 0;
+  DWORD expectedForegroundPid = 0;
+  std::string windowTitle;
+  std::string windowIdentifier;
+  uint64_t windowNativeHandle = 0;
+  std::string elementIdentifier;
+  std::string elementTitle;
+  bool hasExpectedChecked = false;
+  bool expectedChecked = false;
+  bool hasTargetChecked = false;
+  bool targetChecked = false;
+  int32_t timeoutMs = 1500;
+};
+
+bool ParseStrictUInt64(const std::string& s, uint64_t* out) {
+  if (s.empty() || s[0] == '-') return false;
+  char* end = nullptr;
+  unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != '\0') return false;
+  *out = static_cast<uint64_t>(v);
+  return true;
+}
+
+bool ParseCheckboxRequestKv(const std::string& raw, CheckboxRequest* req) {
+  size_t pos = 0;
+  bool sawAny = false;
+  while (pos <= raw.size()) {
+    size_t nl = raw.find('\n', pos);
+    std::string line = (nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty()) {
+      sawAny = true;
+      size_t eq = line.find('=');
+      if (eq == std::string::npos || eq == 0) return false;
+      const std::string key = line.substr(0, eq);
+      const std::string val = line.substr(eq + 1);
+      if (key == "pid") {
+        uint64_t v = 0;
+        if (!ParseStrictUInt64(val, &v) || v == 0 || v > std::numeric_limits<DWORD>::max()) return false;
+        req->pid = static_cast<DWORD>(v);
+      } else if (key == "expected_foreground_pid") {
+        uint64_t v = 0;
+        if (!ParseStrictUInt64(val, &v) || v == 0 || v > std::numeric_limits<DWORD>::max()) return false;
+        req->expectedForegroundPid = static_cast<DWORD>(v);
+      } else if (key == "window_native_handle") {
+        uint64_t v = 0;
+        if (!ParseStrictUInt64(val, &v)) return false;
+        req->windowNativeHandle = v;
+      } else if (key == "expected_checked") {
+        if (val != "0" && val != "1") return false;
+        req->hasExpectedChecked = true;
+        req->expectedChecked = (val == "1");
+      } else if (key == "target_checked") {
+        if (val != "0" && val != "1") return false;
+        req->hasTargetChecked = true;
+        req->targetChecked = (val == "1");
+      } else if (key == "timeout_ms") {
+        uint64_t v = 0;
+        if (!ParseStrictUInt64(val, &v) || v == 0 || v > 60000ULL) return false;
+        req->timeoutMs = std::clamp(static_cast<int32_t>(v), 200, 3000);
+      } else if (key == "window_title_b64") {
+        if (!val.empty() && !DecodeBase64(val, &req->windowTitle)) return false;
+      } else if (key == "window_identifier_b64") {
+        if (!val.empty() && !DecodeBase64(val, &req->windowIdentifier)) return false;
+      } else if (key == "element_identifier_b64") {
+        if (!val.empty() && !DecodeBase64(val, &req->elementIdentifier)) return false;
+      } else if (key == "element_title_b64") {
+        if (!val.empty() && !DecodeBase64(val, &req->elementTitle)) return false;
+      }
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+  return sawAny;
+}
+
+struct CheckboxMatchedMeta {
+  bool valid = false;
+  DWORD pid = 0;
+  std::string windowTitle;
+  std::string windowIdentifier;
+  uint64_t windowNativeHandle = 0;
+  std::string elementTitle;
+  std::string elementIdentifier;
+};
+
+std::string MakeCheckboxJson(
+    bool ok,
+    const std::string& errorCode,
+    const std::string& error,
+    bool dispatched,
+    bool hasChanged,
+    bool changed,
+    bool alreadyInTargetState,
+    bool hasActualChecked,
+    bool actualChecked,
+    bool expectedChecked,
+    bool targetChecked,
+    bool sideEffectPossible,
+    bool retrySafe,
+    const std::string& outcomeState,
+    const std::string& dispatchErrorCode,
+    const CheckboxMatchedMeta& meta) {
+  std::ostringstream oss;
+  oss << "{\"ok\":" << (ok ? "true" : "false");
+  if (!ok) {
+    oss << ",\"errorCode\":\"" << JsonEscape(errorCode) << "\""
+        << ",\"error\":\"" << JsonEscape(error) << "\"";
+  }
+  oss << ",\"dispatched\":" << (dispatched ? "true" : "false")
+      << ",\"changed\":" << (hasChanged ? (changed ? "true" : "false") : "null")
+      << ",\"alreadyInTargetState\":" << (alreadyInTargetState ? "true" : "false")
+      << ",\"actualChecked\":" << (hasActualChecked ? (actualChecked ? "true" : "false") : "null")
+      << ",\"expectedChecked\":" << (expectedChecked ? "true" : "false")
+      << ",\"targetChecked\":" << (targetChecked ? "true" : "false")
+      << ",\"sideEffectPossible\":" << (sideEffectPossible ? "true" : "false")
+      << ",\"retrySafe\":" << (retrySafe ? "true" : "false")
+      << ",\"outcomeState\":\"" << JsonEscape(outcomeState) << "\""
+      << ",\"controlEpoch\":" << gControlEpoch.load(std::memory_order_acquire);
+  if (!dispatchErrorCode.empty()) {
+    oss << ",\"dispatchErrorCode\":\"" << JsonEscape(dispatchErrorCode) << "\"";
+  }
+  if (meta.valid) {
+    oss << ",\"matchedTarget\":{\"pid\":" << meta.pid
+        << ",\"windowTitle\":\"" << JsonEscape(meta.windowTitle) << "\""
+        << ",\"windowIdentifier\":\"" << JsonEscape(meta.windowIdentifier) << "\""
+        << ",\"windowNativeHandle\":" << meta.windowNativeHandle
+        << ",\"elementTitle\":\"" << JsonEscape(meta.elementTitle) << "\""
+        << ",\"elementIdentifier\":\"" << JsonEscape(meta.elementIdentifier) << "\""
+        << ",\"role\":\"UIA_CheckBoxControlTypeId\"}";
+  }
+  oss << "}";
+  return oss.str();
+}
+
+std::string MakeCheckboxPreErrorJson(
+    const std::string& code,
+    const std::string& msg,
+    bool expectedChecked,
+    bool targetChecked,
+    const CheckboxMatchedMeta& meta = CheckboxMatchedMeta{},
+    bool hasActual = false,
+    bool actualChecked = false) {
+  return MakeCheckboxJson(
+      false,
+      code,
+      msg,
+      false,
+      true,
+      false,
+      false,
+      hasActual,
+      actualChecked,
+      expectedChecked,
+      targetChecked,
+      false,
+      true,
+      "rejected_before_dispatch",
+      "",
+      meta);
+}
+
+bool ReadUiaToggleBoolean(IUIAutomationTogglePattern* toggle, bool* outChecked, bool* outUnsupported) {
+  if (outUnsupported) *outUnsupported = false;
+  if (!toggle || !outChecked) return false;
+  ToggleState st = ToggleState_Indeterminate;
+  const HRESULT hr = toggle->get_CurrentToggleState(&st);
+  if (FAILED(hr)) return false;
+  if (st == ToggleState_Off) {
+    *outChecked = false;
+    return true;
+  }
+  if (st == ToggleState_On) {
+    *outChecked = true;
+    return true;
+  }
+  if (outUnsupported) *outUnsupported = true;
+  return false;
+}
+
+enum class UiaDispatchPhase : int {
+  PreDispatch = 0,
+  AbortedBeforeDispatch = 1,
+  Dispatched = 2,
+};
+
+struct UiaCheckboxSharedState {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  std::atomic<int> phase{static_cast<int>(UiaDispatchPhase::PreDispatch)};
+  std::atomic<bool> timedOut{false};
+  std::string resultJson;
+};
+
+std::mutex gUiaPhaseMutex;
+std::shared_ptr<UiaCheckboxSharedState> gActiveUiaState;
+
+void SignalUiaCancelLocked() {
+  if (gActiveUiaState) {
+    gActiveUiaState->timedOut.store(true, std::memory_order_release);
+    int expected = static_cast<int>(UiaDispatchPhase::PreDispatch);
+    gActiveUiaState->phase.compare_exchange_strong(
+        expected, static_cast<int>(UiaDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+  }
+}
+
+struct EnumPidWindowsCtx {
+  DWORD pid = 0;
+  uint64_t expectedHandle = 0;
+  bool truncated = false;
+  std::vector<HWND> hwnds;
+};
+
+BOOL CALLBACK EnumPidWindowsProc(HWND hwnd, LPARAM lParam) {
+  auto* ctx = reinterpret_cast<EnumPidWindowsCtx*>(lParam);
+  if (!ctx || !hwnd || !IsWindow(hwnd)) return TRUE;
+  if (ctx->expectedHandle == 0 && !IsWindowVisible(hwnd)) return TRUE;
+  DWORD wpid = 0;
+  GetWindowThreadProcessId(hwnd, &wpid);
+  if (wpid != ctx->pid) return TRUE;
+  if (ctx->expectedHandle != 0 && reinterpret_cast<uintptr_t>(hwnd) != static_cast<uintptr_t>(ctx->expectedHandle)) {
+    return TRUE;
+  }
+  if (ctx->hwnds.size() >= 128) {
+    ctx->truncated = true;
+    return FALSE;
+  }
+  ctx->hwnds.push_back(hwnd);
+  return TRUE;
+}
+
+std::string RunUiaCheckboxWorker(
+    const CheckboxRequest& req,
+    uint64_t expectedCancelSeq,
+    bool checkCancelSeq,
+    uint64_t enqueueEpoch,
+    int64_t deadlineMs,
+    const std::shared_ptr<UiaCheckboxSharedState>& state) {
+  auto checkPreAbort = [&](std::string* outJson) -> bool {
+    if (gFaultListenerLost.load(std::memory_order_acquire) ||
+        (gDaemonMode.load(std::memory_order_acquire) && !IsDaemonListenerHealthy())) {
+      *outJson = MakeCheckboxPreErrorJson(
+          "input_listener_unavailable",
+          "Windows physical input monitor faulted before checkbox dispatch.",
+          req.expectedChecked,
+          req.targetChecked);
+      return true;
+    }
+    if ((checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) ||
+        state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::AbortedBeforeDispatch)) {
+      *outJson = MakeCheckboxPreErrorJson(
+          "cancelled",
+          "Direct checkbox operation was cancelled before dispatch.",
+          req.expectedChecked,
+          req.targetChecked);
+      return true;
+    }
+    if (gControlEpoch.load(std::memory_order_acquire) != enqueueEpoch) {
+      if (gPreemptedUntilMs.load(std::memory_order_acquire) > NowMs()) {
+        *outJson = MakeCheckboxPreErrorJson(
+            "interrupted_by_user",
+            "Physical user input detected before checkbox dispatch; aborted cleanly.",
+            req.expectedChecked,
+            req.targetChecked);
+      } else {
+        *outJson = MakeCheckboxPreErrorJson(
+            "cancelled",
+            "Control epoch changed before checkbox dispatch; aborted cleanly.",
+            req.expectedChecked,
+            req.targetChecked);
+      }
+      return true;
+    }
+    if (state->timedOut.load(std::memory_order_acquire) || NowMs() >= deadlineMs) {
+      *outJson = MakeCheckboxPreErrorJson(
+          "operation_timeout",
+          "Timed out locating/verifying Windows UIA checkbox before dispatch.",
+          req.expectedChecked,
+          req.targetChecked);
+      return true;
+    }
+    if (!IsInputDesktopAccessible()) {
+      *outJson = MakeCheckboxPreErrorJson(
+          "input_desktop_unavailable",
+          "Windows input desktop became locked before checkbox dispatch.",
+          req.expectedChecked,
+          req.targetChecked);
+      return true;
+    }
+    return false;
+  };
+
+  if (!IsCurrentProcessElevated() && IsPidElevated(req.pid)) {
+    return MakeCheckboxPreErrorJson(
+        "uipi_elevated_target",
+        "Target process is elevated (High Integrity); Windows UIPI blocks UIA control from a non-elevated process.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool needCoUninit = SUCCEEDED(hrCo);
+  struct CoGuard {
+    bool active = false;
+    ~CoGuard() { if (active) CoUninitialize(); }
+  } coGuard{needCoUninit};
+  if (FAILED(hrCo) && hrCo != RPC_E_CHANGED_MODE) {
+    return MakeCheckboxPreErrorJson(
+        "uia_init_failed",
+        "CoInitializeEx(COINIT_MULTITHREADED) failed (" + HResultToHex(hrCo) + ").",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  // Instantiate CUIAutomation8 first so IUIAutomation2::put_TransactionTimeout / put_ConnectionTimeout actually apply (P0-2)
+  ComPtr<IUIAutomation> uia;
+  HRESULT hrCreate = E_FAIL;
+#ifdef __CUIAutomation8_FWD_DEFINED__
+  hrCreate = CoCreateInstance(
+      __uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), uia.put_void());
+#endif
+  if (FAILED(hrCreate) || !uia) {
+    hrCreate = CoCreateInstance(
+        __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), uia.put_void());
+  }
+  if (FAILED(hrCreate) || !uia) {
+    return MakeCheckboxPreErrorJson(
+        "uia_init_failed",
+        "CoCreateInstance(CUIAutomation8/CUIAutomation) failed (" + HResultToHex(hrCreate) + ").",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+#ifdef __IUIAutomation2_INTERFACE_DEFINED__
+  {
+    ComPtr<IUIAutomation2> uia2;
+    if (SUCCEEDED(uia->QueryInterface(__uuidof(IUIAutomation2), uia2.put_void())) && uia2) {
+      const DWORD txMs = static_cast<DWORD>(std::clamp(req.timeoutMs, 200, 3000));
+      uia2->put_ConnectionTimeout(txMs);
+      uia2->put_TransactionTimeout(txMs);
+    }
+  }
+#endif
+
+  // 1. Enumerate candidate top-level windows belonging strictly to req.pid
+  EnumPidWindowsCtx enumCtx{};
+  enumCtx.pid = req.pid;
+  enumCtx.expectedHandle = req.windowNativeHandle;
+  EnumWindows(EnumPidWindowsProc, reinterpret_cast<LPARAM>(&enumCtx));
+
+  ComPtr<IUIAutomationElement> matchedWindow;
+  CheckboxMatchedMeta meta{};
+  meta.pid = req.pid;
+  int matchedWinCount = 0;
+
+  for (HWND hwnd : enumCtx.hwnds) {
+    std::string abortJson;
+    if (checkPreAbort(&abortJson)) return abortJson;
+
+    if (IsTargetWindowUipiBlocked(hwnd)) {
+      return MakeCheckboxPreErrorJson(
+          "uipi_elevated_target",
+          "Target window is elevated (High Integrity); Windows UIPI blocks UIA control.",
+          req.expectedChecked,
+          req.targetChecked);
+    }
+
+    ComPtr<IUIAutomationElement> winEl;
+    if (FAILED(uia->ElementFromHandle(hwnd, winEl.put())) || !winEl) continue;
+
+    int elPid = 0;
+    if (FAILED(winEl->get_CurrentProcessId(&elPid)) || static_cast<DWORD>(elPid) != req.pid) continue;
+
+    CONTROLTYPEID ctrlType = 0;
+    if (FAILED(winEl->get_CurrentControlType(&ctrlType)) || ctrlType != UIA_WindowControlTypeId) continue;
+
+    ScopedBstr bName;
+    ScopedBstr bAutoId;
+    winEl->get_CurrentName(bName.put());
+    winEl->get_CurrentAutomationId(bAutoId.put());
+    std::string wTitle = BstrToUtf8(bName.val);
+    std::string wAutoId = BstrToUtf8(bAutoId.val);
+
+    if (!req.windowTitle.empty() && wTitle != req.windowTitle) continue;
+    if (!req.windowIdentifier.empty() && wAutoId != req.windowIdentifier) continue;
+
+    matchedWinCount += 1;
+    if (matchedWinCount == 1) {
+      matchedWindow = std::move(winEl);
+      meta.windowTitle = std::move(wTitle);
+      meta.windowIdentifier = std::move(wAutoId);
+      meta.windowNativeHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+    } else {
+      return MakeCheckboxPreErrorJson(
+          "window_ambiguous",
+          "Multiple UIA Window elements matched the pinned window identity; refusing ambiguous target.",
+          req.expectedChecked,
+          req.targetChecked);
+    }
+  }
+
+  if (enumCtx.truncated) {
+    return MakeCheckboxPreErrorJson(
+        matchedWindow ? "window_ambiguous" : "target_search_truncated",
+        matchedWindow
+            ? "Top-level window enumeration was truncated at safety limit (128); cannot prove target window uniqueness."
+            : "Top-level window enumeration was truncated at safety limit (128) before locating target window.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  if (!matchedWindow) {
+    return MakeCheckboxPreErrorJson(
+        "window_not_found",
+        "No UIA Window in target PID matched the pinned window identity.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  // 2. Bounded BFS within pinned window using public ControlViewWalker
+  ComPtr<IUIAutomationTreeWalker> walker;
+  if (FAILED(uia->get_ControlViewWalker(walker.put())) || !walker) {
+    return MakeCheckboxPreErrorJson(
+        "uia_init_failed",
+        "Failed to obtain UIA ControlViewWalker.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  constexpr size_t kMaxUiaNodes = 1500;
+  constexpr int kMaxUiaDepth = 16;
+  struct WalkNode {
+    ComPtr<IUIAutomationElement> el;
+    int depth = 0;
+  };
+  std::deque<WalkNode> queue;
+  matchedWindow->AddRef();
+  queue.push_back(WalkNode{ComPtr<IUIAutomationElement>(matchedWindow.ptr), 0});
+
+  ComPtr<IUIAutomationElement> matchedCheckbox;
+  int matchedCheckboxCount = 0;
+  int matchedNonCheckboxCount = 0;
+  size_t visited = 0;
+  bool treeSearchTruncated = false;
+
+  while (!queue.empty() && visited < kMaxUiaNodes) {
+    std::string abortJson;
+    if (checkPreAbort(&abortJson)) return abortJson;
+
+    WalkNode cur = std::move(queue.front());
+    queue.pop_front();
+    visited += 1;
+
+    int nodePid = 0;
+    if (FAILED(cur.el->get_CurrentProcessId(&nodePid)) || static_cast<DWORD>(nodePid) != req.pid) {
+      continue;
+    }
+
+    std::string eAutoId;
+    std::string eName;
+    if (!req.elementIdentifier.empty()) {
+      ScopedBstr b;
+      if (SUCCEEDED(cur.el->get_CurrentAutomationId(b.put()))) eAutoId = BstrToUtf8(b.val);
+    }
+    if (!req.elementTitle.empty()) {
+      ScopedBstr b;
+      if (SUCCEEDED(cur.el->get_CurrentName(b.put()))) eName = BstrToUtf8(b.val);
+    }
+
+    const bool idMatch = req.elementIdentifier.empty() || (eAutoId == req.elementIdentifier);
+    const bool titleMatch = req.elementTitle.empty() || (eName == req.elementTitle);
+    if (idMatch && titleMatch) {
+      CONTROLTYPEID ctype = 0;
+      if (SUCCEEDED(cur.el->get_CurrentControlType(&ctype))) {
+        if (ctype == UIA_CheckBoxControlTypeId) {
+          matchedCheckboxCount += 1;
+          if (matchedCheckboxCount == 1) {
+            cur.el->AddRef();
+            matchedCheckbox.reset(cur.el.ptr);
+            if (req.elementIdentifier.empty()) {
+              ScopedBstr b;
+              if (SUCCEEDED(cur.el->get_CurrentAutomationId(b.put()))) eAutoId = BstrToUtf8(b.val);
+            }
+            if (req.elementTitle.empty()) {
+              ScopedBstr b;
+              if (SUCCEEDED(cur.el->get_CurrentName(b.put()))) eName = BstrToUtf8(b.val);
+            }
+            meta.elementIdentifier = std::move(eAutoId);
+            meta.elementTitle = std::move(eName);
+            meta.valid = true;
+          } else {
+            return MakeCheckboxPreErrorJson(
+                "target_ambiguous",
+                "Multiple UIA CheckBox elements matched the pinned element identity; refusing ambiguous target.",
+                req.expectedChecked,
+                req.targetChecked);
+          }
+        } else if (ctype != UIA_WindowControlTypeId) {
+          matchedNonCheckboxCount += 1;
+        }
+      }
+    }
+
+    ComPtr<IUIAutomationElement> child;
+    if (SUCCEEDED(walker->GetFirstChildElement(cur.el.ptr, child.put())) && child) {
+      if (cur.depth >= kMaxUiaDepth) {
+        treeSearchTruncated = true;
+      } else {
+        while (child) {
+          if ((visited + queue.size()) >= kMaxUiaNodes) {
+            treeSearchTruncated = true;
+            break;
+          }
+          ComPtr<IUIAutomationElement> nextSibling;
+          walker->GetNextSiblingElement(child.ptr, nextSibling.put());
+          queue.push_back(WalkNode{std::move(child), cur.depth + 1});
+          child = std::move(nextSibling);
+        }
+      }
+    }
+  }
+  if (!queue.empty()) {
+    treeSearchTruncated = true;
+  }
+
+  if (treeSearchTruncated) {
+    return MakeCheckboxPreErrorJson(
+        matchedCheckbox ? "target_ambiguous" : "target_search_truncated",
+        matchedCheckbox
+            ? "UIA tree traversal was truncated at node/depth safety limit; cannot prove matched checkbox is unique."
+            : "UIA tree traversal was truncated at node/depth safety limit before target checkbox was found.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  if (!matchedCheckbox) {
+    if (matchedNonCheckboxCount > 0) {
+      return MakeCheckboxPreErrorJson(
+          "unsupported_control",
+          "Matched element is not a standard Windows UIA CheckBox control.",
+          req.expectedChecked,
+          req.targetChecked);
+    }
+    return MakeCheckboxPreErrorJson(
+        "target_not_found",
+        "No UIA CheckBox in the pinned window matched the element identity.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  // 3. Strict standard checkbox validation: enabled, TogglePattern, non-indeterminate boolean state
+  BOOL isEnabled = FALSE;
+  if (FAILED(matchedCheckbox->get_CurrentIsEnabled(&isEnabled)) || !isEnabled) {
+    return MakeCheckboxPreErrorJson(
+        "control_disabled",
+        "Target UIA CheckBox is disabled or enabled state could not be confirmed.",
+        req.expectedChecked,
+        req.targetChecked,
+        meta);
+  }
+
+  ComPtr<IUIAutomationTogglePattern> togglePattern;
+  const HRESULT hrPat = matchedCheckbox->GetCurrentPatternAs(
+      UIA_TogglePatternId, __uuidof(IUIAutomationTogglePattern), togglePattern.put_void());
+  if (FAILED(hrPat) || !togglePattern) {
+    return MakeCheckboxPreErrorJson(
+        "unsupported_control",
+        "Target UIA CheckBox does not expose public IUIAutomationTogglePattern.",
+        req.expectedChecked,
+        req.targetChecked,
+        meta);
+  }
+
+  bool currentChecked = false;
+  bool unsupportedState = false;
+  if (!ReadUiaToggleBoolean(togglePattern.ptr, &currentChecked, &unsupportedState)) {
+    return MakeCheckboxPreErrorJson(
+        "unsupported_checkbox_state",
+        unsupportedState
+            ? "Target UIA CheckBox is in Indeterminate state; refusing operation."
+            : "Unable to read current ToggleState of target UIA CheckBox.",
+        req.expectedChecked,
+        req.targetChecked,
+        meta);
+  }
+
+  if (currentChecked != req.expectedChecked) {
+    return MakeCheckboxPreErrorJson(
+        "checkbox_state_mismatch",
+        "Current checkbox state does not match expected_checked; re-observe before retrying.",
+        req.expectedChecked,
+        req.targetChecked,
+        meta,
+        true,
+        currentChecked);
+  }
+
+  if (currentChecked == req.targetChecked) {
+    return MakeCheckboxJson(
+        true,
+        "",
+        "",
+        false,
+        true,
+        false,
+        true,
+        true,
+        currentChecked,
+        req.expectedChecked,
+        req.targetChecked,
+        false,
+        true,
+        "already_in_target_state",
+        "",
+        meta);
+  }
+
+  // 4. Final pre-dispatch check + foreground PID re-verification + atomic CAS arbitration (P0-2/P0-3/P1-2)
+  {
+    std::string abortJson;
+    if (checkPreAbort(&abortJson)) return abortJson;
+    const ForegroundWindowInfo fgNow = QueryForegroundWindow();
+    if (!fgNow.valid || fgNow.pid == 0) {
+      return MakeCheckboxPreErrorJson(
+          "foreground_window_unavailable",
+          "Unable to re-verify foreground window PID immediately before Windows UIA Toggle() dispatch.",
+          req.expectedChecked,
+          req.targetChecked,
+          meta);
+    }
+    if (fgNow.pid != req.expectedForegroundPid) {
+      return MakeCheckboxPreErrorJson(
+          "foreground_window_changed",
+          "Foreground window PID changed before Windows UIA Toggle() dispatch; aborted cleanly.",
+          req.expectedChecked,
+          req.targetChecked,
+          meta);
+    }
+  }
+
+  bool canDispatch = false;
+  {
+    std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+    if ((!checkCancelSeq || gCancelSeq.load(std::memory_order_acquire) == expectedCancelSeq) &&
+        gControlEpoch.load(std::memory_order_acquire) == enqueueEpoch &&
+        !gFaultListenerLost.load(std::memory_order_acquire) &&
+        !state->timedOut.load(std::memory_order_acquire) &&
+        NowMs() < deadlineMs) {
+      int expectedPhase = static_cast<int>(UiaDispatchPhase::PreDispatch);
+      canDispatch = state->phase.compare_exchange_strong(
+          expectedPhase, static_cast<int>(UiaDispatchPhase::Dispatched), std::memory_order_acq_rel);
+    }
+  }
+  if (!canDispatch) {
+    std::string abortJson;
+    if (checkPreAbort(&abortJson)) return abortJson;
+    return MakeCheckboxPreErrorJson(
+        "cancelled",
+        "Direct checkbox operation lost pre-dispatch arbitration to cancel/timeout.",
+        req.expectedChecked,
+        req.targetChecked,
+        meta);
+  }
+
+  // 5. Single IUIAutomationTogglePattern::Toggle() dispatch (NEVER retried, NEVER SendInput fallback)
+  const HRESULT hrToggle = togglePattern->Toggle();
+
+  // 6. Bounded post-dispatch readback (even if hrToggle failed, because the target app may have toggled!)
+  const int64_t readbackEndMs = std::min<int64_t>(deadlineMs, NowMs() + 250);
+  bool readOk = false;
+  bool readChecked = false;
+  bool readUnsupported = false;
+  while (true) {
+    readUnsupported = false;
+    if (ReadUiaToggleBoolean(togglePattern.ptr, &readChecked, &readUnsupported)) {
+      readOk = true;
+      if (readChecked == req.targetChecked) break;
+    } else if (readUnsupported) {
+      readOk = false;
+      break;
+    }
+    if (NowMs() >= readbackEndMs || state->timedOut.load(std::memory_order_acquire)) break;
+    Sleep(25);
+  }
+
+  const std::string dispatchErr = FAILED(hrToggle) ? HResultToHex(hrToggle) : "";
+  if (readOk) {
+    const bool changed = (readChecked != req.expectedChecked);
+    if (SUCCEEDED(hrToggle) && readChecked == req.targetChecked) {
+      return MakeCheckboxJson(
+          true, "", "", true, true, changed, false, true, readChecked,
+          req.expectedChecked, req.targetChecked, true, false, "verified", "", meta);
+    }
+    if (FAILED(hrToggle) && readChecked == req.targetChecked) {
+      return MakeCheckboxJson(
+          false,
+          "dispatch_error_effect_observed",
+          "UIA Toggle() returned " + dispatchErr + ", yet readback observed target state; do not retry blindly.",
+          true, true, changed, false, true, readChecked,
+          req.expectedChecked, req.targetChecked, true, false,
+          "dispatch_error_effect_observed", dispatchErr, meta);
+    }
+    if (FAILED(hrToggle)) {
+      return MakeCheckboxJson(
+          false,
+          "dispatch_failed",
+          "UIA Toggle() returned " + dispatchErr + " and readback did not reach target state; side effects cannot be ruled out.",
+          true, true, changed, false, true, readChecked,
+          req.expectedChecked, req.targetChecked, true, false,
+          "dispatch_failed_readback_unchanged", dispatchErr, meta);
+    }
+    return MakeCheckboxJson(
+        false,
+        "post_state_mismatch",
+        "UIA Toggle() succeeded but post-dispatch readback did not match target_checked; do not retry blindly.",
+        true, true, changed, false, true, readChecked,
+        req.expectedChecked, req.targetChecked, true, false,
+        "post_state_mismatch", "", meta);
+  }
+
+  if (readUnsupported) {
+    return MakeCheckboxJson(
+        false,
+        "post_state_unsupported_indeterminate",
+        "UIA Toggle() was dispatched and checkbox transitioned to unsupported Indeterminate state; do not retry blindly.",
+        true, false, false, false, false, false,
+        req.expectedChecked, req.targetChecked, true, false,
+        "post_state_unsupported_indeterminate", dispatchErr, meta);
+  }
+
+  return MakeCheckboxJson(
+      false,
+      "outcome_unknown",
+      SUCCEEDED(hrToggle)
+          ? "UIA Toggle() was dispatched but post-dispatch state could not be confirmed; outcome is unknown."
+          : "UIA Toggle() returned " + dispatchErr + " and post-dispatch state could not be confirmed; action may have taken effect.",
+      true, false, false, false, false, false,
+      req.expectedChecked, req.targetChecked, true, false,
+      "unknown", dispatchErr, meta);
+}
+
+std::string HandleSetCheckboxCommand(
+    const std::string& payloadB64,
+    uint64_t expectedCancelSeq,
+    bool checkCancelSeq,
+    uint64_t enqueueEpoch,
+    int64_t enqueueMs) {
+  std::string utf8;
+  if (!DecodeBase64(payloadB64, &utf8)) {
+    return MakeCheckboxPreErrorJson("invalid_arguments", "invalid base64 payload for set-checkbox-b64", false, false);
+  }
+  CheckboxRequest req{};
+  if (!ParseCheckboxRequestKv(utf8, &req) || req.pid == 0 || req.expectedForegroundPid == 0 ||
+      !req.hasExpectedChecked || !req.hasTargetChecked) {
+    return MakeCheckboxPreErrorJson("invalid_arguments", "invalid fields for set-checkbox-b64", req.expectedChecked, req.targetChecked);
+  }
+  if (req.windowTitle.empty() && req.windowIdentifier.empty() && req.windowNativeHandle == 0) {
+    return MakeCheckboxPreErrorJson(
+        "missing_target_identity",
+        "Windows UIA setCheckboxState requires window_title, window_identifier, or window_native_handle.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+  if (req.elementIdentifier.empty() && req.elementTitle.empty()) {
+    return MakeCheckboxPreErrorJson(
+        "missing_target_identity",
+        "Windows UIA setCheckboxState requires element_identifier or element_title.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  if (checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+    return MakeCheckboxPreErrorJson(
+        "cancelled",
+        "Direct checkbox operation was cancelled prior to execution.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  // Fixed absolute deadline anchored to enqueue time (P0-2)
+  const int64_t baseMs = enqueueMs > 0 ? enqueueMs : NowMs();
+  const int64_t deadlineMs = baseMs + req.timeoutMs;
+  if (NowMs() >= deadlineMs) {
+    return MakeCheckboxPreErrorJson(
+        "operation_timeout",
+        "Direct checkbox operation expired in daemon queue before execution.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  // Strict single-flight: refuse new UIA work while any previous worker is still draining (P0-2)
+  if (gActiveUiaWorkers.load(std::memory_order_acquire) >= 1) {
+    return MakeCheckboxPreErrorJson(
+        "control_busy",
+        "Previous Windows UIA call is still active/draining; refusing concurrent UIA operation.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+
+  // Brief non-blocking check against active mouse/keyboard injection; do NOT hold gInjectMutex across UIA wait!
+  {
+    std::unique_lock<std::mutex> injectProbe(gInjectMutex, std::try_to_lock);
+    if (!injectProbe.owns_lock() || gInjectionActive.load(std::memory_order_acquire)) {
+      return MakeCheckboxPreErrorJson(
+          "control_busy",
+          "Another desktop control input action is currently in progress.",
+          req.expectedChecked,
+          req.targetChecked);
+    }
+  }
+
+  const std::string preflightErr = PreflightDaemonCheck(true);
+  if (!preflightErr.empty()) {
+    // Re-wrap with explicit dispatched:false proof
+    std::string code = "input_listener_unavailable";
+    if (preflightErr.find("input_desktop_unavailable") != std::string::npos) code = "input_desktop_unavailable";
+    else if (preflightErr.find("user_cooldown_active") != std::string::npos) code = "user_cooldown_active";
+    else if (preflightErr.find("control_busy") != std::string::npos) code = "control_busy";
+    return MakeCheckboxPreErrorJson(code, "Windows daemon preflight blocked checkbox operation before dispatch.", req.expectedChecked, req.targetChecked);
+  }
+
+  auto state = std::make_shared<UiaCheckboxSharedState>();
+  {
+    std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+    if (checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+      return MakeCheckboxPreErrorJson(
+          "cancelled",
+          "Direct checkbox operation was cancelled before launching UIA worker.",
+          req.expectedChecked,
+          req.targetChecked);
+    }
+    gActiveUiaState = state;
+  }
+  struct ActiveUiaStateGuard {
+    std::shared_ptr<UiaCheckboxSharedState> mine;
+    ~ActiveUiaStateGuard() {
+      std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+      if (gActiveUiaState == mine) {
+        gActiveUiaState.reset();
+      }
+    }
+  } activeStateGuard{state};
+
+  gActiveUiaWorkers.fetch_add(1, std::memory_order_acq_rel);
+
+  std::thread uiaThread([req, expectedCancelSeq, checkCancelSeq, enqueueEpoch, deadlineMs, state]() {
+    std::string json;
+    try {
+      json = RunUiaCheckboxWorker(req, expectedCancelSeq, checkCancelSeq, enqueueEpoch, deadlineMs, state);
+    } catch (const std::exception& ex) {
+      const bool wasDispatched = state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::Dispatched);
+      json = MakeCheckboxJson(
+          false,
+          wasDispatched ? "outcome_unknown" : "helper_exception",
+          ex.what(),
+          wasDispatched, false, false, false, false, false,
+          req.expectedChecked, req.targetChecked, wasDispatched, !wasDispatched,
+          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{});
+    } catch (...) {
+      const bool wasDispatched = state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::Dispatched);
+      json = MakeCheckboxJson(
+          false,
+          wasDispatched ? "outcome_unknown" : "helper_exception",
+          "Unknown exception in Windows UIA checkbox worker.",
+          wasDispatched, false, false, false, false, false,
+          req.expectedChecked, req.targetChecked, wasDispatched, !wasDispatched,
+          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{});
+    }
+    {
+      std::lock_guard<std::mutex> lk(state->mu);
+      state->resultJson = std::move(json);
+      state->done = true;
+    }
+    state->cv.notify_all();
+    gActiveUiaWorkers.fetch_sub(1, std::memory_order_acq_rel);
+  });
+
+  const int64_t remainingMs = std::max<int64_t>(50, deadlineMs - NowMs()) + 100;
+  const auto waitUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(remainingMs);
+  bool finished = false;
+  std::string outJson;
+  {
+    std::unique_lock<std::mutex> lk(state->mu);
+    finished = state->cv.wait_until(lk, waitUntil, [&]() { return state->done; });
+    if (finished) {
+      outJson = std::move(state->resultJson);
+    }
+  }
+
+  if (finished) {
+    if (uiaThread.joinable()) uiaThread.join();
+    return outJson;
+  }
+
+  bool abortedBeforeDispatch = false;
+  {
+    std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+    state->timedOut.store(true, std::memory_order_release);
+    int expectedPhase = static_cast<int>(UiaDispatchPhase::PreDispatch);
+    abortedBeforeDispatch = state->phase.compare_exchange_strong(
+        expectedPhase, static_cast<int>(UiaDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+  }
+  if (uiaThread.joinable()) uiaThread.detach();
+
+  if (abortedBeforeDispatch) {
+    return MakeCheckboxPreErrorJson(
+        "operation_timeout",
+        "Windows UIA checkbox verification timed out before dispatch.",
+        req.expectedChecked,
+        req.targetChecked);
+  }
+  return MakeCheckboxJson(
+      false,
+      "outcome_unknown",
+      "Windows UIA checkbox Toggle() timed out after dispatch; side effects cannot be ruled out and must not be retried blindly.",
+      true, false, false, false, false, false,
+      req.expectedChecked, req.targetChecked, true, false,
+      "unknown", "timeout", CheckboxMatchedMeta{});
+}
+
+std::string ExecuteCommandArgs(
+    const std::vector<std::string>& args,
+    uint64_t expectedCancelSeq = 0,
+    bool checkCancelSeq = false,
+    uint64_t enqueueEpoch = 0,
+    int64_t enqueueMs = 0) {
   if (args.empty()) {
     return MakeErrorJson("invalid_arguments", "missing command");
   }
@@ -941,9 +1949,13 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
     return "{\"ok\":true,\"foregroundWindow\":" + ForegroundWindowJson(fg) + "}";
   }
   if (cmd == "cancel") {
-    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-    gCancelRequested.store(true, std::memory_order_release);
-    gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+      gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+      gCancelRequested.store(true, std::memory_order_release);
+      gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+      SignalUiaCancelLocked();
+    }
     ReleaseReport rep;
     bool releaseDeferred = false;
     {
@@ -962,9 +1974,13 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
            ",\"releasedInputs\":" + MakeStringArrayJson(rep.released) + "}";
   }
   if (cmd == "emergency-release") {
-    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-    gCancelRequested.store(true, std::memory_order_release);
-    gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+      gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+      gCancelRequested.store(true, std::memory_order_release);
+      gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
+      SignalUiaCancelLocked();
+    }
     ReleaseReport rep;
     {
       std::lock_guard<std::mutex> lk(gInjectMutex);
@@ -974,6 +1990,13 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
            ",\"releaseIncomplete\":" + std::string(rep.incomplete ? "true" : "false") +
            ",\"controlEpoch\":" + std::to_string(gControlEpoch.load(std::memory_order_acquire)) +
            ",\"releasedInputs\":" + MakeStringArrayJson(rep.released) + "}";
+  }
+
+  // Handle direct UIA checkbox command BEFORE gInjectMutex / gCancelRequested reset so
+  // EmergencyRelease never blocks on cross-process UIA IPC and cancel signals cannot be swallowed (P0-2 & P0-3).
+  if (cmd == "set-checkbox-b64" && args.size() == 2) {
+    const uint64_t effectiveEpoch = enqueueEpoch != 0 ? enqueueEpoch : gControlEpoch.load(std::memory_order_acquire);
+    return HandleSetCheckboxCommand(args[1], expectedCancelSeq, checkCancelSeq, effectiveEpoch, enqueueMs);
   }
 
   const std::string preflightErr = PreflightDaemonCheck();
@@ -992,6 +2015,7 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t ex
 
   const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
   gCancelRequested.store(false, std::memory_order_release);
+
   InjectionScopeGuard scope;
 
   if (cmd == "move" && args.size() == 3) {
@@ -1492,6 +2516,8 @@ struct DaemonTask {
   std::string reqId;
   std::vector<std::string> args;
   uint64_t expectedCancelSeq = 0;
+  uint64_t enqueueEpoch = 0;
+  int64_t enqueueMs = 0;
 };
 
 int RunDaemonMode() {
@@ -1618,7 +2644,7 @@ int RunDaemonMode() {
       }
       std::string body;
       try {
-        body = ExecuteCommandArgs(task.args, task.expectedCancelSeq, true);
+        body = ExecuteCommandArgs(task.args, task.expectedCancelSeq, true, task.enqueueEpoch, task.enqueueMs);
       } catch (const std::exception& ex) {
         body = MakeErrorJson("helper_exception", ex.what());
       } catch (...) {
@@ -1652,8 +2678,12 @@ int RunDaemonMode() {
 
     if (cmd == "shutdown") {
       // Cancel & release held inputs before acknowledging shutdown
-      gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-      gCancelRequested.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+        gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+        gCancelRequested.store(true, std::memory_order_release);
+        SignalUiaCancelLocked();
+      }
       EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":{\"ok\":true}}");
       break;
     }
@@ -1666,8 +2696,11 @@ int RunDaemonMode() {
           dropped.swap(queue);
         }
         for (const auto& d : dropped) {
+          const std::string extra = (!d.args.empty() && d.args[0] == "set-checkbox-b64")
+              ? "\"dispatched\":false,\"sideEffectPossible\":false,\"retrySafe\":true,\"outcomeState\":\"rejected_before_dispatch\""
+              : "";
           EmitJsonLine("{\"id\":\"" + JsonEscape(d.reqId) + "\",\"result\":" +
-                       MakeErrorJson("cancelled", "Queued desktop control command cancelled.") + "}");
+                       MakeErrorJson("cancelled", "Queued desktop control command cancelled.", extra) + "}");
         }
       }
       std::string body = ExecuteCommandArgs(cmdArgs);
@@ -1676,16 +2709,22 @@ int RunDaemonMode() {
     }
 
     const uint64_t cancelSeqAtEnqueue = gCancelSeq.load(std::memory_order_acquire);
+    const uint64_t epochAtEnqueue = gControlEpoch.load(std::memory_order_acquire);
+    const int64_t enqueueMs = NowMs();
     {
       std::lock_guard<std::mutex> lk(queueMutex);
-      queue.push_back(DaemonTask{std::move(reqId), std::move(cmdArgs), cancelSeqAtEnqueue});
+      queue.push_back(DaemonTask{std::move(reqId), std::move(cmdArgs), cancelSeqAtEnqueue, epochAtEnqueue, enqueueMs});
     }
     queueCv.notify_one();
   }
 
   shuttingDown.store(true, std::memory_order_release);
-  gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
-  gCancelRequested.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
+    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+    gCancelRequested.store(true, std::memory_order_release);
+    SignalUiaCancelLocked();
+  }
   queueCv.notify_all();
   if (workerThread.joinable()) workerThread.join();
   {

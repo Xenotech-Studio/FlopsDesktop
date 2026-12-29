@@ -14,6 +14,9 @@ const MAX_SCROLL_DELTA = 5000;
 const MIN_DRAG_DURATION_MS = 80;
 const MAX_DRAG_DURATION_MS = 3000;
 const DEFAULT_DRAG_DURATION_MS = 400;
+const MIN_DIRECT_UI_TIMEOUT_MS = 200;
+const MAX_DIRECT_UI_TIMEOUT_MS = 3000;
+const DEFAULT_DIRECT_UI_TIMEOUT_MS = 1500;
 
 // macOS Carbon Events.h kVK_* virtual keycodes (ANSI layout)
 const MACOS_KEYCODES = Object.freeze({
@@ -196,6 +199,108 @@ function normalizeDragDuration(rawDuration) {
   return { ok: true, durationMs: clamped };
 }
 
+function normalizeOptionalAnchorString(value, fieldName, maxLen) {
+  if (value == null) return { ok: true, value: "" };
+  if (typeof value !== "string") {
+    return { ok: false, errorCode: "invalid_arguments", error: `${fieldName} must be a string` };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return { ok: false, errorCode: "invalid_arguments", error: `${fieldName} must not be empty when provided` };
+  }
+  if (trimmed.length > maxLen) {
+    return { ok: false, errorCode: "invalid_arguments", error: `${fieldName} exceeds max length of ${maxLen} characters` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function normalizeSetCheckboxArgs(rawArgs = {}) {
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    return { ok: false, errorCode: "invalid_arguments", error: "set_checkbox arguments must be an object" };
+  }
+  if (typeof rawArgs.target_checked !== "boolean") {
+    return { ok: false, errorCode: "invalid_arguments", error: "target_checked must be a strict boolean (true or false)" };
+  }
+  if (typeof rawArgs.expected_checked !== "boolean") {
+    return { ok: false, errorCode: "invalid_arguments", error: "expected_checked must be a strict boolean representing the previously observed state" };
+  }
+  const frameGen = typeof rawArgs.expected_frame_generation === "string" ? rawArgs.expected_frame_generation.trim() : "";
+  if (!frameGen) {
+    return { ok: false, errorCode: "missing_frame_generation", error: "expected_frame_generation is required for direct checkbox state setting" };
+  }
+  const fgPid = Number(rawArgs.expected_foreground_pid);
+  if (!Number.isInteger(fgPid) || fgPid <= 0) {
+    return { ok: false, errorCode: "missing_foreground_pid", error: "expected_foreground_pid must be a positive integer" };
+  }
+
+  const rawTarget = rawArgs.target;
+  if (!rawTarget || typeof rawTarget !== "object" || Array.isArray(rawTarget)) {
+    return { ok: false, errorCode: "invalid_arguments", error: "target object is required" };
+  }
+  const pid = Number(rawTarget.pid);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { ok: false, errorCode: "invalid_arguments", error: "target.pid must be a positive integer" };
+  }
+
+  const winTitle = normalizeOptionalAnchorString(rawTarget.window_title, "target.window_title", 512);
+  if (!winTitle.ok) return winTitle;
+  const winId = normalizeOptionalAnchorString(rawTarget.window_identifier, "target.window_identifier", 256);
+  if (!winId.ok) return winId;
+  let winHandle = 0;
+  if (rawTarget.window_native_handle != null) {
+    const h = Number(rawTarget.window_native_handle);
+    if (!Number.isSafeInteger(h) || h <= 0) {
+      return { ok: false, errorCode: "invalid_arguments", error: "target.window_native_handle must be a positive integer" };
+    }
+    winHandle = h;
+  }
+  if (!winTitle.value && !winId.value && winHandle === 0) {
+    return {
+      ok: false,
+      errorCode: "missing_target_identity",
+      error: "At least one window anchor (target.window_title, target.window_identifier, or target.window_native_handle) is required",
+    };
+  }
+
+  const elId = normalizeOptionalAnchorString(rawTarget.element_identifier, "target.element_identifier", 256);
+  if (!elId.ok) return elId;
+  const elTitle = normalizeOptionalAnchorString(rawTarget.element_title, "target.element_title", 512);
+  if (!elTitle.ok) return elTitle;
+  if (!elId.value && !elTitle.value) {
+    return {
+      ok: false,
+      errorCode: "missing_target_identity",
+      error: "At least one element anchor (target.element_identifier or target.element_title) is required",
+    };
+  }
+
+  let timeoutMs = DEFAULT_DIRECT_UI_TIMEOUT_MS;
+  if (rawArgs.timeout_ms != null && rawArgs.timeout_ms !== "") {
+    const t = Number(rawArgs.timeout_ms);
+    if (!Number.isFinite(t) || t <= 0) {
+      return { ok: false, errorCode: "invalid_arguments", error: "timeout_ms must be a positive finite number" };
+    }
+    timeoutMs = Math.max(MIN_DIRECT_UI_TIMEOUT_MS, Math.min(MAX_DIRECT_UI_TIMEOUT_MS, Math.round(t)));
+  }
+
+  return {
+    ok: true,
+    target_checked: rawArgs.target_checked,
+    expected_checked: rawArgs.expected_checked,
+    expected_frame_generation: frameGen,
+    expected_foreground_pid: fgPid,
+    timeout_ms: timeoutMs,
+    target: {
+      pid,
+      window_title: winTitle.value,
+      window_identifier: winId.value,
+      window_native_handle: winHandle,
+      element_identifier: elId.value,
+      element_title: elTitle.value,
+    },
+  };
+}
+
 function computeDisplayTopologyHash(displays = []) {
   const crypto = require("node:crypto");
   const canonical = (Array.isArray(displays) ? displays : [])
@@ -349,6 +454,13 @@ function describeActionForHud(command, args = {}) {
       const mods = Array.isArray(args.modifiers) && args.modifiers.length ? `${args.modifiers.join("+")}+` : "";
       return `正在按键 ${mods}${String(args.key || "")}`;
     }
+    case "experimental_set_checkbox": {
+      const targetState = args.target_checked === true ? "勾选" : "取消勾选";
+      const label = args.target?.element_title || args.target?.element_identifier || "复选框";
+      return `正在设置复选框「${String(label).slice(0, 32)}」为${targetState}`;
+    }
+    case "experimental_set_checkbox_uncertain":
+      return "复选框操作结果未确认，已停止自动重试";
     default:
       return "正在执行桌面操作";
   }
@@ -367,6 +479,9 @@ module.exports = {
   MIN_DRAG_DURATION_MS,
   MAX_DRAG_DURATION_MS,
   DEFAULT_DRAG_DURATION_MS,
+  MIN_DIRECT_UI_TIMEOUT_MS,
+  MAX_DIRECT_UI_TIMEOUT_MS,
+  DEFAULT_DIRECT_UI_TIMEOUT_MS,
   MACOS_KEYCODES,
   WINDOWS_KEYCODES,
   isSupportedPlatform,
@@ -377,6 +492,7 @@ module.exports = {
   normalizeScrollDeltas,
   normalizeTypeText,
   normalizeDragDuration,
+  normalizeSetCheckboxArgs,
   computeDisplayTopologyHash,
   normalizeDisplayInfo,
   collectDisplays,
