@@ -14,7 +14,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { startDesktopNetwork } from "./lib/desktopNetwork.mjs";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, FileText, Folder, MessagesSquare } from "lucide-react";
+import { Check, ChevronDown, FileText, Folder, Globe, MessagesSquare } from "lucide-react";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -24,6 +24,11 @@ import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
 import LoginForm from "./components/LoginForm.jsx";
 import StandaloneCobrowserPane from "./components/StandaloneCobrowserPane.jsx";
+import {
+  isStandaloneBrowserActive,
+  openStandaloneBrowserState,
+  transitionStandaloneBrowserOnLogin,
+} from "./lib/standaloneBrowserNavigation.mjs";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
@@ -275,19 +280,27 @@ function App() {
   const coreApi = window.flopsCore;
   useShortcutHost(coreApi);
   const [activeTab, setActiveTab] = useState("chat");
+  const [standaloneBrowserOpen, setStandaloneBrowserOpen] = useState(false);
   const [guestBrowserOpen, setGuestBrowserOpen] = useState(false);
   const [standaloneBrowserUrls, setStandaloneBrowserUrls] = useState([]);
   const sessionRefForOpenUrl = useRef(null);
-  const openLocalBrowserUrl = useCallback((rawUrl) => {
-    const u = String(rawUrl || "").trim();
-    if (u) setStandaloneBrowserUrls((prev) => [...prev, u]);
+  const openLocalBrowserUrl = useCallback((rawUrl = "") => {
+    const next = openStandaloneBrowserState(
+      { pendingUrls: [] },
+      { session: sessionRefForOpenUrl.current, rawUrl },
+    );
+    if (next.pendingUrls.length > 0) {
+      setStandaloneBrowserUrls((prev) => [...prev, ...next.pendingUrls]);
+    }
     if (sessionRefForOpenUrl.current) {
-      setSelectedProject(null);
-      setDocsOpen(false);
-      setActiveTab("browser");
+      setHistoryDropdownOpen(false);
+      setStandaloneBrowserOpen(true);
     } else {
       setGuestBrowserOpen(true);
     }
+  }, []);
+  const closeStandaloneBrowser = useCallback(() => {
+    setStandaloneBrowserOpen(false);
   }, []);
   const consumeStandaloneBrowserUrls = useCallback((count) => {
     setStandaloneBrowserUrls((prev) => prev.slice(Math.max(0, Number(count) || 0)));
@@ -368,24 +381,23 @@ function App() {
    *  init null：首帧只记录、不补焦，避免 mount 时空打一发。 */
   const prevChatReachableRef = useRef(null);
   useEffect(() => {
-    const reachable = activeTab === "chat" && !selectedProject && !docsOpen;
+    const reachable = activeTab === "chat" && !selectedProject && !docsOpen && !standaloneBrowserOpen;
     if (prevChatReachableRef.current === false && reachable) {
       setComposerFocusTickle((n) => n + 1);
     }
     prevChatReachableRef.current = reachable;
-  }, [activeTab, selectedProject, docsOpen]);
+  }, [activeTab, selectedProject, docsOpen, standaloneBrowserOpen]);
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
   sessionRefForOpenUrl.current = session;
   useEffect(() => {
     if (session && guestBrowserOpen) {
-      setGuestBrowserOpen(false);
-      setSelectedProject(null);
-      setDocsOpen(false);
-      setActiveTab("browser");
+      const next = transitionStandaloneBrowserOnLogin({ guestBrowserOpen, standaloneBrowserOpen });
+      setGuestBrowserOpen(next.guestBrowserOpen);
+      setStandaloneBrowserOpen(next.standaloneBrowserOpen);
     }
-  }, [session, guestBrowserOpen]);
+  }, [session, guestBrowserOpen, standaloneBrowserOpen]);
   // `null` is also the renderer's pre-hydration value. A UI hot reload must
   // not publish it as logout while the main process owns live CoBrowser tabs.
   const [sessionHydrated, setSessionHydrated] = useState(false);
@@ -628,6 +640,7 @@ function App() {
       if (next === "chat" && activeTab !== "chat") {
         setWelcomeEntranceSkipToken((t) => t + 1);
       }
+      setStandaloneBrowserOpen(false);
       setActiveTab(next);
     },
     [activeTab],
@@ -828,7 +841,7 @@ function App() {
       mo?.disconnect();
       window.removeEventListener("resize", syncTopBarLayout);
     };
-  }, [session, activeTab, selectedProject, docsOpen]);
+  }, [session, activeTab, selectedProject, docsOpen, standaloneBrowserOpen]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1120,13 +1133,13 @@ function App() {
     const releaseProjects = Array.from({length:9}, (_,i) => dispatcher.register(`workspace.project.select.${i+1}`, () => {
       const proj=projectMenuList[i];if(!proj)return;
       projectJumpEscConsumedRef.current=true;
-      setActiveTab('chat');setDocsOpen(false);setSelectedProject(proj);
+      setStandaloneBrowserOpen(false);setActiveTab('chat');setDocsOpen(false);setSelectedProject(proj);
       setHistoryDropdownOpen(false);
       setProjectSubTab(lsGet(LS_KEYS.projectSubtab, '') || PROJECT_SUBTABS[0].key);
     }));
     const releaseDocs = dispatcher.register('workspace.docs.open', () => {
       clearEscHold();projectJumpEscConsumedRef.current=true;
-      setSelectedProject(null);setDocsOpen(true);setHistoryDropdownOpen(false);
+      setStandaloneBrowserOpen(false);setSelectedProject(null);setDocsOpen(true);setHistoryDropdownOpen(false);
     });
     const onUp = (e) => {
       if (!isMac() && e.key === "Escape") {
@@ -1161,6 +1174,7 @@ function App() {
    *  Docs 态 / Settings 页：不响应 */
   useEffect(() => {
     const cleanups = [1,2,3].map(n => dispatcher.register(`workspace.tab.select.${n}`, () => {
+      if (standaloneBrowserOpen) return;
       // 项目工作区（chat 页 + 选中 project）：切项目子 tab
       if (activeTab === "chat" && selectedProject) {
         const idx = n - 1;
@@ -1183,7 +1197,7 @@ function App() {
       }
     }));
     return () => cleanups.forEach(fn => fn());
-  }, [activeTab, selectedProject, docsOpen]);
+  }, [activeTab, selectedProject, docsOpen, standaloneBrowserOpen]);
 
   useEffect(() => {
     if (!session || !coreApi || typeof coreApi.getModelConfig !== "function") {
@@ -2180,7 +2194,7 @@ function App() {
     };
   }, [session, coreApi]);
 
-  const chatVisible = activeTab === "chat" && !selectedProject && !docsOpen;
+  const chatVisible = activeTab === "chat" && !selectedProject && !docsOpen && !standaloneBrowserOpen;
   const chatVisibleRef = useRef(chatVisible);
   chatVisibleRef.current = chatVisible;
   const prevChatVisibleForUnreadRef = useRef(chatVisible);
@@ -2883,6 +2897,7 @@ function App() {
   }
 
   async function handleQuickOpenNewChat() {
+    setStandaloneBrowserOpen(false);
     setActiveTab("chat");
     let target = "";
     if (conversationListRef.current.length > 0) {
@@ -2945,6 +2960,7 @@ function App() {
       }
       await coreApi.logout();
       setSession(null);
+      setStandaloneBrowserOpen(false);
       runStateRef.current.reset();
       setAwaitingUserBucket({ accountKey: "", value: EMPTY_AWAITING_USER });
       setSelectedProject(null);
@@ -3709,7 +3725,7 @@ function App() {
     <LocalDictationProvider session={session}>
     <TopBarWidgetsProvider session={session} getAuthHeaders={buildAuthHeaders}>
     <QuickOpenVoiceHost coreApi={coreApi}
-      chatActive={Boolean(session) && activeTab === "chat" && !selectedProject && !docsOpen}
+      chatActive={Boolean(session) && activeTab === "chat" && !selectedProject && !docsOpen && !standaloneBrowserOpen}
       target={conversationId || ""} onOpen={handleQuickOpenNewChat} />
     <BeaconReporter session={session} />
     <div className="app-page">
@@ -3761,7 +3777,28 @@ function App() {
             <div className="app-top-bar" ref={appTopBarRef}>
               <div className="app-top-bar__start" aria-hidden="true" />
               <div className="app-top-bar__center" ref={appTopBarCenterRef}>
-                {selectedProject && activeTab === "chat" ? (
+                {standaloneBrowserOpen ? (
+              // 独立浏览器视图：顶栏临时切换为「独立浏览器胶囊 + 关闭叉」（与 Docs/项目胶囊同构），
+              // 不占用常驻主导航胶囊位置；点 × 即返回进入前的原工作区（Chat / 项目 / Docs / 设置）。
+              <div className="tabs tabs--project">
+                <div className="project-nav-chip" title="独立浏览器">
+                  <Globe size={14} strokeWidth={2} aria-hidden className="project-nav-chip-icon" />
+                  <span className="project-nav-chip-label">独立浏览器</span>
+                  <button
+                    type="button"
+                    className="project-nav-chip-close"
+                    onClick={closeStandaloneBrowser}
+                    title="退出独立浏览器，返回原工作区"
+                    aria-label="退出独立浏览器"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            ) : selectedProject && activeTab === "chat" ? (
               // 选中项目时：全局顶栏替换为「项目名胶囊 + 关闭叉 | 项目子 tab」
               <div className="tabs tabs--project">
                 <div className="project-nav-chip-wrap" ref={projectChipRef}>
@@ -3914,13 +3951,6 @@ function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => selectMainTab("browser")}
-                    className={`tab-button${activeTab === "browser" ? " is-active" : ""}`}
-                  >
-                    浏览器
-                  </button>
-                  <button
-                    type="button"
                     onClick={() => selectMainTab("settings")}
                     className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
                   >
@@ -3959,7 +3989,7 @@ function App() {
           ) : null}
 
           <StandaloneCobrowserPane
-            active={Boolean(session ? activeTab === "browser" : guestBrowserOpen)}
+            active={isStandaloneBrowserActive({ standaloneBrowserOpen, guestBrowserOpen }, session)}
             pendingUrls={standaloneBrowserUrls}
             onConsumePendingUrls={consumeStandaloneBrowserUrls}
             showBackToLogin={!session}
@@ -3968,7 +3998,7 @@ function App() {
 
           {session ? (
             <ChatTab
-              hidden={activeTab !== "chat"}
+              hidden={activeTab !== "chat" || standaloneBrowserOpen}
               session={session}
               coreApi={coreApi}
               historyDropdownOpen={historyDropdownOpen}
@@ -4067,12 +4097,13 @@ function App() {
             />
           ) : null}
 
-          {session && activeTab === "settings" ? (
+          {session && activeTab === "settings" && !standaloneBrowserOpen ? (
             <SettingsTab
               coreApi={coreApi}
               activeSection={activeSettingsSection}
               onSectionChange={setActiveSettingsSection}
               onExitSettings={() => selectMainTab("chat")}
+              onOpenStandaloneBrowser={() => openLocalBrowserUrl("")}
               showModelPriceInDropdown={showModelPriceInDropdown}
               onShowModelPriceChange={handleShowModelPriceChange}
               allowlistSaveError={allowlistSaveError}

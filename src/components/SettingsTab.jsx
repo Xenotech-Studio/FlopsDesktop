@@ -146,6 +146,7 @@ export default function SettingsTab({
   activeSection,
   onSectionChange,
   onExitSettings,
+  onOpenStandaloneBrowser = null,
   // models
   showModelPriceInDropdown,
   onShowModelPriceChange,
@@ -2038,6 +2039,26 @@ export default function SettingsTab({
                   命令行安装、本地布局缓存清理，以及输入卡顿或显卡渲染异常时的本地排查工具。
                 </p>
                 <div className="settings-pref-list">
+                  {typeof onOpenStandaloneBrowser === "function" ? (
+                    <div className="settings-pref-row">
+                      <div className="settings-pref-row-main">
+                        <div className="settings-pref-row-title">独立浏览器</div>
+                        <p className="settings-pref-row-desc">
+                          打开本机独立浏览视图（不关联对话、不发给 AI、不同步到其他设备）；退出后再次进入可继续浏览已开标签
+                        </p>
+                      </div>
+                      <div className="settings-pref-row-control">
+                        <button
+                          type="button"
+                          className="app-update-check-btn"
+                          onClick={onOpenStandaloneBrowser}
+                          title="打开本机独立浏览器"
+                        >
+                          打开浏览器
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                   <div className="settings-pref-row">
                     <div className="settings-pref-row-main">
                       <div className="settings-pref-row-title">命令行 CLI</div>

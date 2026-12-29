@@ -167,3 +167,81 @@ test('openExternal self-loop guard triggers ONLY on macOS when FlopsDesktop is t
     false,
   );
 });
+
+test('logged-in top capsule removes browser button and reuses Settings > 桌面偏好 > 工具与诊断 secondary entry', async () => {
+  const indexSrc = fs.readFileSync(path.resolve(__dirname, '../src/index.js'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/SettingsTab.jsx'), 'utf8');
+
+  // Top main navigation capsule must contain ONLY Chat and 设置 (no browser button or selectMainTab("browser")).
+  const mainModeStart = indexSrc.indexOf('<div className="main-mode-bar">');
+  const mainModeEnd = indexSrc.indexOf('</div>\n              </div>', mainModeStart);
+  assert.ok(mainModeStart > 0 && mainModeEnd > mainModeStart);
+  const mainModeBlock = indexSrc.slice(mainModeStart, mainModeEnd);
+  assert.ok(mainModeBlock.includes('selectMainTab("chat")'));
+  assert.ok(mainModeBlock.includes('selectMainTab("settings")'));
+  assert.equal(mainModeBlock.includes('selectMainTab("browser")'), false);
+  assert.equal(mainModeBlock.includes('>浏览器<'), false);
+  assert.equal(indexSrc.includes('selectMainTab("browser")'), false);
+
+  // Active standalone browser renders temporary exit chip (return to prior workspace) & stays mounted to retain tabs.
+  assert.ok(indexSrc.includes('aria-label="退出独立浏览器"'));
+  assert.ok(indexSrc.includes('onOpenStandaloneBrowser={() => openLocalBrowserUrl("")}'));
+  assert.ok(indexSrc.includes('<StandaloneCobrowserPane'));
+
+  // Secondary menu entry lives in existing SettingsTab > desktop > 工具与诊断.
+  const desktopStart = settingsSrc.indexOf('{activeSection === "desktop" ? (');
+  const deskPetStart = settingsSrc.indexOf('{activeSection === "deskPet" ? (');
+  const desktopBlock = settingsSrc.slice(desktopStart, deskPetStart);
+  assert.ok(desktopBlock.includes('工具与诊断'));
+  assert.ok(desktopBlock.includes('独立浏览器'));
+  assert.ok(desktopBlock.includes('打开浏览器'));
+  assert.ok(desktopBlock.includes('onClick={onOpenStandaloneBrowser}'));
+
+  // Verify pure navigation state transitions: enter, return to exact prior workspace, re-enter, guest->login, logout, open-url.
+  const nav = await import('../src/lib/standaloneBrowserNavigation.mjs');
+  const fakeSession = { user_id: 'u_test' };
+
+  // 1. Logged in on Settings -> open standalone browser -> close -> returns to Settings intact -> re-enter keeps browsing.
+  let st = { ...nav.createInitialStandaloneBrowserState(), activeTab: 'settings' };
+  st = nav.openStandaloneBrowserState(st, { session: fakeSession, rawUrl: '' });
+  assert.equal(nav.isStandaloneBrowserActive(st, fakeSession), true);
+  assert.equal(st.activeTab, 'settings');
+  st = nav.closeStandaloneBrowserState(st, { session: fakeSession });
+  assert.equal(nav.isStandaloneBrowserActive(st, fakeSession), false);
+  assert.equal(st.activeTab, 'settings');
+  st = nav.openStandaloneBrowserState(st, { session: fakeSession, rawUrl: '' });
+  assert.equal(nav.isStandaloneBrowserActive(st, fakeSession), true);
+
+  // 2. Logged in inside a Project or Docs -> macOS open-url opens standalone browser -> close restores Project/Docs.
+  let projSt = {
+    ...nav.createInitialStandaloneBrowserState(),
+    activeTab: 'chat',
+    selectedProject: { id: 'p_1', name: 'Demo' },
+  };
+  projSt = nav.openStandaloneBrowserState(projSt, { session: fakeSession, rawUrl: 'https://example.com/ext' });
+  assert.equal(nav.isStandaloneBrowserActive(projSt, fakeSession), true);
+  assert.deepEqual(projSt.pendingUrls, ['https://example.com/ext']);
+  assert.equal(projSt.selectedProject.id, 'p_1');
+  projSt = nav.closeStandaloneBrowserState(projSt, { session: fakeSession });
+  assert.equal(nav.isStandaloneBrowserActive(projSt, fakeSession), false);
+  assert.equal(projSt.selectedProject.id, 'p_1');
+
+  let docsSt = { ...nav.createInitialStandaloneBrowserState(), activeTab: 'chat', docsOpen: true };
+  docsSt = nav.openStandaloneBrowserState(docsSt, { session: fakeSession, rawUrl: 'https://example.com/doc' });
+  assert.equal(docsSt.docsOpen, true);
+  docsSt = nav.closeStandaloneBrowserState(docsSt, { session: fakeSession });
+  assert.equal(docsSt.docsOpen, true);
+  assert.equal(nav.isStandaloneBrowserActive(docsSt, fakeSession), false);
+
+  // 3. Pre-login guest browser -> login preserves browsing without clobbering activeTab -> logout clears standaloneBrowserOpen.
+  let guestSt = nav.createInitialStandaloneBrowserState();
+  guestSt = nav.openStandaloneBrowserState(guestSt, { session: null, rawUrl: 'https://example.com/guest' });
+  assert.equal(guestSt.guestBrowserOpen, true);
+  assert.equal(nav.isStandaloneBrowserActive(guestSt, null), true);
+  guestSt = nav.transitionStandaloneBrowserOnLogin(guestSt);
+  assert.equal(guestSt.guestBrowserOpen, false);
+  assert.equal(guestSt.standaloneBrowserOpen, true);
+  assert.equal(guestSt.activeTab, 'chat');
+  guestSt = nav.transitionStandaloneBrowserOnLogout(guestSt);
+  assert.equal(guestSt.standaloneBrowserOpen, false);
+});
