@@ -16,7 +16,9 @@ export default function LoginForm({
   onSubmit,
   loginError,
   loginDiagnostic = null,
+  onOpenLocalBrowser = null,
 }) {
+  const [quickBrowseInput, setQuickBrowseInput] = useState("");
   const err = typeof loginError === "string" ? loginError.trim() : "";
   const diagnosticId = formatLoginDiagnosticId(loginDiagnostic);
   const showWinTls19Remediation = isWindowsTlsSelfSignedInChainError(loginDiagnostic);
@@ -201,6 +203,33 @@ export default function LoginForm({
             </button>
           </div>
         </form>
+
+        {typeof onOpenLocalBrowser === "function" ? (
+          <div className="login-browser-entry">
+            <p className="login-browser-entry__label">或直接使用内建浏览器（本机独立浏览，无需登录账号）</p>
+            <form
+              className="login-browser-entry__form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = quickBrowseInput.trim();
+                onOpenLocalBrowser(q || "flops://newtab");
+                setQuickBrowseInput("");
+              }}
+            >
+              <input
+                className="field login-browser-entry__input"
+                placeholder="输入网址或搜索内容"
+                aria-label="输入网址或搜索内容"
+                value={quickBrowseInput}
+                onChange={(e) => setQuickBrowseInput(e.target.value)}
+                spellCheck={false}
+              />
+              <button type="submit" className="btn btn-secondary">
+                打开
+              </button>
+            </form>
+          </div>
+        ) : null}
       </div>
 
       {err && remediationOpen && showWinTls19Remediation ? (

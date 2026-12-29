@@ -159,7 +159,16 @@
       ],
       "entitlementsInherit": "secrets/entitlements.mac.plist",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "用于语音输入；录音期间可压低其它应用声音，停止后立即恢复。"
+        "NSMicrophoneUsageDescription": "用于语音输入；录音期间可压低其它应用声音，停止后立即恢复。",
+        "CFBundleURLTypes": [
+          {
+            "CFBundleURLName": "Web site URL",
+            "CFBundleURLSchemes": [
+              "http",
+              "https"
+            ]
+          }
+        ]
       }
     },
     "dmg": {

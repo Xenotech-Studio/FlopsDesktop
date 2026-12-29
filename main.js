@@ -164,6 +164,20 @@ let mainWindowStateTracker = null;
 const quickOpenDispatch = require("./main/quickOpenDispatch").createQuickOpenDispatch({
   ipcMain, getMainWindow: () => mainWindow, openLegacy: quickOpenNewChatFromGlobalShortcut,
 });
+const { createMacosBrowserOpenUrlController } = require("./main/macosBrowserOpenUrl");
+const macosBrowserOpenUrl = createMacosBrowserOpenUrlController({
+  platform: process.platform,
+  isTrayStartupMode: IS_TRAY_STARTUP_MODE,
+  isAppReady: () => app.isReady(),
+  getMainWindow: () => mainWindow,
+  ensureMainWindowVisible: () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+    } else {
+      showMainWindow();
+    }
+  },
+});
 let tray = null;
 let trayMenu = null;
 let desktopUpdater = null;
@@ -1346,6 +1360,7 @@ function createWindow(options = {}) {
   });
 
   mainWindow.on("closed", () => {
+    macosBrowserOpenUrl.onMainWindowClosed();
     mainWindowStateTracker = null;
     mainWindow = null;
     if (process.platform === "darwin" && app.dock && !isQuitting) {
@@ -1542,7 +1557,9 @@ app.whenReady().then(async () => {
     reregisterGlobalQuickOpenShortcut,
     macosComputerUsePermissions,
     computerUse,
+    onOpenExternalSelfLoopFallback: (url) => macosBrowserOpenUrl.handleIncomingUrl(url),
   });
+  macosBrowserOpenUrl.registerIpcHandlers(ipcMain);
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
   conversationAudioRegistry.registerIpcHandlers(ipcMain, { getMainWindow });
@@ -1603,10 +1620,8 @@ app.on("open-file", (event) => {
   app.quit();
 });
 
-app.on("open-url", (event) => {
-  if (!IS_TRAY_STARTUP_MODE) return;
-  event.preventDefault();
-  app.quit();
+app.on("open-url", (event, url) => {
+  macosBrowserOpenUrl.handleAppOpenUrl(event, url, { quitTray: () => app.quit() });
 });
 
 app.on("second-instance", () => {

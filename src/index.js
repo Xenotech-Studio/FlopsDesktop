@@ -23,6 +23,7 @@ import {
 import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
 import LoginForm from "./components/LoginForm.jsx";
+import StandaloneCobrowserPane from "./components/StandaloneCobrowserPane.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
@@ -274,6 +275,43 @@ function App() {
   const coreApi = window.flopsCore;
   useShortcutHost(coreApi);
   const [activeTab, setActiveTab] = useState("chat");
+  const [guestBrowserOpen, setGuestBrowserOpen] = useState(false);
+  const [standaloneBrowserUrls, setStandaloneBrowserUrls] = useState([]);
+  const sessionRefForOpenUrl = useRef(null);
+  const openLocalBrowserUrl = useCallback((rawUrl) => {
+    const u = String(rawUrl || "").trim();
+    if (u) setStandaloneBrowserUrls((prev) => [...prev, u]);
+    if (sessionRefForOpenUrl.current) {
+      setSelectedProject(null);
+      setDocsOpen(false);
+      setActiveTab("browser");
+    } else {
+      setGuestBrowserOpen(true);
+    }
+  }, []);
+  const consumeStandaloneBrowserUrls = useCallback((count) => {
+    setStandaloneBrowserUrls((prev) => prev.slice(Math.max(0, Number(count) || 0)));
+  }, []);
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.takePendingMacosOpenUrls !== "function") return undefined;
+    let alive = true;
+    void coreApi
+      .takePendingMacosOpenUrls()
+      .then((res) => {
+        if (!alive || !res?.ok || !Array.isArray(res.urls) || res.urls.length === 0) return;
+        for (const u of res.urls) openLocalBrowserUrl(u);
+      })
+      .catch(() => {});
+    const off = typeof coreApi.onMacosOpenUrl === "function"
+      ? coreApi.onMacosOpenUrl((payload) => {
+          if (alive && payload?.url) openLocalBrowserUrl(payload.url);
+        })
+      : null;
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, [coreApi, openLocalBrowserUrl]);
   /**
    * 当前选中的项目（来自 ChatTab 内 ConversationSidebar 的项目行点击）；null = 全局 Chat 视图。
    * 提到 App 层是因为全局顶栏（Chat/Docs/设置 那一行）在选中项目时要替换成项目子 tab + 项目名胶囊，
@@ -339,6 +377,15 @@ function App() {
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
+  sessionRefForOpenUrl.current = session;
+  useEffect(() => {
+    if (session && guestBrowserOpen) {
+      setGuestBrowserOpen(false);
+      setSelectedProject(null);
+      setDocsOpen(false);
+      setActiveTab("browser");
+    }
+  }, [session, guestBrowserOpen]);
   // `null` is also the renderer's pre-hydration value. A UI hot reload must
   // not publish it as logout while the main process owns live CoBrowser tabs.
   const [sessionHydrated, setSessionHydrated] = useState(false);
@@ -3867,6 +3914,13 @@ function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => selectMainTab("browser")}
+                    className={`tab-button${activeTab === "browser" ? " is-active" : ""}`}
+                  >
+                    浏览器
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => selectMainTab("settings")}
                     className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
                   >
@@ -3890,7 +3944,7 @@ function App() {
 
           {session && error ? <p className="error-message">{error}</p> : null}
 
-          {!session ? (
+          {!session && !guestBrowserOpen ? (
             <LoginForm
               userId={userId}
               onUserIdChange={setUserId}
@@ -3900,8 +3954,17 @@ function App() {
               onSubmit={handleLogin}
               loginError={error}
               loginDiagnostic={loginDiagnostic}
+              onOpenLocalBrowser={openLocalBrowserUrl}
             />
           ) : null}
+
+          <StandaloneCobrowserPane
+            active={Boolean(session ? activeTab === "browser" : guestBrowserOpen)}
+            pendingUrls={standaloneBrowserUrls}
+            onConsumePendingUrls={consumeStandaloneBrowserUrls}
+            showBackToLogin={!session}
+            onBackToLogin={() => setGuestBrowserOpen(false)}
+          />
 
           {session ? (
             <ChatTab

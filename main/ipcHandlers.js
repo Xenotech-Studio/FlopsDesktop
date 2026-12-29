@@ -35,6 +35,7 @@ function registerIpcHandlers(opts) {
     reregisterGlobalQuickOpenShortcut,
     macosComputerUsePermissions,
     computerUse,
+    onOpenExternalSelfLoopFallback = null,
   } = opts;
 
   ipcMain.handle('core:network:restart', event => {
@@ -462,9 +463,15 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("app:openExternal", async (event, url) => {
     const s = typeof url === "string" ? url.trim() : "";
     const { isHttpUrl, isAppOwnUrl } = require('./externalUrlGuard');
+    const { shouldRedirectOpenExternalToLocalBrowser } = require('./macosBrowserOpenUrl');
     if (event.senderFrame !== event.sender.mainFrame || !BrowserWindow.fromWebContents(event.sender)
       || !isAppOwnUrl(event.sender.getURL()) || !isHttpUrl(s)) {
       return { ok: false, error: "Only trusted application HTTP(S) links are supported" };
+    }
+    if (typeof onOpenExternalSelfLoopFallback === "function"
+      && shouldRedirectOpenExternalToLocalBrowser({ app, url: s })) {
+      onOpenExternalSelfLoopFallback(s);
+      return { ok: true, localFallback: true };
     }
     await shell.openExternal(s);
     return { ok: true };

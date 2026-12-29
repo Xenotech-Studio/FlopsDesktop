@@ -1,0 +1,180 @@
+.standalone-cobrowser {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-primary, #fafafa);
+  color: var(--text-primary, #171717);
+}
+
+.standalone-cobrowser__tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px 4px;
+  border-bottom: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
+  background: var(--bg-secondary, #f4f4f5);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.standalone-cobrowser__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #52525b);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.standalone-cobrowser__tab.is-active {
+  background: var(--bg-primary, #ffffff);
+  border-color: var(--border-subtle, rgba(0, 0, 0, 0.12));
+  color: var(--text-primary, #171717);
+  font-weight: 500;
+}
+
+.standalone-cobrowser__tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.standalone-cobrowser__tab-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0 2px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.standalone-cobrowser__tab-close:hover {
+  opacity: 1;
+}
+
+.standalone-cobrowser__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
+  background: var(--bg-primary, #ffffff);
+  flex-shrink: 0;
+}
+
+.standalone-cobrowser__address-form {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.standalone-cobrowser__address-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.14));
+  background: var(--bg-secondary, #f4f4f5);
+  color: var(--text-primary, #171717);
+  font-size: 13px;
+  outline: none;
+}
+
+.standalone-cobrowser__address-input:focus {
+  border-color: var(--accent-primary, #2563eb);
+  background: var(--bg-primary, #ffffff);
+}
+
+.standalone-cobrowser__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary, #27272a);
+  cursor: pointer;
+  font-size: 12px;
+  gap: 4px;
+}
+
+.standalone-cobrowser__icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(0, 0, 0, 0.06));
+}
+
+.standalone-cobrowser__icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.standalone-cobrowser__back-login {
+  border-color: var(--border-subtle, rgba(0, 0, 0, 0.14));
+  padding: 0 10px;
+  margin-left: auto;
+}
+
+.standalone-cobrowser__notice {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--text-secondary, #52525b);
+  background: var(--bg-secondary, #f4f4f5);
+  border-bottom: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
+  flex-shrink: 0;
+}
+
+.standalone-cobrowser__viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 200px;
+  width: 100%;
+  background: var(--bg-primary, #ffffff);
+}
+
+.standalone-cobrowser__empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-secondary, #52525b);
+  text-align: center;
+}
+
+.login-browser-entry {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
+}
+
+.login-browser-entry__label {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text-secondary, #6b7280);
+}
+
+.login-browser-entry__form {
+  display: flex;
+  gap: 8px;
+}
+
+.login-browser-entry__input {
+  flex: 1 1 auto;
+  min-width: 0;
+}

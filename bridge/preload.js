@@ -506,6 +506,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ipcRenderer.on("app:open-url", handler);
     return () => ipcRenderer.removeListener("app:open-url", handler);
   },
+  takePendingMacosOpenUrls: () => ipcRenderer.invoke("app:macosBrowserOpenUrl:takePending"),
+  onMacosOpenUrl: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:macos-browser-open-url", handler);
+    return () => ipcRenderer.removeListener("app:macos-browser-open-url", handler);
+  },
   onVersionDownloadProgress: (cb) => {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("app:version-download-progress", handler);

@@ -11430,7 +11430,7 @@ async function runCommand(command, a, gkey, ctx) {
       let createdDirect = false;
       if (checked.newTab) {
         win = normalizeUrl(rawUrl) === homePageUrl() ? await createDefaultSession(gkey)
-          : createWindow({ ownerConvId: gkey, url: rawUrl, passive: false });
+          : createWindow({ ownerConvId: gkey, url: rawUrl, passive: false, localOnly: a.localOnly === true && ctx.origin === "user" });
         attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
         createdDirect = true;
@@ -11463,7 +11463,7 @@ async function runCommand(command, a, gkey, ctx) {
         if (!win) {
           if (a.window_id) return { ok: false, error: `no such window: ${a.window_id}` };
           win = normalizeUrl(rawUrl) === homePageUrl() ? await createDefaultSession(gkey)
-            : createWindow({ ownerConvId: gkey, url: rawUrl, passive: false });
+            : createWindow({ ownerConvId: gkey, url: rawUrl, passive: false, localOnly: a.localOnly === true && ctx.origin === "user" });
           attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
           broadcastConvState(gkey);
           createdDirect = true;
