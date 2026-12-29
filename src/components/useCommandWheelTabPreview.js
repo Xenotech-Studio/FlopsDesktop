@@ -22,6 +22,7 @@ export function useCommandWheelTabPreview(active, { read, locate, commit, isStep
       view: window,
       mac,
       enableWheel: mac,
+      enableKeyboardRepeat: true,
       read: () => latest.current.read(),
       commit: item => latest.current.commit(item),
       isStepEvent: event => Boolean(latest.current.isStepEvent?.(event)),

@@ -3,6 +3,8 @@ import { isConversationNavModifier } from '../utils/navModifiers.js';
 const STEP_DISTANCE = 13.3;
 const LINE_PIXELS = 14;
 export const PREVIEW_CANCEL_EVENT = 'flops:conversation-preview-cancel';
+export const KEYBOARD_REPEAT_DELAY_MS = 320;
+export const KEYBOARD_REPEAT_INTERVAL_MS = 95;
 
 const MODIFIER_NAMES = ['Meta', 'Ctrl', 'Alt', 'Shift'];
 const activeEscapeHandlers = new Set();
@@ -123,6 +125,42 @@ function isCancelEscapeEvent(event, heldModifiers) {
   return true;
 }
 
+function normalizeStepKeyName(key) {
+  if (typeof key !== 'string') return '';
+  const trimmed = key.trim();
+  return trimmed ? trimmed.toLowerCase() : '';
+}
+
+function extractBindingKeyName(binding) {
+  if (typeof binding !== 'string' || !binding.trim()) return '';
+  const strokes = binding.trim().split(/\s+/);
+  if (strokes.length !== 1) return '';
+  const parts = strokes[0].split('+');
+  return normalizeStepKeyName(parts[parts.length - 1] || '');
+}
+
+function createStepKeyEntry(delta, event, binding) {
+  const code = typeof event?.code === 'string' ? event.code.trim() : '';
+  const key = normalizeStepKeyName(event?.key);
+  const bindingKey = extractBindingKeyName(binding);
+  return { delta: delta < 0 ? -1 : 1, code, key, bindingKey };
+}
+
+function matchesStepKeyEvent(entry, event) {
+  if (!entry || !event) return false;
+  const evCode = typeof event.code === 'string' ? event.code.trim() : '';
+  if (entry.code && evCode) return entry.code === evCode;
+  const evKey = normalizeStepKeyName(event.key);
+  if (!evKey) return false;
+  return (!!entry.key && evKey === entry.key) || (!!entry.bindingKey && evKey === entry.bindingKey);
+}
+
+function isSameStepKeyEntry(a, b) {
+  if (!a || !b) return false;
+  if (a.code && b.code) return a.code === b.code;
+  return (!!a.key && a.key === b.key) || (!!a.bindingKey && a.bindingKey === b.bindingKey);
+}
+
 /**
  * Unified conversation tab preview controller shared by:
  * - macOS Command + wheel / trackpad scroll (mac only, identical to legacy attachCommandWheelTabPreview)
@@ -137,6 +175,13 @@ export function createConversationTabPreview({
   view,
   mac = false,
   enableWheel = mac,
+  enableKeyboardRepeat = false,
+  repeatDelayMs = KEYBOARD_REPEAT_DELAY_MS,
+  repeatIntervalMs = KEYBOARD_REPEAT_INTERVAL_MS,
+  setTimeout: customSetTimeout = null,
+  clearTimeout: customClearTimeout = null,
+  setInterval: customSetInterval = null,
+  clearInterval: customClearInterval = null,
   read,
   preview,
   commit,
@@ -151,8 +196,107 @@ export function createConversationTabPreview({
     };
   }
 
+  const scheduleTimeout = customSetTimeout || ((fn, ms) => view.setTimeout(fn, ms));
+  const cancelTimeout = customClearTimeout || ((id) => view.clearTimeout(id));
+  const scheduleInterval = customSetInterval || ((fn, ms) => view.setInterval(fn, ms));
+  const cancelInterval = customClearInterval || ((id) => view.clearInterval(id));
+  const resolvedRepeatDelayMs = Number.isFinite(repeatDelayMs) && repeatDelayMs >= 0
+    ? repeatDelayMs
+    : KEYBOARD_REPEAT_DELAY_MS;
+  const resolvedRepeatIntervalMs = Number.isFinite(repeatIntervalMs) && repeatIntervalMs > 0
+    ? repeatIntervalMs
+    : KEYBOARD_REPEAT_INTERVAL_MS;
+
   let session = null;
   let lastHandledStepEvent = null;
+  let repeatDelayTimer = null;
+  let repeatIntervalTimer = null;
+  let repeatGeneration = 0;
+
+  function clearRepeatTimers() {
+    repeatGeneration += 1;
+    if (repeatDelayTimer !== null) {
+      cancelTimeout(repeatDelayTimer);
+      repeatDelayTimer = null;
+    }
+    if (repeatIntervalTimer !== null) {
+      cancelInterval(repeatIntervalTimer);
+      repeatIntervalTimer = null;
+    }
+  }
+
+  function clearKeyboardHold() {
+    clearRepeatTimers();
+    if (session) {
+      session.activeHold = null;
+      session.heldStepKeys = [];
+    }
+  }
+
+  function canAdvanceInDirection(currentSession, step) {
+    if (!currentSession) return false;
+    const nextIndex = Math.max(0, Math.min(currentSession.snapshot.items.length - 1, currentSession.index + step));
+    return nextIndex !== currentSession.index;
+  }
+
+  function advanceRepeatStep(expectedGen, step) {
+    if (expectedGen !== repeatGeneration || !session || !session.activeHold || session.activeHold.delta !== step) {
+      clearRepeatTimers();
+      return false;
+    }
+    if (!valid(session.snapshot)) {
+      cancel();
+      return false;
+    }
+    const nextIndex = Math.max(0, Math.min(session.snapshot.items.length - 1, session.index + step));
+    if (nextIndex === session.index) {
+      clearRepeatTimers();
+      return false;
+    }
+    session.index = nextIndex;
+    session.candidate = session.snapshot.items[nextIndex];
+    preview(session.candidate);
+    if (!canAdvanceInDirection(session, step)) {
+      clearRepeatTimers();
+      return false;
+    }
+    return true;
+  }
+
+  function armKeyboardRepeat(entry) {
+    clearRepeatTimers();
+    if (!enableKeyboardRepeat || !session || !entry) return;
+    if (!canAdvanceInDirection(session, entry.delta)) return;
+    const gen = repeatGeneration;
+    const step = entry.delta;
+    repeatDelayTimer = scheduleTimeout(() => {
+      repeatDelayTimer = null;
+      if (!advanceRepeatStep(gen, step)) return;
+      if (gen !== repeatGeneration) return;
+      repeatIntervalTimer = scheduleInterval(() => {
+        advanceRepeatStep(gen, step);
+      }, resolvedRepeatIntervalMs);
+    }, resolvedRepeatDelayMs);
+  }
+
+  function handleStepKeyUp(event) {
+    if (!session || !Array.isArray(session.heldStepKeys) || session.heldStepKeys.length === 0) return;
+    let releasedActive = false;
+    const remaining = [];
+    for (const entry of session.heldStepKeys) {
+      if (matchesStepKeyEvent(entry, event)) {
+        if (session.activeHold === entry) releasedActive = true;
+      } else {
+        remaining.push(entry);
+      }
+    }
+    if (remaining.length === session.heldStepKeys.length) return;
+    session.heldStepKeys = remaining;
+    if (releasedActive || remaining.length === 0) {
+      session.activeHold = null;
+      clearRepeatTimers();
+    }
+  }
 
   function valid(current) {
     const next = read();
@@ -163,6 +307,7 @@ export function createConversationTabPreview({
   }
 
   function cancel() {
+    clearRepeatTimers();
     lastHandledStepEvent = null;
     activeEscapeHandlers.delete(tryConsumeEscape);
     if (!session) return;
@@ -226,11 +371,14 @@ export function createConversationTabPreview({
 
   function onKeyUp(event) {
     if (!session) return;
-    if (!isAnyHeldModifierReleased(event, session.heldModifiers)) return;
-    const { snapshot, candidate } = session;
-    const shouldCommit = !!candidate && candidate.key !== snapshot.activeKey && valid(snapshot);
-    cancel();
-    if (shouldCommit) commit(candidate);
+    if (isAnyHeldModifierReleased(event, session.heldModifiers)) {
+      const { snapshot, candidate } = session;
+      const shouldCommit = !!candidate && candidate.key !== snapshot.activeKey && valid(snapshot);
+      cancel();
+      if (shouldCommit) commit(candidate);
+      return;
+    }
+    handleStepKeyUp(event);
   }
 
   function onWheel(event) {
@@ -249,10 +397,12 @@ export function createConversationTabPreview({
       const startIndex = snapshot?.items?.findIndex(item => item.key === snapshot.activeKey) ?? -1;
       if (!snapshot || !(startIndex >= 0) || snapshot.items.length < 2 ||
           !allowsCommandWheelTabPreview(event.target, snapshot.root)) return;
-      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'] });
+      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'], heldStepKeys: [], activeHold: null });
     } else if (!valid(session.snapshot) || !allowsCommandWheelTabPreview(event.target, session.snapshot.root)) {
       cancel();
       return;
+    } else {
+      clearKeyboardHold();
     }
 
     if (event.cancelable) event.preventDefault();
@@ -285,6 +435,11 @@ export function createConversationTabPreview({
   }
 
   function stepByKeyboard(delta, event, { binding } = {}) {
+    if (enableKeyboardRepeat && event?.repeat) {
+      if (event.cancelable) event.preventDefault();
+      event.stopPropagation?.();
+      return { handled: true, candidate: session?.candidate ?? null };
+    }
     const heldModifiers = extractHeldModifiersForBinding(binding, event, mac);
     if (!heldModifiers) {
       cancel();
@@ -305,7 +460,7 @@ export function createConversationTabPreview({
       cancel();
     }
     if (!session) {
-      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers });
+      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers, heldStepKeys: [], activeHold: null });
     } else {
       session.heldModifiers = heldModifiers;
       session.accum = 0;
@@ -317,6 +472,16 @@ export function createConversationTabPreview({
     session.candidate = session.snapshot.items[nextIndex];
     lastHandledStepEvent = event;
     preview(session.candidate);
+
+    if (enableKeyboardRepeat) {
+      const entry = createStepKeyEntry(step, event, binding);
+      const prevHeld = Array.isArray(session.heldStepKeys) ? session.heldStepKeys : [];
+      session.heldStepKeys = prevHeld.filter((existing) => !isSameStepKeyEntry(existing, entry));
+      session.heldStepKeys.push(entry);
+      session.activeHold = entry;
+      armKeyboardRepeat(entry);
+    }
+
     return { handled: true, candidate: session.candidate };
   }
 

@@ -19,6 +19,11 @@
 //    before NSEvent local monitors can see it; exclusive focus-scoped Carbon
 //    registration claims Cmd+Esc only while Flops main window has focus without
 //    Accessibility permissions or modifying system shortcut settings.
+// 3. Non-swallowing Command + ArrowLeft/ArrowRight keyUp relay: macOS AppKit's
+//    -[NSApplication sendEvent:] drops NSEventTypeKeyUp while Command is held,
+//    so Chromium DOM never sees ArrowLeft/ArrowRight keyup until Command lifts.
+//    Relaying keyUp here lets conversation tab hold-repeat stop immediately on
+//    arrow release without swallowing the event or affecting other apps/windows.
 namespace {
 
 // Use a distinctive EventHotKeyID AND target GetEventDispatcherTarget() rather
@@ -525,6 +530,22 @@ static napi_value Start(napi_env env, napi_callback_info info) {
     }
 
     if (type == NSEventTypeKeyUp) {
+      if (meta && (keyCode == kVK_LeftArrow || keyCode == kVK_RightArrow)) {
+        const char* arrowName = (keyCode == kVK_LeftArrow) ? "ArrowLeft" : "ArrowRight";
+        auto payload = std::make_unique<KeyPayload>();
+        payload->type = "keyup";
+        payload->key = arrowName;
+        payload->code = arrowName;
+        payload->repeat = false;
+        payload->metaKey = true;
+        payload->altKey = alt;
+        payload->ctrlKey = ctrl;
+        payload->shiftKey = shift;
+        payload->windowNumber = targetWindow.windowNumber;
+        EmitPayload(std::move(payload));
+        return event;
+      }
+
       if (backquote) {
         if (g_prefixHeld) {
           g_prefixHeld = false;
