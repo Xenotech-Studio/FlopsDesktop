@@ -227,3 +227,21 @@ test("CowriterFlowDocTreeSidebar renders single-level folder-styled 本对话草
   assert.match(sidebarSrc, /className="cowriter-flowdoc-drafts-header"/);
   assert.match(sidebarSrc, /className="cowriter-flowdoc-drafts-title">\{FLOPS_DRAFTS_SECTION_TITLE\}<\/span>/);
 });
+
+test("CowriterFlowDocTreeSidebar renders lucide Inbox glyph for cooperateInbox node without altering folder/doc icons", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sidebarSrc = fs.readFileSync(path.join(dir, "CowriterFlowDocTreeSidebar.jsx"), "utf8");
+
+  assert.match(sidebarSrc, /import\s*\{[\s\S]*\bInbox\b[\s\S]*\}\s*from\s*"lucide-react"/);
+  assert.match(sidebarSrc, /nodeType === "cooperateInbox"/);
+  assert.match(sidebarSrc, /__flowdoc_coop_inbox__/);
+  assert.match(sidebarSrc, /<Inbox size=\{14\} strokeWidth=\{2\} \/>/);
+  assert.match(sidebarSrc, /<FlowDocTreeDocGlyph nodeType=\{node\.type\} nodeId=\{node\.id\} hasKids=\{hasKids\} branchOpen=\{open\} \/>/);
+  assert.match(sidebarSrc, /<Folder size=\{14\} strokeWidth=\{2\} \/>/);
+  assert.match(sidebarSrc, /<FlowDocTreeFileWithChildrenOpened size=\{14\} \/>/);
+  assert.match(sidebarSrc, /<FlowDocTreeFileWithChildren size=\{14\} \/>/);
+  assert.match(sidebarSrc, /<FlowDocTreeFileText size=\{14\} \/>/);
+});
