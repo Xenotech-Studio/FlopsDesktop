@@ -78,6 +78,10 @@ function buildComputerUse(arch = process.arch) {
       'IOKit',
       '-framework',
       'Security',
+      '-framework',
+      'ImageIO',
+      '-weak_framework',
+      'ScreenCaptureKit',
       '-o',
       compiled,
     ];

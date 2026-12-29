@@ -14,6 +14,7 @@ const {
   normalizeTypeText,
   normalizeDragDuration,
   normalizeSetCheckboxArgs,
+  normalizeWindowActionArgs,
   collectDisplays,
   computeDisplayTopologyHash,
   resolveDisplay,
@@ -22,13 +23,185 @@ const {
 } = require("./computerUseProtocol");
 const { createMacosComputerUseBackend } = require("./computerUseMacos");
 const { createWindowsComputerUseBackend } = require("./computerUseWindows");
+const {
+  createComputerUseHud,
+  DEFAULT_HUD_AUTO_HIDE_MS,
+  DEFAULT_PREEMPT_STOP_GRACE_MS,
+} = require("./computerUseHud");
+const {
+  createDirectUiSessionManager,
+  normalizeTrustedSessionOwner,
+} = require("./computerUseDirectUiSessions");
+const { createSessionPointerOverlayManager } = require("./computerUsePointers");
 
-const HUD_WIDTH = 440;
-const HUD_HEIGHT = 44;
-const HUD_AUTO_HIDE_MS = 3500;
+const HUD_AUTO_HIDE_MS = DEFAULT_HUD_AUTO_HIDE_MS;
+const PREEMPT_STOP_GRACE_MS = DEFAULT_PREEMPT_STOP_GRACE_MS;
 const CURSOR_AUTO_HIDE_MS = 3500;
 const MAX_CANCELLED_TASK_IDS = 128;
+const MAX_CLEARED_VISUAL_HOLD_KEYS = 512;
+const DEFAULT_VISUAL_HOLD_ORPHAN_TIMEOUT_MS = 30 * 60 * 1000;
+const VISUAL_ID_HEX_RE = /^[0-9a-f]{32}$/;
 const DEFAULT_SCREENSHOT_COMPOSE_DELAY_MS = 35;
+
+function normalizeVisualHoldIdentity(rawOwner, rawRunId, rawVisualId) {
+  const owner = normalizeTrustedSessionOwner(rawOwner);
+  if (!owner) return null;
+  if (typeof rawRunId !== "string") return null;
+  const runId = rawRunId.trim();
+  if (!runId || runId.length > 256) return null;
+  if (typeof rawVisualId !== "string" || !VISUAL_ID_HEX_RE.test(rawVisualId)) return null;
+  const key = JSON.stringify([owner.account_id, owner.conversation_id, runId, rawVisualId]);
+  return Object.freeze({
+    key,
+    accountId: owner.account_id,
+    conversationId: owner.conversation_id,
+    runId,
+    visualId: rawVisualId,
+  });
+}
+
+const POINTER_OBSERVATION_KEYS = Object.freeze([
+  "version",
+  "observationValid",
+  "windowComplete",
+  "invalidReasons",
+  "observedExternalMouseEvents",
+  "observedOwnMouseEchoEvents",
+  "controlEpochDelta",
+  "netCursorDisplacement",
+]);
+
+const POINTER_OBSERVATION_INVALID_REASONS = Object.freeze([
+  "listener_unhealthy",
+  "listener_faulted",
+  "listener_interrupted_or_recovered",
+  "permission_missing",
+  "timeout",
+  "cancelled",
+  "disconnected",
+  "exception",
+  "legacy_backend_missing_evidence",
+  "pre_sample_unavailable",
+  "post_sample_unavailable",
+  "window_incomplete",
+  "malformed_observation",
+]);
+const POINTER_OBSERVATION_INVALID_REASON_SET = new Set(POINTER_OBSERVATION_INVALID_REASONS);
+
+function makeInvalidPointerObservation(reasons = []) {
+  const unique = [];
+  for (const r of Array.isArray(reasons) ? reasons : [reasons]) {
+    if (typeof r === "string" && POINTER_OBSERVATION_INVALID_REASON_SET.has(r) && !unique.includes(r)) {
+      unique.push(r);
+    }
+  }
+  if (unique.length === 0) {
+    unique.push("window_incomplete");
+  }
+  return {
+    version: 1,
+    observationValid: false,
+    windowComplete: false,
+    invalidReasons: unique,
+    observedExternalMouseEvents: null,
+    observedOwnMouseEchoEvents: null,
+    controlEpochDelta: null,
+    netCursorDisplacement: null,
+  };
+}
+
+function mapControllerErrorCodeToPointerReason(code) {
+  if (code === "accessibility_denied" || code === "input_desktop_unavailable" || code === "uipi_elevated_target") {
+    return "permission_missing";
+  }
+  if (code === "input_listener_unavailable") return "listener_unhealthy";
+  if (code === "operation_timeout" || code === "helper_timeout") return "timeout";
+  if (code === "cancelled" || code === "interrupted_by_user") return "cancelled";
+  if (code === "unsupported_operation") return "legacy_backend_missing_evidence";
+  if (code === "native_exception" || code === "helper_exception") return "exception";
+  return "window_incomplete";
+}
+
+function normalizePointerObservation(rawObs, extraInvalidReasons = []) {
+  const extra = [];
+  for (const r of Array.isArray(extraInvalidReasons) ? extraInvalidReasons : []) {
+    if (typeof r === "string" && POINTER_OBSERVATION_INVALID_REASON_SET.has(r) && !extra.includes(r)) {
+      extra.push(r);
+    }
+  }
+
+  if (!rawObs || typeof rawObs !== "object" || Array.isArray(rawObs)) {
+    return makeInvalidPointerObservation(extra.length > 0 ? extra : ["legacy_backend_missing_evidence"]);
+  }
+
+  const keys = Object.keys(rawObs);
+  const hasExactKeys =
+    keys.length === POINTER_OBSERVATION_KEYS.length &&
+    POINTER_OBSERVATION_KEYS.every((k) => Object.prototype.hasOwnProperty.call(rawObs, k));
+
+  const reasons = [...extra];
+  const pushReason = (r) => {
+    if (POINTER_OBSERVATION_INVALID_REASON_SET.has(r) && !reasons.includes(r)) {
+      reasons.push(r);
+    }
+  };
+
+  if (!hasExactKeys || rawObs.version !== 1 || typeof rawObs.observationValid !== "boolean" || typeof rawObs.windowComplete !== "boolean") {
+    pushReason("malformed_observation");
+  }
+
+  if (!Array.isArray(rawObs.invalidReasons)) {
+    pushReason("malformed_observation");
+  } else {
+    for (const item of rawObs.invalidReasons) {
+      if (typeof item === "string" && POINTER_OBSERVATION_INVALID_REASON_SET.has(item)) {
+        pushReason(item);
+      } else {
+        pushReason("malformed_observation");
+      }
+    }
+  }
+
+  const ext = rawObs.observedExternalMouseEvents;
+  const own = rawObs.observedOwnMouseEchoEvents;
+  const epDelta = rawObs.controlEpochDelta;
+  const netDisp = rawObs.netCursorDisplacement;
+
+  const isNonNegSafeInt = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  const isFiniteNonNegNum = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+  if (rawObs.observationValid === true) {
+    if (!rawObs.windowComplete) pushReason("window_incomplete");
+    if (!isNonNegSafeInt(ext) || !isNonNegSafeInt(own) || !isNonNegSafeInt(epDelta) || !isFiniteNonNegNum(netDisp)) {
+      pushReason("malformed_observation");
+    }
+  } else {
+    if ((ext !== null && !isNonNegSafeInt(ext)) ||
+        (own !== null && !isNonNegSafeInt(own)) ||
+        (epDelta !== null && !isNonNegSafeInt(epDelta)) ||
+        (netDisp !== null && !isFiniteNonNegNum(netDisp))) {
+      pushReason("malformed_observation");
+    }
+    if (reasons.length === 0) {
+      pushReason(rawObs.windowComplete === false ? "window_incomplete" : "malformed_observation");
+    }
+  }
+
+  if (reasons.length > 0 || rawObs.observationValid !== true || rawObs.windowComplete !== true) {
+    return makeInvalidPointerObservation(reasons);
+  }
+
+  return {
+    version: 1,
+    observationValid: true,
+    windowComplete: true,
+    invalidReasons: [],
+    observedExternalMouseEvents: ext,
+    observedOwnMouseEchoEvents: own,
+    controlEpochDelta: epDelta,
+    netCursorDisplacement: netDisp,
+  };
+}
 
 function createComputerUseController(deps = {}) {
   const {
@@ -48,9 +221,15 @@ function createComputerUseController(deps = {}) {
     addonPath = null,
     backendOverride = null,
     hudAutoHideMs = HUD_AUTO_HIDE_MS,
+    preemptStopGraceMs = PREEMPT_STOP_GRACE_MS,
     cursorAutoHideMs = CURSOR_AUTO_HIDE_MS,
+    visualHoldOrphanTimeoutMs = DEFAULT_VISUAL_HOLD_ORPHAN_TIMEOUT_MS,
     screenshotComposeDelayMs = DEFAULT_SCREENSHOT_COMPOSE_DELAY_MS,
+    windowFrameTrackIntervalMs = 180,
     experimentalDirectUiEnabled = false,
+    multiSessionDirectUiEnabled = false,
+    windowDirectUiEnabled = (platform === "darwin"),
+    requireExplicitSharedHardwareMode = true,
     now = () => Date.now(),
   } = deps;
 
@@ -59,12 +238,11 @@ function createComputerUseController(deps = {}) {
 
   let bridgeServer = null;
   let bridgeInfo = null;
-  let hudWindow = null;
-  let hudHideTimer = null;
-  let lastHudPayload = null;
+  let latestScreenshotSeq = 0;
   let cursorWindow = null;
   let cursorBoundsKey = "";
   let cursorHideTimer = null;
+  let cursorVisible = false;
   let lastCursorPayload = null;
   let lastActivity = null;
   let destroyed = false;
@@ -80,6 +258,294 @@ function createComputerUseController(deps = {}) {
   let screenListenersBound = false;
   let powerListenersBound = false;
   const cancelledTaskIds = new Set();
+  const activeVisualHolds = new Map(); // key -> { key, display, label, command, orderSeq, updatedAt, orphanTimer }
+  const clearedVisualHoldKeys = new Set();
+  const inFlightScreenshotVisualKeys = new Map(); // key -> count
+  let screenshotSuppressionDepth = 0;
+  let suppressionWaveHudGen = 0;
+  let suppressionWaveActionSeq = 0;
+  let suppressionWaveFrameSeq = 0;
+  let suppressionWaveToggleGen = 0;
+  let suppressionWaveGlobalCancelEpoch = 0;
+  let pendingLegacyScreenshotRestore = null; // metadata-only (NEVER holds image/base64)
+  let visualHoldOrderSeq = 0;
+  let visualEpoch = 0;
+
+  function invalidatePendingScreenshotRestore() {
+    pendingLegacyScreenshotRestore = null;
+  }
+
+  function getLatestVisualHoldEntry() {
+    let latest = null;
+    for (const entry of activeVisualHolds.values()) {
+      if (!latest || (entry.orderSeq || 0) >= (latest.orderSeq || 0)) {
+        latest = entry;
+      }
+    }
+    return latest;
+  }
+
+  function getLatestVisualHoldKey() {
+    const latest = getLatestVisualHoldEntry();
+    return latest ? latest.key : null;
+  }
+
+  function canSyncActiveVisualHud() {
+    return Boolean(
+      !destroyed &&
+      readEnabledSetting() &&
+      activeVisualHolds.size > 0 &&
+      !activeInputTask &&
+      !(typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) &&
+      !Boolean(directUiSessions?.hasInFlightOps?.()) &&
+      screenshotSuppressionDepth === 0 &&
+      hud.getMode() === "active",
+    );
+  }
+
+  function rememberClearedVisualKey(key) {
+    if (!key) return;
+    clearedVisualHoldKeys.add(key);
+    while (clearedVisualHoldKeys.size > MAX_CLEARED_VISUAL_HOLD_KEYS) {
+      const oldest = clearedVisualHoldKeys.values().next().value;
+      if (oldest === undefined) break;
+      clearedVisualHoldKeys.delete(oldest);
+    }
+  }
+
+  function deleteVisualHoldEntry(key) {
+    const entry = activeVisualHolds.get(key);
+    if (!entry) return false;
+    if (entry.orphanTimer) {
+      clearTimeout(entry.orphanTimer);
+      entry.orphanTimer = null;
+    }
+    activeVisualHolds.delete(key);
+    return true;
+  }
+
+  function clearAllVisualHolds(_reason = "") {
+    visualEpoch += 1;
+    invalidatePendingScreenshotRestore();
+    if (activeVisualHolds.size === 0) return;
+    for (const entry of activeVisualHolds.values()) {
+      if (entry.orphanTimer) {
+        clearTimeout(entry.orphanTimer);
+        entry.orphanTimer = null;
+      }
+    }
+    activeVisualHolds.clear();
+  }
+
+  function armVisualHoldOrphanTimer(key, entry) {
+    if (entry.orphanTimer) {
+      clearTimeout(entry.orphanTimer);
+      entry.orphanTimer = null;
+    }
+    const orphanMs = Number(visualHoldOrphanTimeoutMs);
+    if (Number.isFinite(orphanMs) && orphanMs > 0) {
+      entry.orphanTimer = setTimeout(() => {
+        if (activeVisualHolds.get(key) !== entry) return;
+        const latestBeforeExpire = getLatestVisualHoldKey();
+        const expiredDispId = entry.display?.display_id != null ? String(entry.display.display_id) : null;
+        activeVisualHolds.delete(key);
+        if (
+          !destroyed &&
+          activeVisualHolds.size === 0 &&
+          !activeInputTask &&
+          !directUiSessions?.hasInFlightOps?.() &&
+          !hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId()) &&
+          screenshotSuppressionDepth === 0 &&
+          hud.getMode() === "active"
+        ) {
+          hud.hideAll("visual_hold_orphan_timeout");
+        } else if (
+          canSyncActiveVisualHud() &&
+          (latestBeforeExpire === key || (expiredDispId !== null && expiredDispId === hud.getActiveDisplayId()))
+        ) {
+          restoreHudFromRemainingVisualHolds();
+        }
+      }, orphanMs);
+      entry.orphanTimer.unref?.();
+    }
+  }
+
+  function touchExistingVisualHoldOrphanTimer(visualHold) {
+    if (!visualHold || destroyed || !readEnabledSetting()) return false;
+    if (clearedVisualHoldKeys.has(visualHold.key)) return false;
+    const existing = activeVisualHolds.get(visualHold.key);
+    if (!existing) return false;
+    existing.updatedAt = now();
+    armVisualHoldOrphanTimer(visualHold.key, existing);
+    return true;
+  }
+
+  function acquireOrRefreshVisualHold(visualHold, { display, label, command, orderSeq, mode = "shared_hardware", bindingId = null } = {}) {
+    if (!visualHold || destroyed || !readEnabledSetting()) return false;
+    if (clearedVisualHoldKeys.has(visualHold.key)) return false;
+    const nextOrderSeq = Number.isInteger(orderSeq) && orderSeq > 0 ? orderSeq : ++visualHoldOrderSeq;
+    const existing = activeVisualHolds.get(visualHold.key);
+    if (existing && nextOrderSeq < (existing.orderSeq || 0)) {
+      // A newer action in the same segment already committed: refresh orphan timer in-place without downgrading display/label/order.
+      existing.updatedAt = now();
+      armVisualHoldOrphanTimer(visualHold.key, existing);
+      return true;
+    }
+    if (existing && existing.orphanTimer) {
+      clearTimeout(existing.orphanTimer);
+      existing.orphanTimer = null;
+    }
+    const entry = {
+      key: visualHold.key,
+      display: display || null,
+      label: String(label || ""),
+      command: command || null,
+      mode: mode === "independent" ? "independent" : "shared_hardware",
+      bindingId: bindingId ? String(bindingId) : null,
+      orderSeq: nextOrderSeq,
+      updatedAt: now(),
+      orphanTimer: null,
+    };
+    armVisualHoldOrphanTimer(visualHold.key, entry);
+    activeVisualHolds.set(visualHold.key, entry);
+    return true;
+  }
+
+  function clearSharedVisualHolds(_reason = "user_preempted") {
+    let removed = 0;
+    for (const [key, entry] of [...activeVisualHolds.entries()]) {
+      if (entry.mode !== "independent") {
+        deleteVisualHoldEntry(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  function clearVisualHoldsForBinding(bindingId, _reason = "binding_cleared") {
+    if (!bindingId) return 0;
+    const bid = String(bindingId);
+    let removed = 0;
+    for (const [key, entry] of [...activeVisualHolds.entries()]) {
+      if (entry.bindingId === bid) {
+        deleteVisualHoldEntry(key);
+        removed += 1;
+      }
+    }
+    if (
+      removed > 0 &&
+      !destroyed &&
+      activeVisualHolds.size === 0 &&
+      !activeInputTask &&
+      !directUiSessions?.hasInFlightOps?.() &&
+      !hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId()) &&
+      screenshotSuppressionDepth === 0 &&
+      hud.getMode() === "active"
+    ) {
+      hud.hideAll("visual_clear");
+    } else if (removed > 0 && canSyncActiveVisualHud()) {
+      restoreHudFromRemainingVisualHolds();
+    }
+    return removed;
+  }
+
+  function hasIndependentVisualHolds() {
+    for (const entry of activeVisualHolds.values()) {
+      if (entry.mode === "independent") return true;
+    }
+    return false;
+  }
+
+  function restoreHudFromRemainingVisualHolds() {
+    if (
+      destroyed ||
+      !readEnabledSetting() ||
+      activeVisualHolds.size === 0 ||
+      activeInputTask ||
+      (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+      directUiSessions?.hasInFlightOps?.() ||
+      screenshotSuppressionDepth > 0 ||
+      hud.getMode() === "preempt_grace"
+    ) {
+      return false;
+    }
+    const latest = getLatestVisualHoldEntry();
+    if (!latest) return false;
+    let targetDisp = latest.display;
+    if (targetDisp && screen) {
+      const resolved = resolveDisplay(screen, targetDisp.display_id);
+      if (resolved.ok) targetDisp = resolved.display;
+    } else if (screen) {
+      const resolved = resolveDisplay(screen, null);
+      if (resolved.ok) targetDisp = resolved.display;
+    }
+    if (!targetDisp) return false;
+    showHudActivity(latest.label || "AI 正在操作桌面", targetDisp, latest.command || "screenshot", {
+      holdWhileInFlight: true,
+      borderMode: latest.mode === "independent" ? "stop_only" : "fullscreen",
+    });
+    return true;
+  }
+
+  function clearVisualHold(rawSpec) {
+    let ident = null;
+    if (rawSpec && typeof rawSpec === "object") {
+      if (typeof rawSpec.key === "string" && rawSpec.accountId && rawSpec.conversationId && rawSpec.runId && rawSpec.visualId) {
+        ident = normalizeVisualHoldIdentity(
+          { account_id: rawSpec.accountId, conversation_id: rawSpec.conversationId },
+          rawSpec.runId,
+          rawSpec.visualId,
+        );
+      } else {
+        ident = normalizeVisualHoldIdentity(
+          rawSpec.session_owner !== undefined ? rawSpec.session_owner : rawSpec.sessionOwner,
+          rawSpec.run_id !== undefined ? rawSpec.run_id : rawSpec.runId,
+          rawSpec.computer_use_visual_id !== undefined ? rawSpec.computer_use_visual_id : rawSpec.computerUseVisualId,
+        );
+      }
+    }
+    if (!ident) {
+      return { ok: false, errorCode: "invalid_visual_clear_request" };
+    }
+
+    rememberClearedVisualKey(ident.key);
+    const latestBeforeDelete = getLatestVisualHoldKey();
+    const deletedEntry = activeVisualHolds.get(ident.key) || null;
+    const deletedDispId = deletedEntry?.display?.display_id != null ? String(deletedEntry.display.display_id) : null;
+    const existed = deleteVisualHoldEntry(ident.key);
+    const matchedInFlightInput = Boolean(activeInputTask && activeInputTask.visualHoldKey === ident.key);
+    const matchedInFlightShot = (inFlightScreenshotVisualKeys.get(ident.key) || 0) > 0;
+    const cleared = Boolean(existed || matchedInFlightInput || matchedInFlightShot);
+
+    if (existed && deletedEntry?.bindingId) {
+      sessionPointers?.clearSessionPointer?.(deletedEntry.bindingId);
+      sessionPointers?.clearSessionWindowFrame?.(deletedEntry.bindingId);
+      if (deletedDispId) {
+        hideIdleSecondaryHudsForDisplay(deletedDispId, "visual_clear");
+      }
+      syncStopOnlyHudsForIndependentSessions("visual_clear");
+    }
+
+    if (
+      existed &&
+      !destroyed &&
+      activeVisualHolds.size === 0 &&
+      !activeInputTask &&
+      !directUiSessions?.hasInFlightOps?.() &&
+      !hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId()) &&
+      screenshotSuppressionDepth === 0 &&
+      hud.getMode() === "active"
+    ) {
+      hud.hideAll("visual_clear");
+    } else if (
+      existed &&
+      canSyncActiveVisualHud() &&
+      (latestBeforeDelete === ident.key || (deletedDispId !== null && deletedDispId === hud.getActiveDisplayId()))
+    ) {
+      restoreHudFromRemainingVisualHolds();
+    }
+    return { ok: true, cleared };
+  }
 
   function rememberCancelledTaskId(taskId) {
     const id = String(taskId || "").trim();
@@ -92,6 +558,429 @@ function createComputerUseController(deps = {}) {
     }
   }
 
+  let directUiSessions = null;
+  let backend = null;
+  let sessionPointers = null;
+  const secondaryHudsByDisplayId = new Map(); // displayId -> createComputerUseHud instance (multi-display independent HUD/Stop!)
+  const hudByOpId = new Map(); // opId -> hud instance owning that op
+
+  function extractClickThroughHandle(win) {
+    if (!win || win.isDestroyed?.() || typeof win.getNativeWindowHandle !== "function") return 0;
+    try {
+      const buf = win.getNativeWindowHandle();
+      if (!Buffer.isBuffer(buf) || buf.length < 4) return 0;
+      if (buf.length >= 8) {
+        const v = Number(buf.readBigUInt64LE(0));
+        return Number.isSafeInteger(v) && v > 0 ? v : 0;
+      }
+      const v = buf.readUInt32LE(0);
+      return Number.isSafeInteger(v) && v > 0 ? v : 0;
+    } catch (_e) {
+      return 0;
+    }
+  }
+
+  function syncClickThroughOverlayHwnds() {
+    if (destroyed || !backend || typeof backend.setClickThroughOverlayWindowIds !== "function") return;
+    const ids = [];
+    const collectFromHud = (h) => {
+      const hIds = typeof h?.getClickThroughOverlayWindowIds === "function"
+        ? h.getClickThroughOverlayWindowIds()
+        : [];
+      for (const id of hIds) {
+        if (Number.isSafeInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
+      }
+    };
+    collectFromHud(hud);
+    for (const secHud of secondaryHudsByDisplayId.values()) {
+      collectFromHud(secHud);
+    }
+    const ptrIds = typeof sessionPointers?.getClickThroughOverlayWindowIds === "function"
+      ? sessionPointers.getClickThroughOverlayWindowIds()
+      : [];
+    for (const id of ptrIds) {
+      if (Number.isSafeInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
+    }
+    const cursorId = extractClickThroughHandle(cursorWindow);
+    if (cursorId > 0 && !ids.includes(cursorId)) ids.push(cursorId);
+    try {
+      backend.setClickThroughOverlayWindowIds(ids);
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
+  function hasVisualHoldOnDisplay(dispId) {
+    for (const entry of activeVisualHolds.values()) {
+      const dId = entry.display?.display_id != null ? String(entry.display.display_id) : "primary";
+      if (dId === dispId) return true;
+    }
+    return false;
+  }
+
+  function hasActiveIndependentFrameOnDisplay(dispId) {
+    if (!dispId) return false;
+    const list = sessionPointers?.getActiveFrameDisplays?.() || [];
+    return list.includes(String(dispId));
+  }
+
+  function resolveDisplayForWindowBounds(bounds) {
+    const { displays } = collectDisplays(screen);
+    if (!bounds || typeof bounds !== "object" || displays.length === 0) {
+      return displays.find((d) => d.is_primary) || displays[0] || null;
+    }
+    const cx = (Number(bounds.x) || 0) + (Number(bounds.width) || 0) / 2;
+    const cy = (Number(bounds.y) || 0) + (Number(bounds.height) || 0) / 2;
+    for (const d of displays) {
+      if (
+        cx >= d.origin_x &&
+        cx < d.origin_x + d.logical_width &&
+        cy >= d.origin_y &&
+        cy < d.origin_y + d.logical_height
+      ) {
+        return d;
+      }
+    }
+    return displays.find((d) => d.is_primary) || displays[0] || null;
+  }
+
+  function collectOwnOverlayWindowIds() {
+    const ids = [];
+    const addFrom = (arr) => {
+      for (const id of Array.isArray(arr) ? arr : []) {
+        if (Number.isSafeInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
+      }
+    };
+    addFrom(hud?.getClickThroughOverlayWindowIds?.());
+    for (const sec of secondaryHudsByDisplayId.values()) {
+      addFrom(sec?.getClickThroughOverlayWindowIds?.());
+    }
+    addFrom(sessionPointers?.getClickThroughOverlayWindowIds?.());
+    const cursorId = extractClickThroughHandle(cursorWindow);
+    if (cursorId > 0 && !ids.includes(cursorId)) ids.push(cursorId);
+    return ids;
+  }
+
+  function buildWindowFrameDisplayContext(bounds, preferredDisplayId = null) {
+    const { displays } = collectDisplays(screen);
+    let preferredDisplay = bounds ? resolveDisplayForWindowBounds(bounds) : null;
+    if (!preferredDisplay && preferredDisplayId) {
+      const resolved = resolveDisplay(screen, preferredDisplayId);
+      if (resolved.ok) preferredDisplay = resolved.display;
+    }
+    if (!preferredDisplay && displays.length > 0) {
+      preferredDisplay = displays.find((d) => d.is_primary) || displays[0] || null;
+    }
+    return { displays, preferredDisplay };
+  }
+
+  function syncStopOnlyHudsForIndependentSessions(reason = "independent_window_sync") {
+    if (destroyed || !readEnabledSetting() || screenshotSuppressionDepth > 0) return;
+    const activeFrameDispIds = new Set(sessionPointers?.getActiveFrameDisplays?.() || []);
+    const { displays } = collectDisplays(screen);
+    const dispById = new Map();
+    for (const d of displays) {
+      dispById.set(String(d.display_id ?? "primary"), d);
+    }
+
+    // Ensure every display hosting an active independent window border or occluded/minimized status chip
+    // has a clickable Emergency Stop dock WITHOUT turning on a fullscreen border!
+    for (const dispId of activeFrameDispIds) {
+      const targetDisp = dispById.get(dispId);
+      if (!targetDisp) continue;
+      let targetHud = null;
+      if (hud.getActiveDisplayId() === dispId || (hud.getMode() === "hidden" && !activeInputTask)) {
+        targetHud = hud;
+      } else {
+        targetHud = getOrCreateSecondaryHudForDisplay(dispId);
+      }
+      if (targetHud.getMode() === "preempt_grace") continue;
+      if (targetHud.getMode() === "hidden") {
+        targetHud.showActive("AI 窗口独立模式", targetDisp, "bind_window", {
+          holdWhileInFlight: true,
+          borderMode: "stop_only",
+        });
+      }
+    }
+
+    // Hide idle stop_only HUDs on displays that no longer have any active independent frame, visual hold, or in-flight op.
+    const primaryHudDispId = hud.getActiveDisplayId();
+    if (
+      hud.getMode() === "active" &&
+      hud.getObservationInternal().border_mode === "stop_only" &&
+      !activeInputTask &&
+      hud.getActiveScopedCount() === 0 &&
+      !hasVisualHoldOnDisplay(primaryHudDispId) &&
+      !activeFrameDispIds.has(primaryHudDispId)
+    ) {
+      hud.hideAll(reason);
+    }
+
+    for (const [dId, sec] of secondaryHudsByDisplayId.entries()) {
+      if (
+        sec.getMode() === "active" &&
+        sec.getActiveScopedCount() === 0 &&
+        !hasVisualHoldOnDisplay(dId) &&
+        !activeFrameDispIds.has(dId)
+      ) {
+        sec.hideAll(reason);
+      }
+    }
+  }
+
+  let windowFrameTrackerTimer = null;
+  let windowFrameTrackerInFlight = false;
+  let windowFrameTrackerGen = 0;
+
+  function stopWindowFrameTracker() {
+    windowFrameTrackerGen += 1;
+    if (windowFrameTrackerTimer) {
+      clearTimeout(windowFrameTrackerTimer);
+      windowFrameTrackerTimer = null;
+    }
+    windowFrameTrackerInFlight = false;
+  }
+
+  function ensureWindowFrameTrackerRunning() {
+    if (destroyed || !readEnabledSetting()) {
+      stopWindowFrameTracker();
+      return;
+    }
+    if (typeof backend?.queryWindowsVisibility !== "function") return;
+    const intervalMs = Number(windowFrameTrackIntervalMs);
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    const bindings = directUiSessions?.listActiveProductBindingsInternal?.() || [];
+    if (bindings.length === 0) {
+      stopWindowFrameTracker();
+      return;
+    }
+    if (windowFrameTrackerTimer || windowFrameTrackerInFlight) return;
+    windowFrameTrackerTimer = setTimeout(() => {
+      windowFrameTrackerTimer = null;
+      void runWindowFrameTrackerTick();
+    }, intervalMs);
+    windowFrameTrackerTimer.unref?.();
+  }
+
+  async function runWindowFrameTrackerTick() {
+    if (destroyed || !readEnabledSetting() || windowFrameTrackerInFlight) return;
+    const bindings = directUiSessions?.listActiveProductBindingsInternal?.() || [];
+    if (bindings.length === 0) {
+      stopWindowFrameTracker();
+      return;
+    }
+    if (screenshotSuppressionDepth > 0) {
+      ensureWindowFrameTrackerRunning();
+      return;
+    }
+    const myGen = windowFrameTrackerGen;
+    windowFrameTrackerInFlight = true;
+    try {
+      const targets = bindings.map((b) => ({ pid: b.pid, windowId: b.windowId }));
+      const res = await backend.queryWindowsVisibility({
+        targets,
+        excludeWindowIds: collectOwnOverlayWindowIds(),
+      });
+      if (destroyed || !readEnabledSetting() || myGen !== windowFrameTrackerGen || screenshotSuppressionDepth > 0) {
+        return;
+      }
+      const visRows = res?.ok
+        ? (Array.isArray(res.windows) ? res.windows : (Array.isArray(res.results) ? res.results : null))
+        : null;
+      if (!visRows) return;
+      const byKey = new Map();
+      for (const r of visRows) {
+        byKey.set(`${Number(r.pid)}:${Number(r.window_id)}`, r);
+      }
+      const currentBindings = directUiSessions?.listActiveProductBindingsInternal?.() || [];
+      const curFrameSnap = sessionPointers?.getWindowFramesSnapshotInternal?.();
+      const curFramesByBid = new Map((curFrameSnap?.frames || []).map((f) => [f.binding_id, f]));
+      const { displays } = collectDisplays(screen);
+
+      for (const b of currentBindings) {
+        const vis = byKey.get(`${b.pid}:${b.windowId}`);
+        if (!vis) continue;
+        if (!vis.exists || vis.visibility_reason === "window_closed") {
+          sessionPointers?.clearSessionPointer?.(b.bindingId);
+          sessionPointers?.clearSessionWindowFrame?.(b.bindingId);
+          clearVisualHoldsForBinding(b.bindingId, "window_closed");
+          continue;
+        }
+        const liveBounds = vis.bounds && Number(vis.bounds.width) > 0 && Number(vis.bounds.height) > 0
+          ? vis.bounds
+          : b.bounds;
+        const liveOccluders = Array.isArray(vis.occluder_rects) ? vis.occluder_rects : [];
+        const liveEdgeSegs = Array.isArray(vis.visible_edge_segments) ? vis.visible_edge_segments : null;
+        const liveGlowSegs = Array.isArray(vis.glow_edge_segments) ? vis.glow_edge_segments : null;
+        const preferredDisplay = resolveDisplayForWindowBounds(liveBounds)
+          || (b.displayId ? resolveDisplay(screen, b.displayId).display : null)
+          || displays.find((d) => d.is_primary)
+          || displays[0]
+          || null;
+        const nextDisplayId = preferredDisplay ? String(preferredDisplay.display_id) : b.displayId;
+        directUiSessions?.updateProductBindingGeometryInternal?.(b.bindingId, {
+          bounds: liveBounds,
+          displayId: nextDisplayId,
+          visibleOnScreen: Boolean(vis.visible_on_screen),
+          visibilityReason: vis.visibility_reason || (vis.visible_on_screen ? "visible" : "window_minimized_or_offscreen"),
+          occluderRects: liveOccluders,
+          visibleEdgeSegments: liveEdgeSegs,
+          glowEdgeSegments: liveGlowSegs,
+        });
+        const prevFrame = curFramesByBid.get(b.bindingId);
+        // Only update frames that are currently tracked (if a visual_clear explicitly hid this session's frame,
+        // don't resurrect it unless a new bind/observe/action runs!).
+        if (!prevFrame) continue;
+        sessionPointers?.updateSessionWindowFrame?.(b.bindingId, {
+          bounds: liveBounds,
+          phase: prevFrame.phase || "bound",
+          visibleOnScreen: Boolean(vis.visible_on_screen),
+          visibilityReason: vis.visibility_reason || (vis.visible_on_screen ? "visible" : "window_minimized_or_offscreen"),
+          occluderRects: liveOccluders,
+          visibleEdgeSegments: liveEdgeSegs,
+          glowEdgeSegments: liveGlowSegs,
+          displays,
+          preferredDisplay,
+        });
+      }
+      syncStopOnlyHudsForIndependentSessions("window_visibility_sync");
+    } catch (_e) {
+      /* fail gracefully; next tick retries while bindings remain active */
+    } finally {
+      windowFrameTrackerInFlight = false;
+      if (!destroyed && readEnabledSetting() && myGen === windowFrameTrackerGen) {
+        const remaining = directUiSessions?.listActiveProductBindingsInternal?.() || [];
+        if (remaining.length > 0) {
+          ensureWindowFrameTrackerRunning();
+        } else {
+          stopWindowFrameTracker();
+        }
+      }
+    }
+  }
+
+  function restoreBoundWindowFramesAfterScreenshot() {
+    if (destroyed || !readEnabledSetting() || screenshotSuppressionDepth > 0) return;
+    const bindings = directUiSessions?.listActiveProductBindingsInternal?.() || [];
+    if (bindings.length === 0) return;
+    const { displays } = collectDisplays(screen);
+    for (const b of bindings) {
+      const preferredDisplay = resolveDisplayForWindowBounds(b.bounds)
+        || (b.displayId ? resolveDisplay(screen, b.displayId).display : null)
+        || displays.find((d) => d.is_primary)
+        || displays[0]
+        || null;
+      sessionPointers?.updateSessionWindowFrame?.(b.bindingId, {
+        bounds: b.bounds,
+        phase: b.phase || "bound",
+        actionName: b.actionName || null,
+        visibleOnScreen: b.lastVisibleOnScreen !== false,
+        visibilityReason: b.lastVisibilityReason || (b.lastVisibleOnScreen !== false ? "visible" : "window_minimized_or_offscreen"),
+        occluderRects: Array.isArray(b.lastOccluderRects) ? b.lastOccluderRects : [],
+        visibleEdgeSegments: Array.isArray(b.lastVisibleEdgeSegments) ? b.lastVisibleEdgeSegments : null,
+        glowEdgeSegments: Array.isArray(b.lastGlowEdgeSegments) ? b.lastGlowEdgeSegments : null,
+        displays,
+        preferredDisplay,
+      });
+    }
+    syncStopOnlyHudsForIndependentSessions("screenshot_restore");
+    ensureWindowFrameTrackerRunning();
+  }
+
+  function getOrCreateSecondaryHudForDisplay(dispId) {
+    let sec = secondaryHudsByDisplayId.get(dispId);
+    if (sec) return sec;
+    sec = createComputerUseHud({
+      BrowserWindow,
+      platform,
+      appRoot,
+      isEnabled: () => !destroyed && supported && readEnabledSetting(),
+      isDestroyed: () => destroyed,
+      isDark: () => Boolean(effectiveAppearanceIsDark()),
+      isActionInFlight: () => false,
+      isScopedDirectUiActive: () => sec.getActiveScopedCount() > 0,
+      hasVisualHold: () => hasVisualHoldOnDisplay(dispId) || hasActiveIndependentFrameOnDisplay(dispId),
+      onClickThroughOverlayWindowsChanged: syncClickThroughOverlayHwnds,
+      hudAutoHideMs,
+      preemptStopGraceMs,
+    });
+    secondaryHudsByDisplayId.set(dispId, sec);
+    return sec;
+  }
+
+  function resolveHudForDisplay(targetDisp, allowMultiDisplay = false) {
+    if (!allowMultiDisplay || !targetDisp || typeof targetDisp !== "object") {
+      return hud;
+    }
+    const dispId = targetDisp.display_id != null ? String(targetDisp.display_id) : "primary";
+    if (hud.getMode() === "hidden" || hud.getActiveDisplayId() === dispId) {
+      return hud;
+    }
+    return getOrCreateSecondaryHudForDisplay(dispId);
+  }
+
+  function hideAllHuds(reason) {
+    hud.hideAll(reason);
+    for (const sec of secondaryHudsByDisplayId.values()) {
+      sec.hideAll(reason);
+    }
+    hudByOpId.clear();
+  }
+
+  function hideIdleSecondaryHudsForDisplay(dispId, reason) {
+    const sec = secondaryHudsByDisplayId.get(dispId);
+    if (!sec) return;
+    if (
+      sec.getActiveScopedCount() === 0 &&
+      !hasVisualHoldOnDisplay(dispId) &&
+      !hasActiveIndependentFrameOnDisplay(dispId) &&
+      sec.getMode() === "active"
+    ) {
+      sec.hideAll(reason);
+    }
+  }
+
+  function resolveDisplayForScreenPoint(screenX, screenY) {
+    const { displays } = collectDisplays(screen);
+    if (displays.length === 0) return null;
+    for (const d of displays) {
+      if (
+        screenX >= d.origin_x &&
+        screenX < d.origin_x + d.logical_width &&
+        screenY >= d.origin_y &&
+        screenY < d.origin_y + d.logical_height
+      ) {
+        return d;
+      }
+    }
+    return displays.find((d) => d.is_primary) || displays[0] || null;
+  }
+
+  sessionPointers = createSessionPointerOverlayManager({
+    BrowserWindow,
+    platform,
+    appRoot,
+    isEnabled: () => !destroyed && supported && readEnabledSetting(),
+    isDestroyed: () => destroyed,
+    onClickThroughOverlayWindowsChanged: syncClickThroughOverlayHwnds,
+    now,
+  });
+
+  const hud = createComputerUseHud({
+    BrowserWindow,
+    platform,
+    appRoot,
+    isEnabled: () => !destroyed && supported && readEnabledSetting(),
+    isDestroyed: () => destroyed,
+    isDark: () => Boolean(effectiveAppearanceIsDark()),
+    isActionInFlight: () => Boolean(activeInputTask),
+    isScopedDirectUiActive: () => Boolean(directUiSessions?.hasInFlightOps?.()),
+    hasVisualHold: () => activeVisualHolds.size > 0 || hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId()),
+    onClickThroughOverlayWindowsChanged: syncClickThroughOverlayHwnds,
+    hudAutoHideMs,
+    preemptStopGraceMs,
+  });
+
   const handleBackendEvent = (ev) => {
     if (destroyed || !ev || typeof ev !== "object") return;
     if (ev.event === "user_preempted") {
@@ -99,30 +988,81 @@ function createComputerUseController(deps = {}) {
         lastObservedNativeEpoch = Number(ev.controlEpoch);
       }
       bumpFrameGeneration("user_preempted");
+      invalidatePendingScreenshotRestore();
+      const isCasualMouseMove = ev.preemptKind === "mouse_move";
+      const removedSharedHolds = clearSharedVisualHolds("user_preempted");
+      if (removedSharedHolds === 0 && !hasIndependentVisualHolds()) {
+        visualEpoch += 1;
+      }
       hideAiCursor();
-      const primary = resolveDisplay(screen, null);
-      recordActivity("user_preempted", {}, primary.ok ? primary.display : null, {
-        phase: "interrupted",
-        preemptKind: ev.preemptKind || "unknown",
-        retryAfterMs: ev.retryAfterMs || 0,
-      });
-      broadcastState();
+      const activeTask = activeInputTask;
+      const hadActiveTask = Boolean(activeTask);
+      const hasScopedInFlight = Boolean(directUiSessions?.hasInFlightOps?.());
+      const hasIndepHolds = hasIndependentVisualHolds();
+
+      // ALWAYS drain the bounded native critical takeover ring when scoped ops are in-flight:
+      // - Pure casual mouse_move NEVER enters the native critical ring, so drain sees 0 signals & aborts 0 ops.
+      // - Click/scroll A followed rapidly by mouse_move C may arrive with preemptKind==="mouse_move" on TSFN,
+      //   yet the critical ring STILL holds the unconsumed click/scroll A and MUST be drained!
+      if (hasScopedInFlight) {
+        // Window-level human priority (pointer -> hit-tested window + foreground; keyboard -> event-time target
+        // window when reliably attributable, or safe refusal when unattributable!).
+        void directUiSessions.handlePhysicalInputForActiveOps(ev).catch(() => {});
+      }
+
+      // Only trigger global shared HUD preempt_grace when:
+      // - a shared hardware task was active, OR
+      // - no independent window-scoped ops/holds/bound frames remain to keep alive!
+      const hasBoundFrames = (sessionPointers?.getActiveFrameDisplays?.().length || 0) > 0;
+      if (hadActiveTask || (!hasScopedInFlight && !hasIndepHolds && !hasBoundFrames)) {
+        hud.onUserPreempted();
+      } else if (removedSharedHolds > 0 && canSyncActiveVisualHud()) {
+        restoreHudFromRemainingVisualHolds();
+      }
+      // Decouple safety preemption from heavy UI state broadcasts:
+      // - Idle physical input: ZERO getStatus/readWindowCloseSetting/getAllDisplays/state-changed IPC/timers.
+      // - Busy physical input: record interruption & broadcast state ONCE per interrupted activeInputTask.
+      if (hadActiveTask && !activeTask.userPreemptNotified) {
+        activeTask.userPreemptNotified = true;
+        recordActivityOnly("user_preempted", {}, {
+          phase: "interrupted",
+          preemptKind: ev.preemptKind || "unknown",
+          retryAfterMs: ev.retryAfterMs || 0,
+        });
+        broadcastState();
+      }
     } else if (ev.event === "listener_fault") {
       if (Number.isFinite(Number(ev.controlEpoch)) && Number(ev.controlEpoch) > lastObservedNativeEpoch) {
         lastObservedNativeEpoch = Number(ev.controlEpoch);
       }
       bumpFrameGeneration("listener_fault");
+      stopWindowFrameTracker();
+      clearAllVisualHolds("listener_fault");
       hideAiCursor();
-      const primary = resolveDisplay(screen, null);
-      recordActivity("listener_fault", {}, primary.ok ? primary.display : null, {
-        phase: "fault",
-        errorCode: ev.errorCode || "input_listener_unavailable",
-      });
+      sessionPointers?.clearAllPointers?.("listener_fault");
+      const activeTask = activeInputTask;
+      const hadActiveTask = Boolean(activeTask);
+      if (directUiSessions) {
+        void directUiSessions.invalidateAllBindingsAndCancel("listener_fault").catch(() => {});
+      }
+      hud.onListenerFault();
+      for (const sec of secondaryHudsByDisplayId.values()) {
+        sec.onListenerFault();
+      }
+      if (hadActiveTask && !activeTask.listenerFaultNotified) {
+        activeTask.listenerFaultNotified = true;
+        recordActivityOnly("listener_fault", {}, {
+          phase: "fault",
+          errorCode: ev.errorCode || "input_listener_unavailable",
+        });
+      }
       broadcastState();
     }
   };
 
-  const backend = backendOverride || (
+  backend = (typeof backendOverride === "function"
+    ? backendOverride({ onEvent: handleBackendEvent })
+    : backendOverride) || (
     platform === "darwin"
       ? createMacosComputerUseBackend({
           desktopCapturer,
@@ -167,15 +1107,29 @@ function createComputerUseController(deps = {}) {
   const onDisplayChanged = () => {
     if (destroyed) return;
     bumpFrameGeneration("display_changed");
+    stopWindowFrameTracker();
+    clearAllVisualHolds("display_changed");
     refreshTopologyFence();
     hideAiCursor();
+    sessionPointers?.clearAllPointers?.("display_changed");
+    if (directUiSessions) {
+      void directUiSessions.invalidateAllBindingsAndCancel("display_changed").catch(() => {});
+    }
+    hideAllHuds("display_changed");
     broadcastState();
   };
 
   const onPowerLockOrSuspend = () => {
     if (destroyed) return;
     bumpFrameGeneration("power_lock_or_suspend");
+    stopWindowFrameTracker();
+    clearAllVisualHolds("session_locked");
     hideAiCursor();
+    sessionPointers?.clearAllPointers?.("session_locked");
+    if (directUiSessions) {
+      void directUiSessions.invalidateAllBindingsAndCancel("session_locked").catch(() => {});
+    }
+    hideAllHuds("power_lock_or_suspend");
     void cancelActiveInput("", "session_locked").catch(() => {});
     broadcastState();
   };
@@ -254,9 +1208,16 @@ function createComputerUseController(deps = {}) {
     if (!next) {
       // Immediately invalidate any in-flight task suspended in safety-gate await (P0-A)
       globalCancelEpoch += 1;
+      stopWindowFrameTracker();
+      clearAllVisualHolds("disabled");
+      sessionPointers?.clearAllPointers?.("disabled");
+      hideAllHuds("disabled");
       if (activeInputTask) {
         activeInputTask.cancelled = true;
         activeInputTask.cancelReason = "disabled";
+      }
+      if (directUiSessions) {
+        void directUiSessions.invalidateAllBindingsAndCancel("disabled").catch(() => {});
       }
       // Ordered shutdown: stopMonitor on Windows sends emergency-release + shutdown with grace;
       // on macOS signal cancel + release then stop monitor ONLY if user hasn't re-enabled (P1-1).
@@ -287,7 +1248,7 @@ function createComputerUseController(deps = {}) {
           /* ignore */
         }
       }
-      hideHud();
+      hideHud("disabled");
       hideAiCursor();
     } else {
       try {
@@ -401,6 +1362,36 @@ function createComputerUseController(deps = {}) {
       foreground_window: backendStatus?.foregroundWindow || null,
       permissions: backendStatus,
       displays,
+      window_direct_ui_supported: Boolean(
+        windowDirectUiEnabled &&
+        typeof backend?.supportsWindowDirectUi === "function" &&
+        backend.supportsWindowDirectUi(),
+      ),
+      default_control_mode: windowDirectUiEnabled ? "independent_window" : "shared_hardware",
+      explicit_shared_hardware_required: Boolean(requireExplicitSharedHardwareMode),
+      window_borders_summary: (() => {
+        const snap = sessionPointers?.getWindowFramesSnapshotInternal?.();
+        if (!snap) {
+          return { tracked_frame_count: 0, visible_frame_count: 0, occluded_or_minimized_count: 0, frames: [] };
+        }
+        return {
+          tracked_frame_count: snap.tracked_frame_count,
+          visible_frame_count: snap.visible_frame_count,
+          occluded_or_minimized_count: snap.occluded_or_minimized_count,
+          // Strictly privacy-safe projection: slot/color/phase/visibility/display ONLY (zero binding IDs, owners, titles, or app names!)
+          frames: snap.frames.map((f) => ({
+            slot_number: f.slot_number,
+            accent_color: f.accent_color,
+            phase: f.phase,
+            visible_on_screen: f.visible_on_screen,
+            visibility_reason: f.visibility_reason,
+            occluder_count: f.occluder_count || 0,
+            visible_edge_segment_count: f.visible_edge_segment_count || 0,
+            visible_edge_length_px: f.visible_edge_length_px || 0,
+            display_ids: [...(f.display_ids || [])],
+          })),
+        };
+      })(),
       last_activity: lastActivity,
       bridge_listening: Boolean(bridgeInfo?.url),
       checked_at: now(),
@@ -423,15 +1414,44 @@ function createComputerUseController(deps = {}) {
   }
 
   function hideAiCursor() {
+    const hadTimer = Boolean(cursorHideTimer);
+    const hadPayload = lastCursorPayload !== null;
+    if (!cursorVisible && !hadTimer && !hadPayload) {
+      return;
+    }
     clearCursorTimer();
-    if (!cursorWindow || cursorWindow.isDestroyed?.()) return;
+    lastCursorPayload = null;
+    if (!cursorVisible) {
+      return;
+    }
+    if (!cursorWindow) {
+      cursorVisible = false;
+      return;
+    }
+    let isWinDestroyed = false;
+    try {
+      isWinDestroyed = Boolean(cursorWindow.isDestroyed?.());
+    } catch (_e) {
+      isWinDestroyed = false;
+    }
+    if (isWinDestroyed) {
+      cursorWindow = null;
+      cursorBoundsKey = "";
+      cursorVisible = false;
+      return;
+    }
     try {
       if (cursorWindow.webContents && !cursorWindow.webContents.isDestroyed?.()) {
         cursorWindow.webContents.send("computer-use:cursor:update", { visible: false });
       }
-      cursorWindow.hide?.();
     } catch (_e) {
-      /* ignore */
+      /* ignore IPC error; still hide cursor window independently */
+    }
+    try {
+      cursorWindow.hide?.();
+      cursorVisible = false;
+    } catch (_e) {
+      /* keep cursorVisible=true so next hideAiCursor() retries */
     }
   }
 
@@ -477,23 +1497,32 @@ function createComputerUseController(deps = {}) {
       } catch (_e) {
         /* ignore */
       }
+      syncClickThroughOverlayHwnds();
       try {
         cursorWindow.setAlwaysOnTop?.(true, "screen-saver");
       } catch (_e) {
         /* ignore */
       }
       try {
-        cursorWindow.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true });
+        cursorWindow.setVisibleOnAllWorkspaces?.(
+          true,
+          platform === "darwin"
+            ? { visibleOnFullScreen: true, skipTransformProcessType: true }
+            : { visibleOnFullScreen: true },
+        );
       } catch (_e) {
         /* ignore */
       }
       cursorWindow.on?.("closed", () => {
         cursorWindow = null;
         cursorBoundsKey = "";
+        cursorVisible = false;
+        lastCursorPayload = null;
         clearCursorTimer();
+        syncClickThroughOverlayHwnds();
       });
       cursorWindow.webContents?.once?.("did-finish-load", () => {
-        if (!cursorWindow || cursorWindow.isDestroyed?.() || !lastCursorPayload) return;
+        if (!cursorWindow || !cursorVisible || !lastCursorPayload || cursorWindow.isDestroyed?.()) return;
         try {
           cursorWindow.webContents.send("computer-use:cursor:update", lastCursorPayload);
         } catch (_e) {
@@ -515,10 +1544,15 @@ function createComputerUseController(deps = {}) {
     }
 
     lastCursorPayload = { visible: true, ...payload };
+    cursorVisible = true;
     try {
       if (cursorWindow.webContents && !cursorWindow.webContents.isDestroyed?.()) {
         cursorWindow.webContents.send("computer-use:cursor:update", lastCursorPayload);
       }
+    } catch (_e) {
+      /* ignore */
+    }
+    try {
       if (typeof cursorWindow.showInactive === "function") {
         cursorWindow.showInactive();
       } else {
@@ -535,124 +1569,49 @@ function createComputerUseController(deps = {}) {
     cursorHideTimer.unref?.();
   }
 
-  // ---- Top Activity HUD ----
+  // ---- Dual-Window Activity HUD (Fullscreen Click-Through Border + Bottom-Left Stop Dock) ----
 
-  function computeHudBounds(targetDisplay) {
-    const workArea = targetDisplay?.work_area || { x: 0, y: 0, width: 1280, height: 800 };
-    const width = Math.min(HUD_WIDTH, Math.max(260, workArea.width - 32));
-    const x = Math.round(workArea.x + (workArea.width - width) / 2);
-    const y = Math.round(workArea.y + 8);
-    return { x, y, width, height: HUD_HEIGHT };
+  function hideHud(reason = "hide") {
+    hud.hideAll(reason);
   }
 
-  function clearHudTimer() {
-    if (hudHideTimer) {
-      clearTimeout(hudHideTimer);
-      hudHideTimer = null;
-    }
+  function showHudActivity(label, targetDisplay, command = null, options = {}) {
+    hud.showActive(label, targetDisplay, command, options);
   }
 
-  function hideHud() {
-    clearHudTimer();
-    if (!hudWindow || hudWindow.isDestroyed?.()) return;
-    try {
-      hudWindow.hide();
-    } catch (_e) {
-      /* ignore */
-    }
-  }
-
-  function showHudActivity(label, targetDisplay) {
-    if (destroyed || !supported || !readEnabledSetting() || typeof BrowserWindow !== "function") return;
-    const bounds = computeHudBounds(targetDisplay);
-    const dark = Boolean(effectiveAppearanceIsDark());
-
-    if (!hudWindow || hudWindow.isDestroyed?.()) {
-      hudWindow = new BrowserWindow({
-        ...bounds,
-        frame: false,
-        transparent: true,
-        resizable: false,
-        movable: false,
-        minimizable: false,
-        maximizable: false,
-        fullscreenable: false,
-        focusable: false,
-        acceptFirstMouse: true,
-        alwaysOnTop: true,
-        skipTaskbar: true,
-        show: false,
-        hasShadow: false,
-        title: "Flops AI 桌面控制",
-        webPreferences: {
-          preload: path.join(appRoot, "bridge", "computerUseHudPreload.js"),
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-          backgroundThrottling: false,
-        },
-      });
-      try {
-        hudWindow.setAlwaysOnTop?.(true, "screen-saver");
-      } catch (_e) {
-        /* ignore */
-      }
-      try {
-        hudWindow.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true });
-      } catch (_e) {
-        /* ignore */
-      }
-      hudWindow.on?.("closed", () => {
-        hudWindow = null;
-        clearHudTimer();
-      });
-      hudWindow.webContents?.once?.("did-finish-load", () => {
-        if (destroyed || !readEnabledSetting() || !hudWindow || hudWindow.isDestroyed?.() || !lastHudPayload) return;
-        try {
-          hudWindow.webContents.send("computer-use:hud:update", lastHudPayload);
-        } catch (_e) {
-          /* ignore */
-        }
-      });
-      try {
-        hudWindow.loadFile(path.join(appRoot, "bridge", "computer-use-hud.html"));
-      } catch (_e) {
-        /* ignore */
-      }
-    } else {
-      try {
-        hudWindow.setBounds(bounds);
-      } catch (_e) {
-        /* ignore */
-      }
-    }
-
-    lastHudPayload = { label, dark };
-    try {
-      if (hudWindow.webContents && !hudWindow.webContents.isDestroyed?.()) {
-        hudWindow.webContents.send("computer-use:hud:update", lastHudPayload);
-      }
-      if (typeof hudWindow.showInactive === "function") {
-        hudWindow.showInactive();
-      } else {
-        hudWindow.show();
-      }
-    } catch (_e) {
-      /* ignore */
-    }
-
-    clearHudTimer();
-    hudHideTimer = setTimeout(() => {
-      hideHud();
-    }, hudAutoHideMs);
-    hudHideTimer.unref?.();
+  function recordActivityOnly(command, args, extra = {}) {
+    const label = describeActionForHud(command, args);
+    lastActivity = { command, label, at: now(), phase: extra.phase || "start", ...extra };
+    sendToMainWindow("computer-use:activity", lastActivity);
+    return label;
   }
 
   function recordActivity(command, args, targetDisplay, extra = {}) {
-    const label = describeActionForHud(command, args);
-    lastActivity = { command, label, at: now(), phase: extra.phase || "start", ...extra };
-    showHudActivity(label, targetDisplay);
-    sendToMainWindow("computer-use:activity", lastActivity);
+    const label = recordActivityOnly(command, args, extra);
+    showHudActivity(label, targetDisplay, command, {
+      holdWhileInFlight: extra.holdWhileInFlight !== undefined ? Boolean(extra.holdWhileInFlight) : Boolean(activeInputTask),
+    });
+  }
+
+  // Internal read-only observation helpers (no IPC/HTTP exposure; never mutate state or fall back to cached status).
+  async function readLiveForegroundWindowInternal() {
+    if (destroyed || !supported || !backend || typeof backend.getForegroundWindow !== "function") {
+      return null;
+    }
+    try {
+      const fg = await backend.getForegroundWindow();
+      const pid = Number(fg?.pid);
+      if (fg && typeof fg === "object" && Number.isInteger(pid) && pid > 0) {
+        return { ...fg, pid };
+      }
+    } catch (_e) {
+      /* fail closed: never fall back to cached backend status */
+    }
+    return null;
+  }
+
+  function getHudObservationInternal() {
+    return hud.getObservationInternal();
   }
 
   function requireAuthorized() {
@@ -766,6 +1725,9 @@ function createComputerUseController(deps = {}) {
     const tid = String(taskId || "").trim();
     if (tid) {
       rememberCancelledTaskId(tid);
+      if (pendingLegacyScreenshotRestore && pendingLegacyScreenshotRestore.taskId === tid) {
+        invalidatePendingScreenshotRestore();
+      }
       // Only cancel & bump frame_generation when tid matches the currently active input task;
       // unrelated or pre-arrival task cancellations MUST NOT destroy valid screenshot generations.
       if (!activeInputTask || activeInputTask.taskId !== tid) {
@@ -781,16 +1743,31 @@ function createComputerUseController(deps = {}) {
       activeInputTask.cancelled = true;
       activeInputTask.cancelReason = reason;
     } else {
-      // Global cancel (WS disconnect / lock-screen / emergency stop): invalidate any task awaiting safety gates!
+      // Global cancel (WS disconnect / lock-screen / emergency stop): invalidate any task awaiting safety gates,
+      // clear all visual holds, AND cancel all active independent scoped Direct-UI operations!
       globalCancelEpoch += 1;
+      clearAllVisualHolds(reason);
       if (activeInputTask) {
         activeInputTask.cancelled = true;
         activeInputTask.cancelReason = reason;
+      }
+      if (directUiSessions) {
+        void directUiSessions.invalidateAllBindingsAndCancel(reason).catch(() => {});
       }
     }
 
     bumpFrameGeneration(reason);
     hideAiCursor();
+    if (!tid) {
+      hideHud(reason);
+    } else if (activeInputTask?.visualHoldKey) {
+      deleteVisualHoldEntry(activeInputTask.visualHoldKey);
+      if (activeVisualHolds.size === 0 && !directUiSessions?.hasInFlightOps?.()) {
+        hideHud(reason);
+      }
+    } else if (activeVisualHolds.size === 0 && !directUiSessions?.hasInFlightOps?.()) {
+      hideHud(reason);
+    }
     let releaseRes = { releasedInputs: [] };
     try {
       if (typeof backend?.cancelActive === "function") {
@@ -826,16 +1803,21 @@ function createComputerUseController(deps = {}) {
     const code = res.errorCode || res.error_code || "backend_error";
     if (code === "interrupted_by_user") {
       bumpFrameGeneration("interrupted_by_user");
+      clearAllVisualHolds("interrupted_by_user");
       hideAiCursor();
-      recordActivity("user_preempted", {}, targetDisplay, {
+      hud.onUserPreempted();
+      recordActivityOnly("user_preempted", {}, {
         phase: "interrupted",
         released_inputs: res.releasedInputs || [],
       });
       broadcastState();
     } else if (code === "input_listener_unavailable") {
       bumpFrameGeneration("listener_fault");
+      stopWindowFrameTracker();
+      clearAllVisualHolds("listener_fault");
       hideAiCursor();
-      recordActivity("listener_fault", {}, targetDisplay, {
+      hud.onListenerFault();
+      recordActivityOnly("listener_fault", {}, {
         phase: "fault",
         released_inputs: res.releasedInputs || [],
       });
@@ -863,10 +1845,11 @@ function createComputerUseController(deps = {}) {
       ...(res.foreground_changed !== undefined ? { foreground_changed: res.foreground_changed } : {}),
       ...(res.foreground_window_before !== undefined ? { foreground_window_before: res.foreground_window_before } : {}),
       ...(res.foreground_window_after !== undefined ? { foreground_window_after: res.foreground_window_after } : {}),
+      ...(res.pointerObservation !== undefined ? { pointerObservation: res.pointerObservation } : {}),
     };
   }
 
-  async function runGuardedInput(command, args, targetDisplay, taskId, execFn) {
+  async function runGuardedInput(command, args, targetDisplay, taskId, execFn, visualHold = null) {
     const tid = String(taskId || "").trim();
 
     // Check pre-arrival cancellation before acquiring lock
@@ -890,18 +1873,30 @@ function createComputerUseController(deps = {}) {
     }
 
     // Block all subsequent mouse/keyboard/checkbox actions BEFORE HUD, AI cursor, or backend invocation
-    // while a previously timed-out direct UI operation has not yet drained/settled (B1).
-    if (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) {
+    // while a previously timed-out direct UI operation has not yet drained/settled (B1)
+    // OR while any independent scoped Direct-UI operation is active (v2 remains strictly exclusive!).
+    if (
+      (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+      Boolean(directUiSessions?.hasActiveOps?.())
+    ) {
       return {
         ok: false,
         errorCode: "control_busy",
-        error: "前序桌面控件操作尚未排空完成，已拒绝新的桌面控制操作。",
+        error: "已有桌面控件直控操作正在执行或尚未排空，已拒绝共享键鼠操作以保持独占边界。",
         frame_generation: getFrameGeneration(),
       };
     }
 
-    const myTask = { taskId: tid, command, startedAt: now(), cancelled: false, cancelReason: "" };
+    const myTask = {
+      taskId: tid,
+      command,
+      startedAt: now(),
+      cancelled: false,
+      cancelReason: "",
+      visualHoldKey: visualHold ? visualHold.key : null,
+    };
     const startGlobalCancelEpoch = globalCancelEpoch;
+    invalidatePendingScreenshotRestore();
     activeInputTask = myTask;
     broadcastState();
     try {
@@ -948,8 +1943,24 @@ function createComputerUseController(deps = {}) {
         };
       }
 
+      const startVisualEpoch = visualEpoch;
       const raw = await execFn();
       const normalized = normalizeNativeOutcome(raw, command, targetDisplay);
+      if (
+        normalized.ok &&
+        visualHold &&
+        !destroyed &&
+        readEnabledSetting() &&
+        visualEpoch === startVisualEpoch &&
+        !clearedVisualHoldKeys.has(visualHold.key) &&
+        hud.getMode() === "active"
+      ) {
+        acquireOrRefreshVisualHold(visualHold, {
+          display: targetDisplay,
+          label: lastActivity?.label || describeActionForHud(command, args),
+          command,
+        });
+      }
       if (normalized.ok && typeof backend?.getForegroundWindow === "function") {
         try {
           const fg = await backend.getForegroundWindow();
@@ -962,6 +1973,22 @@ function createComputerUseController(deps = {}) {
     } finally {
       if (activeInputTask === myTask) {
         activeInputTask = null;
+        if (myTask.visualHoldKey && clearedVisualHoldKeys.has(myTask.visualHoldKey)) {
+          if (
+            activeVisualHolds.size === 0 &&
+            !directUiSessions?.hasInFlightOps?.() &&
+            screenshotSuppressionDepth === 0 &&
+            hud.getMode() === "active"
+          ) {
+            hud.hideAll("visual_clear");
+          } else if (canSyncActiveVisualHud()) {
+            restoreHudFromRemainingVisualHolds();
+          } else {
+            hud.onActionFinished();
+          }
+        } else {
+          hud.onActionFinished();
+        }
       }
       broadcastState();
     }
@@ -971,6 +1998,12 @@ function createComputerUseController(deps = {}) {
     const cmd = String(command || "").trim();
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
     const taskId = meta?.taskId || args.task_id || "";
+    // Visual hold identity MUST come strictly from trusted top-level envelope metadata (NEVER payload.args!).
+    const visualHold = normalizeVisualHoldIdentity(
+      meta?.sessionOwner,
+      meta?.runId,
+      meta?.computerUseVisualId,
+    );
 
     if (!supported) {
       return {
@@ -980,8 +2013,12 @@ function createComputerUseController(deps = {}) {
       };
     }
 
-    // Read-only status & display geometry (never captures pixels or injects input)
+    // Read-only status & display geometry (never captures pixels, never injects input, never lights or clears visual hold;
+    // when carrying an already-alive valid segment, refreshes only its orphan timer in-place without changing order/label/screen)
     if (cmd === "screen_info") {
+      if (visualHold) {
+        touchExistingVisualHoldOrphanTimer(visualHold);
+      }
       return getStateSnapshot();
     }
 
@@ -990,36 +2027,585 @@ function createComputerUseController(deps = {}) {
       return auth;
     }
 
+    // ---- Product Window-Scoped Independent Computer Use Commands (Zero Real-Mouse Movement) ----
+
+    if (cmd === "list_windows") {
+      if (visualHold) {
+        touchExistingVisualHoldOrphanTimer(visualHold);
+      }
+      if (!windowDirectUiEnabled || typeof backend?.listWindows !== "function") {
+        return {
+          ok: false,
+          errorCode: "window_direct_ui_unsupported",
+          error: "当前平台暂不支持独立窗口发现（Mac 需最新原生模块，Windows 待专项实现）。",
+        };
+      }
+      const listRes = await backend.listWindows({
+        excludeWindowIds: collectOwnOverlayWindowIds(),
+        maxWindows: args.max_windows,
+        includeOffscreen: Boolean(args.include_offscreen),
+      });
+      if (!listRes?.ok) return listRes;
+      const windows = (Array.isArray(listRes.windows) ? listRes.windows : []).map((w) => {
+        const disp = resolveDisplayForWindowBounds(w.bounds);
+        return {
+          window_id: w.window_id,
+          pid: w.pid,
+          app_name: w.app_name || "",
+          bundle_id: w.bundle_id || "",
+          title: w.title || "",
+          is_on_screen: Boolean(w.is_on_screen),
+          display_id: disp ? String(disp.display_id) : "",
+          bounds: w.bounds || null,
+        };
+      });
+      return {
+        ok: true,
+        mode: "independent_window",
+        ax_trusted: Boolean(listRes.axTrusted),
+        screen_recording_granted: Boolean(listRes.screenRecordingGranted),
+        filtered_sensitive_count: Number(listRes.filteredSensitiveCount) || 0,
+        windows,
+      };
+    }
+
+    if (cmd === "bind_window") {
+      if (!windowDirectUiEnabled || typeof backend?.listWindows !== "function") {
+        return {
+          ok: false,
+          errorCode: "window_direct_ui_unsupported",
+          error: "当前平台暂不支持独立窗口绑定。",
+        };
+      }
+      const reqPid = Number(args.pid);
+      const reqWinId = Number(args.window_id ?? args.window_number);
+      if (!Number.isInteger(reqPid) || reqPid <= 0 || !Number.isSafeInteger(reqWinId) || reqWinId <= 0) {
+        return {
+          ok: false,
+          errorCode: "invalid_arguments",
+          error: "bind_window requires positive integer pid and window_id from local_computer_list_windows.",
+        };
+      }
+      // Verify window exists & passes sensitive-window denylist via live native lookup!
+      // Pass exact targetPid/targetWindowId so native macOS can use O(1) kCGWindowListOptionIncludingWindow
+      // without being truncated by 64-window cap when >64 offscreen layer-0 windows exist.
+      // For backends/mocks without exact-lookup support, probe on-screen windows first (consistent
+      // with default list_windows) before falling back to includeOffscreen: true.
+      const excludeWindowIds = collectOwnOverlayWindowIds();
+      let listRes = await backend.listWindows({
+        excludeWindowIds,
+        includeOffscreen: false,
+        maxWindows: 64,
+        targetPid: reqPid,
+        targetWindowId: reqWinId,
+      });
+      if (!listRes?.ok) return listRes;
+      let matched = (Array.isArray(listRes.windows) ? listRes.windows : []).find(
+        (w) => Number(w.pid) === reqPid && Number(w.window_id) === reqWinId,
+      );
+      if (!matched && listRes.exactLookup !== true) {
+        const offscreenRes = await backend.listWindows({
+          excludeWindowIds,
+          includeOffscreen: true,
+          maxWindows: 64,
+          targetPid: reqPid,
+          targetWindowId: reqWinId,
+        });
+        if (!offscreenRes?.ok) return offscreenRes;
+        matched = (Array.isArray(offscreenRes.windows) ? offscreenRes.windows : []).find(
+          (w) => Number(w.pid) === reqPid && Number(w.window_id) === reqWinId,
+        );
+      }
+      if (!matched) {
+        return {
+          ok: false,
+          errorCode: "target_not_found_or_sensitive",
+          error: "目标窗口不存在、已关闭或属于受隐私保护的系统/密码管理窗口，拒绝绑定。",
+        };
+      }
+      const disp = resolveDisplayForWindowBounds(matched.bounds);
+      let liveBounds = matched.bounds || null;
+      let liveVisible = matched.is_on_screen !== false;
+      let liveVisReason = liveVisible ? "visible" : "window_minimized_or_offscreen";
+      let liveOccluders = [];
+      let liveEdgeSegs = null;
+      let liveGlowSegs = null;
+      if (typeof backend?.queryWindowsVisibility === "function") {
+        try {
+          const visRes = await backend.queryWindowsVisibility({
+            targets: [{ pid: reqPid, windowId: reqWinId }],
+            excludeWindowIds: collectOwnOverlayWindowIds(),
+          });
+          const visRows = visRes?.ok
+            ? (Array.isArray(visRes.windows) ? visRes.windows : (Array.isArray(visRes.results) ? visRes.results : null))
+            : null;
+          const item = visRows
+            ? visRows.find((r) => Number(r.pid) === reqPid && Number(r.window_id) === reqWinId)
+            : null;
+          if (item) {
+            if (!item.exists || item.visibility_reason === "window_closed") {
+              return {
+                ok: false,
+                errorCode: "target_not_found_or_sensitive",
+                error: "目标窗口已关闭，无法绑定。",
+              };
+            }
+            if (item.bounds && Number(item.bounds.width) > 0 && Number(item.bounds.height) > 0) {
+              liveBounds = item.bounds;
+            }
+            liveVisible = Boolean(item.visible_on_screen);
+            liveVisReason = item.visibility_reason || (liveVisible ? "visible" : "window_minimized_or_offscreen");
+            liveOccluders = Array.isArray(item.occluder_rects) ? item.occluder_rects : [];
+            liveEdgeSegs = Array.isArray(item.visible_edge_segments) ? item.visible_edge_segments : null;
+            liveGlowSegs = Array.isArray(item.glow_edge_segments) ? item.glow_edge_segments : null;
+          }
+        } catch (_e) {
+          /* fall back to matched.bounds / matched.is_on_screen */
+        }
+      }
+      const liveDisp = resolveDisplayForWindowBounds(liveBounds) || disp;
+      const bindRes = directUiSessions.bindWindowSession({
+        sessionOwner: meta?.sessionOwner,
+        windowInfo: {
+          ...matched,
+          bounds: liveBounds,
+          is_on_screen: liveVisible,
+          display_id: liveDisp ? String(liveDisp.display_id) : "",
+        },
+      });
+      if (!bindRes?.ok) return bindRes;
+      directUiSessions?.updateProductBindingGeometryInternal?.(bindRes.binding_id, {
+        bounds: liveBounds,
+        displayId: liveDisp ? String(liveDisp.display_id) : "",
+        visibleOnScreen: liveVisible,
+        visibilityReason: liveVisReason,
+        occluderRects: liveOccluders,
+        visibleEdgeSegments: liveEdgeSegs,
+        glowEdgeSegments: liveGlowSegs,
+      });
+      // Show window-scoped bound border (calm state) + stop_only Emergency Stop (NEVER fullscreen border!)
+      const frameCtx = buildWindowFrameDisplayContext(liveBounds, liveDisp ? String(liveDisp.display_id) : null);
+      const windowBorder = sessionPointers.updateSessionWindowFrame(bindRes.binding_id, {
+        bounds: liveBounds,
+        phase: "bound",
+        visibleOnScreen: liveVisible,
+        visibilityReason: liveVisReason,
+        occluderRects: liveOccluders,
+        visibleEdgeSegments: liveEdgeSegs,
+        glowEdgeSegments: liveGlowSegs,
+        displays: frameCtx.displays,
+        preferredDisplay: frameCtx.preferredDisplay,
+      });
+      if (visualHold && !destroyed && readEnabledSetting() && !clearedVisualHoldKeys.has(visualHold.key) && frameCtx.preferredDisplay) {
+        acquireOrRefreshVisualHold(visualHold, {
+          display: frameCtx.preferredDisplay,
+          label: "AI 窗口独立模式",
+          command: "bind_window",
+          mode: "independent",
+          bindingId: bindRes.binding_id,
+        });
+      }
+      syncStopOnlyHudsForIndependentSessions("bind_window");
+      ensureWindowFrameTrackerRunning();
+      return {
+        ...bindRes,
+        window_border: windowBorder,
+      };
+    }
+
+    if (cmd === "unbind_window") {
+      const bid = typeof args.binding_id === "string" ? args.binding_id.trim() : "";
+      const res = await directUiSessions.unbindWindowSession({
+        sessionOwner: meta?.sessionOwner,
+        bindingId: bid,
+        reason: "unbound",
+      });
+      if (res?.ok && bid) {
+        clearVisualHoldsForBinding(bid, "unbound");
+        syncStopOnlyHudsForIndependentSessions("unbound");
+        if ((directUiSessions?.listActiveProductBindingsInternal?.().length || 0) === 0) {
+          stopWindowFrameTracker();
+        }
+      }
+      return res;
+    }
+
+    if (cmd === "window_observe") {
+      const startVisualEpoch = visualEpoch;
+      const obsRes = await directUiSessions.observeBoundWindow({
+        sessionOwner: meta?.sessionOwner,
+        bindingId: args.binding_id,
+        taskId,
+        includeScreenshot: args.include_screenshot !== false,
+        includeUiTree: args.include_ui_tree !== false,
+        maxDepth: args.max_depth,
+        maxNodes: args.max_nodes,
+        timeoutMs: args.timeout_ms,
+      });
+      if (!obsRes?.ok) return obsRes;
+      const targetDisp = obsRes.targetDisplay || resolveDisplay(screen, obsRes.window?.display_id || null).display || null;
+      const label = describeActionForHud("window_observe", { app_name: obsRes.window?.app_name || "" });
+      if (
+        visualHold &&
+        !destroyed &&
+        readEnabledSetting() &&
+        visualEpoch === startVisualEpoch &&
+        !clearedVisualHoldKeys.has(visualHold.key) &&
+        targetDisp
+      ) {
+        acquireOrRefreshVisualHold(visualHold, {
+          display: targetDisp,
+          label,
+          command: "window_observe",
+          mode: "independent",
+          bindingId: obsRes.binding_id,
+        });
+        const targetHud = resolveHudForDisplay(targetDisp, true);
+        if (!activeInputTask && screenshotSuppressionDepth === 0 && targetHud.getMode() !== "preempt_grace") {
+          targetHud.showActive(label, targetDisp, "window_observe", {
+            holdWhileInFlight: true,
+            borderMode: "stop_only",
+          });
+        }
+      }
+      syncStopOnlyHudsForIndependentSessions("window_observe");
+      ensureWindowFrameTrackerRunning();
+      const { targetDisplay: _unusedDisp, ...publicObs } = obsRes;
+      return publicObs;
+    }
+
+    if (cmd === "window_action") {
+      const startVisualEpoch = visualEpoch;
+      const actRes = await directUiSessions.executeWindowAction(args, {
+        sessionOwner: meta?.sessionOwner,
+        taskId,
+      });
+      const targetDisp = actRes?.targetDisplay || null;
+      if (
+        actRes?.ok &&
+        visualHold &&
+        !destroyed &&
+        readEnabledSetting() &&
+        visualEpoch === startVisualEpoch &&
+        !clearedVisualHoldKeys.has(visualHold.key) &&
+        targetDisp
+      ) {
+        const label = describeActionForHud("window_action", { action: actRes.action });
+        acquireOrRefreshVisualHold(visualHold, {
+          display: targetDisp,
+          label,
+          command: "window_action",
+          mode: "independent",
+          bindingId: actRes.binding_id,
+        });
+        const targetHud = resolveHudForDisplay(targetDisp, true);
+        if (!activeInputTask && screenshotSuppressionDepth === 0 && targetHud.getMode() !== "preempt_grace") {
+          targetHud.showActive(label, targetDisp, "window_action", {
+            holdWhileInFlight: true,
+            borderMode: "stop_only",
+          });
+        }
+      }
+      syncStopOnlyHudsForIndependentSessions("window_action");
+      ensureWindowFrameTrackerRunning();
+      if (actRes && typeof actRes === "object") {
+        const { targetDisplay: _unusedDisp, ...publicAct } = actRes;
+        return publicAct;
+      }
+      return actRes;
+    }
+
+    // ---- Strict Explicit Shared-Hardware Mode Gate (NEVER silently hijack human pointer/keyboard!) ----
+    const SHARED_HARDWARE_COMMANDS = new Set([
+      "mouse_move",
+      "mouse_click",
+      "mouse_drag",
+      "mouse_scroll",
+      "type",
+      "press_key",
+    ]);
+    if (SHARED_HARDWARE_COMMANDS.has(cmd) && requireExplicitSharedHardwareMode && args.control_mode !== "shared_hardware") {
+      return {
+        ok: false,
+        errorCode: "shared_hardware_mode_required",
+        error: "日常 Computer Use 默认使用窗口独立模式，绝不静默接管真人鼠标或键盘；确需使用共享真实硬件键鼠时必须显式传入 control_mode='shared_hardware'。",
+        required_control_mode: "shared_hardware",
+        command: cmd,
+      };
+    }
+
     if (cmd === "screenshot") {
+      // Refuse screenshot BEFORE hiding overlays when an input action is active, direct UI is draining,
+      // an independent scoped Direct-UI op is active, or the emergency-stop button is in preempt_grace!
+      if (
+        activeInputTask ||
+        (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+        Boolean(directUiSessions?.hasActiveOps?.())
+      ) {
+        return {
+          ok: false,
+          errorCode: "control_busy",
+          error: activeInputTask
+            ? `桌面控制正在执行「${activeInputTask.command}」，已拒绝并发截屏以免隐藏活动提示。`
+            : "当前存在独立或未排空的桌面控件操作，已拒绝并发截屏以免隐藏活动提示。",
+          frame_generation: getFrameGeneration(),
+        };
+      }
+      if (hud.getMode() === "preempt_grace") {
+        return {
+          ok: false,
+          errorCode: "control_busy",
+          error: "刚发生用户接管，急停按钮处于宽限保留期，已拒绝截屏以免隐藏急停入口。",
+          frame_generation: getFrameGeneration(),
+        };
+      }
       const dispRes = resolveDisplay(screen, args.display_id);
       if (!dispRes.ok) return dispRes;
-      // Hide BOTH AI cursor overlay and top HUD, and wait one compositor frame so neither pollutes pixels
-      const hadOverlayVisible = Boolean(
-        (cursorWindow && !cursorWindow.isDestroyed?.()) ||
-        (hudWindow && !hudWindow.isDestroyed?.()),
-      );
-      hideAiCursor();
-      hideHud();
-      if (hadOverlayVisible && screenshotComposeDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, screenshotComposeDelayMs));
-      }
-      // Sample frame_generation & topology BEFORE capturing pixels so mid-capture preemption/topology change
-      // never stamps stale pixels with a newer generation!
+
+      // Absorb any pre-existing native epoch/topology changes BEFORE snapshotting our screenshot baselines
       getBackendStatus();
-      const { topologyHash } = refreshTopologyFence();
-      const capturedFrameGeneration = getFrameGeneration();
-      const cap = await backend.captureDisplay(dispRes.display);
-      if (!cap?.ok) return cap;
-      recordActivity("screenshot", args, dispRes.display);
-      const fg = typeof backend?.getForegroundWindow === "function"
-        ? await backend.getForegroundWindow()
-        : (getBackendStatus()?.foregroundWindow || null);
-      return {
-        ...cap,
-        frame_generation: capturedFrameGeneration,
-        display_topology_hash: topologyHash,
-        foreground_window: fg || null,
+      refreshTopologyFence();
+
+      const tid = String(taskId || "").trim();
+      const startToggleGen = toggleGen;
+      const startGlobalCancelEpoch = globalCancelEpoch;
+      const startFrameSeq = frameSeq;
+      const startVisualEpoch = visualEpoch;
+      const myScreenshotSeq = ++latestScreenshotSeq;
+      const myHoldOrderSeq = ++visualHoldOrderSeq;
+
+      if (visualHold) {
+        inFlightScreenshotVisualKeys.set(
+          visualHold.key,
+          (inFlightScreenshotVisualKeys.get(visualHold.key) || 0) + 1,
+        );
+      }
+
+      let suppressionActive = false;
+      const releaseSuppression = () => {
+        if (!suppressionActive) return;
+        suppressionActive = false;
+        screenshotSuppressionDepth = Math.max(0, screenshotSuppressionDepth - 1);
       };
+
+      const finalizeSuppressionWaveExit = (postStatus) => {
+        if (screenshotSuppressionDepth !== 0) return;
+        const pendingLegacy = pendingLegacyScreenshotRestore;
+        pendingLegacyScreenshotRestore = null;
+
+        if (
+          destroyed ||
+          !readEnabledSetting() ||
+          toggleGen !== suppressionWaveToggleGen ||
+          globalCancelEpoch !== suppressionWaveGlobalCancelEpoch ||
+          frameSeq !== suppressionWaveFrameSeq ||
+          hud.getGen() !== suppressionWaveHudGen ||
+          hud.getActionSeq() !== suppressionWaveActionSeq ||
+          activeInputTask ||
+          (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+          Boolean(directUiSessions?.hasActiveOps?.()) ||
+          hud.getMode() === "preempt_grace" ||
+          postStatus?.faultListenerLost ||
+          postStatus?.sessionLocked
+        ) {
+          return;
+        }
+
+        const validLegacy = Boolean(
+          pendingLegacy &&
+          pendingLegacy.toggleGen === toggleGen &&
+          pendingLegacy.globalCancelEpoch === globalCancelEpoch &&
+          pendingLegacy.visualEpoch === visualEpoch &&
+          pendingLegacy.frameSeq === frameSeq &&
+          !(pendingLegacy.taskId && cancelledTaskIds.has(pendingLegacy.taskId)),
+        )
+          ? pendingLegacy
+          : null;
+
+        const latestHold = getLatestVisualHoldEntry();
+        if (latestHold && (!validLegacy || (latestHold.orderSeq || 0) >= (validLegacy.orderSeq || 0))) {
+          restoreHudFromRemainingVisualHolds();
+          restoreBoundWindowFramesAfterScreenshot();
+          return;
+        }
+
+        if (validLegacy) {
+          let targetDisp = validLegacy.display;
+          if (targetDisp && screen) {
+            const resolved = resolveDisplay(screen, targetDisp.display_id);
+            if (resolved.ok) targetDisp = resolved.display;
+          }
+          if (targetDisp) {
+            recordActivity("screenshot", validLegacy.argsSummary, targetDisp, {
+              holdWhileInFlight: activeVisualHolds.size > 0,
+            });
+          }
+        }
+        restoreBoundWindowFramesAfterScreenshot();
+      };
+
+      try {
+        // Hide AI cursor overlay, fullscreen gradient border, window borders, and bottom-left stop dock strictly for capture window
+        // (preserves activeVisualHolds & bound product windows so they restore cleanly only after ALL overlapping captures exit!).
+        const cursorWasVisible = Boolean(
+          cursorVisible &&
+          cursorWindow &&
+          !cursorWindow.isDestroyed?.() &&
+          (typeof cursorWindow.isVisible === "function" ? cursorWindow.isVisible() !== false : true),
+        );
+        const sessionOverlayWasVisible = (sessionPointers?.getSnapshotInternal?.().visible_overlay_displays?.length || 0) > 0;
+        screenshotSuppressionDepth += 1;
+        suppressionActive = true;
+        hideAiCursor();
+        sessionPointers?.clearAllPointers?.("screenshot");
+        for (const sec of secondaryHudsByDisplayId.values()) {
+          sec.suppressForScreenshot();
+        }
+        let hudWasVisible = false;
+        if (
+          screenshotSuppressionDepth === 1 ||
+          hud.getMode() !== "hidden" ||
+          (activeVisualHolds.size === 0 && startFrameSeq > suppressionWaveFrameSeq)
+        ) {
+          hudWasVisible = hud.suppressForScreenshot();
+          suppressionWaveHudGen = hud.getGen();
+          suppressionWaveActionSeq = hud.getActionSeq();
+          suppressionWaveFrameSeq = startFrameSeq;
+          suppressionWaveToggleGen = startToggleGen;
+          suppressionWaveGlobalCancelEpoch = startGlobalCancelEpoch;
+        }
+        const hadOverlayVisible = Boolean(cursorWasVisible || sessionOverlayWasVisible || hudWasVisible);
+        const startHudGen = suppressionWaveHudGen;
+
+        if (hadOverlayVisible && screenshotComposeDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, screenshotComposeDelayMs));
+        }
+        if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
+          return {
+            ok: false,
+            errorCode: "computer_use_not_enabled",
+            error: "目标桌面端已关闭「桌面控制（Computer Use）」授权开关，已中止本次截屏。",
+          };
+        }
+        if (
+          activeInputTask ||
+          (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+          Boolean(directUiSessions?.hasActiveOps?.()) ||
+          hud.getMode() === "preempt_grace"
+        ) {
+          return {
+            ok: false,
+            errorCode: "control_busy",
+            error: "截屏等待合成期间已有新操作或抢占宽限生效，已中止本次截屏。",
+            frame_generation: getFrameGeneration(),
+          };
+        }
+
+        // Sample frame_generation & topology BEFORE capturing pixels so mid-capture preemption/topology change
+        // never stamps stale pixels with a newer generation!
+        const preCapStatus = getBackendStatus();
+        const { topologyHash } = refreshTopologyFence();
+        const capturedFrameGeneration = getFrameGeneration();
+        const capFrameSeq = frameSeq;
+        const interruptedDuringCompose = Boolean(
+          frameSeq !== startFrameSeq ||
+          hud.getGen() !== startHudGen ||
+          globalCancelEpoch !== startGlobalCancelEpoch ||
+          (tid && cancelledTaskIds.has(tid)) ||
+          preCapStatus?.faultListenerLost ||
+          preCapStatus?.sessionLocked,
+        );
+
+        const isThisShotValid = (postStatus) => Boolean(
+          !destroyed &&
+          readEnabledSetting() &&
+          toggleGen === startToggleGen &&
+          globalCancelEpoch === startGlobalCancelEpoch &&
+          !(tid && cancelledTaskIds.has(tid)) &&
+          !interruptedDuringCompose &&
+          frameSeq === capFrameSeq &&
+          hud.getGen() === suppressionWaveHudGen &&
+          hud.getActionSeq() === suppressionWaveActionSeq &&
+          !activeInputTask &&
+          !(typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) &&
+          !Boolean(directUiSessions?.hasActiveOps?.()) &&
+          hud.getMode() !== "preempt_grace" &&
+          !postStatus?.faultListenerLost &&
+          !postStatus?.sessionLocked,
+        );
+
+        let cap;
+        try {
+          cap = await backend.captureDisplay(dispRes.display);
+        } catch (err) {
+          const postErrStatus = getBackendStatus();
+          refreshTopologyFence();
+          releaseSuppression();
+          if (screenshotSuppressionDepth === 0) {
+            finalizeSuppressionWaveExit(postErrStatus);
+          }
+          throw err;
+        }
+
+        // Re-sample status/topology AFTER capture so mid-capture preemption, fault, lock, display change,
+        // cancel, revoke, or newer action invalidates stale HUD re-lighting without altering capturedFrameGeneration.
+        const postCapStatus = getBackendStatus();
+        refreshTopologyFence();
+        const shotValid = isThisShotValid(postCapStatus);
+
+        if (cap?.ok && shotValid) {
+          const myVisualCleared = Boolean(visualHold && clearedVisualHoldKeys.has(visualHold.key));
+          if (visualHold) {
+            if (!myVisualCleared && visualEpoch === startVisualEpoch) {
+              acquireOrRefreshVisualHold(visualHold, {
+                display: dispRes.display,
+                label: describeActionForHud("screenshot", args),
+                command: "screenshot",
+                orderSeq: myHoldOrderSeq,
+              });
+              recordActivityOnly("screenshot", args, { phase: "complete" });
+            }
+          } else if (!pendingLegacyScreenshotRestore || myScreenshotSeq >= pendingLegacyScreenshotRestore.seq) {
+            pendingLegacyScreenshotRestore = {
+              seq: myScreenshotSeq,
+              orderSeq: myHoldOrderSeq,
+              display: dispRes.display,
+              argsSummary: { display_id: dispRes.display?.display_id },
+              toggleGen: startToggleGen,
+              globalCancelEpoch: startGlobalCancelEpoch,
+              visualEpoch: startVisualEpoch,
+              frameSeq: capFrameSeq,
+              taskId: tid,
+            };
+          }
+        }
+
+        releaseSuppression();
+        if (screenshotSuppressionDepth === 0) {
+          finalizeSuppressionWaveExit(postCapStatus);
+        }
+
+        if (!cap?.ok) {
+          return cap;
+        }
+
+        const fg = typeof backend?.getForegroundWindow === "function"
+          ? await backend.getForegroundWindow()
+          : (postCapStatus?.foregroundWindow || null);
+        return {
+          ...cap,
+          frame_generation: capturedFrameGeneration,
+          display_topology_hash: topologyHash,
+          foreground_window: fg || null,
+        };
+      } finally {
+        releaseSuppression();
+        if (visualHold) {
+          const prevCnt = inFlightScreenshotVisualKeys.get(visualHold.key) || 0;
+          if (prevCnt <= 1) inFlightScreenshotVisualKeys.delete(visualHold.key);
+          else inFlightScreenshotVisualKeys.set(visualHold.key, prevCnt - 1);
+        }
+      }
     }
 
     if (cmd === "mouse_move") {
@@ -1043,7 +2629,7 @@ function createComputerUseController(deps = {}) {
           y: pt.localY,
           coordinate_space: "display_logical",
         };
-      });
+      }, visualHold);
     }
 
     if (cmd === "mouse_click") {
@@ -1089,7 +2675,7 @@ function createComputerUseController(deps = {}) {
           cursor_restored: Boolean(res.cursorRestored),
           coordinate_space: "display_logical",
         };
-      });
+      }, visualHold);
     }
 
     if (cmd === "mouse_drag") {
@@ -1159,7 +2745,7 @@ function createComputerUseController(deps = {}) {
           cursor_restored: Boolean(res.cursorRestored),
           coordinate_space: "display_logical",
         };
-      });
+      }, visualHold);
     }
 
     if (cmd === "mouse_scroll") {
@@ -1194,7 +2780,7 @@ function createComputerUseController(deps = {}) {
           cursor_restored: Boolean(res.cursorRestored),
           coordinate_space: "display_logical",
         };
-      });
+      }, visualHold);
     }
 
     if (cmd === "type") {
@@ -1210,7 +2796,7 @@ function createComputerUseController(deps = {}) {
           ok: true,
           char_count: textRes.text.length,
         };
-      });
+      }, visualHold);
     }
 
     if (cmd === "press_key") {
@@ -1229,7 +2815,7 @@ function createComputerUseController(deps = {}) {
           key: keyRes.key,
           modifiers: mods.modifiers,
         };
-      });
+      }, visualHold);
     }
 
     return {
@@ -1239,7 +2825,71 @@ function createComputerUseController(deps = {}) {
     };
   }
 
-  function normalizeDirectCheckboxBackendResult(raw, parsed) {
+  function normalizeLosslessNsString(raw) {
+    if (typeof raw === "bigint") return raw >= 0n ? raw.toString() : null;
+    if (typeof raw === "string" && /^[0-9]{1,20}$/.test(raw)) return raw;
+    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) return String(raw);
+    return null;
+  }
+
+  // Strictly normalizes native-provided worker timing (NEVER fabricates from JS Date.now/hrtime!).
+  function normalizeWorkerTiming(rawTiming) {
+    if (!rawTiming || typeof rawTiming !== "object" || Array.isArray(rawTiming)) return null;
+    const clockSource = typeof rawTiming.clockSource === "string"
+      ? rawTiming.clockSource
+      : (typeof rawTiming.clock_source === "string" ? rawTiming.clock_source : "");
+    if (clockSource !== "darwin_clock_uptime_raw_ns" && clockSource !== "win32_qpc_monotonic_ns") {
+      return null;
+    }
+    const enterNs = normalizeLosslessNsString(rawTiming.enterNs ?? rawTiming.enter_ns);
+    const exitNs = normalizeLosslessNsString(rawTiming.exitNs ?? rawTiming.exit_ns);
+    if (!enterNs || !exitNs || BigInt(enterNs) <= 0n || BigInt(exitNs) < BigInt(enterNs)) {
+      return null;
+    }
+    const rawDisp = rawTiming.dispatchStartNs ?? rawTiming.dispatch_start_ns;
+    const dispatchStartNs = rawDisp == null ? null : normalizeLosslessNsString(rawDisp);
+    return Object.freeze({
+      clock_source: clockSource,
+      enter_ns: enterNs,
+      exit_ns: exitNs,
+      dispatch_start_ns: dispatchStartNs,
+    });
+  }
+
+  // Internal read-only native monotonic clock passthrough (NEVER falls back to JS time!).
+  function readMonotonicClockInternal() {
+    if (destroyed) {
+      return { ok: false, errorCode: "controller_destroyed", error: "Controller destroyed." };
+    }
+    if (typeof backend?.readMonotonicClockInternal !== "function") {
+      return {
+        ok: false,
+        errorCode: "monotonic_clock_unavailable",
+        error: "Current backend does not expose readMonotonicClockInternal.",
+      };
+    }
+    try {
+      const res = backend.readMonotonicClockInternal();
+      const nowNs = normalizeLosslessNsString(res?.nowNs ?? res?.now_ns);
+      const clockSource = typeof res?.clockSource === "string"
+        ? res.clockSource
+        : (typeof res?.clock_source === "string" ? res.clock_source : "");
+      if (
+        res &&
+        res.ok === true &&
+        (clockSource === "darwin_clock_uptime_raw_ns" || clockSource === "win32_qpc_monotonic_ns") &&
+        nowNs &&
+        BigInt(nowNs) > 0n
+      ) {
+        return { ok: true, clockSource, nowNs };
+      }
+      return { ok: false, errorCode: "monotonic_clock_invalid", error: "Backend returned invalid monotonic clock sample." };
+    } catch (_e) {
+      return { ok: false, errorCode: "monotonic_clock_unavailable", error: "Failed to read native monotonic clock." };
+    }
+  }
+
+  function normalizeDirectCheckboxBackendResult(raw, parsed, extraPointerReasons = []) {
     // Strict fail-closed invariant (P0-1): NEVER infer dispatched=false from an error code whitelist.
     // Only an explicit boolean raw.dispatched === false proves pre-dispatch rejection; anything else
     // (dropped reply, daemon crash/stop, napi_cancelled, timeout, exception) MUST be treated as outcome_unknown.
@@ -1256,6 +2906,10 @@ function createComputerUseController(deps = {}) {
         outcome_state: "unknown",
         side_effect_possible: true,
         retry_safe: false,
+        pointerObservation: normalizePointerObservation(raw?.pointerObservation, [
+          ...extraPointerReasons,
+          raw?.pointerObservation ? "window_incomplete" : "malformed_observation",
+        ]),
       };
     }
 
@@ -1269,6 +2923,27 @@ function createComputerUseController(deps = {}) {
     const retrySafe = dispatched ? false : Boolean(raw.retrySafe ?? raw.retry_safe ?? true);
     const matchedTarget = raw.matchedTarget || raw.matched_target || null;
     const dispatchErrorCode = raw.dispatchErrorCode || raw.dispatch_error_code || null;
+    const rawDiagStage = raw.diagnosticStage || raw.diagnostic_stage || "";
+    const diagnosticStage = (typeof rawDiagStage === "string" && /^[a-z0-9_]{1,64}$/.test(rawDiagStage))
+      ? rawDiagStage
+      : null;
+    const rawDiagAxError = raw.diagnosticAxError || raw.diagnostic_ax_error || "";
+    const diagnosticAxError = (typeof rawDiagAxError === "string" && /^(kAXError[A-Za-z0-9_()+-]{1,48}|ax_[a-z0-9_]{1,48})$/.test(rawDiagAxError))
+      ? rawDiagAxError
+      : null;
+    const workerTiming = normalizeWorkerTiming(raw.workerTiming || raw.worker_timing);
+
+    const derivedPointerReasons = [...extraPointerReasons];
+    if (!dispatched) {
+      derivedPointerReasons.push(mapControllerErrorCodeToPointerReason(code));
+    } else if (!raw.ok && (code === "operation_timeout" || code === "helper_timeout" || dispatchErrorCode === "timeout")) {
+      derivedPointerReasons.push("timeout");
+    } else if (!raw.ok && (code === "cancelled" || code === "interrupted_by_user")) {
+      derivedPointerReasons.push("cancelled");
+    } else if (!raw.ok && (code === "native_exception" || code === "helper_exception")) {
+      derivedPointerReasons.push("exception");
+    }
+    const pointerObservation = normalizePointerObservation(raw.pointerObservation, derivedPointerReasons);
 
     if (raw.ok) {
       if (!dispatched && alreadyAtTarget) {
@@ -1284,6 +2959,7 @@ function createComputerUseController(deps = {}) {
           side_effect_possible: false,
           retry_safe: true,
           ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+          pointerObservation,
         };
       }
       if (!dispatched) {
@@ -1300,6 +2976,7 @@ function createComputerUseController(deps = {}) {
           side_effect_possible: true,
           retry_safe: false,
           ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+          pointerObservation: normalizePointerObservation(raw.pointerObservation, [...derivedPointerReasons, "window_incomplete"]),
         };
       }
       // Enforce strict post-dispatch readback confirmation: never claim ok without verified target state.
@@ -1319,6 +2996,7 @@ function createComputerUseController(deps = {}) {
           side_effect_possible: true,
           retry_safe: false,
           ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+          pointerObservation,
         };
       }
       return {
@@ -1333,6 +3011,8 @@ function createComputerUseController(deps = {}) {
         side_effect_possible: true,
         retry_safe: false,
         ...(matchedTarget ? { matched_target: matchedTarget } : {}),
+        worker_timing: workerTiming,
+        pointerObservation,
       };
     }
 
@@ -1355,9 +3035,13 @@ function createComputerUseController(deps = {}) {
       side_effect_possible: sideEffectPossible,
       retry_safe: retrySafe,
       ...(dispatchErrorCode ? { dispatch_error_code: dispatchErrorCode } : {}),
+      ...(diagnosticStage ? { diagnostic_stage: diagnosticStage } : {}),
+      ...(diagnosticAxError ? { diagnostic_ax_error: diagnosticAxError } : {}),
       ...(matchedTarget ? { matched_target: matchedTarget } : {}),
       ...(raw.retryAfterMs != null ? { retryAfterMs: raw.retryAfterMs } : {}),
       ...(raw.preemptKind ? { preemptKind: raw.preemptKind } : {}),
+      worker_timing: workerTiming,
+      pointerObservation,
     };
   }
 
@@ -1386,6 +3070,7 @@ function createComputerUseController(deps = {}) {
         dispatched: false,
         side_effect_possible: false,
         retry_safe: true,
+        pointerObservation: makeInvalidPointerObservation(["window_incomplete"]),
       };
     }
 
@@ -1396,6 +3081,7 @@ function createComputerUseController(deps = {}) {
         dispatched: false,
         side_effect_possible: false,
         retry_safe: true,
+        pointerObservation: makeInvalidPointerObservation([mapControllerErrorCodeToPointerReason(auth.errorCode)]),
       };
     }
 
@@ -1407,6 +3093,7 @@ function createComputerUseController(deps = {}) {
         dispatched: false,
         side_effect_possible: false,
         retry_safe: true,
+        pointerObservation: makeInvalidPointerObservation(["legacy_backend_missing_evidence"]),
       };
     }
 
@@ -1417,6 +3104,7 @@ function createComputerUseController(deps = {}) {
         dispatched: false,
         side_effect_possible: false,
         retry_safe: true,
+        pointerObservation: makeInvalidPointerObservation(["window_incomplete"]),
       };
     }
 
@@ -1428,6 +3116,7 @@ function createComputerUseController(deps = {}) {
         dispatched: false,
         side_effect_possible: false,
         retry_safe: true,
+        pointerObservation: makeInvalidPointerObservation(["window_incomplete"]),
       };
     }
 
@@ -1472,11 +3161,13 @@ function createComputerUseController(deps = {}) {
           foreground_window_before: fgBefore,
           foreground_window_after: fgBefore,
           foreground_changed: false,
+          pointerObservation: makeInvalidPointerObservation([code === "cancelled" ? "cancelled" : "window_incomplete"]),
         };
       }
 
       recordActivity("experimental_set_checkbox", parsed, disp);
       let raw;
+      let backendThrew = false;
       try {
         raw = await backend.setCheckboxState({
           ...parsed.target,
@@ -1487,6 +3178,7 @@ function createComputerUseController(deps = {}) {
           shouldAbort,
         });
       } catch (error) {
+        backendThrew = true;
         raw = {
           ok: false,
           errorCode: "outcome_unknown",
@@ -1495,9 +3187,21 @@ function createComputerUseController(deps = {}) {
           outcomeState: "unknown",
           sideEffectPossible: true,
           retrySafe: false,
+          pointerObservation: makeInvalidPointerObservation(["exception"]),
         };
       }
-      const normalized = normalizeDirectCheckboxBackendResult(raw, parsed);
+
+      const postStatus = getBackendStatus();
+      const postExtraPointerReasons = [];
+      if (backendThrew) postExtraPointerReasons.push("exception");
+      if (destroyed) postExtraPointerReasons.push("disconnected");
+      if (postStatus?.faultListenerLost) postExtraPointerReasons.push("listener_faulted");
+      else if (postStatus?.listenerHealthy === false) postExtraPointerReasons.push("listener_unhealthy");
+      if (toggleGen !== startToggleGen || globalCancelEpoch !== startGlobalCancelEpoch || (activeInputTask && activeInputTask.cancelled)) {
+        postExtraPointerReasons.push("cancelled");
+      }
+
+      const normalized = normalizeDirectCheckboxBackendResult(raw, parsed, postExtraPointerReasons);
       const fgAfter = await sampleForegroundWindowBestEffort();
       const beforePid = Number.isInteger(fgBefore?.pid) && fgBefore.pid > 0 ? fgBefore.pid : null;
       const afterPid = Number.isInteger(fgAfter?.pid) && fgAfter.pid > 0 ? fgAfter.pid : null;
@@ -1529,10 +3233,159 @@ function createComputerUseController(deps = {}) {
         dispatched: false,
         side_effect_possible: false,
         retry_safe: true,
+        pointerObservation: normalizePointerObservation(result.pointerObservation, [
+          mapControllerErrorCodeToPointerReason(result.errorCode),
+        ]),
+      };
+    }
+    if (result && typeof result === "object" && result.pointerObservation === undefined) {
+      return {
+        ...result,
+        pointerObservation: normalizePointerObservation(null, [
+          mapControllerErrorCodeToPointerReason(result.errorCode),
+        ]),
       };
     }
     return result;
   }
+
+  // ---- Internal Default-OFF Multi-Session Direct-UI Manager (Trusted Explicit Binding Only) ----
+  directUiSessions = createDirectUiSessionManager({
+    platform,
+    sessionNonce,
+    multiSessionDirectUiEnabled: Boolean(multiSessionDirectUiEnabled),
+    windowDirectUiEnabled: Boolean(windowDirectUiEnabled),
+    isEnabled: () => !destroyed && supported && readEnabledSetting(),
+    isDestroyed: () => destroyed,
+    isSharedV2Active: () => Boolean(activeInputTask),
+    isExclusiveDirectUiBusy: () => Boolean(typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()),
+    getBackend: () => backend,
+    getBackendStatus,
+    readMonotonicClockInternal,
+    normalizeSetCheckboxArgs,
+    normalizeDirectCheckboxBackendResult,
+    normalizeWindowActionArgs,
+    makeInvalidPointerObservation,
+    mapControllerErrorCodeToPointerReason,
+    resolveTargetDisplay: (displayId) => {
+      const res = resolveDisplay(screen, displayId || null);
+      return res.ok ? res.display : null;
+    },
+    ensureHudStopReady: async (opId, parsed, targetDisp, opts = {}) => {
+      const hudCmd = opts.command || "experimental_set_checkbox";
+      const label = recordActivityOnly(hudCmd, parsed);
+      const targetHud = resolveHudForDisplay(targetDisp, Boolean(opts.allowMultiDisplay));
+      hudByOpId.set(opId, targetHud);
+      const res = await targetHud.ensureStopReadyForDisplay(label, targetDisp, hudCmd, { ...opts, opId });
+      if (!res?.ok) {
+        hudByOpId.delete(opId);
+      }
+      return { ...res, registered: Boolean(res?.ok) };
+    },
+    onScopedOpStart: (opId, parsed, targetDisp, hudCmd = "experimental_set_checkbox", opts = {}) => {
+      const targetHud = resolveHudForDisplay(targetDisp, Boolean(opts.allowMultiDisplay));
+      hudByOpId.set(opId, targetHud);
+      const label = recordActivityOnly(hudCmd, parsed);
+      targetHud.showActive(label, targetDisp, hudCmd, {
+        holdWhileInFlight: true,
+        borderMode: opts.borderMode || "fullscreen",
+      });
+    },
+    onScopedOpUncertain: (opId, parsed, targetDisp, errorCode, hudCmd = "experimental_set_checkbox_uncertain") => {
+      const label = recordActivityOnly(hudCmd, parsed, {
+        phase: "uncertain",
+        errorCode,
+      });
+      const targetHud = hudByOpId.get(opId) || hud;
+      const remaining = targetHud.removeScopedOp(opId);
+      if (remaining === 0 && !directUiSessions?.hasInFlightOps?.()) {
+        targetHud.showActive(label, targetDisp, hudCmd, {
+          holdWhileInFlight: false,
+          borderMode: String(hudCmd || "").startsWith("window_") ? "stop_only" : "fullscreen",
+        });
+      }
+    },
+    onScopedBindingPreempted: (bindingId, reason) => {
+      sessionPointers?.clearSessionPointer?.(bindingId);
+      sessionPointers?.clearSessionWindowFrame?.(bindingId);
+      clearVisualHoldsForBinding(bindingId, reason);
+      syncStopOnlyHudsForIndependentSessions(reason || "preempted");
+      if ((directUiSessions?.listActiveProductBindingsInternal?.().length || 0) === 0) {
+        stopWindowFrameTracker();
+      }
+    },
+    onWindowPointerUpdate: (bindingId, opts = {}) => sessionPointers.updateSessionPointer(bindingId, {
+      ...opts,
+      resolveDisplayForPoint: resolveDisplayForScreenPoint,
+    }),
+    onWindowPointerClear: (bindingId, opts = {}) => {
+      if (opts.releaseSlot) {
+        sessionPointers.releaseSessionSlot(bindingId);
+      } else {
+        sessionPointers.clearSessionPointer(bindingId);
+      }
+    },
+    onWindowFrameUpdate: (bindingId, opts = {}) => {
+      const ctx = buildWindowFrameDisplayContext(opts.bounds || null, opts.displayId || null);
+      const res = sessionPointers.updateSessionWindowFrame(bindingId, {
+        ...opts,
+        displays: ctx.displays,
+        preferredDisplay: ctx.preferredDisplay,
+      });
+      syncStopOnlyHudsForIndependentSessions("window_frame_update");
+      return res;
+    },
+    onWindowFrameClear: (bindingId, opts = {}) => {
+      if (opts.releaseSlot) {
+        sessionPointers.releaseSessionSlot(bindingId);
+      } else {
+        sessionPointers.clearSessionWindowFrame(bindingId);
+      }
+      syncStopOnlyHudsForIndependentSessions("window_frame_clear");
+    },
+    onLastScopedOpPreempted: () => {
+      // Last active scoped op was asynchronously preempted by human input:
+      // hide active border immediately while preserving bottom-left Emergency Stop IN PLACE for one-shot grace
+      // ONLY on displays that do not still host another unaffected bound independent window!
+      const primaryDispId = hud.getActiveDisplayId();
+      if (!primaryDispId || !hasActiveIndependentFrameOnDisplay(primaryDispId)) {
+        hud.enterPreemptGraceInPlace();
+      }
+      for (const [dId, sec] of secondaryHudsByDisplayId.entries()) {
+        if (sec.getMode() === "active" && !hasActiveIndependentFrameOnDisplay(dId)) {
+          sec.enterPreemptGraceInPlace();
+        }
+      }
+    },
+    onScopedOpFinish: (opId, info = {}) => {
+      const targetHud = hudByOpId.get(opId) || hud;
+      hudByOpId.delete(opId);
+      if (info.disabled || !readEnabledSetting()) {
+        hideAllHuds("disabled");
+        return;
+      }
+      if (info.preemptedByHuman && targetHud.getMode() === "preempt_grace") {
+        // Keep one-shot in-place Emergency Stop grace alive!
+        targetHud.removeScopedOp(opId);
+        return;
+      }
+      const targetDispId = targetHud.getActiveDisplayId();
+      const hasHoldHere = targetHud === hud
+        ? (activeVisualHolds.size > 0 || hasActiveIndependentFrameOnDisplay(targetDispId))
+        : (hasVisualHoldOnDisplay(targetDispId) || hasActiveIndependentFrameOnDisplay(targetDispId));
+      const hideIfEmpty = Boolean(
+        !info.dispatched &&
+        targetHud.getActiveScopedCount() <= 1 &&
+        !activeInputTask &&
+        !hasHoldHere,
+      );
+      const remainingScoped = targetHud.removeScopedOp(opId, { hideIfEmpty });
+      if (targetHud === hud && remainingScoped === 0 && canSyncActiveVisualHud()) {
+        restoreHudFromRemainingVisualHolds();
+      }
+    },
+    now,
+  });
 
   function verifyBridgeToken(req, token) {
     const providedToken = String(req.headers["x-flops-computer-use-token"] || "");
@@ -1563,6 +3416,11 @@ function createComputerUseController(deps = {}) {
       };
 
       if (req.method === "GET" && req.url === "/health") {
+        const windowDirectUiSupported = Boolean(
+          windowDirectUiEnabled &&
+          typeof backend?.supportsWindowDirectUi === "function" &&
+          backend.supportsWindowDirectUi(),
+        );
         // Lightweight health response: avoid redundant blocking subprocess spawns when disabled
         const enabled = readEnabledSetting();
         if (!enabled) {
@@ -1574,6 +3432,7 @@ function createComputerUseController(deps = {}) {
             ready: false,
             control_state: "disabled",
             listener_healthy: false,
+            window_direct_ui_supported: windowDirectUiSupported,
           });
         }
         const snap = getStateSnapshot();
@@ -1585,10 +3444,11 @@ function createComputerUseController(deps = {}) {
           ready: snap.ready,
           control_state: snap.control_state,
           listener_healthy: snap.listener_healthy,
+          window_direct_ui_supported: windowDirectUiSupported,
         });
       }
 
-      if (req.method !== "POST" || (req.url !== "/exec" && req.url !== "/cancel")) {
+      if (req.method !== "POST" || (req.url !== "/exec" && req.url !== "/cancel" && req.url !== "/visual-clear")) {
         return send(404, { ok: false, error: "not found" });
       }
 
@@ -1609,26 +3469,68 @@ function createComputerUseController(deps = {}) {
           return send(400, { ok: false, error: "invalid json" });
         }
 
+        if (req.url === "/visual-clear") {
+          const visualIdent = normalizeVisualHoldIdentity(
+            payload.session_owner,
+            payload.run_id,
+            payload.computer_use_visual_id,
+          );
+          if (!visualIdent) {
+            return send(400, { ok: false, error: "invalid_visual_clear_request" });
+          }
+          const result = clearVisualHold(visualIdent);
+          return send(200, { ok: true, result: { ok: true, cleared: Boolean(result.cleared) } });
+        }
+
         if (req.url === "/cancel") {
           try {
-            const result = await cancelActiveInput(payload.task_id || "", payload.reason || "cancelled");
+            const reqSessionOwner = normalizeTrustedSessionOwner(payload.session_owner);
+            const tid = String(payload.task_id || "").trim();
+            const reason = payload.reason || "cancelled";
+            const result = await cancelActiveInput(tid, reason);
+            // If a per-task cancel carries a verified top-level session_owner, also cancel matching
+            // scoped Direct-UI task strictly within that owner without affecting other sessions.
+            if (tid && reqSessionOwner && directUiSessions) {
+              await directUiSessions.cancelScopedDirectUiSession({
+                sessionOwner: reqSessionOwner,
+                taskId: tid,
+                reason,
+              });
+            }
             return send(200, { ok: true, result });
           } catch (error) {
             return send(200, { ok: false, error: error?.message || String(error) });
           }
         }
 
-        // If client disconnects mid-flight during a drag/type command, immediately abort and release held keys!
+        // Extract trusted session owner & visual hold ONLY from top-level envelope metadata (NEVER from payload.args!).
+        const reqSessionOwner = normalizeTrustedSessionOwner(payload.session_owner);
+        const reqRunId = typeof payload.run_id === "string" ? payload.run_id : "";
+        const reqVisualId = typeof payload.computer_use_visual_id === "string" ? payload.computer_use_visual_id : "";
+        // If client disconnects mid-flight during a drag/type/observe/action command, immediately abort!
         const reqTaskId = String(payload.task_id || "");
         const onPrematureClose = () => {
-          if (!res.writableEnded && activeInputTask && (!reqTaskId || activeInputTask.taskId === reqTaskId)) {
+          if (res.writableEnded) return;
+          if (activeInputTask && (!reqTaskId || activeInputTask.taskId === reqTaskId)) {
             void cancelActiveInput(reqTaskId, "connection_closed");
+          }
+          if (reqTaskId && reqSessionOwner && directUiSessions) {
+            void directUiSessions.cancelScopedDirectUiSession({
+              sessionOwner: reqSessionOwner,
+              taskId: reqTaskId,
+              reason: "connection_closed",
+            });
           }
         };
         res.on("close", onPrematureClose);
 
         try {
-          const result = await execCommand(payload.command, payload.args || {}, { taskId: reqTaskId });
+          const result = await execCommand(payload.command, payload.args || {}, {
+            taskId: reqTaskId,
+            sessionOwner: reqSessionOwner,
+            runId: reqRunId,
+            computerUseVisualId: reqVisualId,
+          });
           res.removeListener("close", onPrematureClose);
           return send(200, { ok: true, result });
         } catch (error) {
@@ -1698,8 +3600,16 @@ function createComputerUseController(deps = {}) {
     });
 
     ipcMain.handle("computer-use:hud:emergency-stop", (event) => {
-      const isHudSender = Boolean(hudWindow && !hudWindow.isDestroyed?.() && event?.sender === hudWindow.webContents);
-      if (!isHudSender) return { ok: false, error: "forbidden" };
+      let authorized = hud.isAuthorizedEmergencyStopSender(event);
+      if (!authorized) {
+        for (const sec of secondaryHudsByDisplayId.values()) {
+          if (sec.isAuthorizedEmergencyStopSender(event)) {
+            authorized = true;
+            break;
+          }
+        }
+      }
+      if (!authorized) return { ok: false, error: "forbidden" };
       writeEnabledSetting(false);
       return { ok: true, enabled: false };
     });
@@ -1707,9 +3617,19 @@ function createComputerUseController(deps = {}) {
 
   function destroy() {
     destroyed = true;
+    stopWindowFrameTracker();
+    clearAllVisualHolds("destroy");
+    inFlightScreenshotVisualKeys.clear();
     unbindScreenListeners();
     unbindPowerListeners();
-    clearHudTimer();
+    directUiSessions?.destroy?.();
+    hud.destroy();
+    for (const sec of secondaryHudsByDisplayId.values()) {
+      sec.destroy();
+    }
+    secondaryHudsByDisplayId.clear();
+    hudByOpId.clear();
+    sessionPointers?.destroy?.();
     clearCursorTimer();
     // Delegate ordered emergencyRelease -> stopMonitor to backend.destroy() so daemon is not killed before releasing keys
     try {
@@ -1725,14 +3645,7 @@ function createComputerUseController(deps = {}) {
       }
     }
     cursorWindow = null;
-    if (hudWindow && !hudWindow.isDestroyed?.()) {
-      try {
-        hudWindow.destroy();
-      } catch (_e) {
-        /* ignore */
-      }
-    }
-    hudWindow = null;
+    cursorVisible = false;
     stopBridgeServer();
   }
 
@@ -1742,10 +3655,33 @@ function createComputerUseController(deps = {}) {
     startBridgeServer,
     stopBridgeServer,
     getStateSnapshot,
+    readLiveForegroundWindowInternal,
+    getHudObservationInternal,
+    getSessionPointersSnapshotInternal: () => sessionPointers.getSnapshotInternal(),
+    getWindowFramesSnapshotInternal: () => sessionPointers.getWindowFramesSnapshotInternal(),
+    getActiveHudDisplaysInternal: () => {
+      const list = [];
+      if (hud.getMode() !== "hidden" && hud.getActiveDisplayId()) {
+        list.push(hud.getActiveDisplayId());
+      }
+      for (const [dId, sec] of secondaryHudsByDisplayId.entries()) {
+        if (sec.getMode() !== "hidden" && !list.includes(dId)) {
+          list.push(dId);
+        }
+      }
+      return list;
+    },
+    readMonotonicClockInternal,
     setEnabled: writeEnabledSetting,
     cancelActiveInput,
+    clearVisualHold,
     execCommand,
     experimentalSetCheckboxState,
+    bindTrustedDirectUiSession: (spec) => directUiSessions.bindTrustedDirectUiSession(spec),
+    unbindTrustedDirectUiSession: (spec) => directUiSessions.unbindTrustedDirectUiSession(spec),
+    executeScopedDirectUiCheckbox: (args, meta) => directUiSessions.executeScopedDirectUiCheckbox(args, meta),
+    cancelScopedDirectUiSession: (spec) => directUiSessions.cancelScopedDirectUiSession(spec),
+    getScopedDirectUiSnapshotInternal: () => directUiSessions.getSnapshotInternal(),
     registerIpcHandlers,
     destroy,
   };
@@ -1753,4 +3689,10 @@ function createComputerUseController(deps = {}) {
 
 module.exports = {
   createComputerUseController,
+  normalizeVisualHoldIdentity,
+  DEFAULT_VISUAL_HOLD_ORPHAN_TIMEOUT_MS,
+  POINTER_OBSERVATION_KEYS,
+  POINTER_OBSERVATION_INVALID_REASONS,
+  makeInvalidPointerObservation,
+  normalizePointerObservation,
 };

@@ -39,7 +39,20 @@ function createMacosComputerUseBackend(deps = {}) {
   let eventCallbackRegistered = false;
   let destroyed = false;
   let activeCheckboxToken = null;
+  const activeScopedOps = new Map(); // operationId -> { targetKey, token }
+  const activeScopedTargets = new Map(); // targetKey -> operationId
+  const cancelledScopedOpIds = new Set(); // bounded early-cancel tombstone set
   let monitorOpSeq = 0;
+
+  function rememberCancelledScopedOp(opId) {
+    if (!opId) return;
+    cancelledScopedOpIds.add(opId);
+    while (cancelledScopedOpIds.size > 256) {
+      const oldest = cancelledScopedOpIds.values().next().value;
+      if (oldest === undefined) break;
+      cancelledScopedOpIds.delete(oldest);
+    }
+  }
   let listenerFaultSeq = 0;
   let pendingStart = null; // { seq, explicitReset, faultSeq, started, promise }
   let monitorOpChain = Promise.resolve();
@@ -471,8 +484,25 @@ function createMacosComputerUseBackend(deps = {}) {
     return activeCheckboxToken !== null;
   }
 
+  function hasActiveScopedDirectUi() {
+    return activeScopedOps.size > 0;
+  }
+
+  function supportsConcurrentDirectUi() {
+    const loaded = ensureAddon();
+    if (!loaded.ok) return false;
+    const perms = readPermissionsReadOnly();
+    if (perms.abiMismatch) return false;
+    return Boolean(
+      typeof loaded.addon.setScopedCheckboxState === "function" &&
+      typeof loaded.addon.cancelScopedDirectUi === "function" &&
+      typeof loaded.addon.drainTakeoverSignals === "function" &&
+      typeof loaded.addon.readMonotonicUptimeRawNs === "function",
+    );
+  }
+
   function requireInputReady() {
-    if (activeCheckboxToken !== null) {
+    if (activeCheckboxToken !== null || activeScopedOps.size > 0) {
       return {
         ok: false,
         errorCode: "control_busy",
@@ -612,8 +642,35 @@ function createMacosComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
+        pointerObservation: {
+          version: 1,
+          observationValid: false,
+          windowComplete: false,
+          invalidReasons: ["window_incomplete"],
+          observedExternalMouseEvents: null,
+          observedOwnMouseEchoEvents: null,
+          controlEpochDelta: null,
+          netCursorDisplacement: null,
+        },
       });
     }
+    const makeInvalidObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason || "window_incomplete"],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
+    const mapReadyReason = (code) => {
+      if (code === "accessibility_denied") return "permission_missing";
+      if (code === "input_listener_unavailable") return "listener_unhealthy";
+      if (code === "cancelled" || code === "interrupted_by_user") return "cancelled";
+      if (code === "operation_timeout") return "timeout";
+      return "window_incomplete";
+    };
     const ready = requireInputReady();
     if (!ready.ok) {
       return Promise.resolve({
@@ -622,6 +679,7 @@ function createMacosComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs(mapReadyReason(ready.errorCode)),
       });
     }
     if (typeof ready.addon.setCheckboxState !== "function") {
@@ -633,9 +691,10 @@ function createMacosComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("legacy_backend_missing_evidence"),
       });
     }
-    const timeoutMs = Math.max(200, Math.min(3000, Math.round(Number(payload.timeoutMs) || 1500)));
+    const timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
     const nativeArgs = {
       pid: payload.pid,
       expectedForegroundPid: Number.isInteger(Number(payload.expectedForegroundPid)) ? Number(payload.expectedForegroundPid) : 0,
@@ -647,7 +706,7 @@ function createMacosComputerUseBackend(deps = {}) {
       targetChecked: Boolean(payload.targetChecked),
       timeoutMs,
     };
-    const jsTimeoutMs = timeoutMs + 1500;
+    const jsTimeoutMs = timeoutMs + 2500;
     const myToken = {};
     activeCheckboxToken = myToken;
     const releaseMyToken = () => {
@@ -677,6 +736,7 @@ function createMacosComputerUseBackend(deps = {}) {
           outcomeState: "unknown",
           sideEffectPossible: true,
           retrySafe: false,
+          pointerObservation: makeInvalidObs("timeout"),
         });
       }, jsTimeoutMs);
 
@@ -698,6 +758,7 @@ function createMacosComputerUseBackend(deps = {}) {
             outcomeState: "unknown",
             sideEffectPossible: true,
             retrySafe: false,
+            pointerObservation: makeInvalidObs("exception"),
           });
         }
         return;
@@ -720,6 +781,14 @@ function createMacosComputerUseBackend(deps = {}) {
               outcomeState: "unknown",
               sideEffectPossible: true,
               retrySafe: false,
+              pointerObservation: makeInvalidObs("malformed_observation"),
+            });
+            return;
+          }
+          if (res.pointerObservation === undefined) {
+            resolve({
+              ...res,
+              pointerObservation: makeInvalidObs("legacy_backend_missing_evidence"),
             });
             return;
           }
@@ -740,6 +809,1253 @@ function createMacosComputerUseBackend(deps = {}) {
             outcomeState: "unknown",
             sideEffectPossible: true,
             retrySafe: false,
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        },
+      );
+    });
+  }
+
+  function getPointerTargetWindow() {
+    const loaded = ensureAddon();
+    if (!loaded.ok || typeof loaded.addon.getPointerTargetWindow !== "function") {
+      return null;
+    }
+    try {
+      const res = loaded.addon.getPointerTargetWindow();
+      const win = res?.pointerWindow || res;
+      if (!win || win.valid !== true || win.ambiguous === true) return null;
+      const pid = Number(win.pid);
+      const wid = Number(win.window_id !== undefined ? win.window_id : win.windowId);
+      if (!Number.isInteger(pid) || pid <= 0) return null;
+      return { valid: true, pid, window_id: Number.isSafeInteger(wid) && wid > 0 ? wid : 0 };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function setScopedTakeoverWatch(active) {
+    if (destroyed) return { ok: false, errorCode: "cancelled" };
+    const loaded = ensureAddon();
+    if (!loaded.ok || typeof loaded.addon.setScopedTakeoverWatch !== "function") {
+      return { ok: false, errorCode: "independent_direct_ui_unsupported" };
+    }
+    try {
+      return loaded.addon.setScopedTakeoverWatch(Boolean(active));
+    } catch (error) {
+      return { ok: false, errorCode: "native_exception", error: error?.message || String(error) };
+    }
+  }
+
+  function drainTakeoverSignals({ afterSeq = 0, expectedMonitorGen = 0, activateWatch = false } = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok || typeof loaded.addon.drainTakeoverSignals !== "function") {
+      return {
+        ok: false,
+        errorCode: "independent_direct_ui_unsupported",
+        error: "Loaded macOS computer_use.node does not support takeover signal queue; rebuild native addon.",
+      };
+    }
+    try {
+      const res = loaded.addon.drainTakeoverSignals(
+        Math.max(0, Math.floor(Number(afterSeq) || 0)),
+        Math.max(0, Math.floor(Number(expectedMonitorGen) || 0)),
+        Boolean(activateWatch),
+      );
+      if (!res || typeof res !== "object") {
+        return { ok: false, errorCode: "takeover_signal_evidence_inconsistent", error: "Malformed takeover signal drain result." };
+      }
+      return res;
+    } catch (error) {
+      return { ok: false, errorCode: "takeover_signal_unavailable", error: error?.message || String(error) };
+    }
+  }
+
+  function cancelScopedDirectUi(operationId, reason = "cancelled") {
+    const opId = typeof operationId === "string" ? operationId.trim() : "";
+    if (!opId) return { ok: false, errorCode: "invalid_arguments", error: "operationId is required." };
+    rememberCancelledScopedOp(opId);
+    const loaded = ensureAddon();
+    if (!loaded.ok || typeof loaded.addon.cancelScopedDirectUi !== "function") {
+      return { ok: false, errorCode: "independent_direct_ui_unsupported", error: "Native cancelScopedDirectUi unavailable." };
+    }
+    try {
+      const res = loaded.addon.cancelScopedDirectUi(opId);
+      return { ok: Boolean(res?.ok !== false), ...(res || {}), operationId: opId, reason };
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error), operationId: opId, reason };
+    }
+  }
+
+  function setScopedCheckboxState(payload = {}) {
+    const makeInvalidObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason || "window_incomplete"],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
+    if (destroyed) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("disconnected"),
+      });
+    }
+    const opId = typeof payload.operationId === "string" ? payload.operationId.trim() : "";
+    const targetKey = typeof payload.targetKey === "string" ? payload.targetKey.trim() : "";
+    if (!opId || !targetKey) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "invalid_arguments",
+        error: "macOS setScopedCheckboxState requires non-empty operationId and targetKey.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      });
+    }
+    if (cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS AX setScopedCheckboxState aborted before dispatch.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("cancelled"),
+      });
+    }
+    if (activeCheckboxToken !== null) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "control_busy",
+        error: "Exclusive macOS AX direct UI call is active; refusing scoped Direct-UI overlap.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      });
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous macOS AX scoped operation on this target window has not yet settled.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      });
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) {
+      return Promise.resolve({
+        ...loaded,
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("legacy_backend_missing_evidence"),
+      });
+    }
+    const perms = readPermissionsReadOnly();
+    if (
+      perms.abiMismatch ||
+      typeof loaded.addon.setScopedCheckboxState !== "function" ||
+      typeof loaded.addon.cancelScopedDirectUi !== "function" ||
+      typeof loaded.addon.drainTakeoverSignals !== "function" ||
+      typeof loaded.addon.readMonotonicUptimeRawNs !== "function"
+    ) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "independent_direct_ui_unsupported",
+        error: "Loaded macOS computer_use.node does not support concurrent scoped Direct-UI with takeover signal queue; rebuild native addon.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("legacy_backend_missing_evidence"),
+      });
+    }
+    if (!perms.accessibility.granted) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "accessibility_denied",
+        error: "macOS Accessibility permission is not granted.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("permission_missing"),
+      });
+    }
+    if (perms.sessionLocked || perms.secureInputActive) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: perms.sessionLocked ? "session_locked" : "secure_input_active",
+        error: perms.sessionLocked ? "macOS session is locked." : "macOS Secure Event Input is active.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      });
+    }
+
+    const baselineSignalSeq = Number(payload.baselineSignalSeq);
+    const baselineMonitorGen = Number(payload.baselineMonitorGen);
+    if (
+      !Number.isSafeInteger(baselineSignalSeq) ||
+      baselineSignalSeq < 0 ||
+      !Number.isSafeInteger(baselineMonitorGen) ||
+      baselineMonitorGen <= 0
+    ) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "takeover_signal_evidence_inconsistent",
+        error: "macOS setScopedCheckboxState requires valid baselineSignalSeq and baselineMonitorGen.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      });
+    }
+
+    const timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
+    const nativeArgs = {
+      operationId: opId,
+      targetKey,
+      pid: payload.pid,
+      windowNumber: Number.isSafeInteger(Number(payload.window_number || payload.window_id)) && Number(payload.window_number || payload.window_id) > 0
+        ? Number(payload.window_number || payload.window_id)
+        : 0,
+      windowTitle: payload.window_title || "",
+      windowIdentifier: payload.window_identifier || "",
+      elementIdentifier: payload.element_identifier || "",
+      elementTitle: payload.element_title || "",
+      expectedChecked: Boolean(payload.expectedChecked),
+      targetChecked: Boolean(payload.targetChecked),
+      timeoutMs,
+      baselineSignalSeq,
+      baselineMonitorGen,
+    };
+    const jsTimeoutMs = timeoutMs + 2500;
+    const myToken = {};
+    activeScopedOps.set(opId, { targetKey, token: myToken });
+    activeScopedTargets.set(targetKey, opId);
+
+    const releaseMyScopedLock = () => {
+      const cur = activeScopedOps.get(opId);
+      if (cur && cur.token === myToken) {
+        activeScopedOps.delete(opId);
+      }
+      if (activeScopedTargets.get(targetKey) === opId) {
+        activeScopedTargets.delete(targetKey);
+      }
+    };
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          cancelScopedDirectUi(opId, "timeout");
+        } catch (_e) {
+          /* ignore */
+        }
+        resolve({
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: `macOS AX setScopedCheckboxState timed out after ${jsTimeoutMs}ms; target stays locked until settled.`,
+          dispatched: true,
+          changed: null,
+          actualChecked: null,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+          pointerObservation: makeInvalidObs("timeout"),
+        });
+      }, jsTimeoutMs);
+
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(loaded.addon.setScopedCheckboxState(nativeArgs));
+      } catch (error) {
+        releaseMyScopedLock();
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            actualChecked: null,
+            outcomeState: "unknown",
+            sideEffectPossible: true,
+            retrySafe: false,
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        }
+        return;
+      }
+
+      callPromise.then(
+        (res) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+            resolve({
+              ok: false,
+              errorCode: "outcome_unknown",
+              error: res?.error || "macOS AX setScopedCheckboxState returned without verifiable dispatched proof.",
+              dispatched: true,
+              changed: null,
+              actualChecked: null,
+              outcomeState: "unknown",
+              sideEffectPossible: true,
+              retrySafe: false,
+              pointerObservation: makeInvalidObs("malformed_observation"),
+            });
+            return;
+          }
+          if (res.pointerObservation === undefined) {
+            resolve({ ...res, pointerObservation: makeInvalidObs("legacy_backend_missing_evidence") });
+            return;
+          }
+          resolve(res);
+        },
+        (error) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            actualChecked: null,
+            outcomeState: "unknown",
+            sideEffectPossible: true,
+            retrySafe: false,
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        },
+      );
+    });
+  }
+
+  // Internal read-only lossless CLOCK_UPTIME_RAW nanosecond clock from native macOS addon.
+  // NEVER falls back to JS Date.now() or process.hrtime.bigint()!
+  function readMonotonicClockInternal() {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok || typeof loaded.addon?.readMonotonicUptimeRawNs !== "function") {
+      return {
+        ok: false,
+        errorCode: "monotonic_clock_unavailable",
+        error: "Loaded macOS computer_use.node does not expose readMonotonicUptimeRawNs.",
+      };
+    }
+    try {
+      const res = loaded.addon.readMonotonicUptimeRawNs();
+      if (
+        res &&
+        res.ok === true &&
+        res.clockSource === "darwin_clock_uptime_raw_ns" &&
+        typeof res.nowNs === "string" &&
+        /^[0-9]{1,20}$/.test(res.nowNs)
+      ) {
+        return { ok: true, clockSource: res.clockSource, nowNs: res.nowNs };
+      }
+      return { ok: false, errorCode: "monotonic_clock_invalid", error: "Native readMonotonicUptimeRawNs returned invalid payload." };
+    } catch (error) {
+      return { ok: false, errorCode: "monotonic_clock_unavailable", error: error?.message || String(error) };
+    }
+  }
+
+  function supportsWindowDirectUi() {
+    if (destroyed) return false;
+    const loaded = ensureAddon();
+    if (!loaded.ok) return false;
+    const perms = readPermissionsReadOnly();
+    if (perms.abiMismatch) return false;
+    return Boolean(
+      typeof loaded.addon.listWindows === "function" &&
+      typeof loaded.addon.captureWindow === "function" &&
+      typeof loaded.addon.inspectWindowAxTree === "function" &&
+      typeof loaded.addon.performScopedAxAction === "function" &&
+      typeof loaded.addon.cancelScopedDirectUi === "function" &&
+      typeof loaded.addon.drainTakeoverSignals === "function" &&
+      typeof loaded.addon.readMonotonicUptimeRawNs === "function",
+    );
+  }
+
+  async function listWindows(options = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return loaded;
+    const perms = readPermissionsReadOnly();
+    if (perms.abiMismatch || typeof loaded.addon.listWindows !== "function") {
+      return {
+        ok: false,
+        errorCode: "window_direct_ui_unsupported",
+        error: "Loaded macOS computer_use.node does not expose listWindows; rebuild native addon.",
+      };
+    }
+    if (perms.sessionLocked) {
+      return { ok: false, errorCode: "session_locked", error: "macOS GUI session is locked." };
+    }
+    try {
+      const targetPid = Number(options.targetPid);
+      const targetWindowId = Number(options.targetWindowId);
+      const res = await loaded.addon.listWindows({
+        excludeWindowIds: Array.isArray(options.excludeWindowIds) ? options.excludeWindowIds : [],
+        maxWindows: Number.isInteger(options.maxWindows) ? options.maxWindows : 48,
+        includeOffscreen: Boolean(options.includeOffscreen),
+        ...(Number.isInteger(targetPid) && targetPid > 0 ? { targetPid } : {}),
+        ...(Number.isSafeInteger(targetWindowId) && targetWindowId > 0 ? { targetWindowId } : {}),
+      });
+      return res && typeof res === "object"
+        ? res
+        : { ok: false, errorCode: "window_list_unavailable", error: "listWindows returned invalid payload." };
+    } catch (error) {
+      return { ok: false, errorCode: "window_list_unavailable", error: error?.message || String(error) };
+    }
+  }
+
+  async function queryWindowsVisibility(options = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return loaded;
+    const addonAbi = Number.isFinite(Number(loaded.addon.abiVersion)) ? Number(loaded.addon.abiVersion) : 0;
+    if (addonAbi < REQUIRED_MACOS_NATIVE_ABI_VERSION || typeof loaded.addon.queryWindowsVisibility !== "function") {
+      return {
+        ok: false,
+        errorCode: "unsupported_operation",
+        error: "Loaded macOS computer_use.node does not expose queryWindowsVisibility.",
+      };
+    }
+    // Note: Do NOT call readPermissionsReadOnly() / addon.getStatus() here on the 180ms tracker tick
+    // (that synchronously queries foreground AX on the Electron main thread); native QueryWindowsVisibilityApi
+    // already checks QuerySessionState() (session_locked) off the main thread.
+    const rawTargets = Array.isArray(options.targets) ? options.targets : [];
+    const targets = [];
+    for (const t of rawTargets) {
+      const pid = Number(t?.pid);
+      const windowId = Number(t?.windowId ?? t?.window_id ?? t?.window_number);
+      if (Number.isInteger(pid) && pid > 0 && Number.isSafeInteger(windowId) && windowId > 0) {
+        targets.push({ pid, windowId });
+      }
+      if (targets.length >= 32) break;
+    }
+    if (targets.length === 0) {
+      return { ok: true, windows: [], results: [] };
+    }
+    try {
+      const res = await loaded.addon.queryWindowsVisibility({
+        targets,
+        excludeWindowIds: Array.isArray(options.excludeWindowIds) ? options.excludeWindowIds : [],
+      });
+      if (!res || typeof res !== "object") {
+        return { ok: false, errorCode: "window_list_unavailable", error: "queryWindowsVisibility returned invalid payload." };
+      }
+      if (res.ok) {
+        const list = Array.isArray(res.windows) ? res.windows : (Array.isArray(res.results) ? res.results : []);
+        return { ...res, windows: list, results: list };
+      }
+      return res;
+    } catch (error) {
+      return { ok: false, errorCode: "window_list_unavailable", error: error?.message || String(error) };
+    }
+  }
+
+  async function captureWindow(payload = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return loaded;
+    const perms = readPermissionsReadOnly();
+    if (perms.abiMismatch || typeof loaded.addon.captureWindow !== "function") {
+      return {
+        ok: false,
+        errorCode: "window_direct_ui_unsupported",
+        error: "Loaded macOS computer_use.node does not expose captureWindow; rebuild native addon.",
+      };
+    }
+    if (!perms.screenRecording.granted) {
+      return {
+        ok: false,
+        errorCode: "screen_recording_denied",
+        error: "macOS 屏幕录制权限未授予当前进程责任实体。请在 FlopsDesktop 设置 → 权限引导中完成「屏幕录制」授权后重启应用。",
+      };
+    }
+    if (perms.sessionLocked) {
+      return { ok: false, errorCode: "session_locked", error: "macOS GUI session is locked." };
+    }
+    const pid = Number(payload.pid);
+    const windowNumber = Number(payload.windowNumber ?? payload.window_id ?? payload.window_number);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isSafeInteger(windowNumber) || windowNumber <= 0) {
+      return { ok: false, errorCode: "invalid_arguments", error: "captureWindow requires positive pid and windowNumber." };
+    }
+    const timeoutMs = Math.max(500, Math.min(10000, Math.round(Number(payload.timeoutMs) || 4000)));
+    const maxDimension = Math.max(320, Math.min(2560, Math.round(Number(payload.maxDimension) || 1920)));
+    const jsTimeoutMs = timeoutMs + 1500;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => {
+        done({
+          ok: false,
+          errorCode: "operation_timeout",
+          error: `macOS captureWindow JS watchdog expired after ${jsTimeoutMs}ms (native capture did not return).`,
+          timeoutOrigin: "js_capture_watchdog",
+        });
+      }, jsTimeoutMs);
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(loaded.addon.captureWindow({ pid, windowNumber, maxDimension, timeoutMs }));
+      } catch (error) {
+        done({ ok: false, errorCode: "capture_failed", error: error?.message || String(error) });
+        return;
+      }
+      callPromise.then(
+        (res) => {
+          done(
+            res && typeof res === "object"
+              ? res
+              : { ok: false, errorCode: "capture_failed", error: "captureWindow returned invalid payload." },
+          );
+        },
+        (error) => {
+          done({ ok: false, errorCode: "capture_failed", error: error?.message || String(error) });
+        },
+      );
+    });
+  }
+
+  async function inspectWindowAxTree(payload = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return loaded;
+    const perms = readPermissionsReadOnly();
+    if (perms.abiMismatch || typeof loaded.addon.inspectWindowAxTree !== "function") {
+      return {
+        ok: false,
+        errorCode: "window_direct_ui_unsupported",
+        error: "Loaded macOS computer_use.node does not expose inspectWindowAxTree; rebuild native addon.",
+      };
+    }
+    if (!perms.accessibility.granted) {
+      return {
+        ok: false,
+        errorCode: "accessibility_denied",
+        error: "macOS 辅助功能（Accessibility）权限未授予当前进程责任实体。",
+      };
+    }
+    if (perms.sessionLocked || perms.secureInputActive) {
+      return {
+        ok: false,
+        errorCode: perms.sessionLocked ? "session_locked" : "secure_input_active",
+        error: perms.sessionLocked ? "macOS GUI session is locked." : "macOS Secure Event Input is active.",
+      };
+    }
+    const pid = Number(payload.pid);
+    const windowNumber = Number(payload.windowNumber ?? payload.window_id ?? payload.window_number ?? 0);
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return { ok: false, errorCode: "invalid_arguments", error: "inspectWindowAxTree requires positive pid." };
+    }
+    if (pid === process.pid) {
+      return {
+        ok: false,
+        errorCode: "self_process_ax_unsupported",
+        error: "In-process macOS AX tree inspection on FlopsDesktop's own window is disabled for Electron thread safety; use the window screenshot instead.",
+      };
+    }
+    const timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
+    const maxDepth = Math.max(1, Math.min(16, Math.round(Number(payload.maxDepth) || 10)));
+    const maxNodes = Math.max(1, Math.min(250, Math.round(Number(payload.maxNodes) || 120)));
+    const jsTimeoutMs = timeoutMs + 1500;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => {
+        done({
+          ok: false,
+          errorCode: "operation_timeout",
+          error: `macOS inspectWindowAxTree JS watchdog expired after ${jsTimeoutMs}ms (native AX inspection did not return).`,
+          timeoutOrigin: "js_ax_inspect_watchdog",
+        });
+      }, jsTimeoutMs);
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(loaded.addon.inspectWindowAxTree({
+          pid,
+          windowNumber: Number.isSafeInteger(windowNumber) && windowNumber > 0 ? windowNumber : 0,
+          windowTitle: typeof payload.windowTitle === "string" ? payload.windowTitle : "",
+          windowIdentifier: typeof payload.windowIdentifier === "string" ? payload.windowIdentifier : "",
+          maxDepth,
+          maxNodes,
+          timeoutMs,
+        }));
+      } catch (error) {
+        done({ ok: false, errorCode: "ax_tree_unavailable", error: error?.message || String(error) });
+        return;
+      }
+      callPromise.then(
+        (res) => {
+          done(
+            res && typeof res === "object"
+              ? res
+              : { ok: false, errorCode: "ax_tree_unavailable", error: "inspectWindowAxTree returned invalid payload." },
+          );
+        },
+        (error) => {
+          done({ ok: false, errorCode: "ax_tree_unavailable", error: error?.message || String(error) });
+        },
+      );
+    });
+  }
+
+  function performScopedAxAction(payload = {}) {
+    const makeInvalidObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
+    const preErr = (code, error, reason = "window_incomplete") => Promise.resolve({
+      ok: false,
+      errorCode: code,
+      error,
+      dispatched: false,
+      changed: false,
+      alreadyInTargetState: false,
+      sideEffectPossible: false,
+      retrySafe: true,
+      outcomeState: "rejected_before_dispatch",
+      pointerObservation: makeInvalidObs(reason),
+    });
+
+    if (destroyed) return preErr("cancelled", "macOS Computer Use backend has been destroyed.", "disconnected");
+    const opId = typeof payload.operationId === "string" ? payload.operationId.trim() : "";
+    const targetKey = typeof payload.targetKey === "string" ? payload.targetKey.trim() : "";
+    if (!opId || !targetKey) return preErr("invalid_arguments", "performScopedAxAction requires operationId and targetKey.");
+    if (Number(payload.pid) === process.pid) {
+      return preErr(
+        "self_process_ax_unsupported",
+        "In-process macOS AX actions on FlopsDesktop's own window are disabled for Electron thread safety.",
+      );
+    }
+    if (cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return preErr("cancelled", "macOS AX performScopedAxAction aborted before dispatch.", "cancelled");
+    }
+    if (activeCheckboxToken !== null) {
+      return preErr("control_busy", "Exclusive macOS AX direct UI call is active; refusing overlap.");
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return preErr("control_busy", "Previous macOS AX scoped operation on this target window has not yet settled.");
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
+    const perms = readPermissionsReadOnly();
+    if (
+      perms.abiMismatch ||
+      typeof loaded.addon.performScopedAxAction !== "function" ||
+      typeof loaded.addon.cancelScopedDirectUi !== "function" ||
+      typeof loaded.addon.drainTakeoverSignals !== "function" ||
+      typeof loaded.addon.readMonotonicUptimeRawNs !== "function"
+    ) {
+      return preErr(
+        "window_direct_ui_unsupported",
+        "Loaded macOS computer_use.node does not support generalized scoped AX actions; rebuild native addon.",
+        "legacy_backend_missing_evidence",
+      );
+    }
+    if (!perms.accessibility.granted) return preErr("accessibility_denied", "macOS Accessibility permission is not granted.", "permission_missing");
+    if (perms.sessionLocked || perms.secureInputActive) {
+      return preErr(
+        perms.sessionLocked ? "session_locked" : "secure_input_active",
+        perms.sessionLocked ? "macOS session is locked." : "macOS Secure Event Input is active.",
+      );
+    }
+    const baselineSignalSeq = Number(payload.baselineSignalSeq);
+    const baselineMonitorGen = Number(payload.baselineMonitorGen);
+    if (!Number.isSafeInteger(baselineSignalSeq) || baselineSignalSeq < 0 || !Number.isSafeInteger(baselineMonitorGen) || baselineMonitorGen <= 0) {
+      return preErr("takeover_signal_evidence_inconsistent", "performScopedAxAction requires valid baselineSignalSeq and baselineMonitorGen.");
+    }
+
+    const timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
+    const nativeArgs = {
+      operationId: opId,
+      targetKey,
+      pid: payload.pid,
+      windowNumber: Number.isSafeInteger(Number(payload.windowNumber ?? payload.window_number ?? payload.window_id)) &&
+        Number(payload.windowNumber ?? payload.window_number ?? payload.window_id) > 0
+        ? Number(payload.windowNumber ?? payload.window_number ?? payload.window_id)
+        : 0,
+      windowTitle: typeof payload.windowTitle === "string" ? payload.windowTitle : "",
+      windowIdentifier: typeof payload.windowIdentifier === "string" ? payload.windowIdentifier : "",
+      elementPath: Array.isArray(payload.elementPath) ? payload.elementPath : [],
+      expectedRole: typeof payload.expectedRole === "string" ? payload.expectedRole : "",
+      expectedSubrole: typeof payload.expectedSubrole === "string" ? payload.expectedSubrole : "",
+      elementIdentifier: typeof payload.elementIdentifier === "string" ? payload.elementIdentifier : "",
+      elementTitle: typeof payload.elementTitle === "string" ? payload.elementTitle : "",
+      action: payload.action,
+      ...(typeof payload.targetChecked === "boolean" ? { targetChecked: payload.targetChecked } : {}),
+      ...(typeof payload.expectedChecked === "boolean" ? { expectedChecked: payload.expectedChecked } : {}),
+      ...(payload.value !== undefined ? { value: payload.value } : {}),
+      ...(typeof payload.expectedValue === "string" ? { expectedValue: payload.expectedValue } : {}),
+      timeoutMs,
+      baselineSignalSeq,
+      baselineMonitorGen,
+    };
+
+    const jsTimeoutMs = timeoutMs + 2500;
+    const myToken = {};
+    activeScopedOps.set(opId, { targetKey, token: myToken });
+    activeScopedTargets.set(targetKey, opId);
+    const releaseMyScopedLock = () => {
+      const cur = activeScopedOps.get(opId);
+      if (cur && cur.token === myToken) activeScopedOps.delete(opId);
+      if (activeScopedTargets.get(targetKey) === opId) activeScopedTargets.delete(targetKey);
+    };
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          cancelScopedDirectUi(opId, "timeout");
+        } catch (_e) {
+          /* ignore */
+        }
+        resolve({
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: `macOS AX performScopedAxAction timed out after ${jsTimeoutMs}ms; target stays locked until settled.`,
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          outcomeState: "unknown",
+          pointerObservation: makeInvalidObs("timeout"),
+        });
+      }, jsTimeoutMs);
+
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(loaded.addon.performScopedAxAction(nativeArgs));
+      } catch (error) {
+        releaseMyScopedLock();
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "unknown",
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        }
+        return;
+      }
+
+      callPromise.then(
+        (res) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+            resolve({
+              ok: false,
+              errorCode: "outcome_unknown",
+              error: res?.error || "macOS AX performScopedAxAction returned without verifiable dispatched proof.",
+              dispatched: true,
+              changed: null,
+              sideEffectPossible: true,
+              retrySafe: false,
+              outcomeState: "unknown",
+              pointerObservation: makeInvalidObs("malformed_observation"),
+            });
+            return;
+          }
+          resolve(res);
+        },
+        (error) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "unknown",
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        },
+      );
+    });
+  }
+
+  function performScopedWindowCoordAction(payload = {}) {
+    const makeInvalidObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
+    const preErr = (code, error, reason = "window_incomplete", extra = {}) => Promise.resolve({
+      ok: false,
+      errorCode: code,
+      error,
+      dispatched: false,
+      changed: false,
+      sideEffectPossible: false,
+      retrySafe: true,
+      outcomeState: "rejected_before_dispatch",
+      pointerObservation: makeInvalidObs(reason),
+      ...extra,
+    });
+
+    if (destroyed) return preErr("cancelled", "macOS Computer Use backend has been destroyed.", "disconnected");
+    const opId = typeof payload.operationId === "string" ? payload.operationId.trim() : "";
+    const targetKey = typeof payload.targetKey === "string" ? payload.targetKey.trim() : "";
+    const pid = Number(payload.pid);
+    const windowNumber = Number(payload.windowNumber ?? payload.window_number ?? payload.window_id ?? 0);
+    if (!opId || !targetKey || !Number.isInteger(pid) || pid <= 0 || !Number.isSafeInteger(windowNumber) || windowNumber <= 0) {
+      return preErr("invalid_arguments", "performScopedWindowCoordAction requires operationId, targetKey, positive pid, and windowNumber.");
+    }
+    if (pid === process.pid) {
+      return preErr("self_process_input_denied", "Independent coordinate input onto FlopsDesktop's own process is disabled.");
+    }
+    if (cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return preErr("cancelled", "macOS performScopedWindowCoordAction aborted before dispatch.", "cancelled");
+    }
+    if (activeCheckboxToken !== null) {
+      return preErr("control_busy", "Exclusive macOS AX direct UI call is active; refusing overlap.");
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return preErr("control_busy", "Previous macOS scoped operation on this target window has not yet settled.");
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
+    const perms = readPermissionsReadOnly();
+    if (
+      perms.abiMismatch ||
+      typeof loaded.addon.performScopedWindowCoordAction !== "function" ||
+      typeof loaded.addon.cancelScopedDirectUi !== "function" ||
+      typeof loaded.addon.drainTakeoverSignals !== "function" ||
+      typeof loaded.addon.readMonotonicUptimeRawNs !== "function"
+    ) {
+      return preErr(
+        "window_coord_action_unsupported",
+        "Loaded macOS computer_use.node does not support independent window-local coordinate actions; rebuild native addon.",
+        "legacy_backend_missing_evidence",
+        { fallback_refused: true },
+      );
+    }
+    if (!perms.accessibility.granted) return preErr("accessibility_denied", "macOS Accessibility permission is not granted.", "permission_missing");
+    if (perms.sessionLocked || perms.secureInputActive) {
+      return preErr(
+        perms.sessionLocked ? "session_locked" : "secure_input_active",
+        perms.sessionLocked ? "macOS session is locked." : "macOS Secure Event Input is active.",
+      );
+    }
+    const baselineSignalSeq = Number(payload.baselineSignalSeq);
+    const baselineMonitorGen = Number(payload.baselineMonitorGen);
+    if (!Number.isSafeInteger(baselineSignalSeq) || baselineSignalSeq < 0 || !Number.isSafeInteger(baselineMonitorGen) || baselineMonitorGen <= 0) {
+      return preErr("takeover_signal_evidence_inconsistent", "performScopedWindowCoordAction requires valid baselineSignalSeq and baselineMonitorGen.");
+    }
+
+    const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
+    const durationMs = action === "drag"
+      ? Math.max(80, Math.min(3000, Math.round(Number(payload.durationMs ?? payload.duration_ms) || 320)))
+      : 0;
+    const steps = action === "drag"
+      ? Math.max(2, Math.min(30, Math.round(Number(payload.steps) || 8)))
+      : 0;
+    let timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
+    if (action === "drag") {
+      timeoutMs = Math.max(timeoutMs, Math.min(5000, durationMs + 800));
+    }
+
+    const nativeArgs = {
+      operationId: opId,
+      targetKey,
+      pid,
+      windowNumber,
+      action,
+      ...(action === "drag"
+        ? {
+            fromX: Number(payload.fromX ?? payload.from_x),
+            fromY: Number(payload.fromY ?? payload.from_y),
+            toX: Number(payload.toX ?? payload.to_x),
+            toY: Number(payload.toY ?? payload.to_y),
+            durationMs,
+            steps,
+          }
+        : {
+            x: Number(payload.x),
+            y: Number(payload.y),
+          }),
+      timeoutMs,
+      baselineSignalSeq,
+      baselineMonitorGen,
+    };
+
+    const jsTimeoutMs = timeoutMs + 2500;
+    const myToken = {};
+    activeScopedOps.set(opId, { targetKey, token: myToken });
+    activeScopedTargets.set(targetKey, opId);
+    const releaseMyScopedLock = () => {
+      const cur = activeScopedOps.get(opId);
+      if (cur && cur.token === myToken) activeScopedOps.delete(opId);
+      if (activeScopedTargets.get(targetKey) === opId) activeScopedTargets.delete(targetKey);
+    };
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          cancelScopedDirectUi(opId, "timeout");
+        } catch (_e) {
+          /* ignore */
+        }
+        resolve({
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: `macOS performScopedWindowCoordAction timed out after ${jsTimeoutMs}ms; target stays locked until settled.`,
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          outcomeState: "unknown",
+          pointerObservation: makeInvalidObs("timeout"),
+        });
+      }, jsTimeoutMs);
+
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(loaded.addon.performScopedWindowCoordAction(nativeArgs));
+      } catch (error) {
+        releaseMyScopedLock();
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "unknown",
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        }
+        return;
+      }
+
+      callPromise.then(
+        (res) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+            resolve({
+              ok: false,
+              errorCode: "outcome_unknown",
+              error: res?.error || "macOS performScopedWindowCoordAction returned without verifiable dispatched proof.",
+              dispatched: true,
+              changed: null,
+              sideEffectPossible: true,
+              retrySafe: false,
+              outcomeState: "unknown",
+              pointerObservation: makeInvalidObs("malformed_observation"),
+            });
+            return;
+          }
+          resolve(res);
+        },
+        (error) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "unknown",
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        },
+      );
+    });
+  }
+
+  function performScopedWindowKeyboardAction(payload = {}) {
+    const makeInvalidObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
+    const preErr = (code, error, reason = "window_incomplete", extra = {}) => Promise.resolve({
+      ok: false,
+      errorCode: code,
+      error,
+      dispatched: false,
+      changed: false,
+      sideEffectPossible: false,
+      retrySafe: true,
+      outcomeState: "rejected_before_dispatch",
+      pointerObservation: makeInvalidObs(reason),
+      ...extra,
+    });
+
+    if (destroyed) return preErr("cancelled", "macOS Computer Use backend has been destroyed.", "disconnected");
+    const opId = typeof payload.operationId === "string" ? payload.operationId.trim() : "";
+    const targetKey = typeof payload.targetKey === "string" ? payload.targetKey.trim() : "";
+    const pid = Number(payload.pid);
+    const windowNumber = Number(payload.windowNumber ?? payload.window_number ?? payload.window_id ?? 0);
+    if (!opId || !targetKey || !Number.isInteger(pid) || pid <= 0 || !Number.isSafeInteger(windowNumber) || windowNumber <= 0) {
+      return preErr("invalid_arguments", "performScopedWindowKeyboardAction requires operationId, targetKey, positive pid, and windowNumber.");
+    }
+    if (pid === process.pid) {
+      return preErr("self_process_input_denied", "Independent keyboard input onto FlopsDesktop's own process is disabled.");
+    }
+    if (cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return preErr("cancelled", "macOS performScopedWindowKeyboardAction aborted before dispatch.", "cancelled");
+    }
+    if (activeCheckboxToken !== null) {
+      return preErr("control_busy", "Exclusive macOS AX direct UI call is active; refusing overlap.");
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return preErr("control_busy", "Previous macOS scoped operation on this target window has not yet settled.");
+    }
+    const loaded = ensureAddon();
+    if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
+    const perms = readPermissionsReadOnly();
+    if (
+      perms.abiMismatch ||
+      typeof loaded.addon.performScopedWindowKeyboardAction !== "function" ||
+      typeof loaded.addon.cancelScopedDirectUi !== "function" ||
+      typeof loaded.addon.drainTakeoverSignals !== "function" ||
+      typeof loaded.addon.readMonotonicUptimeRawNs !== "function"
+    ) {
+      return preErr(
+        "window_keyboard_action_unsupported",
+        "Loaded macOS computer_use.node does not support independent bound-window keyboard actions; rebuild native addon.",
+        "legacy_backend_missing_evidence",
+        { fallback_refused: true },
+      );
+    }
+    if (!perms.accessibility.granted) return preErr("accessibility_denied", "macOS Accessibility permission is not granted.", "permission_missing");
+    if (perms.sessionLocked || perms.secureInputActive) {
+      return preErr(
+        perms.sessionLocked ? "session_locked" : "secure_input_active",
+        perms.sessionLocked ? "macOS session is locked." : "macOS Secure Event Input is active.",
+      );
+    }
+    const baselineSignalSeq = Number(payload.baselineSignalSeq);
+    const baselineMonitorGen = Number(payload.baselineMonitorGen);
+    if (!Number.isSafeInteger(baselineSignalSeq) || baselineSignalSeq < 0 || !Number.isSafeInteger(baselineMonitorGen) || baselineMonitorGen <= 0) {
+      return preErr("takeover_signal_evidence_inconsistent", "performScopedWindowKeyboardAction requires valid baselineSignalSeq and baselineMonitorGen.");
+    }
+
+    const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
+    if (action !== "type" && action !== "press_key") {
+      return preErr("invalid_arguments", `Unsupported scoped window keyboard action '${payload.action}'.`);
+    }
+    const timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
+    const hasClickPoint = payload.x !== undefined && payload.x !== null && payload.y !== undefined && payload.y !== null;
+    const nativeArgs = {
+      operationId: opId,
+      targetKey,
+      pid,
+      windowNumber,
+      action,
+      ...(hasClickPoint ? { x: Number(payload.x), y: Number(payload.y) } : {}),
+      ...(action === "type"
+        ? { text: String(payload.text || "") }
+        : {
+            keyCode: Number(payload.keyCode ?? payload.key_code),
+            modifierMask: Number(payload.modifierMask ?? payload.modifier_mask ?? 0) >>> 0,
+          }),
+      timeoutMs,
+      baselineSignalSeq,
+      baselineMonitorGen,
+    };
+
+    const jsTimeoutMs = timeoutMs + 2500;
+    const myToken = {};
+    activeScopedOps.set(opId, { targetKey, token: myToken });
+    activeScopedTargets.set(targetKey, opId);
+    const releaseMyScopedLock = () => {
+      const cur = activeScopedOps.get(opId);
+      if (cur && cur.token === myToken) activeScopedOps.delete(opId);
+      if (activeScopedTargets.get(targetKey) === opId) activeScopedTargets.delete(targetKey);
+    };
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          cancelScopedDirectUi(opId, "timeout");
+        } catch (_e) {
+          /* ignore */
+        }
+        resolve({
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: `macOS performScopedWindowKeyboardAction timed out after ${jsTimeoutMs}ms; target stays locked until settled.`,
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          outcomeState: "unknown",
+          pointerObservation: makeInvalidObs("timeout"),
+        });
+      }, jsTimeoutMs);
+
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(loaded.addon.performScopedWindowKeyboardAction(nativeArgs));
+      } catch (error) {
+        releaseMyScopedLock();
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "unknown",
+            pointerObservation: makeInvalidObs("exception"),
+          });
+        }
+        return;
+      }
+
+      callPromise.then(
+        (res) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+            resolve({
+              ok: false,
+              errorCode: "outcome_unknown",
+              error: res?.error || "macOS performScopedWindowKeyboardAction returned without verifiable dispatched proof.",
+              dispatched: true,
+              changed: null,
+              sideEffectPossible: true,
+              retrySafe: false,
+              outcomeState: "unknown",
+              pointerObservation: makeInvalidObs("malformed_observation"),
+            });
+            return;
+          }
+          resolve(res);
+        },
+        (error) => {
+          releaseMyScopedLock();
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          resolve({
+            ok: false,
+            errorCode: "outcome_unknown",
+            error: error?.message || String(error),
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "unknown",
+            pointerObservation: makeInvalidObs("exception"),
           });
         },
       );
@@ -772,6 +2088,9 @@ function createMacosComputerUseBackend(deps = {}) {
     startMonitor,
     stopMonitor,
     getForegroundWindow,
+    getPointerTargetWindow,
+    drainTakeoverSignals,
+    setScopedTakeoverWatch,
     cancelActive,
     emergencyRelease,
     captureDisplay,
@@ -782,7 +2101,20 @@ function createMacosComputerUseBackend(deps = {}) {
     typeText,
     pressKey,
     setCheckboxState,
+    setScopedCheckboxState,
+    cancelScopedDirectUi,
+    supportsConcurrentDirectUi,
+    supportsWindowDirectUi,
+    listWindows,
+    queryWindowsVisibility,
+    captureWindow,
+    inspectWindowAxTree,
+    performScopedAxAction,
+    performScopedWindowCoordAction,
+    performScopedWindowKeyboardAction,
+    hasActiveScopedDirectUi,
     isDirectUiBusy,
+    readMonotonicClockInternal,
     destroy,
   };
 }

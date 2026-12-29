@@ -24,6 +24,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -79,7 +81,6 @@ const ULONG_PTR gEventMagic = GenerateEventMagic();
 
 // ---- Global Monitor & Shared Control State (used in --daemon mode) ----
 
-std::mutex gStdoutMutex;
 std::mutex gInjectMutex;
 
 std::atomic<bool> gDaemonMode{false};
@@ -104,6 +105,174 @@ std::atomic<uint64_t> gPreemptSeq{0};
 std::atomic<int64_t> gLastOwnEchoMs{0};
 std::atomic<uint64_t> gMouseOwnEchoCount{0};
 std::atomic<uint64_t> gKeyOwnEchoCount{0};
+std::atomic<uint64_t> gExternalMouseEventCount{0};
+std::atomic<uint64_t> gMonitorLifecycleSeq{0};
+
+// ---- Immortal Own Click-Through Overlay HWND Registry & Bounded SPSC Critical Takeover Queue ----
+constexpr size_t kRawSignalRingCap = 64;
+constexpr size_t kResolvedSignalRingCap = 64;
+
+struct OverlayHwndRegistry {
+  std::mutex mu;
+  DWORD hostPid = 0;
+  std::unordered_set<uint64_t> clickThroughHwnds;
+};
+
+OverlayHwndRegistry* GetOverlayHwndRegistry() {
+  static OverlayHwndRegistry* reg = new OverlayHwndRegistry();
+  return reg;
+}
+
+struct RawTakeoverSignal {
+  uint64_t seq = 0;
+  uint64_t monitorGen = 0;  // active watch/lifecycle generation (unique across watch & monitor restarts)
+  int32_t kind = 0;  // 2=mouse_button, 3=mouse_scroll, 4=keyboard
+  bool hasPoint = false;
+  double x = 0.0;
+  double y = 0.0;
+  // Event-time foreground identity captured synchronously inside WH_KEYBOARD_LL / WH_MOUSE_LL (<2us, zero keycodes/text).
+  bool eventFgCaptured = false;
+  DWORD eventFgPid = 0;
+  uint64_t eventFgWindowId = 0;
+};
+
+struct PointerHitResult {
+  bool valid = false;
+  bool ambiguous = false;
+  DWORD pid = 0;
+  uint64_t windowId = 0;
+};
+
+struct ResolvedTakeoverSignal {
+  uint64_t seq = 0;
+  uint64_t monitorGen = 0;
+  int32_t kind = 0;
+  bool eventTimeTargetProven = false;
+  bool hasPointerHit = false;
+  bool hitValid = false;
+  bool hitAmbiguous = false;
+  DWORD hitPid = 0;
+  uint64_t hitWindowId = 0;
+  bool fgValid = false;
+  bool fgAmbiguous = false;
+  DWORD fgPid = 0;
+  uint64_t fgWindowId = 0;
+};
+
+struct TakeoverSignalStore {
+  std::mutex resolveMu;
+  std::deque<ResolvedTakeoverSignal> resolved;
+  uint64_t activeGen = 0;
+  uint64_t latestResolvedSeq = 0;
+};
+
+TakeoverSignalStore* GetTakeoverSignalStore() {
+  static TakeoverSignalStore* store = new TakeoverSignalStore();
+  return store;
+}
+
+// Generation & single-producer wait-free state:
+// - gActiveWatchGen == 0 when watch is OFF (hook NEVER allocates a sequence number or pushes while OFF!).
+// - Every monitor lifecycle change OR watch activation (0 -> newGen) increments gNextTakeoverGen.
+// - gProducerState packs (gen << 32) | (seq & 0xFFFFFFFF) atomically so CAS never sees torn reads.
+std::atomic<uint64_t> gNextTakeoverGen{1};
+std::atomic<uint64_t> gActiveWatchGen{0};
+std::atomic<uint64_t> gProducerState{0};
+std::atomic<uint64_t> gRawRingHead{0};
+std::atomic<uint64_t> gRawRingTail{0};
+std::atomic<uint64_t> gRawRingOverflowGen{0};
+std::atomic<uint64_t> gRawRingOverflowSeq{0};
+std::atomic<int32_t> gScopedActiveOpsCount{0};
+std::atomic<int64_t> gLastHookMouseBtnOrWheelMs{0};
+std::atomic<int64_t> gLastHookKeyMs{0};
+std::atomic<HANDLE> gSignalWakeEvent{nullptr};
+uint64_t gHookProducerGen = 0;
+uint64_t gHookProducerSeq = 0;
+RawTakeoverSignal gRawSignalRing[kRawSignalRingCap];
+
+uint64_t PackGenSeq(uint64_t gen, uint64_t seq) {
+  return ((gen & 0xFFFFFFFFULL) << 32) | (seq & 0xFFFFFFFFULL);
+}
+
+uint64_t UnpackGen(uint64_t packed) {
+  return (packed >> 32) & 0xFFFFFFFFULL;
+}
+
+uint64_t UnpackSeq(uint64_t packed) {
+  return packed & 0xFFFFFFFFULL;
+}
+
+// Non-blocking (<2us) event-time foreground window capture for WH_KEYBOARD_LL / WH_MOUSE_LL.
+// Reads ONLY root HWND + owner PID; ZERO SendMessage, ZERO keycodes, ZERO window text!
+void CaptureEventTimeForegroundFast(bool* outCaptured, DWORD* outPid, uint64_t* outWindowId) {
+  *outCaptured = false;
+  *outPid = 0;
+  *outWindowId = 0;
+  HWND fg = GetForegroundWindow();
+  if (!fg) return;
+  HWND root = GetAncestor(fg, GA_ROOT);
+  HWND target = root ? root : fg;
+  if (!target) return;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(target, &pid);
+  if (pid == 0) return;
+  *outCaptured = true;
+  *outPid = pid;
+  *outWindowId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
+}
+
+void WakeSignalResolverFromHook() {
+  HANDLE ev = gSignalWakeEvent.load(std::memory_order_acquire);
+  if (ev != nullptr) {
+    SetEvent(ev);
+  }
+}
+
+// Wait-free, zero-heap, zero-lock SPSC push from monitorThread hooks ONLY.
+// - Watch OFF (gActiveWatchGen == 0): returns immediately without consuming sequence numbers!
+// - Continuous WM_MOUSEMOVE NEVER calls this and can NEVER overwrite critical signals!
+void PushCriticalTakeoverSignalFromHook(
+    int32_t kind,
+    bool hasPoint,
+    double x,
+    double y,
+    bool eventFgCaptured,
+    DWORD eventFgPid,
+    uint64_t eventFgWindowId) {
+  const uint64_t wg = gActiveWatchGen.load(std::memory_order_acquire);
+  if (wg == 0) {
+    return;
+  }
+  if (gHookProducerGen != wg) {
+    gHookProducerGen = wg;
+    gHookProducerSeq = 0;
+  }
+  const uint64_t seq = ++gHookProducerSeq;
+
+  const uint64_t tail = gRawRingTail.load(std::memory_order_relaxed);
+  const uint64_t head = gRawRingHead.load(std::memory_order_acquire);
+  if ((tail - head) >= kRawSignalRingCap) {
+    gRawRingOverflowGen.store(wg, std::memory_order_release);
+    gRawRingOverflowSeq.store(seq, std::memory_order_release);
+    gProducerState.store(PackGenSeq(wg, seq), std::memory_order_release);
+    WakeSignalResolverFromHook();
+    return;
+  }
+  RawTakeoverSignal& slot = gRawSignalRing[tail % kRawSignalRingCap];
+  slot.seq = seq;
+  slot.monitorGen = wg;
+  slot.kind = kind;
+  slot.hasPoint = hasPoint;
+  slot.x = x;
+  slot.y = y;
+  slot.eventFgCaptured = eventFgCaptured;
+  slot.eventFgPid = eventFgPid;
+  slot.eventFgWindowId = eventFgWindowId;
+  gRawRingTail.store(tail + 1, std::memory_order_release);
+  // Publish gProducerState AFTER slot & gRawRingTail so readers never observe seq before the slot is readable!
+  gProducerState.store(PackGenSeq(wg, seq), std::memory_order_release);
+  WakeSignalResolverFromHook();
+}
 
 std::atomic<double> gLastInjectedX{0.0};
 std::atomic<double> gLastInjectedY{0.0};
@@ -180,7 +349,8 @@ const char* PreemptKindToString(int32_t kind) {
 }
 
 void EmitJsonLine(const std::string& json) {
-  std::lock_guard<std::mutex> lk(gStdoutMutex);
+  static std::mutex* mu = new std::mutex();
+  std::lock_guard<std::mutex> lk(*mu);
   std::cout << json << "\n" << std::flush;
 }
 
@@ -356,6 +526,302 @@ std::string ForegroundWindowJson(const ForegroundWindowInfo& fg) {
   return oss.str();
 }
 
+bool IsWindowDwmCloaked(HWND hwnd) {
+  using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+  static DwmGetWindowAttributeFn fn = []() -> DwmGetWindowAttributeFn {
+    HMODULE mod = GetModuleHandleW(L"dwmapi.dll");
+    if (!mod) mod = LoadLibraryW(L"dwmapi.dll");
+    if (!mod) return nullptr;
+    return reinterpret_cast<DwmGetWindowAttributeFn>(GetProcAddress(mod, "DwmGetWindowAttribute"));
+  }();
+  if (!fn || !hwnd) return false;
+  DWORD cloaked = 0;
+  constexpr DWORD kDwmwaCloaked = 14;
+  return SUCCEEDED(fn(hwnd, kDwmwaCloaked, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+// Exclude ONLY our own verified click-through border/cursor overlay window(s).
+// MUST NEVER skip normal own Flops windows, Emergency Stop dock, or self-built target windows!
+bool IsOwnClickThroughOverlayWindow(HWND hwnd) {
+  if (!hwnd) return false;
+  const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) != (WS_EX_TRANSPARENT | WS_EX_LAYERED)) {
+    return false;
+  }
+  DWORD winPid = 0;
+  GetWindowThreadProcessId(hwnd, &winPid);
+  if (winPid == 0) return false;
+  const uint64_t hval = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+  OverlayHwndRegistry* reg = GetOverlayHwndRegistry();
+  DWORD hostPid = 0;
+  bool registered = false;
+  {
+    std::lock_guard<std::mutex> lk(reg->mu);
+    hostPid = reg->hostPid;
+    registered = reg->clickThroughHwnds.count(hval) > 0;
+  }
+  if (registered && (hostPid == 0 || winPid == hostPid)) {
+    return true;
+  }
+  if (hostPid != 0 && winPid == hostPid && (exStyle & WS_EX_NOACTIVATE) != 0) {
+    wchar_t titleBuf[128]{};
+    const int len = GetWindowTextW(hwnd, titleBuf, 127);
+    if (len > 0) {
+      const std::string t = WideToUtf8(std::wstring(titleBuf, static_cast<size_t>(len)));
+      if (t == "Flops AI \xe6\xa1\x8c\xe9\x9d\xa2\xe6\x8e\xa7\xe5\x88\xb6\xe8\xbe\xb9\xe6\xa1\x86" ||
+          t == "Flops AI Visual Indicator") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+PointerHitResult HitTestPointerWindowAtPoint(LONG px, LONG py) {
+  PointerHitResult out;
+  POINT pt{px, py};
+  HWND hwnd = WindowFromPoint(pt);
+  if (hwnd) {
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    HWND target = root ? root : hwnd;
+    if (target && !IsOwnClickThroughOverlayWindow(target)) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(target, &pid);
+      if (pid != 0) {
+        out.valid = true;
+        out.pid = pid;
+        out.windowId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
+        return out;
+      }
+      out.ambiguous = true;
+      return out;
+    }
+  }
+
+  // Fallback Z-order walk when WindowFromPoint hit our own click-through fullscreen border/cursor overlay:
+  // skips ONLY invisible/iconic/cloaked windows and verified own click-through overlays (never normal own windows!).
+  struct ZWalkCtx {
+    POINT pt;
+    PointerHitResult result;
+  } ctx{pt, out};
+
+  EnumWindows(
+      [](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<ZWalkCtx*>(lp);
+        if (!IsWindowVisible(h) || IsIconic(h) || IsWindowDwmCloaked(h)) return TRUE;
+        RECT rc{};
+        if (!GetWindowRect(h, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
+        if (!PtInRect(&rc, c->pt)) return TRUE;
+        if (IsOwnClickThroughOverlayWindow(h)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == 0) {
+          c->result.ambiguous = true;
+          return FALSE;
+        }
+        c->result.valid = true;
+        c->result.pid = pid;
+        c->result.windowId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+        return FALSE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+  return ctx.result;
+}
+
+void ResetTakeoverQueuesLocked(TakeoverSignalStore* store, uint64_t nextActiveGen = 0) {
+  const uint64_t tail = gRawRingTail.load(std::memory_order_acquire);
+  gRawRingHead.store(tail, std::memory_order_release);
+  store->resolved.clear();
+  store->activeGen = nextActiveGen;
+  store->latestResolvedSeq = 0;
+  gRawRingOverflowGen.store(0, std::memory_order_release);
+  gRawRingOverflowSeq.store(0, std::memory_order_release);
+}
+
+void DrainRawTakeoverSignalsLocked(TakeoverSignalStore* store) {
+  RawTakeoverSignal batch[kRawSignalRingCap];
+  size_t count = 0;
+  const uint64_t head = gRawRingHead.load(std::memory_order_relaxed);
+  const uint64_t tail = gRawRingTail.load(std::memory_order_acquire);
+  const uint64_t avail = tail >= head ? (tail - head) : 0;
+  const size_t toRead = static_cast<size_t>(std::min<uint64_t>(avail, kRawSignalRingCap));
+  for (size_t i = 0; i < toRead; ++i) {
+    batch[count++] = gRawSignalRing[(head + i) % kRawSignalRingCap];
+  }
+  if (toRead > 0) {
+    gRawRingHead.store(head + toRead, std::memory_order_release);
+  }
+  const uint64_t activeGen = store->activeGen;
+  for (size_t i = 0; i < count; ++i) {
+    const RawTakeoverSignal& raw = batch[i];
+    // Strictly isolate cross-generation trailing raw signals from prior watch lifecycles!
+    if (activeGen == 0 || raw.monitorGen != activeGen) {
+      continue;
+    }
+    ResolvedTakeoverSignal rs;
+    rs.seq = raw.seq;
+    rs.monitorGen = raw.monitorGen;
+    rs.kind = raw.kind;
+    if (raw.kind == 2 || raw.kind == 3) {
+      rs.hasPointerHit = true;
+      if (raw.hasPoint && std::isfinite(raw.x) && std::isfinite(raw.y)) {
+        const PointerHitResult hit = HitTestPointerWindowAtPoint(
+            static_cast<LONG>(std::llround(raw.x)),
+            static_cast<LONG>(std::llround(raw.y)));
+        rs.hitValid = hit.valid && !hit.ambiguous;
+        rs.hitAmbiguous = hit.ambiguous;
+        rs.hitPid = hit.pid;
+        rs.hitWindowId = hit.windowId;
+      } else {
+        rs.hitValid = false;
+        rs.hitAmbiguous = true;
+      }
+      if (raw.eventFgCaptured && raw.eventFgPid != 0 && raw.eventFgWindowId != 0) {
+        rs.fgValid = true;
+        rs.fgAmbiguous = false;
+        rs.fgPid = raw.eventFgPid;
+        rs.fgWindowId = raw.eventFgWindowId;
+      } else {
+        // Fallback if event-time foreground wasn't captured (e.g. RawInput fallback): fail-closed!
+        rs.fgValid = false;
+        rs.fgAmbiguous = true;
+        rs.fgPid = 0;
+        rs.fgWindowId = 0;
+      }
+      rs.eventTimeTargetProven = rs.hitValid && rs.fgValid;
+    } else {
+      // Keyboard (Audit 34/35): use ONLY the synchronous event-time foreground HWND/PID captured inside
+      // WH_KEYBOARD_LL (NEVER async resolve-time QueryForegroundWindow, which could misattribute A->C switches!).
+      rs.hasPointerHit = false;
+      if (raw.eventFgCaptured && raw.eventFgPid != 0 && raw.eventFgWindowId != 0) {
+        rs.fgValid = true;
+        rs.fgAmbiguous = false;
+        rs.fgPid = raw.eventFgPid;
+        rs.fgWindowId = raw.eventFgWindowId;
+        rs.eventTimeTargetProven = true;
+      } else {
+        rs.fgValid = false;
+        rs.fgAmbiguous = true;
+        rs.fgPid = 0;
+        rs.fgWindowId = 0;
+        rs.eventTimeTargetProven = false;
+      }
+    }
+
+    store->resolved.push_back(rs);
+    if (rs.seq > store->latestResolvedSeq) {
+      store->latestResolvedSeq = rs.seq;
+    }
+    while (store->resolved.size() > kResolvedSignalRingCap) {
+      store->resolved.pop_front();
+    }
+  }
+}
+
+bool DoesSignalWindowCollideTargetWin(DWORD targetPid, uint64_t targetHwnd, DWORD obsPid, uint64_t obsHwnd) {
+  if (obsPid == 0) return true;
+  if (obsPid != targetPid) return false;
+  if (targetHwnd != 0 && obsHwnd != 0 && targetHwnd != obsHwnd) return false;
+  return true;
+}
+
+struct ScopedWinSignalCheckOutcome {
+  bool ok = false;
+  std::string errorCode;
+  std::string error;
+  uint64_t checkedSeq = 0;
+  uint64_t checkedOverflowGen = 0;
+  uint64_t checkedOverflowSeq = 0;
+};
+
+ScopedWinSignalCheckOutcome CheckUnconsumedTakeoverSignalsForScopedOpWin(
+    DWORD targetPid,
+    uint64_t targetHwnd,
+    uint64_t baselineSignalSeq,
+    uint64_t baselineMonitorGen) {
+  ScopedWinSignalCheckOutcome out;
+  TakeoverSignalStore* store = GetTakeoverSignalStore();
+  std::lock_guard<std::mutex> rlk(store->resolveMu);
+  DrainRawTakeoverSignalsLocked(store);
+  const uint64_t activeGen = gActiveWatchGen.load(std::memory_order_acquire);
+  if (baselineMonitorGen == 0 || activeGen != baselineMonitorGen || store->activeGen != baselineMonitorGen) {
+    out.errorCode = "takeover_signal_evidence_inconsistent";
+    out.error = "Windows takeover watch generation changed or became inactive before scoped UIA dispatch.";
+    return out;
+  }
+  const uint64_t rawOvGen = gRawRingOverflowGen.load(std::memory_order_acquire);
+  const uint64_t rawOvSeq = gRawRingOverflowSeq.load(std::memory_order_acquire);
+  const uint64_t prod = gProducerState.load(std::memory_order_acquire);
+  const uint64_t prodSeq = (UnpackGen(prod) == activeGen) ? UnpackSeq(prod) : 0;
+  const uint64_t latestSeq = std::max(store->latestResolvedSeq, prodSeq);
+  if (baselineSignalSeq > latestSeq) {
+    out.errorCode = "takeover_signal_evidence_inconsistent";
+    out.error = "Windows takeover signal cursor exceeded native sequence before scoped UIA dispatch.";
+    return out;
+  }
+  if ((rawOvGen == activeGen && rawOvSeq > baselineSignalSeq) ||
+      (!store->resolved.empty() && store->resolved.front().seq > (baselineSignalSeq + 1)) ||
+      (store->resolved.empty() && store->latestResolvedSeq > baselineSignalSeq)) {
+    out.errorCode = "takeover_signal_overflow";
+    out.error = "Windows takeover signal queue overflowed before scoped UIA dispatch; aborting conservatively.";
+    return out;
+  }
+  uint64_t expectedNext = baselineSignalSeq + 1;
+  uint64_t maxChecked = baselineSignalSeq;
+  for (const auto& s : store->resolved) {
+    if (s.monitorGen != baselineMonitorGen) {
+      out.errorCode = "takeover_signal_evidence_inconsistent";
+      out.error = "Windows takeover signal generation mismatch before scoped UIA dispatch.";
+      return out;
+    }
+    if (s.seq <= baselineSignalSeq) continue;
+    if (s.seq != expectedNext) {
+      out.errorCode = "takeover_signal_evidence_inconsistent";
+      out.error = "Windows takeover signal sequence gap before scoped UIA dispatch.";
+      return out;
+    }
+    expectedNext += 1;
+    maxChecked = s.seq;
+    if (s.kind == 4 && !s.eventTimeTargetProven) {
+      out.errorCode = "human_keyboard_conservative_pause";
+      out.error = "Windows keyboard input lacked event-time foreground proof (e.g. RawInput fallback); conservatively paused.";
+      return out;
+    }
+    if (!s.eventTimeTargetProven) {
+      out.errorCode = "pointer_target_window_unknown";
+      out.error = "Unconsumed physical input lacked proven event-time target window prior to Windows UIA dispatch.";
+      return out;
+    }
+    if (!s.fgValid || s.fgAmbiguous || s.fgPid == 0) {
+      out.errorCode = "foreground_window_unavailable";
+      out.error = "Event-time foreground window identity was unavailable during pending takeover signal.";
+      return out;
+    }
+    if (DoesSignalWindowCollideTargetWin(targetPid, targetHwnd, s.fgPid, s.fgWindowId)) {
+      out.errorCode = "human_window_priority";
+      out.error = "Unconsumed physical input targeted this window (event-time foreground) prior to Windows UIA dispatch.";
+      return out;
+    }
+    if (s.hasPointerHit) {
+      if (!s.hitValid || s.hitAmbiguous || s.hitPid == 0) {
+        out.errorCode = "pointer_target_window_unknown";
+        out.error = "Unconsumed physical pointer signal had unknown/ambiguous target window prior to Windows UIA dispatch.";
+        return out;
+      }
+      if (DoesSignalWindowCollideTargetWin(targetPid, targetHwnd, s.hitPid, s.hitWindowId)) {
+        out.errorCode = "human_window_priority";
+        out.error = "Unconsumed physical click/scroll hit this window prior to Windows UIA dispatch.";
+        return out;
+      }
+    }
+  }
+  out.ok = true;
+  out.checkedSeq = maxChecked;
+  out.checkedOverflowGen = rawOvGen;
+  out.checkedOverflowSeq = rawOvSeq;
+  return out;
+}
+
 void RecordOwnInjectionPoint(double physX, double physY) {
   gLastInjectedX.store(physX, std::memory_order_relaxed);
   gLastInjectedY.store(physY, std::memory_order_relaxed);
@@ -411,6 +877,9 @@ SendInputsOutcome SendInputsCheckedEx(std::vector<INPUT>& inputs, EchoMode echoM
       if (!IsInputDesktopAccessible() || IsTargetWindowUipiBlocked(GetForegroundWindow())) {
         return SendInputsOutcome{false, sent};
       }
+      gMonitorLifecycleSeq.fetch_add(1, std::memory_order_acq_rel);
+      gActiveWatchGen.store(0, std::memory_order_release);
+      gNextTakeoverGen.fetch_add(1, std::memory_order_acq_rel);
       gFaultListenerLost.store(true, std::memory_order_release);
       gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
       gCancelRequested.store(true, std::memory_order_release);
@@ -605,9 +1074,39 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
       return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
+    // Count ALL external mouse events lock-free BEFORE any preemption distance/threshold check (zero threshold change).
+    if (wParam == WM_MOUSEMOVE ||
+        wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP ||
+        wParam == WM_RBUTTONDOWN || wParam == WM_RBUTTONUP ||
+        wParam == WM_MBUTTONDOWN || wParam == WM_MBUTTONUP ||
+        wParam == WM_XBUTTONDOWN || wParam == WM_XBUTTONUP ||
+        wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
+      gExternalMouseEventCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
     if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN) {
+      const double px = static_cast<double>(ms->pt.x);
+      const double py = static_cast<double>(ms->pt.y);
+      gLastPhysMouseX.store(px, std::memory_order_relaxed);
+      gLastPhysMouseY.store(py, std::memory_order_relaxed);
+      gLastHookMouseBtnOrWheelMs.store(NowMs(), std::memory_order_release);
+      bool fgOk = false;
+      DWORD fgPid = 0;
+      uint64_t fgWid = 0;
+      CaptureEventTimeForegroundFast(&fgOk, &fgPid, &fgWid);
+      PushCriticalTakeoverSignalFromHook(2, true, px, py, fgOk, fgPid, fgWid);
       RecordUserPreemption(2, kMousePreemptCooldownMs);
     } else if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
+      const double px = static_cast<double>(ms->pt.x);
+      const double py = static_cast<double>(ms->pt.y);
+      gLastPhysMouseX.store(px, std::memory_order_relaxed);
+      gLastPhysMouseY.store(py, std::memory_order_relaxed);
+      gLastHookMouseBtnOrWheelMs.store(NowMs(), std::memory_order_release);
+      bool fgOk = false;
+      DWORD fgPid = 0;
+      uint64_t fgWid = 0;
+      CaptureEventTimeForegroundFast(&fgOk, &fgPid, &fgWid);
+      PushCriticalTakeoverSignalFromHook(3, true, px, py, fgOk, fgPid, fgWid);
       RecordUserPreemption(3, kMousePreemptCooldownMs);
     } else if (wParam == WM_MOUSEMOVE) {
       const double px = static_cast<double>(ms->pt.x);
@@ -676,6 +1175,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
       return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
     if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN || wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+      gLastHookKeyMs.store(NowMs(), std::memory_order_release);
+      bool fgOk = false;
+      DWORD fgPid = 0;
+      uint64_t fgWid = 0;
+      CaptureEventTimeForegroundFast(&fgOk, &fgPid, &fgWid);
+      PushCriticalTakeoverSignalFromHook(4, false, 0.0, 0.0, fgOk, fgPid, fgWid);
       RecordUserPreemption(4, kKeyPreemptCooldownMs);
     }
   }
@@ -693,13 +1198,24 @@ LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
       if (raw->header.hDevice != nullptr) {
         if (raw->header.dwType == RIM_TYPEKEYBOARD) {
           if ((raw->data.keyboard.Flags & RI_KEY_BREAK) == 0) {
+            if ((NowMs() - gLastHookKeyMs.load(std::memory_order_acquire)) > 20) {
+              // RawInput fallback is asynchronous WM_INPUT -> no synchronous event-time foreground proof (fail-closed!)
+              PushCriticalTakeoverSignalFromHook(4, false, 0.0, 0.0, false, 0, 0);
+            }
             RecordUserPreemption(4, kKeyPreemptCooldownMs);
           }
         } else if (raw->header.dwType == RIM_TYPEMOUSE) {
           const auto& m = raw->data.mouse;
           if (m.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN)) {
+            if ((NowMs() - gLastHookMouseBtnOrWheelMs.load(std::memory_order_acquire)) > 20) {
+              // RawInput relative mouse lacks exact screen hit coordinates -> fail-closed (hasPoint=false)
+              PushCriticalTakeoverSignalFromHook(2, false, 0.0, 0.0, false, 0, 0);
+            }
             RecordUserPreemption(2, kMousePreemptCooldownMs);
           } else if (m.usButtonFlags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) {
+            if ((NowMs() - gLastHookMouseBtnOrWheelMs.load(std::memory_order_acquire)) > 20) {
+              PushCriticalTakeoverSignalFromHook(3, false, 0.0, 0.0, false, 0, 0);
+            }
             RecordUserPreemption(3, kMousePreemptCooldownMs);
           } else if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {
             // Absolute HID device (RDP / VM / touchscreen / tablet): compare delta against previous absolute coord
@@ -764,6 +1280,90 @@ bool IsDaemonListenerHealthy() {
   if (gFaultListenerLost.load(std::memory_order_acquire)) return false;
   if ((NowMs() - gMonitorHeartbeatMs.load(std::memory_order_acquire)) > kHeartbeatMaxAgeMs) return false;
   return true;
+}
+
+// Strict listener health for pointerObservation: REQUIRES active daemon mode + installed WH_MOUSE_LL hooks.
+bool IsDaemonListenerHealthyForObservation() {
+  if (!gDaemonMode.load(std::memory_order_acquire)) return false;
+  if (!gMonitorRunning.load(std::memory_order_acquire)) return false;
+  if (!gHooksInstalled.load(std::memory_order_acquire)) return false;
+  if (gFaultListenerLost.load(std::memory_order_acquire)) return false;
+  if ((NowMs() - gMonitorHeartbeatMs.load(std::memory_order_acquire)) > kHeartbeatMaxAgeMs) return false;
+  return true;
+}
+
+bool TrySampleCursorPosDirect(double* outX, double* outY) {
+  if (!outX || !outY) return false;
+  POINT pt{0, 0};
+  if (!GetCursorPos(&pt)) return false;
+  const double x = static_cast<double>(pt.x);
+  const double y = static_cast<double>(pt.y);
+  if (!std::isfinite(x) || !std::isfinite(y)) return false;
+  *outX = x;
+  *outY = y;
+  return true;
+}
+
+struct PointerObservationData {
+  bool valid = false;
+  bool windowComplete = false;
+  std::vector<std::string> invalidReasons;
+  uint64_t externalMouseEvents = 0;
+  uint64_t ownMouseEchoEvents = 0;
+  uint64_t controlEpochDelta = 0;
+  double netCursorDisplacement = 0.0;
+};
+
+void PushUniqueReason(std::vector<std::string>* reasons, const std::string& reason) {
+  if (!reasons || reason.empty()) return;
+  if (std::find(reasons->begin(), reasons->end(), reason) == reasons->end()) {
+    reasons->push_back(reason);
+  }
+}
+
+PointerObservationData MakeInvalidPointerObservation(const std::vector<std::string>& reasons) {
+  PointerObservationData po;
+  po.valid = false;
+  po.windowComplete = false;
+  for (const auto& reason : reasons) {
+    PushUniqueReason(&po.invalidReasons, reason);
+  }
+  if (po.invalidReasons.empty()) {
+    po.invalidReasons.push_back("window_incomplete");
+  }
+  return po;
+}
+
+std::string MapCheckboxErrorCodeToPointerReason(const std::string& errorCode) {
+  if (errorCode == "input_desktop_unavailable" || errorCode == "uipi_elevated_target") return "permission_missing";
+  if (errorCode == "input_listener_unavailable") {
+    return gFaultListenerLost.load(std::memory_order_acquire) ? "listener_faulted" : "listener_unhealthy";
+  }
+  if (errorCode == "operation_timeout") return "timeout";
+  if (errorCode == "cancelled" || errorCode == "interrupted_by_user") return "cancelled";
+  if (errorCode == "helper_exception") return "exception";
+  return "window_incomplete";
+}
+
+std::string SerializePointerObservationJson(const PointerObservationData& po) {
+  std::ostringstream oss;
+  oss << "{\"version\":1"
+      << ",\"observationValid\":" << (po.valid ? "true" : "false")
+      << ",\"windowComplete\":" << (po.windowComplete ? "true" : "false")
+      << ",\"invalidReasons\":" << MakeStringArrayJson(po.invalidReasons);
+  if (po.valid) {
+    oss << ",\"observedExternalMouseEvents\":" << po.externalMouseEvents
+        << ",\"observedOwnMouseEchoEvents\":" << po.ownMouseEchoEvents
+        << ",\"controlEpochDelta\":" << po.controlEpochDelta
+        << ",\"netCursorDisplacement\":" << std::fixed << std::setprecision(3) << po.netCursorDisplacement;
+  } else {
+    oss << ",\"observedExternalMouseEvents\":null"
+        << ",\"observedOwnMouseEchoEvents\":null"
+        << ",\"controlEpochDelta\":null"
+        << ",\"netCursorDisplacement\":null";
+  }
+  oss << "}";
+  return oss.str();
 }
 
 bool IsInjectionAborted(uint64_t myEpoch) {
@@ -937,7 +1537,12 @@ std::string BuildStatusJson() {
       << ",\"mouseOwnEchoCount\":" << mouseEcho
       << ",\"keyOwnEchoCount\":" << keyEcho
       << ",\"ownEchoCount\":" << (mouseEcho + keyEcho)
+      << ",\"monitorGen\":" << gMonitorLifecycleSeq.load(std::memory_order_acquire)
+      << ",\"activeWatchGen\":" << gActiveWatchGen.load(std::memory_order_acquire)
       << ",\"directUiCheckboxSupported\":true"
+      << ",\"scopedDirectUiSupported\":true"
+      << ",\"scopedTakeoverSignalsSupported\":true"
+      << ",\"keyboardEventTimeTargetProven\":" << (gHooksInstalled.load(std::memory_order_acquire) ? "true" : "false")
       << ",\"foregroundWindow\":" << ForegroundWindowJson(fg)
       << "}";
   return oss.str();
@@ -1009,6 +1614,9 @@ std::string HResultToHex(HRESULT hr) {
 }
 
 struct CheckboxRequest {
+  bool scopedMode = false;
+  std::string operationId;
+  std::string targetKey;
   DWORD pid = 0;
   DWORD expectedForegroundPid = 0;
   std::string windowTitle;
@@ -1021,6 +1629,9 @@ struct CheckboxRequest {
   bool hasTargetChecked = false;
   bool targetChecked = false;
   int32_t timeoutMs = 1500;
+  bool hasBaselineSignalSeq = false;
+  uint64_t baselineSignalSeq = 0;
+  uint64_t baselineMonitorGen = 0;
 };
 
 bool ParseStrictUInt64(const std::string& s, uint64_t* out) {
@@ -1045,7 +1656,14 @@ bool ParseCheckboxRequestKv(const std::string& raw, CheckboxRequest* req) {
       if (eq == std::string::npos || eq == 0) return false;
       const std::string key = line.substr(0, eq);
       const std::string val = line.substr(eq + 1);
-      if (key == "pid") {
+      if (key == "scoped_mode") {
+        if (val != "0" && val != "1") return false;
+        req->scopedMode = (val == "1");
+      } else if (key == "operation_id") {
+        req->operationId = val;
+      } else if (key == "target_key") {
+        req->targetKey = val;
+      } else if (key == "pid") {
         uint64_t v = 0;
         if (!ParseStrictUInt64(val, &v) || v == 0 || v > std::numeric_limits<DWORD>::max()) return false;
         req->pid = static_cast<DWORD>(v);
@@ -1069,6 +1687,15 @@ bool ParseCheckboxRequestKv(const std::string& raw, CheckboxRequest* req) {
         uint64_t v = 0;
         if (!ParseStrictUInt64(val, &v) || v == 0 || v > 60000ULL) return false;
         req->timeoutMs = std::clamp(static_cast<int32_t>(v), 200, 3000);
+      } else if (key == "baseline_signal_seq") {
+        uint64_t v = 0;
+        if (!ParseStrictUInt64(val, &v)) return false;
+        req->hasBaselineSignalSeq = true;
+        req->baselineSignalSeq = v;
+      } else if (key == "baseline_monitor_gen") {
+        uint64_t v = 0;
+        if (!ParseStrictUInt64(val, &v) || v == 0) return false;
+        req->baselineMonitorGen = v;
       } else if (key == "window_title_b64") {
         if (!val.empty() && !DecodeBase64(val, &req->windowTitle)) return false;
       } else if (key == "window_identifier_b64") {
@@ -1111,7 +1738,8 @@ std::string MakeCheckboxJson(
     bool retrySafe,
     const std::string& outcomeState,
     const std::string& dispatchErrorCode,
-    const CheckboxMatchedMeta& meta) {
+    const CheckboxMatchedMeta& meta,
+    const PointerObservationData* pointerObs = nullptr) {
   std::ostringstream oss;
   oss << "{\"ok\":" << (ok ? "true" : "false");
   if (!ok) {
@@ -1140,6 +1768,8 @@ std::string MakeCheckboxJson(
         << ",\"elementIdentifier\":\"" << JsonEscape(meta.elementIdentifier) << "\""
         << ",\"role\":\"UIA_CheckBoxControlTypeId\"}";
   }
+  const PointerObservationData fallbackObs = MakeInvalidPointerObservation({MapCheckboxErrorCodeToPointerReason(errorCode)});
+  oss << ",\"pointerObservation\":" << SerializePointerObservationJson(pointerObs ? *pointerObs : fallbackObs);
   oss << "}";
   return oss.str();
 }
@@ -1201,14 +1831,62 @@ struct UiaCheckboxSharedState {
   bool done = false;
   std::atomic<int> phase{static_cast<int>(UiaDispatchPhase::PreDispatch)};
   std::atomic<bool> timedOut{false};
+  std::atomic<bool> cancelRequested{false};
   std::string resultJson;
 };
 
 std::mutex gUiaPhaseMutex;
 std::shared_ptr<UiaCheckboxSharedState> gActiveUiaState;
 
+struct ScopedUiaRegistry {
+  std::mutex mu;
+  std::condition_variable doneCv;
+  std::atomic<uint64_t> globalEmergencySeq{0};
+  std::unordered_map<std::string, std::shared_ptr<UiaCheckboxSharedState>> states;
+  std::unordered_set<std::string> activeTargetKeys;
+  std::unordered_set<uint64_t> activeRealHwnds;
+  std::unordered_set<std::string> cancelledOpIds;
+  std::deque<std::string> cancelledOpOrder;
+  int activeWorkers = 0;
+};
+constexpr int kMaxConcurrentScopedUiaWorkers = 8;
+constexpr size_t kMaxCancelledScopedUiaOpIds = 256;
+
+// Heap-allocated immortal registry prevents UAF if a hung COM/UIA scoped worker outlives daemon exit.
+ScopedUiaRegistry* GetScopedUiaRegistry() {
+  static ScopedUiaRegistry* reg = new ScopedUiaRegistry();
+  return reg;
+}
+
+void RememberCancelledScopedUiaOpLocked(ScopedUiaRegistry* reg, const std::string& opId) {
+  if (!reg || opId.empty()) return;
+  if (reg->cancelledOpIds.insert(opId).second) {
+    reg->cancelledOpOrder.push_back(opId);
+    while (reg->cancelledOpOrder.size() > kMaxCancelledScopedUiaOpIds) {
+      reg->cancelledOpIds.erase(reg->cancelledOpOrder.front());
+      reg->cancelledOpOrder.pop_front();
+    }
+  }
+}
+
+void SignalAllScopedUiaCancel() {
+  ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+  std::lock_guard<std::mutex> slk(reg->mu);
+  reg->globalEmergencySeq.fetch_add(1, std::memory_order_acq_rel);
+  for (auto& kv : reg->states) {
+    if (kv.second) {
+      kv.second->cancelRequested.store(true, std::memory_order_release);
+      kv.second->timedOut.store(true, std::memory_order_release);
+      int expected = static_cast<int>(UiaDispatchPhase::PreDispatch);
+      kv.second->phase.compare_exchange_strong(
+          expected, static_cast<int>(UiaDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+    }
+  }
+}
+
 void SignalUiaCancelLocked() {
   if (gActiveUiaState) {
+    gActiveUiaState->cancelRequested.store(true, std::memory_order_release);
     gActiveUiaState->timedOut.store(true, std::memory_order_release);
     int expected = static_cast<int>(UiaDispatchPhase::PreDispatch);
     gActiveUiaState->phase.compare_exchange_strong(
@@ -1247,7 +1925,8 @@ std::string RunUiaCheckboxWorker(
     bool checkCancelSeq,
     uint64_t enqueueEpoch,
     int64_t deadlineMs,
-    const std::shared_ptr<UiaCheckboxSharedState>& state) {
+    const std::shared_ptr<UiaCheckboxSharedState>& state,
+    uint64_t expectedEmergencySeq = 0) {
   auto checkPreAbort = [&](std::string* outJson) -> bool {
     if (gFaultListenerLost.load(std::memory_order_acquire) ||
         (gDaemonMode.load(std::memory_order_acquire) && !IsDaemonListenerHealthy())) {
@@ -1258,7 +1937,7 @@ std::string RunUiaCheckboxWorker(
           req.targetChecked);
       return true;
     }
-    if ((checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) ||
+    if (state->cancelRequested.load(std::memory_order_acquire) ||
         state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::AbortedBeforeDispatch)) {
       *outJson = MakeCheckboxPreErrorJson(
           "cancelled",
@@ -1267,21 +1946,40 @@ std::string RunUiaCheckboxWorker(
           req.targetChecked);
       return true;
     }
-    if (gControlEpoch.load(std::memory_order_acquire) != enqueueEpoch) {
-      if (gPreemptedUntilMs.load(std::memory_order_acquire) > NowMs()) {
-        *outJson = MakeCheckboxPreErrorJson(
-            "interrupted_by_user",
-            "Physical user input detected before checkbox dispatch; aborted cleanly.",
-            req.expectedChecked,
-            req.targetChecked);
-      } else {
+    if (req.scopedMode) {
+      if (GetScopedUiaRegistry()->globalEmergencySeq.load(std::memory_order_acquire) != expectedEmergencySeq) {
         *outJson = MakeCheckboxPreErrorJson(
             "cancelled",
-            "Control epoch changed before checkbox dispatch; aborted cleanly.",
+            "Scoped Direct-UI operation was cancelled by global stop before dispatch.",
             req.expectedChecked,
             req.targetChecked);
+        return true;
       }
-      return true;
+    } else {
+      if (checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+        *outJson = MakeCheckboxPreErrorJson(
+            "cancelled",
+            "Direct checkbox operation was cancelled before dispatch.",
+            req.expectedChecked,
+            req.targetChecked);
+        return true;
+      }
+      if (gControlEpoch.load(std::memory_order_acquire) != enqueueEpoch) {
+        if (gPreemptedUntilMs.load(std::memory_order_acquire) > NowMs()) {
+          *outJson = MakeCheckboxPreErrorJson(
+              "interrupted_by_user",
+              "Physical user input detected before checkbox dispatch; aborted cleanly.",
+              req.expectedChecked,
+              req.targetChecked);
+        } else {
+          *outJson = MakeCheckboxPreErrorJson(
+              "cancelled",
+              "Control epoch changed before checkbox dispatch; aborted cleanly.",
+              req.expectedChecked,
+              req.targetChecked);
+        }
+        return true;
+      }
     }
     if (state->timedOut.load(std::memory_order_acquire) || NowMs() >= deadlineMs) {
       *outJson = MakeCheckboxPreErrorJson(
@@ -1427,6 +2125,41 @@ std::string RunUiaCheckboxWorker(
         "No UIA Window in target PID matched the pinned window identity.",
         req.expectedChecked,
         req.targetChecked);
+  }
+
+  // Secondary native mutual exclusion on the RESOLVED real HWND (prevents alias bypass & covers timeout draining!)
+  struct ScopedRealHwndGuard {
+    bool active = false;
+    uint64_t hwndVal = 0;
+    ~ScopedRealHwndGuard() {
+      if (active && hwndVal != 0) {
+        ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+        std::lock_guard<std::mutex> slk(reg->mu);
+        reg->activeRealHwnds.erase(hwndVal);
+      }
+    }
+  } realHwndGuard;
+  if (req.scopedMode) {
+    if (meta.windowNativeHandle == 0) {
+      return MakeCheckboxPreErrorJson(
+          "window_not_found",
+          "Resolved UIA window lacked a valid HWND for real-window mutual exclusion.",
+          req.expectedChecked,
+          req.targetChecked,
+          meta);
+    }
+    ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+    std::lock_guard<std::mutex> slk(reg->mu);
+    if (!reg->activeRealHwnds.insert(meta.windowNativeHandle).second) {
+      return MakeCheckboxPreErrorJson(
+          "target_window_conflict",
+          "Resolved Windows HWND is already held by another active or draining scoped Direct-UI operation (alias rejected).",
+          req.expectedChecked,
+          req.targetChecked,
+          meta);
+    }
+    realHwndGuard.active = true;
+    realHwndGuard.hwndVal = meta.windowNativeHandle;
   }
 
   // 2. Bounded BFS within pinned window using public ControlViewWalker
@@ -1627,8 +2360,9 @@ std::string RunUiaCheckboxWorker(
         meta);
   }
 
-  // 4. Final pre-dispatch check + foreground PID re-verification + atomic CAS arbitration (P0-2/P0-3/P1-2)
-  {
+  // 4. Final pre-dispatch check + unconsumed takeover signal check + foreground HWND re-verification + atomic CAS arbitration (P0-2/P0-3/P1-2)
+  bool canDispatch = false;
+  if (!req.scopedMode) {
     std::string abortJson;
     if (checkPreAbort(&abortJson)) return abortJson;
     const ForegroundWindowInfo fgNow = QueryForegroundWindow();
@@ -1648,19 +2382,91 @@ std::string RunUiaCheckboxWorker(
           req.targetChecked,
           meta);
     }
-  }
-
-  bool canDispatch = false;
-  {
     std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
     if ((!checkCancelSeq || gCancelSeq.load(std::memory_order_acquire) == expectedCancelSeq) &&
         gControlEpoch.load(std::memory_order_acquire) == enqueueEpoch &&
         !gFaultListenerLost.load(std::memory_order_acquire) &&
         !state->timedOut.load(std::memory_order_acquire) &&
+        !state->cancelRequested.load(std::memory_order_acquire) &&
         NowMs() < deadlineMs) {
       int expectedPhase = static_cast<int>(UiaDispatchPhase::PreDispatch);
       canDispatch = state->phase.compare_exchange_strong(
           expectedPhase, static_cast<int>(UiaDispatchPhase::Dispatched), std::memory_order_acq_rel);
+    }
+  } else {
+    const uint64_t targetHwnd = meta.windowNativeHandle != 0 ? meta.windowNativeHandle : req.windowNativeHandle;
+    uint64_t nextBaselineSeq = req.baselineSignalSeq;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      std::string abortJson;
+      if (checkPreAbort(&abortJson)) return abortJson;
+      const ScopedWinSignalCheckOutcome sigCheck = CheckUnconsumedTakeoverSignalsForScopedOpWin(
+          req.pid, targetHwnd, nextBaselineSeq, req.baselineMonitorGen);
+      if (!sigCheck.ok) {
+        return MakeCheckboxPreErrorJson(
+            sigCheck.errorCode,
+            sigCheck.error,
+            req.expectedChecked,
+            req.targetChecked,
+            meta);
+      }
+      const ForegroundWindowInfo fgNow = QueryForegroundWindow();
+      if (!fgNow.valid || fgNow.pid == 0) {
+        return MakeCheckboxPreErrorJson(
+            "foreground_window_unavailable",
+            "Unable to re-verify foreground window PID immediately before Windows UIA Toggle() dispatch.",
+            req.expectedChecked,
+            req.targetChecked,
+            meta);
+      }
+      if (fgNow.pid == req.pid) {
+        const bool provablyDistinctHwnd = (targetHwnd != 0 && fgNow.windowId != 0 && fgNow.windowId != targetHwnd);
+        if (!provablyDistinctHwnd) {
+          return MakeCheckboxPreErrorJson(
+              "human_window_priority",
+              "Target window HWND is focused by the user (or same-PID HWND could not be disambiguated); human priority enforced.",
+              req.expectedChecked,
+              req.targetChecked,
+              meta);
+        }
+      }
+      bool retryForNewSignal = false;
+      {
+        ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+        std::lock_guard<std::mutex> slk(reg->mu);
+        if (reg->globalEmergencySeq.load(std::memory_order_acquire) == expectedEmergencySeq &&
+            !gFaultListenerLost.load(std::memory_order_acquire) &&
+            !state->timedOut.load(std::memory_order_acquire) &&
+            !state->cancelRequested.load(std::memory_order_acquire) &&
+            NowMs() < deadlineMs &&
+            gActiveWatchGen.load(std::memory_order_acquire) == req.baselineMonitorGen) {
+          const uint64_t prod = gProducerState.load(std::memory_order_acquire);
+          const uint64_t prodSeq = (UnpackGen(prod) == req.baselineMonitorGen) ? UnpackSeq(prod) : 0;
+          const bool hasUnresolvedRaw =
+              gRawRingTail.load(std::memory_order_acquire) != gRawRingHead.load(std::memory_order_acquire);
+          const bool ovChanged =
+              (gRawRingOverflowGen.load(std::memory_order_acquire) == req.baselineMonitorGen) &&
+              (gRawRingOverflowSeq.load(std::memory_order_acquire) != sigCheck.checkedOverflowSeq);
+          if (hasUnresolvedRaw || prodSeq != sigCheck.checkedSeq || ovChanged) {
+            retryForNewSignal = true;
+          } else {
+            int expectedPhase = static_cast<int>(UiaDispatchPhase::PreDispatch);
+            canDispatch = state->phase.compare_exchange_strong(
+                expectedPhase, static_cast<int>(UiaDispatchPhase::Dispatched), std::memory_order_acq_rel);
+          }
+        }
+      }
+      if (canDispatch || !retryForNewSignal) break;
+      nextBaselineSeq = sigCheck.checkedSeq;
+    }
+    if (!canDispatch) {
+      std::string abortJson;
+      if (checkPreAbort(&abortJson)) return abortJson;
+      return MakeCheckboxPreErrorJson(
+          "human_window_priority",
+          "Continuous physical takeover input raced with Windows pre-dispatch verification; conservatively aborted.",
+          req.expectedChecked,
+          req.targetChecked,
+          meta);
     }
   }
   if (!canDispatch) {
@@ -1674,7 +2480,24 @@ std::string RunUiaCheckboxWorker(
         meta);
   }
 
-  // 5. Single IUIAutomationTogglePattern::Toggle() dispatch (NEVER retried, NEVER SendInput fallback)
+  // 5. Direct native pointer observation pre-window snapshot (coordinates stay strictly stack-local, never logged/output).
+  // Anchor obsPreEpoch to enqueueEpoch (verified == gControlEpoch inside the atomic CAS lock above).
+  // Limitation: WH_MOUSE_LL callbacks are delivered asynchronously on the hook thread; we intentionally do NOT add
+  // synchronous waits, dummy event fences, or sleeps before obsPost sampling, so trailing events arriving after
+  // obsPost are outside this window and zero observed events alone never relaxes full acceptance checks.
+  const bool obsPreDesktopOk = IsInputDesktopAccessible();
+  const bool obsPreFault = gFaultListenerLost.load(std::memory_order_acquire);
+  const bool obsPreHealthy = IsDaemonListenerHealthyForObservation();
+  const uint64_t obsPreMonSeq = gMonitorLifecycleSeq.load(std::memory_order_acquire);
+  const uint64_t obsPreExt = gExternalMouseEventCount.load(std::memory_order_acquire);
+  const uint64_t obsPreOwn = gMouseOwnEchoCount.load(std::memory_order_acquire);
+  const uint64_t obsPreEpoch = enqueueEpoch;
+  const uint64_t effectiveObsPreEpoch = req.scopedMode ? gControlEpoch.load(std::memory_order_acquire) : obsPreEpoch;
+  double obsPreX = 0.0;
+  double obsPreY = 0.0;
+  const bool obsPreCursorOk = TrySampleCursorPosDirect(&obsPreX, &obsPreY);
+
+  // Single IUIAutomationTogglePattern::Toggle() dispatch (NEVER retried, NEVER SendInput fallback)
   const HRESULT hrToggle = togglePattern->Toggle();
 
   // 6. Bounded post-dispatch readback (even if hrToggle failed, because the target app may have toggled!)
@@ -1683,6 +2506,11 @@ std::string RunUiaCheckboxWorker(
   bool readChecked = false;
   bool readUnsupported = false;
   while (true) {
+    if (state->cancelRequested.load(std::memory_order_acquire) ||
+        state->timedOut.load(std::memory_order_acquire) ||
+        (req.scopedMode && GetScopedUiaRegistry()->globalEmergencySeq.load(std::memory_order_acquire) != expectedEmergencySeq)) {
+      break;
+    }
     readUnsupported = false;
     if (ReadUiaToggleBoolean(togglePattern.ptr, &readChecked, &readUnsupported)) {
       readOk = true;
@@ -1691,8 +2519,58 @@ std::string RunUiaCheckboxWorker(
       readOk = false;
       break;
     }
-    if (NowMs() >= readbackEndMs || state->timedOut.load(std::memory_order_acquire)) break;
+    if (NowMs() >= readbackEndMs || state->timedOut.load(std::memory_order_acquire) || state->cancelRequested.load(std::memory_order_acquire)) break;
     Sleep(25);
+  }
+
+  // Direct native pointer observation post-window snapshot (immediately after dispatch + readback; no sync fence/sleep)
+  const bool obsPostDesktopOk = IsInputDesktopAccessible();
+  const bool obsPostFault = gFaultListenerLost.load(std::memory_order_acquire);
+  const bool obsPostHealthy = IsDaemonListenerHealthyForObservation();
+  const uint64_t obsPostMonSeq = gMonitorLifecycleSeq.load(std::memory_order_acquire);
+  const uint64_t obsPostExt = gExternalMouseEventCount.load(std::memory_order_acquire);
+  const uint64_t obsPostOwn = gMouseOwnEchoCount.load(std::memory_order_acquire);
+  const uint64_t obsPostEpoch = gControlEpoch.load(std::memory_order_acquire);
+  double obsPostX = 0.0;
+  double obsPostY = 0.0;
+  const bool obsPostCursorOk = TrySampleCursorPosDirect(&obsPostX, &obsPostY);
+  const bool obsTimedOut = state->timedOut.load(std::memory_order_acquire) || (!readOk && NowMs() >= deadlineMs);
+  // Observation-only cancellation check: strictly scoped to this run's expectedCancelSeq.
+  // Every explicit cancel source (cancel, emergency-release, shutdown, stdin-EOF teardown) increments gCancelSeq.
+  // Do NOT read global gCancelRequested here (historical user preemption after cooldown leaves it true,
+  // and we must never clear global gCancelRequested or alter dispatch/emergency-release/preemption rules).
+  // Listener faults are handled via obsPreFault/obsPostFault/obsPreHealthy/obsPostHealthy, and in-window
+  // user movement is reported directly via observedExternalMouseEvents / controlEpochDelta / netCursorDisplacement.
+  const bool obsCancelled = (!req.scopedMode && checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) || (req.scopedMode && (GetScopedUiaRegistry()->globalEmergencySeq.load(std::memory_order_acquire) != expectedEmergencySeq || state->cancelRequested.load(std::memory_order_acquire)));
+
+  PointerObservationData pointerObs;
+  {
+    std::vector<std::string> reasons;
+    if (!obsPreDesktopOk || !obsPostDesktopOk) PushUniqueReason(&reasons, "permission_missing");
+    if (obsPreFault || obsPostFault) PushUniqueReason(&reasons, "listener_faulted");
+    if (!obsPreHealthy || !obsPostHealthy) PushUniqueReason(&reasons, "listener_unhealthy");
+    if (obsPreMonSeq != obsPostMonSeq) PushUniqueReason(&reasons, "listener_interrupted_or_recovered");
+    if (obsCancelled) PushUniqueReason(&reasons, "cancelled");
+    if (obsTimedOut) PushUniqueReason(&reasons, "timeout");
+    if (!obsPreCursorOk) PushUniqueReason(&reasons, "pre_sample_unavailable");
+    if (!obsPostCursorOk) PushUniqueReason(&reasons, "post_sample_unavailable");
+    if (obsPostExt < obsPreExt || obsPostOwn < obsPreOwn || obsPostEpoch < effectiveObsPreEpoch) {
+      PushUniqueReason(&reasons, "window_incomplete");
+    }
+    const double netDisp = (obsPreCursorOk && obsPostCursorOk) ? std::hypot(obsPostX - obsPreX, obsPostY - obsPreY) : -1.0;
+    if (obsPreCursorOk && obsPostCursorOk && (!std::isfinite(netDisp) || netDisp < 0.0)) {
+      PushUniqueReason(&reasons, "malformed_observation");
+    }
+    if (reasons.empty()) {
+      pointerObs.valid = true;
+      pointerObs.windowComplete = true;
+      pointerObs.externalMouseEvents = obsPostExt - obsPreExt;
+      pointerObs.ownMouseEchoEvents = obsPostOwn - obsPreOwn;
+      pointerObs.controlEpochDelta = obsPostEpoch - effectiveObsPreEpoch;
+      pointerObs.netCursorDisplacement = netDisp;
+    } else {
+      pointerObs = MakeInvalidPointerObservation(reasons);
+    }
   }
 
   const std::string dispatchErr = FAILED(hrToggle) ? HResultToHex(hrToggle) : "";
@@ -1701,7 +2579,7 @@ std::string RunUiaCheckboxWorker(
     if (SUCCEEDED(hrToggle) && readChecked == req.targetChecked) {
       return MakeCheckboxJson(
           true, "", "", true, true, changed, false, true, readChecked,
-          req.expectedChecked, req.targetChecked, true, false, "verified", "", meta);
+          req.expectedChecked, req.targetChecked, true, false, "verified", "", meta, &pointerObs);
     }
     if (FAILED(hrToggle) && readChecked == req.targetChecked) {
       return MakeCheckboxJson(
@@ -1710,7 +2588,7 @@ std::string RunUiaCheckboxWorker(
           "UIA Toggle() returned " + dispatchErr + ", yet readback observed target state; do not retry blindly.",
           true, true, changed, false, true, readChecked,
           req.expectedChecked, req.targetChecked, true, false,
-          "dispatch_error_effect_observed", dispatchErr, meta);
+          "dispatch_error_effect_observed", dispatchErr, meta, &pointerObs);
     }
     if (FAILED(hrToggle)) {
       return MakeCheckboxJson(
@@ -1719,7 +2597,7 @@ std::string RunUiaCheckboxWorker(
           "UIA Toggle() returned " + dispatchErr + " and readback did not reach target state; side effects cannot be ruled out.",
           true, true, changed, false, true, readChecked,
           req.expectedChecked, req.targetChecked, true, false,
-          "dispatch_failed_readback_unchanged", dispatchErr, meta);
+          "dispatch_failed_readback_unchanged", dispatchErr, meta, &pointerObs);
     }
     return MakeCheckboxJson(
         false,
@@ -1727,7 +2605,7 @@ std::string RunUiaCheckboxWorker(
         "UIA Toggle() succeeded but post-dispatch readback did not match target_checked; do not retry blindly.",
         true, true, changed, false, true, readChecked,
         req.expectedChecked, req.targetChecked, true, false,
-        "post_state_mismatch", "", meta);
+        "post_state_mismatch", "", meta, &pointerObs);
   }
 
   if (readUnsupported) {
@@ -1737,7 +2615,7 @@ std::string RunUiaCheckboxWorker(
         "UIA Toggle() was dispatched and checkbox transitioned to unsupported Indeterminate state; do not retry blindly.",
         true, false, false, false, false, false,
         req.expectedChecked, req.targetChecked, true, false,
-        "post_state_unsupported_indeterminate", dispatchErr, meta);
+        "post_state_unsupported_indeterminate", dispatchErr, meta, &pointerObs);
   }
 
   return MakeCheckboxJson(
@@ -1748,7 +2626,7 @@ std::string RunUiaCheckboxWorker(
           : "UIA Toggle() returned " + dispatchErr + " and post-dispatch state could not be confirmed; action may have taken effect.",
       true, false, false, false, false, false,
       req.expectedChecked, req.targetChecked, true, false,
-      "unknown", dispatchErr, meta);
+      "unknown", dispatchErr, meta, &pointerObs);
 }
 
 std::string HandleSetCheckboxCommand(
@@ -1861,22 +2739,24 @@ std::string HandleSetCheckboxCommand(
       json = RunUiaCheckboxWorker(req, expectedCancelSeq, checkCancelSeq, enqueueEpoch, deadlineMs, state);
     } catch (const std::exception& ex) {
       const bool wasDispatched = state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::Dispatched);
+      const PointerObservationData exObs = MakeInvalidPointerObservation({"exception"});
       json = MakeCheckboxJson(
           false,
           wasDispatched ? "outcome_unknown" : "helper_exception",
           ex.what(),
           wasDispatched, false, false, false, false, false,
           req.expectedChecked, req.targetChecked, wasDispatched, !wasDispatched,
-          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{});
+          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{}, &exObs);
     } catch (...) {
       const bool wasDispatched = state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::Dispatched);
+      const PointerObservationData exObs = MakeInvalidPointerObservation({"exception"});
       json = MakeCheckboxJson(
           false,
           wasDispatched ? "outcome_unknown" : "helper_exception",
           "Unknown exception in Windows UIA checkbox worker.",
           wasDispatched, false, false, false, false, false,
           req.expectedChecked, req.targetChecked, wasDispatched, !wasDispatched,
-          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{});
+          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{}, &exObs);
     }
     {
       std::lock_guard<std::mutex> lk(state->mu);
@@ -1921,13 +2801,346 @@ std::string HandleSetCheckboxCommand(
         req.expectedChecked,
         req.targetChecked);
   }
+  const PointerObservationData timeoutObs = MakeInvalidPointerObservation({"timeout"});
   return MakeCheckboxJson(
       false,
       "outcome_unknown",
       "Windows UIA checkbox Toggle() timed out after dispatch; side effects cannot be ruled out and must not be retried blindly.",
       true, false, false, false, false, false,
       req.expectedChecked, req.targetChecked, true, false,
-      "unknown", "timeout", CheckboxMatchedMeta{});
+      "unknown", "timeout", CheckboxMatchedMeta{}, &timeoutObs);
+}
+
+void LaunchScopedSetCheckboxAsync(
+    const std::string& reqId,
+    const std::string& payloadB64,
+    uint64_t expectedEmergencySeq,
+    uint64_t enqueueEpoch,
+    int64_t enqueueMs) {
+  auto reply = [&](const std::string& body) {
+    EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + body + "}");
+  };
+
+  std::string utf8;
+  if (!DecodeBase64(payloadB64, &utf8)) {
+    reply(MakeCheckboxPreErrorJson("invalid_arguments", "invalid base64 payload for set-scoped-checkbox-b64", false, false));
+    return;
+  }
+  CheckboxRequest req{};
+  if (!ParseCheckboxRequestKv(utf8, &req) || !req.scopedMode || req.operationId.empty() || req.targetKey.empty() ||
+      req.pid == 0 || !req.hasExpectedChecked || !req.hasTargetChecked) {
+    reply(MakeCheckboxPreErrorJson("invalid_arguments", "invalid fields for set-scoped-checkbox-b64", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  if (req.windowTitle.empty() && req.windowIdentifier.empty() && req.windowNativeHandle == 0) {
+    reply(MakeCheckboxPreErrorJson("missing_target_identity", "Windows UIA set-scoped-checkbox-b64 requires window identity.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  if (req.elementIdentifier.empty() && req.elementTitle.empty()) {
+    reply(MakeCheckboxPreErrorJson("missing_target_identity", "Windows UIA set-scoped-checkbox-b64 requires element identity.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+  if (reg->globalEmergencySeq.load(std::memory_order_acquire) != expectedEmergencySeq) {
+    reply(MakeCheckboxPreErrorJson("cancelled", "Scoped UIA operation was cancelled prior to launch.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  const int64_t baseMs = enqueueMs > 0 ? enqueueMs : NowMs();
+  const int64_t deadlineMs = baseMs + req.timeoutMs;
+  if (NowMs() >= deadlineMs) {
+    reply(MakeCheckboxPreErrorJson("operation_timeout", "Scoped UIA operation expired before launch.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  if (gActiveUiaWorkers.load(std::memory_order_acquire) >= 1 || gInjectionActive.load(std::memory_order_acquire)) {
+    reply(MakeCheckboxPreErrorJson("control_busy", "Exclusive desktop control operation is active.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  if (gFaultListenerLost.load(std::memory_order_acquire) || !IsDaemonListenerHealthy()) {
+    reply(MakeCheckboxPreErrorJson("input_listener_unavailable", "Windows physical input monitor is unhealthy.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  if (!IsInputDesktopAccessible()) {
+    reply(MakeCheckboxPreErrorJson("input_desktop_unavailable", "Windows interactive input desktop is unavailable.", req.expectedChecked, req.targetChecked));
+    return;
+  }
+  {
+    TakeoverSignalStore* store = GetTakeoverSignalStore();
+    std::lock_guard<std::mutex> rlk(store->resolveMu);
+    const uint64_t curWatchGen = gActiveWatchGen.load(std::memory_order_acquire);
+    const uint64_t curProd = gProducerState.load(std::memory_order_acquire);
+    const uint64_t curProdSeq = (UnpackGen(curProd) == curWatchGen) ? UnpackSeq(curProd) : 0;
+    const uint64_t maxKnownSeq = (store->activeGen == curWatchGen) ? std::max(store->latestResolvedSeq, curProdSeq) : curProdSeq;
+    if (!req.hasBaselineSignalSeq || req.baselineMonitorGen == 0 ||
+        req.baselineMonitorGen != curWatchGen || req.baselineSignalSeq > maxKnownSeq) {
+      reply(MakeCheckboxPreErrorJson(
+          "takeover_signal_evidence_inconsistent",
+          "Windows set-scoped-checkbox-b64 requires consistent baseline_signal_seq and baseline_monitor_gen.",
+          req.expectedChecked,
+          req.targetChecked));
+      return;
+    }
+  }
+
+  auto state = std::make_shared<UiaCheckboxSharedState>();
+  {
+    std::lock_guard<std::mutex> slk(reg->mu);
+    if (reg->globalEmergencySeq.load(std::memory_order_acquire) != expectedEmergencySeq ||
+        reg->cancelledOpIds.count(req.operationId) > 0) {
+      reply(MakeCheckboxPreErrorJson("cancelled", "Scoped UIA operation was cancelled before registration.", req.expectedChecked, req.targetChecked));
+      return;
+    }
+    if (reg->activeWorkers >= kMaxConcurrentScopedUiaWorkers) {
+      reply(MakeCheckboxPreErrorJson("control_busy", "Maximum concurrent Windows UIA scoped workers reached.", req.expectedChecked, req.targetChecked));
+      return;
+    }
+    if (reg->activeTargetKeys.count(req.targetKey) > 0) {
+      reply(MakeCheckboxPreErrorJson("target_window_conflict", "Target window already has an active concurrent Windows UIA operation.", req.expectedChecked, req.targetChecked));
+      return;
+    }
+    reg->activeTargetKeys.insert(req.targetKey);
+    reg->states[req.operationId] = state;
+    reg->activeWorkers += 1;
+    gScopedActiveOpsCount.fetch_add(1, std::memory_order_acq_rel);
+  }
+
+  std::thread([reg, reqId, req, expectedEmergencySeq, enqueueEpoch, deadlineMs, state]() {
+    struct ScopedActiveOpsDecGuard {
+      ~ScopedActiveOpsDecGuard() {
+        gScopedActiveOpsCount.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    } activeOpsDecGuard;
+    std::string body;
+    try {
+      body = RunUiaCheckboxWorker(req, 0, false, enqueueEpoch, deadlineMs, state, expectedEmergencySeq);
+    } catch (const std::exception& ex) {
+      const bool wasDispatched = state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::Dispatched);
+      const PointerObservationData exObs = MakeInvalidPointerObservation({"exception"});
+      body = MakeCheckboxJson(
+          false,
+          wasDispatched ? "outcome_unknown" : "helper_exception",
+          ex.what(),
+          wasDispatched, false, false, false, false, false,
+          req.expectedChecked, req.targetChecked, wasDispatched, !wasDispatched,
+          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{}, &exObs);
+    } catch (...) {
+      const bool wasDispatched = state->phase.load(std::memory_order_acquire) == static_cast<int>(UiaDispatchPhase::Dispatched);
+      const PointerObservationData exObs = MakeInvalidPointerObservation({"exception"});
+      body = MakeCheckboxJson(
+          false,
+          wasDispatched ? "outcome_unknown" : "helper_exception",
+          "Unknown exception in concurrent Windows UIA scoped worker.",
+          wasDispatched, false, false, false, false, false,
+          req.expectedChecked, req.targetChecked, wasDispatched, !wasDispatched,
+          wasDispatched ? "unknown" : "rejected_before_dispatch", "", CheckboxMatchedMeta{}, &exObs);
+    }
+    EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + body + "}");
+    {
+      std::lock_guard<std::mutex> slk(reg->mu);
+      auto it = reg->states.find(req.operationId);
+      if (it != reg->states.end() && it->second == state) {
+        reg->states.erase(it);
+      }
+      reg->activeTargetKeys.erase(req.targetKey);
+      reg->activeWorkers -= 1;
+    }
+    reg->doneCv.notify_all();
+  }).detach();
+}
+
+std::string QueryPointerTargetWindowJson() {
+  double x = gLastPhysMouseX.load(std::memory_order_relaxed);
+  double y = gLastPhysMouseY.load(std::memory_order_relaxed);
+  POINT pt{0, 0};
+  if (std::isfinite(x) && std::isfinite(y)) {
+    pt.x = static_cast<LONG>(std::llround(x));
+    pt.y = static_cast<LONG>(std::llround(y));
+  } else if (!GetCursorPos(&pt)) {
+    return "{\"ok\":true,\"pointerWindow\":{\"valid\":false,\"ambiguous\":false,\"pid\":0,\"window_id\":0}}";
+  }
+  const PointerHitResult hit = HitTestPointerWindowAtPoint(pt.x, pt.y);
+  std::ostringstream oss;
+  oss << "{\"ok\":true,\"pointerWindow\":{\"valid\":" << ((hit.valid && !hit.ambiguous) ? "true" : "false")
+      << ",\"ambiguous\":" << (hit.ambiguous ? "true" : "false")
+      << ",\"pid\":" << hit.pid
+      << ",\"window_id\":" << hit.windowId << "}}";
+  return oss.str();
+}
+
+std::string HandleSetOverlayHwndsCommand(const std::vector<std::string>& cmdArgs) {
+  OverlayHwndRegistry* reg = GetOverlayHwndRegistry();
+  DWORD hostPid = 0;
+  if (cmdArgs.size() >= 2) {
+    uint64_t parsedPid = 0;
+    if (ParseStrictUInt64(cmdArgs[1], &parsedPid) && parsedPid <= std::numeric_limits<DWORD>::max()) {
+      hostPid = static_cast<DWORD>(parsedPid);
+    }
+  }
+  std::unordered_set<uint64_t> nextHwnds;
+  if (cmdArgs.size() >= 3 && !cmdArgs[2].empty()) {
+    const std::string& csv = cmdArgs[2];
+    size_t pos = 0;
+    while (pos <= csv.size() && nextHwnds.size() < 16) {
+      size_t comma = csv.find(',', pos);
+      std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+      uint64_t h = 0;
+      if (!tok.empty() && ParseStrictUInt64(tok, &h) && h > 0) {
+        nextHwnds.insert(h);
+      }
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(reg->mu);
+    if (hostPid != 0) reg->hostPid = hostPid;
+    reg->clickThroughHwnds = std::move(nextHwnds);
+  }
+  return "{\"ok\":true}";
+}
+
+std::string HandleSetScopedWatchCommand(const std::vector<std::string>& cmdArgs) {
+  const bool active = cmdArgs.size() >= 2 && (cmdArgs[1] == "1" || cmdArgs[1] == "true");
+  TakeoverSignalStore* store = GetTakeoverSignalStore();
+  uint64_t gen = 0;
+  uint64_t latestSeq = 0;
+  {
+    std::lock_guard<std::mutex> rlk(store->resolveMu);
+    if (active) {
+      gen = gActiveWatchGen.load(std::memory_order_acquire);
+      if (gen == 0) {
+        gen = gNextTakeoverGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        ResetTakeoverQueuesLocked(store, gen);
+        gActiveWatchGen.store(gen, std::memory_order_release);
+      }
+      DrainRawTakeoverSignalsLocked(store);
+      const uint64_t prod = gProducerState.load(std::memory_order_acquire);
+      const uint64_t prodSeq = (UnpackGen(prod) == gen) ? UnpackSeq(prod) : 0;
+      latestSeq = std::max(store->latestResolvedSeq, prodSeq);
+    } else {
+      gActiveWatchGen.store(0, std::memory_order_release);
+      gNextTakeoverGen.fetch_add(1, std::memory_order_acq_rel);
+      ResetTakeoverQueuesLocked(store, 0);
+      gen = 0;
+      latestSeq = 0;
+    }
+  }
+  std::ostringstream oss;
+  oss << "{\"ok\":true,\"watchActive\":" << (gen != 0 ? "true" : "false")
+      << ",\"monitorGen\":" << gen
+      << ",\"latestSeq\":" << latestSeq << "}";
+  return oss.str();
+}
+
+std::string HandleDrainTakeoverSignalsCommand(const std::vector<std::string>& cmdArgs) {
+  uint64_t afterSeq = 0;
+  uint64_t expectedGen = 0;
+  bool activateWatch = false;
+  if (cmdArgs.size() >= 2 && !ParseStrictUInt64(cmdArgs[1], &afterSeq)) {
+    return MakeErrorJson("invalid_arguments", "invalid afterSeq for drain-takeover-signals");
+  }
+  if (cmdArgs.size() >= 3 && !ParseStrictUInt64(cmdArgs[2], &expectedGen)) {
+    return MakeErrorJson("invalid_arguments", "invalid expectedMonitorGen for drain-takeover-signals");
+  }
+  if (cmdArgs.size() >= 4) {
+    activateWatch = (cmdArgs[3] == "1" || cmdArgs[3] == "true");
+  }
+
+  TakeoverSignalStore* store = GetTakeoverSignalStore();
+  std::vector<ResolvedTakeoverSignal> outSignals;
+  uint64_t currentGen = 0;
+  uint64_t latestSeq = 0;
+  uint64_t nextSeq = afterSeq;
+  bool overflowed = false;
+  bool genMismatch = false;
+
+  {
+    std::lock_guard<std::mutex> rlk(store->resolveMu);
+    uint64_t activeGen = gActiveWatchGen.load(std::memory_order_acquire);
+    uint64_t effectiveAfterSeq = afterSeq;
+    if (activateWatch && activeGen == 0) {
+      // Fresh watch activation: allocate monotonic generation, reset queue for newGen, publish gActiveWatchGen,
+      // then IMMEDIATELY drain so any concurrent first signal arriving during activation is NEVER swallowed!
+      activeGen = gNextTakeoverGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+      ResetTakeoverQueuesLocked(store, activeGen);
+      gActiveWatchGen.store(activeGen, std::memory_order_release);
+      effectiveAfterSeq = 0;
+      nextSeq = 0;
+    }
+
+    currentGen = activeGen;
+    if (activeGen == 0) {
+      genMismatch = true;
+      latestSeq = 0;
+    } else {
+      DrainRawTakeoverSignalsLocked(store);
+      const uint64_t stillGen = gActiveWatchGen.load(std::memory_order_acquire);
+      if (stillGen != activeGen) {
+        currentGen = stillGen;
+        genMismatch = true;
+        latestSeq = 0;
+      } else {
+        const uint64_t prod = gProducerState.load(std::memory_order_acquire);
+        const uint64_t prodSeq = (UnpackGen(prod) == activeGen) ? UnpackSeq(prod) : 0;
+        latestSeq = std::max(store->latestResolvedSeq, prodSeq);
+        genMismatch = (expectedGen > 0 && expectedGen != activeGen);
+        if (effectiveAfterSeq > latestSeq) {
+          genMismatch = true;
+        } else {
+          const uint64_t rawOvGen = gRawRingOverflowGen.load(std::memory_order_acquire);
+          const uint64_t rawOvSeq = gRawRingOverflowSeq.load(std::memory_order_acquire);
+          if (rawOvGen == activeGen && rawOvSeq > effectiveAfterSeq) {
+            overflowed = true;
+          } else if (!store->resolved.empty()) {
+            if (store->resolved.front().seq > (effectiveAfterSeq + 1)) {
+              overflowed = true;
+            }
+          } else if (store->latestResolvedSeq > effectiveAfterSeq) {
+            overflowed = true;
+          }
+          if (!overflowed && !genMismatch) {
+            for (const auto& s : store->resolved) {
+              if (s.monitorGen != activeGen) continue;
+              if (s.seq > effectiveAfterSeq) {
+                outSignals.push_back(s);
+                if (s.seq > nextSeq) nextSeq = s.seq;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  std::ostringstream oss;
+  oss << "{\"ok\":true"
+      << ",\"monitorGen\":" << currentGen
+      << ",\"nextSeq\":" << nextSeq
+      << ",\"latestSeq\":" << latestSeq
+      << ",\"overflowed\":" << (overflowed ? "true" : "false")
+      << ",\"monitorGenMismatch\":" << (genMismatch ? "true" : "false")
+      << ",\"signals\":[";
+  for (size_t i = 0; i < outSignals.size(); ++i) {
+    if (i > 0) oss << ",";
+    const auto& s = outSignals[i];
+    oss << "{\"seq\":" << s.seq
+        << ",\"monitorGen\":" << s.monitorGen
+        << ",\"kind\":\"" << PreemptKindToString(s.kind) << "\""
+        << ",\"eventTimeTargetProven\":" << (s.eventTimeTargetProven ? "true" : "false");
+    if (s.hasPointerHit) {
+      oss << ",\"hitWindow\":{\"valid\":" << (s.hitValid ? "true" : "false")
+          << ",\"ambiguous\":" << (s.hitAmbiguous ? "true" : "false")
+          << ",\"pid\":" << s.hitPid
+          << ",\"window_id\":" << s.hitWindowId << "}";
+    } else {
+      oss << ",\"hitWindow\":null";
+    }
+    oss << ",\"fgWindow\":{\"valid\":" << (s.fgValid ? "true" : "false")
+        << ",\"ambiguous\":" << (s.fgAmbiguous ? "true" : "false")
+        << ",\"pid\":" << s.fgPid
+        << ",\"window_id\":" << s.fgWindowId << "}}";
+  }
+  oss << "]}";
+  return oss.str();
 }
 
 std::string ExecuteCommandArgs(
@@ -2530,6 +3743,9 @@ int RunDaemonMode() {
     gLastPhysMouseY.store(static_cast<double>(initPt.y), std::memory_order_relaxed);
   }
 
+  HANDLE wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  gSignalWakeEvent.store(wakeEvent, std::memory_order_release);
+
   std::atomic<bool> monitorInitDone{false};
   std::thread monitorThread([&]() {
     gMonitorThreadId.store(GetCurrentThreadId(), std::memory_order_release);
@@ -2567,6 +3783,7 @@ int RunDaemonMode() {
     gRawInputInstalled.store(rawOk, std::memory_order_release);
     gHooksInstalled.store(hooksOk, std::memory_order_release);
     gFaultListenerLost.store(!hooksOk, std::memory_order_release);
+    gMonitorLifecycleSeq.fetch_add(1, std::memory_order_acq_rel);
     gMonitorHeartbeatMs.store(NowMs(), std::memory_order_release);
     gMonitorRunning.store(hooksOk, std::memory_order_release);
     monitorInitDone.store(true, std::memory_order_release);
@@ -2588,6 +3805,9 @@ int RunDaemonMode() {
     if (rawHwnd) {
       DestroyWindow(rawHwnd);
     }
+    gMonitorLifecycleSeq.fetch_add(1, std::memory_order_acq_rel);
+    gActiveWatchGen.store(0, std::memory_order_release);
+    gNextTakeoverGen.fetch_add(1, std::memory_order_acq_rel);
     gHooksInstalled.store(false, std::memory_order_release);
     gMonitorRunning.store(false, std::memory_order_release);
   });
@@ -2605,16 +3825,26 @@ int RunDaemonMode() {
     uint64_t lastReportedPreempt = 0;
     bool lastReportedFault = false;
     while (!shuttingDown.load(std::memory_order_acquire)) {
+      if (gRawRingTail.load(std::memory_order_acquire) != gRawRingHead.load(std::memory_order_relaxed)) {
+        TakeoverSignalStore* store = GetTakeoverSignalStore();
+        std::lock_guard<std::mutex> rlk(store->resolveMu);
+        DrainRawTakeoverSignalsLocked(store);
+      }
       const uint64_t seq = gPreemptSeq.load(std::memory_order_acquire);
       if (seq != lastReportedPreempt) {
         lastReportedPreempt = seq;
         const int64_t now = NowMs();
         const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
+        const uint64_t wg = gActiveWatchGen.load(std::memory_order_acquire);
+        const uint64_t prod = gProducerState.load(std::memory_order_acquire);
+        const uint64_t sigSeq = (wg != 0 && UnpackGen(prod) == wg) ? UnpackSeq(prod) : 0;
         std::ostringstream oss;
         oss << "{\"event\":\"user_preempted\""
             << ",\"controlEpoch\":" << gControlEpoch.load(std::memory_order_acquire)
             << ",\"preemptKind\":\"" << PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire)) << "\""
-            << ",\"retryAfterMs\":" << (until > now ? (until - now) : 0) << "}";
+            << ",\"retryAfterMs\":" << (until > now ? (until - now) : 0)
+            << ",\"monitorGen\":" << wg
+            << ",\"signalSeq\":" << sigSeq << "}";
         EmitJsonLine(oss.str());
       }
       const bool faulted = gFaultListenerLost.load(std::memory_order_acquire);
@@ -2624,7 +3854,11 @@ int RunDaemonMode() {
       } else if (!faulted) {
         lastReportedFault = false;
       }
-      Sleep(15);
+      if (wakeEvent != nullptr) {
+        WaitForSingleObject(wakeEvent, 15);
+      } else {
+        Sleep(15);
+      }
     }
   });
 
@@ -2684,12 +3918,66 @@ int RunDaemonMode() {
         gCancelRequested.store(true, std::memory_order_release);
         SignalUiaCancelLocked();
       }
+      SignalAllScopedUiaCancel();
       EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":{\"ok\":true}}");
       break;
     }
 
+    if (cmd == "pointer-window") {
+      EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + QueryPointerTargetWindowJson() + "}");
+      continue;
+    }
+
+    if (cmd == "set-overlay-hwnds") {
+      EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + HandleSetOverlayHwndsCommand(cmdArgs) + "}");
+      continue;
+    }
+
+    if (cmd == "set-scoped-watch") {
+      EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + HandleSetScopedWatchCommand(cmdArgs) + "}");
+      continue;
+    }
+
+    if (cmd == "drain-takeover-signals") {
+      EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + HandleDrainTakeoverSignalsCommand(cmdArgs) + "}");
+      continue;
+    }
+
+    if (cmd == "cancel-scoped-op" && cmdArgs.size() == 2) {
+      const std::string& opId = cmdArgs[1];
+      bool matched = false;
+      bool abortedBeforeDispatch = false;
+      ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+      {
+        std::lock_guard<std::mutex> slk(reg->mu);
+        RememberCancelledScopedUiaOpLocked(reg, opId);
+        auto it = reg->states.find(opId);
+        if (it != reg->states.end() && it->second) {
+          matched = true;
+          it->second->cancelRequested.store(true, std::memory_order_release);
+          it->second->timedOut.store(true, std::memory_order_release);
+          int expected = static_cast<int>(UiaDispatchPhase::PreDispatch);
+          abortedBeforeDispatch = it->second->phase.compare_exchange_strong(
+              expected, static_cast<int>(UiaDispatchPhase::AbortedBeforeDispatch), std::memory_order_acq_rel);
+        }
+      }
+      EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":{\"ok\":true,\"matched\":" +
+                   (matched ? "true" : "false") + ",\"abortedBeforeDispatch\":" +
+                   (abortedBeforeDispatch ? "true" : "false") + "}}");
+      continue;
+    }
+
+    if (cmd == "set-scoped-checkbox-b64" && cmdArgs.size() == 2) {
+      const uint64_t emSeq = GetScopedUiaRegistry()->globalEmergencySeq.load(std::memory_order_acquire);
+      const uint64_t ep = gControlEpoch.load(std::memory_order_acquire);
+      const int64_t ts = NowMs();
+      LaunchScopedSetCheckboxAsync(reqId, cmdArgs[1], emSeq, ep, ts);
+      continue;
+    }
+
     if (cmd == "cancel" || cmd == "emergency-release" || cmd == "status" || cmd == "foreground") {
       if (cmd == "cancel" || cmd == "emergency-release") {
+        SignalAllScopedUiaCancel();
         std::deque<DaemonTask> dropped;
         {
           std::lock_guard<std::mutex> lk(queueMutex);
@@ -2719,22 +4007,46 @@ int RunDaemonMode() {
   }
 
   shuttingDown.store(true, std::memory_order_release);
+  gActiveWatchGen.store(0, std::memory_order_release);
+  gNextTakeoverGen.fetch_add(1, std::memory_order_acq_rel);
   {
     std::lock_guard<std::mutex> plk(gUiaPhaseMutex);
     gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
     gCancelRequested.store(true, std::memory_order_release);
     SignalUiaCancelLocked();
   }
+  SignalAllScopedUiaCancel();
   queueCv.notify_all();
   if (workerThread.joinable()) workerThread.join();
   {
     std::lock_guard<std::mutex> lk(gInjectMutex);
     EmergencyReleaseLedgerLocked();
   }
-  if (eventThread.joinable()) eventThread.join();
+  if (eventThread.joinable()) {
+    if (wakeEvent != nullptr) SetEvent(wakeEvent);
+    eventThread.join();
+  }
   const DWORD monTid = gMonitorThreadId.load(std::memory_order_acquire);
   if (monTid != 0) PostThreadMessageW(monTid, WM_QUIT, 0, 0);
   if (monitorThread.joinable()) monitorThread.join();
+  gSignalWakeEvent.store(nullptr, std::memory_order_release);
+  if (wakeEvent != nullptr) {
+    CloseHandle(wakeEvent);
+    wakeEvent = nullptr;
+  }
+  // Bounded wait for concurrent scoped UIA workers to drain cleanly; if a hung COM worker
+  // still has not returned after 400ms, exit via ExitProcess(0) so static destructors never UAF under it.
+  {
+    ScopedUiaRegistry* reg = GetScopedUiaRegistry();
+    std::unique_lock<std::mutex> slk(reg->mu);
+    const bool allDrained = reg->doneCv.wait_for(slk, std::chrono::milliseconds(400), [&]() {
+      return reg->activeWorkers <= 0;
+    });
+    if (!allDrained) {
+      slk.unlock();
+      ExitProcess(0);
+    }
+  }
   return 0;
 }
 

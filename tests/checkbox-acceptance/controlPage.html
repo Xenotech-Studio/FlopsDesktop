@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none';" />
+  <title>Flops Offline Checkbox Acceptance (Dev Host)</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 16px; color: #1e2430; background: #f8fafc; }
+    h1 { font-size: 15px; margin: 0 0 8px; }
+    .note { font-size: 12px; color: #475569; margin: 0 0 12px; }
+    label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+    #probe-input { width: 100%; box-sizing: border-box; padding: 8px 10px; font-size: 13px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+    button { padding: 6px 12px; font-size: 12px; border-radius: 6px; border: 1px solid #94a3b8; background: #fff; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
+    button.danger { background: #b91c1c; color: #fff; border-color: #b91c1c; }
+    #status { margin-top: 12px; padding: 8px 10px; font-size: 12px; background: #e2e8f0; border-radius: 6px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Flops Offline Checkbox Acceptance (Dev Host)</h1>
+  <p class="note">Fixed single scenario (standard_checkbox_off_to_on_readback). Manually focus and select text in the non-sensitive box below, then click Start Check.</p>
+  <label for="probe-input">Non-sensitive focus probe input</label>
+  <input id="probe-input" type="text" autocomplete="off" spellcheck="false" value="Flops offline acceptance focus probe text (non-sensitive)" />
+  <div class="actions">
+    <button id="btn-launch" type="button" disabled>Launch Target</button>
+    <button id="btn-start" class="primary" type="button" disabled>Start Check (Preserve Focus)</button>
+    <button id="btn-stop" class="danger" type="button" disabled>Stop</button>
+  </div>
+  <div id="status" role="status">Blocked: waiting for trusted host binding.</div>
+</body>
+</html>

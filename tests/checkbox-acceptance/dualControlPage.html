@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none';" />
+  <title>双窗口后台操作测试</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      margin: 10px 12px;
+      color: #0f172a;
+      background: #f8fafc;
+      font-size: 12px;
+      line-height: 1.4;
+      overflow-y: auto;
+    }
+    h1 { font-size: 15px; margin: 0 0 8px; font-weight: 700; }
+    .next-card {
+      border-radius: 8px;
+      padding: 9px 11px;
+      margin: 0 0 10px;
+      border: 1.5px solid #cbd5e1;
+      background: #ffffff;
+    }
+    .next-card.tone-info { border-color: #93c5fd; background: #eff6ff; }
+    .next-card.tone-wait { border-color: #cbd5e1; background: #f1f5f9; }
+    .next-card.tone-action { border-color: #2563eb; background: #dbeafe; color: #1e3a8a; }
+    .next-card.tone-ok { border-color: #86efac; background: #f0fdf4; color: #14532d; }
+    .next-card.tone-warn { border-color: #fca5a5; background: #fef2f2; color: #7f1d1d; }
+    .next-tag {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      opacity: 0.8;
+      margin-bottom: 2px;
+    }
+    #next-step { font-size: 13px; font-weight: 700; }
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+      margin: 0 0 6px;
+    }
+    button {
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 7px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: #0f172a;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.recommended {
+      background: #1d4ed8;
+      color: #ffffff;
+      border-color: #1d4ed8;
+    }
+    button.stop-btn {
+      background: #fff5f5;
+      color: #b91c1c;
+      border-color: #fca5a5;
+    }
+    .stop-note {
+      font-size: 11px;
+      color: #64748b;
+      margin: 0 0 9px;
+    }
+    .probe-wrap { margin: 0 0 9px; }
+    .probe-label {
+      display: block;
+      font-size: 11px;
+      color: #475569;
+      margin-bottom: 4px;
+    }
+    #probe-input {
+      width: 100%;
+      padding: 7px 9px;
+      font-size: 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #0f172a;
+    }
+    #status {
+      padding: 7px 9px;
+      font-size: 12px;
+      background: #e2e8f0;
+      border-radius: 6px;
+      white-space: pre-wrap;
+      margin: 0 0 9px;
+    }
+    #status.tone-action { background: #1d4ed8; color: #ffffff; font-weight: 700; }
+    #status.tone-ok { background: #dcfce7; color: #166534; }
+    #status.tone-warn { background: #fee2e2; color: #991b1b; }
+    .results {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+      margin: 0 0 8px;
+    }
+    .result-box {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 7px;
+      padding: 7px 9px;
+      min-height: 62px;
+    }
+    .result-title { font-size: 12px; font-weight: 700; margin-bottom: 3px; }
+    .result-summary { font-size: 11.5px; color: #334155; white-space: pre-wrap; }
+    .result-summary.tone-ok { color: #15803d; font-weight: 600; }
+    .result-summary.tone-warn { color: #b91c1c; }
+    details.tech-box, details.tech-sub {
+      margin-top: 5px;
+      font-size: 11px;
+      color: #475569;
+    }
+    details.tech-box {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+    details summary { cursor: pointer; user-select: none; font-weight: 600; }
+    .tech-body {
+      margin-top: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      line-height: 1.35;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 128px;
+      overflow-y: auto;
+      color: #334155;
+    }
+  </style>
+</head>
+<body>
+  <h1>双窗口后台操作测试</h1>
+
+  <div id="next-step-card" class="next-card tone-wait">
+    <div class="next-tag">下一步</div>
+    <div id="next-step">正在连接测试台，请稍候…</div>
+  </div>
+
+  <div class="actions">
+    <button id="btn-launch" type="button" disabled>打开 A、B 窗口</button>
+    <button id="btn-start-quiet" type="button" disabled>测同时勾选</button>
+    <button id="btn-start-takeover" type="button" disabled>测我来接手</button>
+    <button id="btn-stop" class="stop-btn" type="button" disabled>停止本次测试</button>
+  </div>
+  <div class="stop-note">停止本次测试只关闭测试窗，不关桌面控制总开关；如需立刻停用桌面控制，请点屏幕左下角红色「立即停止」。</div>
+
+  <div class="probe-wrap">
+    <label class="probe-label" for="probe-input">测试文字（点击开始后自动选中，用来确认不抢你的输入焦点）</label>
+    <input id="probe-input" type="text" autocomplete="off" spellcheck="false" value="这里仅用于确认输入焦点不被打断" />
+  </div>
+
+  <div id="status" role="status">正在连接测试台，请稍候…</div>
+
+  <div class="results">
+    <div class="result-box">
+      <div class="result-title">测同时勾选</div>
+      <div id="quiet-result" class="result-summary">尚未执行</div>
+      <details id="quiet-tech-details" class="tech-sub" hidden>
+        <summary>技术详情</summary>
+        <div id="quiet-tech-detail" class="tech-body"></div>
+      </details>
+    </div>
+    <div class="result-box">
+      <div class="result-title">测我来接手</div>
+      <div id="takeover-result" class="result-summary">尚未执行</div>
+      <details id="takeover-tech-details" class="tech-sub" hidden>
+        <summary>技术详情</summary>
+        <div id="takeover-tech-detail" class="tech-body"></div>
+      </details>
+    </div>
+  </div>
+
+  <details id="tech-details" class="tech-box">
+    <summary>技术详情</summary>
+    <div id="tech-detail" class="tech-body">固定双靶场景：dual_checkbox_concurrent_off_to_on_readback（接管窗口约 1500ms，总预算 3000ms）</div>
+  </details>
+</body>
+</html>

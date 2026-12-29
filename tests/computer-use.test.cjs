@@ -404,7 +404,7 @@ test("ComputerUseController enforces opt-in gate, token auth, visible HUD activi
     const okClick = await httpJson(`${info.url}/exec`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Flops-Computer-Use-Token": info.token },
-      body: { command: "mouse_click", args: { x: 120, y: 240, button: "left", click_count: 2 } },
+      body: { command: "mouse_click", args: { control_mode: "shared_hardware", x: 120, y: 240, button: "left", click_count: 2 } },
     });
     assert.equal(okClick.body.result.ok, true);
     assert.equal(okClick.body.result.click_count, 2);
@@ -415,7 +415,7 @@ test("ComputerUseController enforces opt-in gate, token auth, visible HUD activi
     // 5. Emergency stop disables immediately
     controller.setEnabled(false);
     assert.equal(storedEnabled, false);
-    const blockedAfterStop = await controller.execCommand("type", { text: "hello" });
+    const blockedAfterStop = await controller.execCommand("type", { control_mode: "shared_hardware", text: "hello" });
     assert.equal(blockedAfterStop.ok, false);
     assert.equal(blockedAfterStop.errorCode, "computer_use_not_enabled");
     assert.ok(stateChanges.length >= 2);
@@ -549,6 +549,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
 
     // 2. Drag succeeds with valid expected_frame_generation and renders AI drag cursor overlay
     const dragOk = await controller.execCommand("mouse_drag", {
+      control_mode: "shared_hardware",
       from_x: 100,
       from_y: 100,
       to_x: 300,
@@ -564,6 +565,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
     // 3. Stale frame_generation is rejected after display topology event
     fakeScreen.emit("display-metrics-changed");
     const staleClick = await controller.execCommand("mouse_click", {
+      control_mode: "shared_hardware",
       x: 50,
       y: 50,
       expected_frame_generation: shot.frame_generation,
@@ -574,6 +576,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
     // 4. Foreground PID mismatch blocks typing into wrong window
     foregroundWindow = { pid: 9999, app_name: "Terminal", title: "zsh" };
     const wrongFg = await controller.execCommand("type", {
+      control_mode: "shared_hardware",
       text: "rm -rf",
       expected_foreground_pid: 1111,
     });
@@ -582,7 +585,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
 
     // 5. Old v1 callers (omitting expected_frame_generation) STILL cannot bypass cooldown or listener fault!
     cooldownRemainingMs = 1200;
-    const v1DuringCooldown = await controller.execCommand("mouse_click", { x: 10, y: 10 });
+    const v1DuringCooldown = await controller.execCommand("mouse_click", { control_mode: "shared_hardware", x: 10, y: 10 });
     assert.equal(v1DuringCooldown.ok, false);
     assert.equal(v1DuringCooldown.errorCode, "user_cooldown_active");
     assert.equal(v1DuringCooldown.retry_after_ms, 1200);
@@ -590,7 +593,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
 
     listenerHealthy = false;
     faultListenerLost = true;
-    const v1DuringFault = await controller.execCommand("type", { text: "hello" });
+    const v1DuringFault = await controller.execCommand("type", { control_mode: "shared_hardware", text: "hello" });
     assert.equal(v1DuringFault.ok, false);
     assert.equal(v1DuringFault.errorCode, "input_listener_unavailable");
     assert.equal(controller.getStateSnapshot().control_state, "fault_listener_lost");
@@ -612,7 +615,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
     assert.equal(cancelCalls, 0);
 
     // Pre-cancelled task_id MUST be rejected before hitting native backend
-    const preCancelledExec = await controller.execCommand("mouse_click", { x: 20, y: 20 }, { taskId: "unrelated-git-query-99" });
+    const preCancelledExec = await controller.execCommand("mouse_click", { control_mode: "shared_hardware", x: 20, y: 20 }, { taskId: "unrelated-git-query-99" });
     assert.equal(preCancelledExec.ok, false);
     assert.equal(preCancelledExec.errorCode, "cancelled");
 
@@ -630,6 +633,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
     // 7. Foreground PID query returning null MUST fail-closed when expected_foreground_pid is specified
     foregroundWindow = null;
     const nullFg = await controller.execCommand("type", {
+      control_mode: "shared_hardware",
       text: "secret",
       expected_foreground_pid: 1111,
     });
@@ -643,6 +647,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
     controlEpoch += 1;
     cooldownRemainingMs = 0;
     const staleAfterEpoch = await controller.execCommand("mouse_click", {
+      control_mode: "shared_hardware",
       x: 50,
       y: 50,
       expected_frame_generation: shot2.frame_generation,
@@ -727,8 +732,8 @@ test("Security regression checks: macOS fail-closed addon, powerMonitor lock/unl
   try {
     // Synchronous single-flight lock: second overlapping request must get control_busy while first is awaiting startMonitor
     releaseGateResolve = "wait";
-    const firstPromise = controller.execCommand("mouse_click", { x: 20, y: 20 }, { taskId: "t-first" });
-    const secondRes = await controller.execCommand("mouse_click", { x: 30, y: 30 }, { taskId: "t-second" });
+    const firstPromise = controller.execCommand("mouse_click", { control_mode: "shared_hardware", x: 20, y: 20 }, { taskId: "t-first" });
+    const secondRes = await controller.execCommand("mouse_click", { control_mode: "shared_hardware", x: 30, y: 30 }, { taskId: "t-second" });
     assert.equal(secondRes.ok, false);
     assert.equal(secondRes.errorCode, "control_busy");
     if (typeof releaseGateResolve === "function") releaseGateResolve();
@@ -874,7 +879,7 @@ test("Re-review P0-A/C/D and P1-1/2 regressions: gate-await cancel/stop, rapid d
   try {
     // P0-A(1): Global cancelActiveInput("", "ws_disconnected") during gate await blocks input (even with empty task_id!)
     gateResolver = "hold";
-    const p1 = ctrl.execCommand("mouse_click", { x: 10, y: 10 }, { taskId: "" });
+    const p1 = ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 10, y: 10 }, { taskId: "" });
     await ctrl.cancelActiveInput("", "ws_disconnected");
     if (typeof gateResolver === "function") gateResolver();
     const r1 = await p1;
@@ -884,7 +889,7 @@ test("Re-review P0-A/C/D and P1-1/2 regressions: gate-await cancel/stop, rapid d
 
     // P0-A(2): Emergency stop (setEnabled(false)) during gate await blocks input
     gateResolver = "hold";
-    const p2 = ctrl.execCommand("mouse_click", { x: 10, y: 10 }, { taskId: "t-stop" });
+    const p2 = ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 10, y: 10 }, { taskId: "t-stop" });
     ctrl.setEnabled(false);
     if (typeof gateResolver === "function") gateResolver();
     const r2 = await p2;
@@ -2644,9 +2649,9 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
       const cursorBefore = cursorEvents.length;
 
       // Controller mouse/key/checkbox ALL blocked BEFORE HUD, AI cursor, or native calls
-      const cClick = await ctrl.execCommand("mouse_click", { x: 100, y: 100 });
-      const cMove = await ctrl.execCommand("mouse_move", { x: 120, y: 120 });
-      const cKey = await ctrl.execCommand("press_key", { key: "Enter" });
+      const cClick = await ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 100, y: 100 });
+      const cMove = await ctrl.execCommand("mouse_move", { control_mode: "shared_hardware", x: 120, y: 120 });
+      const cKey = await ctrl.execCommand("press_key", { control_mode: "shared_hardware", key: "Enter" });
       const cCb = await ctrl.experimentalSetCheckboxState({
         target: { pid: 4242, window_title: "Win", element_identifier: "chk_1" },
         expected_checked: false,
@@ -2678,7 +2683,7 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
       resolveSlowCheckbox({ ok: false, dispatched: true, outcomeState: "unknown", sideEffectPossible: true, retrySafe: false });
       await Promise.resolve();
       assert.equal(macBackend.isDirectUiBusy(), false);
-      assert.equal((await ctrl.execCommand("mouse_click", { x: 100, y: 100 })).ok, true);
+      assert.equal((await ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 100, y: 100 })).ok, true);
       assert.equal(nativeMouseKeyCalls, 1);
       const okCbAfter = await ctrl.experimentalSetCheckboxState({
         target: { pid: 4242, window_title: "Win", element_identifier: "chk_1" },
@@ -2788,8 +2793,8 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
       const cursorBefore = cursorEvents.length;
 
       // Controller & direct adapter mouse/key calls ALL rejected with control_busy and ZERO new stdin writes
-      assert.equal((await ctrl.execCommand("mouse_click", { x: 50, y: 50 })).errorCode, "control_busy");
-      assert.equal((await ctrl.execCommand("type", { text: "abc" })).errorCode, "control_busy");
+      assert.equal((await ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 50, y: 50 })).errorCode, "control_busy");
+      assert.equal((await ctrl.execCommand("type", { control_mode: "shared_hardware", text: "abc" })).errorCode, "control_busy");
       assert.equal((await winBackend.moveMouse({ globalPhysicalX: 10, globalPhysicalY: 10 })).errorCode, "control_busy");
       assert.equal((await winBackend.pressKey({ keyCode: 0x0d, modifierMask: 0 })).errorCode, "control_busy");
       assert.equal(proc.written.length, writesBefore, "blocked mouse/key calls must write ZERO lines to daemon stdin");
@@ -2804,7 +2809,7 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
       // Matching late reply drains lock -> positive control succeeds
       proc.stdout.emit("data", `${JSON.stringify({ id: firstCheckboxId, result: { ok: false, dispatched: true, outcomeState: "unknown" } })}\n`);
       assert.equal(winBackend.isDirectUiBusy(), false);
-      assert.equal((await ctrl.execCommand("mouse_click", { x: 50, y: 50 })).ok, true);
+      assert.equal((await ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 50, y: 50 })).ok, true);
     } finally {
       ctrl.destroy();
     }
@@ -2938,3 +2943,927 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
     }
   }
 });
+
+test("Dual-platform native pointerObservation: strict 8-key schema, micro-movement visibility, fail-closed invalidations, and zero non-checkbox leakage", async () => {
+  const {
+    POINTER_OBSERVATION_KEYS,
+    POINTER_OBSERVATION_INVALID_REASONS,
+    normalizePointerObservation,
+  } = require("../main/computerUse");
+
+  const assertStrict8Keys = (po) => {
+    assert.ok(po && typeof po === "object" && !Array.isArray(po), "pointerObservation must be a plain object");
+    assert.deepEqual(Object.keys(po).sort(), [...POINTER_OBSERVATION_KEYS].sort(), "pointerObservation must have EXACTLY the 8 contract keys");
+    assert.equal(po.version, 1);
+    assert.equal(typeof po.observationValid, "boolean");
+    assert.equal(typeof po.windowComplete, "boolean");
+    assert.ok(Array.isArray(po.invalidReasons));
+    for (const r of po.invalidReasons) {
+      assert.ok(POINTER_OBSERVATION_INVALID_REASONS.includes(r), `invalid reason '${r}' must be in fixed enum`);
+    }
+    if (po.observationValid) {
+      assert.equal(po.windowComplete, true);
+      assert.deepEqual(po.invalidReasons, []);
+      assert.ok(Number.isSafeInteger(po.observedExternalMouseEvents) && po.observedExternalMouseEvents >= 0);
+      assert.ok(Number.isSafeInteger(po.observedOwnMouseEchoEvents) && po.observedOwnMouseEchoEvents >= 0);
+      assert.ok(Number.isSafeInteger(po.controlEpochDelta) && po.controlEpochDelta >= 0);
+      assert.ok(typeof po.netCursorDisplacement === "number" && Number.isFinite(po.netCursorDisplacement) && po.netCursorDisplacement >= 0);
+    } else {
+      assert.ok(po.invalidReasons.length >= 1, "invalid observation must include at least one fixed invalidReason");
+      assert.equal(po.observedExternalMouseEvents, null);
+      assert.equal(po.observedOwnMouseEchoEvents, null);
+      assert.equal(po.controlEpochDelta, null);
+      assert.equal(po.netCursorDisplacement, null);
+    }
+  };
+
+  // 1. Direct unit tests for normalizePointerObservation
+  // 1a. Valid zero-movement & valid bounce-back micro-movement (external mouse events > 0 even with netCursorDisplacement === 0)
+  const poZero = normalizePointerObservation({
+    version: 1,
+    observationValid: true,
+    windowComplete: true,
+    invalidReasons: [],
+    observedExternalMouseEvents: 0,
+    observedOwnMouseEchoEvents: 0,
+    controlEpochDelta: 0,
+    netCursorDisplacement: 0,
+  });
+  assertStrict8Keys(poZero);
+  assert.equal(poZero.observationValid, true);
+  assert.equal(poZero.netCursorDisplacement, 0);
+
+  const poBounce = normalizePointerObservation({
+    version: 1,
+    observationValid: true,
+    windowComplete: true,
+    invalidReasons: [],
+    observedExternalMouseEvents: 3,
+    observedOwnMouseEchoEvents: 1,
+    controlEpochDelta: 0,
+    netCursorDisplacement: 0,
+  });
+  assertStrict8Keys(poBounce);
+  assert.equal(poBounce.observationValid, true);
+  assert.equal(poBounce.observedExternalMouseEvents, 3);
+  assert.equal(poBounce.observedOwnMouseEchoEvents, 1);
+
+  // 1b. Legacy missing, extra key (e.g. raw coordinates leaked!), missing key, boolean version, negative count, NaN displacement, unknown reason -> ALL fail-closed invalid!
+  const invalidPayloads = [
+    { name: "missing_legacy", raw: undefined, expectReason: "legacy_backend_missing_evidence" },
+    {
+      name: "extra_coord_key_rejected",
+      raw: {
+        version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+        cursorX: 100,
+      },
+      expectReason: "malformed_observation",
+    },
+    {
+      name: "bool_version",
+      raw: {
+        version: true, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+      },
+      expectReason: "malformed_observation",
+    },
+    {
+      name: "negative_count",
+      raw: {
+        version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: -1, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+      },
+      expectReason: "malformed_observation",
+    },
+    {
+      name: "nan_displacement",
+      raw: {
+        version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: Number.NaN,
+      },
+      expectReason: "malformed_observation",
+    },
+    {
+      name: "unknown_reason_string",
+      raw: {
+        version: 1, observationValid: false, windowComplete: false, invalidReasons: ["custom_freeform_reason"],
+        observedExternalMouseEvents: null, observedOwnMouseEchoEvents: null, controlEpochDelta: null, netCursorDisplacement: null,
+      },
+      expectReason: "malformed_observation",
+    },
+    {
+      name: "interrupted_or_recovered",
+      raw: {
+        version: 1, observationValid: false, windowComplete: false, invalidReasons: ["listener_interrupted_or_recovered"],
+        observedExternalMouseEvents: null, observedOwnMouseEchoEvents: null, controlEpochDelta: null, netCursorDisplacement: null,
+      },
+      expectReason: "listener_interrupted_or_recovered",
+    },
+  ];
+  for (const { name, raw, expectReason } of invalidPayloads) {
+    const norm = normalizePointerObservation(raw);
+    assertStrict8Keys(norm);
+    assert.equal(norm.observationValid, false, `${name}: must be invalid`);
+    assert.ok(norm.invalidReasons.includes(expectReason), `${name}: expected '${expectReason}', got ${JSON.stringify(norm.invalidReasons)}`);
+  }
+
+  // 2. Controller integration: valid observation passes through; listener fault / legacy missing / throw / non-checkbox isolation
+  let faulted = false;
+  let nextCbRes = null;
+  const fg = { pid: 5000, app_name: "Host", title: "Host" };
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    screen: makeFakeScreen(),
+    settings: { readWindowCloseSetting: () => ({ computerUseEnabled: true }), writeWindowCloseSetting: () => {} },
+    experimentalDirectUiEnabled: true,
+    backendOverride: {
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true, status: "granted" },
+        screenRecording: { granted: true, status: "granted" },
+        listenerHealthy: !faulted,
+        faultListenerLost: faulted,
+        cooldownRemainingMs: 0,
+        controlEpoch: 1,
+        foregroundWindow: fg,
+      }),
+      startMonitor: async () => ({ ok: !faulted, listenerHealthy: !faulted }),
+      stopMonitor: async () => ({ ok: true }),
+      getForegroundWindow: async () => fg,
+      cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      moveMouse: async () => ({ ok: true, x: 10, y: 10 }),
+      setCheckboxState: async () => {
+        if (typeof nextCbRes === "function") return nextCbRes();
+        return nextCbRes;
+      },
+      destroy: () => {},
+    },
+  });
+  try {
+    // Observe the cooled-down state after historical preemption (controlEpoch=5, cooldownRemainingMs=0)
+    ctrl.getStateSnapshot();
+    const makeArgs = () => ({
+      target: { pid: 5001, window_title: "Target", element_identifier: "cb1" },
+      expected_checked: false,
+      target_checked: true,
+      expected_frame_generation: ctrl.getFrameGeneration(),
+      expected_foreground_pid: 5000,
+    });
+
+    // 2a. Valid native observation preserved cleanly
+    nextCbRes = {
+      ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+      sideEffectPossible: true, retrySafe: false,
+      pointerObservation: {
+        version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+      },
+    };
+    const rOk = await ctrl.experimentalSetCheckboxState(makeArgs());
+    assert.equal(rOk.ok, true);
+    assertStrict8Keys(rOk.pointerObservation);
+    assert.equal(rOk.pointerObservation.observationValid, true);
+
+    // 2b. Legacy backend omitting pointerObservation -> ok:true semantics preserved, pointerObservation strictly invalid (legacy_backend_missing_evidence)
+    nextCbRes = {
+      ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+      sideEffectPossible: true, retrySafe: false,
+    };
+    const rLegacy = await ctrl.experimentalSetCheckboxState(makeArgs());
+    assert.equal(rLegacy.ok, true);
+    assertStrict8Keys(rLegacy.pointerObservation);
+    assert.equal(rLegacy.pointerObservation.observationValid, false);
+    assert.ok(rLegacy.pointerObservation.invalidReasons.includes("legacy_backend_missing_evidence"));
+
+    // 2c. Listener fault occurring during dispatch invalidates pointerObservation even if backend claimed valid!
+    nextCbRes = () => {
+      faulted = true;
+      return {
+        ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+        sideEffectPossible: true, retrySafe: false,
+        pointerObservation: {
+          version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+          observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+        },
+      };
+    };
+    const rFaultDuring = await ctrl.experimentalSetCheckboxState(makeArgs());
+    faulted = false;
+    assertStrict8Keys(rFaultDuring.pointerObservation);
+    assert.equal(rFaultDuring.pointerObservation.observationValid, false);
+    assert.ok(rFaultDuring.pointerObservation.invalidReasons.includes("listener_faulted"));
+
+    // 2d. Backend throws -> outcome_unknown + pointerObservation invalid with 'exception'
+    nextCbRes = () => { throw new Error("boom"); };
+    const rThrow = await ctrl.experimentalSetCheckboxState(makeArgs());
+    assert.equal(rThrow.ok, false);
+    assert.equal(rThrow.errorCode, "outcome_unknown");
+    assertStrict8Keys(rThrow.pointerObservation);
+    assert.equal(rThrow.pointerObservation.observationValid, false);
+    assert.ok(rThrow.pointerObservation.invalidReasons.includes("exception"));
+
+    // 2e. Non-checkbox command (mouse_move) MUST NOT carry pointerObservation
+    const rMove = await ctrl.execCommand("mouse_move", {
+      control_mode: "shared_hardware",
+      x: 10, y: 10, expected_frame_generation: ctrl.getFrameGeneration(), expected_foreground_pid: 5000,
+    });
+    assert.equal(rMove.ok, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(rMove, "pointerObservation"), false);
+  } finally {
+    ctrl.destroy();
+  }
+
+  // 3. macOS adapter: legacy addon without pointerObservation & JS timeout both emit strict 8-key invalid pointerObservation
+  let resolveSlowMac = null;
+  const macBackend = createMacosComputerUseBackend({
+    systemPreferences: { isTrustedAccessibilityClient: () => true },
+    loadAddon: () => ({
+      abiVersion: 2,
+      setEventCallback: () => ({ ok: true }),
+      getStatus: () => ({
+        ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true,
+        listenerHealthy: true, faultListenerLost: false, controlEpoch: 1, cooldownRemainingMs: 0,
+      }),
+      startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+      stopMonitor: async () => ({ ok: true }),
+      cancelActive: () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      setCheckboxState: (args) => {
+        if (args.elementIdentifier === "legacy_cb") {
+          return Promise.resolve({ ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified" });
+        }
+        return new Promise((resolve) => { resolveSlowMac = resolve; });
+      },
+    }),
+  });
+  try {
+    const rMacLegacy = await macBackend.setCheckboxState({
+      pid: 100, expectedForegroundPid: 100, window_title: "W", element_identifier: "legacy_cb",
+      expectedChecked: false, targetChecked: true, timeoutMs: 200,
+    });
+    assertStrict8Keys(rMacLegacy.pointerObservation);
+    assert.equal(rMacLegacy.pointerObservation.observationValid, false);
+    assert.ok(rMacLegacy.pointerObservation.invalidReasons.includes("legacy_backend_missing_evidence"));
+  } finally {
+    if (resolveSlowMac) resolveSlowMac({ ok: false, dispatched: true });
+    macBackend.destroy();
+  }
+
+  // 4. Windows adapter: non-daemon mode (no WH_MOUSE_LL hooks) ALWAYS forces pointerObservation invalid (listener_unhealthy)
+  const winNoDaemon = createWindowsComputerUseBackend({
+    fsImpl: { existsSync: () => true },
+    useDaemon: false,
+    runHelper: () => JSON.stringify({
+      ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+      sideEffectPossible: true, retrySafe: false,
+      pointerObservation: {
+        version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+      },
+    }),
+  });
+  try {
+    const rWinOneShot = await winNoDaemon.setCheckboxState({
+      pid: 200, expectedForegroundPid: 200, window_title: "W", element_identifier: "2001",
+      expectedChecked: false, targetChecked: true, timeoutMs: 300,
+    });
+    assertStrict8Keys(rWinOneShot.pointerObservation);
+    assert.equal(rWinOneShot.pointerObservation.observationValid, false);
+    assert.ok(rWinOneShot.pointerObservation.invalidReasons.includes("listener_unhealthy"));
+  } finally {
+    winNoDaemon.destroy();
+  }
+});
+
+test("Native pointerObservation obsCancelled & 4-scenario boundary regression (macos.mm & windows.cc): historical preemption vs explicit cancel vs in-window movement vs listener fault", async () => {
+  const macSrc = fs.readFileSync(path.resolve(__dirname, "../native/computer-use/macos.mm"), "utf8");
+  const winSrc = fs.readFileSync(path.resolve(__dirname, "../native/computer-use/windows.cc"), "utf8");
+
+  // 1. Constrain native C++/ObjC++ source directly so obsCancelled NEVER regresses to reading global gCancelRequested
+  //    and checkbox paths NEVER clear global gCancelRequested or add post-readback sync fences/sleeps.
+  const extractObsSection = (src, startMarker, endMarker, label) => {
+    const s = src.indexOf(startMarker);
+    assert.ok(s >= 0, `${label}: missing start marker '${startMarker}'`);
+    const e = src.indexOf(endMarker, s);
+    assert.ok(e > s, `${label}: missing end marker '${endMarker}'`);
+    return src.slice(s, e);
+  };
+
+  const macCbObs = extractObsSection(
+    macSrc,
+    "// 5. Direct native pointer observation pre-window snapshot",
+    "if (actErr != kAXErrorSuccess)",
+    "macos.mm",
+  );
+  const winCbObs = extractObsSection(
+    winSrc,
+    "// 5. Direct native pointer observation pre-window snapshot",
+    "const std::string dispatchErr =",
+    "windows.cc",
+  );
+
+  for (const [label, block] of [["macos.mm", macCbObs], ["windows.cc", winCbObs]]) {
+    const obsCancelledLine = block.split(/\r?\n/).find((l) => l.includes("const bool obsCancelled ="));
+    assert.ok(obsCancelledLine, `${label}: must define const bool obsCancelled`);
+    assert.ok(
+      obsCancelledLine.includes("gCancelSeq.load") && obsCancelledLine.includes("expectedCancelSeq"),
+      `${label}: obsCancelled must check gCancelSeq against expectedCancelSeq, got: ${obsCancelledLine}`,
+    );
+    assert.equal(
+      obsCancelledLine.includes("gCancelRequested"),
+      false,
+      `${label}: obsCancelled must NOT read global gCancelRequested (historical preemption breaks clean runs)`,
+    );
+    assert.ok(
+      block.includes("const uint64_t obsPreEpoch = enqueueEpoch;"),
+      `${label}: obsPreEpoch must anchor to CAS-verified enqueueEpoch`,
+    );
+    assert.equal(
+      block.includes("gCancelRequested.store(false"),
+      false,
+      `${label}: checkbox observation path must NEVER clear global gCancelRequested`,
+    );
+    // Verify NO trailing-event sleep/wait/fence is injected between post-readback and obsPost sampling
+    const postIdx = block.indexOf("Direct native pointer observation post-window snapshot");
+    const reasonsIdx = block.indexOf("std::vector<std::string> reasons;");
+    assert.ok(postIdx >= 0 && reasonsIdx > postIdx, `${label}: missing post-window snapshot block`);
+    const postBlock = block.slice(postIdx, reasonsIdx);
+    assert.equal(/\bsleep_for\b|\bSleep\s*\(|\busleep\s*\(|\bCFRunLoopRunInMode\b/.test(postBlock), false, `${label}: must not add sleep/sync fence before obsPost`);
+  }
+
+  // Also verify SetCheckboxState (macOS) & RunUiaCheckboxWorker (Windows) NEVER clear gCancelRequested anywhere
+  const macSetCbFn = macSrc.slice(macSrc.indexOf("napi_value SetCheckboxState("));
+  assert.equal(macSetCbFn.includes("gCancelRequested.store(false"), false, "macos.mm SetCheckboxState must never clear gCancelRequested");
+  const winRunUiaFn = extractObsSection(winSrc, "std::string RunUiaCheckboxWorker(", "std::string HandleSetCheckboxCommand(", "windows.cc");
+  assert.equal(winRunUiaFn.includes("gCancelRequested.store(false"), false, "windows.cc RunUiaCheckboxWorker must never clear gCancelRequested");
+
+  // 2. Verify all 4 behavioral scenarios end-to-end through ComputerUseController + pointerObservation normalization:
+  //    (a) Historical preemption after cooldown cleared -> observationValid: true (NOT cancelled)
+  //    (b) Explicit cancel during this round -> observationValid: false with 'cancelled'
+  //    (c) In-window user mouse movement (no explicit cancel, no fault) -> observationValid: true with real non-zero movement metrics
+  //    (d) Listener fault during window -> observationValid: false with 'listener_faulted' (NOT 'cancelled')
+  let mockEpoch = 5; // simulates historical user preemptions that already cooled down (cooldownRemainingMs === 0)
+  let mockFaulted = false;
+  let mockCbImpl = null;
+  const fg = { pid: 6100, app_name: "Host", title: "Host" };
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    screen: makeFakeScreen(),
+    settings: { readWindowCloseSetting: () => ({ computerUseEnabled: true }), writeWindowCloseSetting: () => {} },
+    experimentalDirectUiEnabled: true,
+    backendOverride: {
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true, status: "granted" },
+        screenRecording: { granted: true, status: "granted" },
+        listenerHealthy: !mockFaulted,
+        faultListenerLost: mockFaulted,
+        cooldownRemainingMs: 0,
+        controlEpoch: mockEpoch,
+        foregroundWindow: fg,
+      }),
+      startMonitor: async () => ({ ok: !mockFaulted, listenerHealthy: !mockFaulted }),
+      stopMonitor: async () => ({ ok: true }),
+      getForegroundWindow: async () => fg,
+      cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      setCheckboxState: async (payload) => mockCbImpl(payload),
+      destroy: () => {},
+    },
+  });
+
+  try {
+    // Observe the cooled-down state after historical preemption (controlEpoch=5, cooldownRemainingMs=0)
+    ctrl.getStateSnapshot();
+    const makeArgs = () => ({
+      target: { pid: 6101, window_title: "Target", element_identifier: "cb1" },
+      expected_checked: false,
+      target_checked: true,
+      expected_frame_generation: ctrl.getFrameGeneration(),
+      expected_foreground_pid: 6100,
+    });
+
+    // (a) Historical preemption already cooled down -> valid clean observation
+    mockCbImpl = async () => ({
+      ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+      sideEffectPossible: true, retrySafe: false,
+      pointerObservation: {
+        version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+        observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0,
+      },
+    });
+    const rHistorical = await ctrl.experimentalSetCheckboxState(makeArgs());
+    assert.equal(rHistorical.ok, true);
+    assert.equal(rHistorical.pointerObservation.observationValid, true);
+    assert.deepEqual(rHistorical.pointerObservation.invalidReasons, []);
+    assert.equal(rHistorical.pointerObservation.controlEpochDelta, 0);
+    assert.equal(rHistorical.pointerObservation.observedExternalMouseEvents, 0);
+
+    // (b) Explicit cancel during this round -> invalid with 'cancelled'
+    let releaseCancelCb = null;
+    mockCbImpl = async () => {
+      await new Promise((r) => { releaseCancelCb = r; });
+      return {
+        ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+        sideEffectPossible: true, retrySafe: false,
+        pointerObservation: {
+          version: 1, observationValid: false, windowComplete: false, invalidReasons: ["cancelled"],
+          observedExternalMouseEvents: null, observedOwnMouseEchoEvents: null, controlEpochDelta: null, netCursorDisplacement: null,
+        },
+      };
+    };
+    const pCancel = ctrl.experimentalSetCheckboxState(makeArgs(), { taskId: "obs-cancel-task" });
+    await new Promise((r) => setImmediate(r));
+    await ctrl.cancelActiveInput("obs-cancel-task", "user_cancel");
+    releaseCancelCb();
+    const rCancel = await pCancel;
+    assert.equal(rCancel.pointerObservation.observationValid, false);
+    assert.ok(rCancel.pointerObservation.invalidReasons.includes("cancelled"));
+
+    // (c) In-window user mouse movement (no explicit cancel, listener healthy) -> observationValid: true, exposes real movement!
+    mockCbImpl = async () => {
+      mockEpoch += 1; // user moved mouse across preemption threshold mid-window
+      return {
+        ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+        sideEffectPossible: true, retrySafe: false,
+        pointerObservation: {
+          version: 1, observationValid: true, windowComplete: true, invalidReasons: [],
+          observedExternalMouseEvents: 4, observedOwnMouseEchoEvents: 0, controlEpochDelta: 1, netCursorDisplacement: 14.25,
+        },
+      };
+    };
+    const rUserMove = await ctrl.experimentalSetCheckboxState(makeArgs());
+    assert.equal(rUserMove.ok, true);
+    assert.equal(rUserMove.pointerObservation.observationValid, true);
+    assert.deepEqual(rUserMove.pointerObservation.invalidReasons, []);
+    assert.equal(rUserMove.pointerObservation.observedExternalMouseEvents, 4);
+    assert.equal(rUserMove.pointerObservation.controlEpochDelta, 1);
+    assert.equal(rUserMove.pointerObservation.netCursorDisplacement, 14.25);
+
+    // (d) Listener fault during window -> observationValid: false with 'listener_faulted' (NOT 'cancelled')
+    mockCbImpl = async () => {
+      mockFaulted = true;
+      return {
+        ok: true, dispatched: true, changed: true, actualChecked: true, outcomeState: "verified",
+        sideEffectPossible: true, retrySafe: false,
+        pointerObservation: {
+          version: 1, observationValid: false, windowComplete: false, invalidReasons: ["listener_faulted", "listener_unhealthy"],
+          observedExternalMouseEvents: null, observedOwnMouseEchoEvents: null, controlEpochDelta: null, netCursorDisplacement: null,
+        },
+      };
+    };
+    const rFault = await ctrl.experimentalSetCheckboxState(makeArgs());
+    mockFaulted = false;
+    assert.equal(rFault.pointerObservation.observationValid, false);
+    assert.ok(rFault.pointerObservation.invalidReasons.includes("listener_faulted"));
+    assert.equal(rFault.pointerObservation.invalidReasons.includes("cancelled"), false);
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+for (const testPlatform of ["darwin", "win32"]) {
+  test(`Idle & busy user_preempted burst decoupling (${testPlatform}): 0 idle IPC/queries/timers, 1 busy broadcast, safety & scoped takeover immediate`, async () => {
+    let emitEvent = null;
+    let getStatusCalls = 0;
+    let readSettingCalls = 0;
+    let getAllDisplaysCalls = 0;
+    let stateChangedEvents = [];
+    let activityEvents = [];
+    let mockEpoch = 1;
+    let mockCooldownMs = 0;
+    let mockFaulted = false;
+    let releasePendingClick = null;
+    let releaseScopedOp = null;
+    let drainTakeoverCalls = 0;
+    let scopedSignalSeq = 0;
+    let pendingScopedSignals = [];
+
+    const createdWindows = [];
+    class MockOverlayWindow {
+      constructor(opts = {}) {
+        this.opts = opts;
+        this.title = opts.title || "";
+        this._visible = false;
+        this._destroyed = false;
+        this._listeners = new Map();
+        this.hideCalls = 0;
+        this.showCalls = 0;
+        this.isDestroyedCalls = 0;
+        this.isVisibleCalls = 0;
+        this.throwOnSend = false;
+        this.throwOnHide = false;
+        this.sent = [];
+        this.webContents = {
+          id: createdWindows.length + 100,
+          _listeners: new Map(),
+          isDestroyed: () => this._destroyed,
+          once: (ev, fn) => {
+            if (!this.webContents._listeners.has(ev)) this.webContents._listeners.set(ev, []);
+            this.webContents._listeners.get(ev).push(fn);
+          },
+          send: (channel, payload) => {
+            if (this.throwOnSend) {
+              throw new Error("simulated_cursor_ipc_send_failure");
+            }
+            this.sent.push({ channel, payload });
+          },
+        };
+        createdWindows.push(this);
+      }
+      isDestroyed() {
+        this.isDestroyedCalls += 1;
+        return this._destroyed;
+      }
+      isVisible() {
+        this.isVisibleCalls += 1;
+        return this._visible;
+      }
+      setIgnoreMouseEvents() {}
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setBounds() {}
+      getNativeWindowHandle() { return Buffer.alloc(8); }
+      loadFile() {
+        const fns = this.webContents._listeners.get("did-finish-load") || [];
+        this.webContents._listeners.set("did-finish-load", []);
+        for (const fn of fns) fn();
+      }
+      showInactive() {
+        this.showCalls += 1;
+        this._visible = true;
+      }
+      show() {
+        this.showCalls += 1;
+        this._visible = true;
+      }
+      hide() {
+        this.hideCalls += 1;
+        if (this.throwOnHide) {
+          throw new Error("simulated_cursor_hide_failure");
+        }
+        this._visible = false;
+      }
+      on(ev, fn) {
+        if (!this._listeners.has(ev)) this._listeners.set(ev, []);
+        this._listeners.get(ev).push(fn);
+      }
+      destroy() {
+        this._destroyed = true;
+        this._visible = false;
+      }
+    }
+
+    const mockMainWin = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: (channel, payload) => {
+          if (channel === "computer-use:state-changed") stateChangedEvents.push(payload);
+          if (channel === "computer-use:activity") activityEvents.push(payload);
+        },
+      },
+    };
+
+    const mockDisplay = {
+      id: 1,
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      workArea: { x: 0, y: 25, width: 1440, height: 875 },
+      scaleFactor: 2,
+    };
+
+    const ctrl = createComputerUseController({
+      platform: testPlatform,
+      appRoot: path.resolve(__dirname, ".."),
+      BrowserWindow: MockOverlayWindow,
+      getMainWindow: () => mockMainWin,
+      hudAutoHideMs: 25,
+      cursorAutoHideMs: 25,
+      preemptStopGraceMs: 200,
+      multiSessionDirectUiEnabled: true,
+      settings: {
+        readWindowCloseSetting: () => {
+          readSettingCalls += 1;
+          return { computerUseEnabled: true };
+        },
+        writeWindowCloseSetting: () => {},
+      },
+      screen: {
+        getPrimaryDisplay: () => mockDisplay,
+        getAllDisplays: () => {
+          getAllDisplaysCalls += 1;
+          return [mockDisplay];
+        },
+        on: () => {},
+        removeListener: () => {},
+      },
+      backendOverride: ({ onEvent }) => {
+        emitEvent = onEvent;
+        return {
+          getStatus: () => {
+            getStatusCalls += 1;
+            return {
+              supported: true,
+              platform: testPlatform,
+              accessibility: true,
+              screenRecording: true,
+              nativeReady: true,
+              listenerHealthy: !mockFaulted,
+              faultListenerLost: mockFaulted,
+              controlEpoch: mockEpoch,
+              cooldownRemainingMs: mockCooldownMs,
+              sessionLocked: false,
+              capabilities: {
+                canMovePointer: true,
+                canClick: true,
+                canScroll: true,
+                canType: true,
+                canDrag: true,
+                canObservePointer: true,
+                canDirectUiCheckbox: true,
+                canScopedDirectUiConcurrent: true,
+              },
+            };
+          },
+          startMonitor: async () => ({ ok: !mockFaulted, listenerHealthy: !mockFaulted }),
+          stopMonitor: async () => ({ ok: true }),
+          getForegroundWindow: async () => ({
+            pid: 9000,
+            window_id: 99000,
+            window_title: "Human App",
+            app_name: "HumanApp",
+          }),
+          getPointerTargetWindow: async () => ({
+            valid: true,
+            pid: 9101,
+            window_id: 4101,
+          }),
+          supportsConcurrentDirectUi: () => true,
+          setScopedTakeoverWatch: () => ({ ok: true, watchActive: true, monitorGen: 1, latestSeq: scopedSignalSeq }),
+          drainTakeoverSignals: async () => {
+            drainTakeoverCalls += 1;
+            const out = pendingScopedSignals.splice(0, pendingScopedSignals.length);
+            return {
+              ok: true,
+              monitorGen: 1,
+              nextSeq: scopedSignalSeq,
+              latestSeq: scopedSignalSeq,
+              overflowed: false,
+              monitorGenMismatch: false,
+              signals: out,
+            };
+          },
+          cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+          moveMouse: async () => ({ ok: true }),
+          clickMouse: async () => {
+            await new Promise((r) => { releasePendingClick = r; });
+            return { ok: false, errorCode: "user_preempted", retryAfterMs: 1200 };
+          },
+          setScopedCheckboxState: async () => {
+            await new Promise((r) => { releaseScopedOp = r; });
+            return {
+              ok: false,
+              errorCode: "human_window_priority",
+              dispatched: false,
+              outcomeState: "rejected_before_dispatch",
+              sideEffectPossible: false,
+              retrySafe: true,
+            };
+          },
+          cancelScopedDirectUi: async () => {
+            if (releaseScopedOp) releaseScopedOp();
+            return { ok: true, matched: true };
+          },
+          destroy: () => {},
+        };
+      },
+    });
+
+    const resetCounters = () => {
+      getStatusCalls = 0;
+      readSettingCalls = 0;
+      getAllDisplaysCalls = 0;
+      stateChangedEvents = [];
+      activityEvents = [];
+      for (const w of createdWindows) {
+        w.hideCalls = 0;
+        w.isDestroyedCalls = 0;
+        w.isVisibleCalls = 0;
+        w.sent = [];
+      }
+    };
+
+    try {
+      // 1. Warm up HUD & AI cursor via a real mouse_move, then let both auto-hide
+      const moveRes = await ctrl.execCommand("mouse_move", { control_mode: "shared_hardware", x: 40, y: 40 });
+      assert.equal(moveRes.ok, true);
+      await new Promise((r) => setTimeout(r, 60));
+
+      const cursorWin = createdWindows.find((w) => w.title === "Flops AI Visual Indicator");
+      assert.ok(cursorWin, "AI cursor window should have been created during warm-up");
+      assert.equal(cursorWin.isVisible(), false, "AI cursor should be hidden after auto-hide");
+      assert.equal(ctrl.getHudObservationInternal().hud_mode, "hidden", "HUD should be hidden after auto-hide");
+
+      // 2. Idle 1,000 user_preempted burst (post-warm-up) -> ZERO expensive calls, ZERO IPC, ZERO repeat hides/timers
+      resetCounters();
+      const frameBeforeIdle = ctrl.getFrameGeneration();
+      for (let i = 0; i < 1000; i += 1) {
+        mockEpoch += 1;
+        emitEvent({
+          event: "user_preempted",
+          preemptKind: i % 2 === 0 ? "mouse_move" : "keyboard",
+          controlEpoch: mockEpoch,
+          retryAfterMs: 1500,
+        });
+      }
+      assert.equal(getStatusCalls, 0, `${testPlatform}: idle burst must trigger 0 getStatus calls`);
+      assert.equal(readSettingCalls, 0, `${testPlatform}: idle burst must trigger 0 readWindowCloseSetting calls`);
+      assert.equal(getAllDisplaysCalls, 0, `${testPlatform}: idle burst must trigger 0 getAllDisplays calls`);
+      assert.equal(stateChangedEvents.length, 0, `${testPlatform}: idle burst must trigger 0 state-changed IPC`);
+      assert.equal(activityEvents.length, 0, `${testPlatform}: idle burst must trigger 0 activity IPC`);
+      for (const w of createdWindows) {
+        assert.equal(w.hideCalls, 0, `${testPlatform}: idle burst must trigger 0 repeat hide() on ${w.title}`);
+        assert.equal(w.sent.length, 0, `${testPlatform}: idle burst must trigger 0 IPC sends on ${w.title}`);
+      }
+      assert.equal(cursorWin.isDestroyedCalls, 0, `${testPlatform}: idle burst must trigger 0 cursorWin.isDestroyed() queries`);
+      assert.equal(cursorWin.isVisibleCalls, 0, `${testPlatform}: idle burst must trigger 0 cursorWin.isVisible() queries`);
+
+      // Wait to confirm NO delayed backfill timer fires after idle burst
+      await new Promise((r) => setTimeout(r, 45));
+      assert.equal(getStatusCalls, 0, `${testPlatform}: no backfill timer getStatus`);
+      assert.equal(readSettingCalls, 0, `${testPlatform}: no backfill timer readWindowCloseSetting`);
+      assert.equal(getAllDisplaysCalls, 0, `${testPlatform}: no backfill timer getAllDisplays`);
+      assert.equal(stateChangedEvents.length, 0, `${testPlatform}: no backfill timer state-changed`);
+      assert.equal(cursorWin.isDestroyedCalls, 0, `${testPlatform}: no backfill timer cursorWin.isDestroyed()`);
+      assert.equal(cursorWin.isVisibleCalls, 0, `${testPlatform}: no backfill timer cursorWin.isVisible()`);
+
+      // 2b. hideAiCursor exception resilience:
+      //     (i) webContents.send throwing MUST still execute cursorWindow.hide() independently (no stranded visible cursor)
+      //     (ii) cursorWindow.hide() throwing MUST keep cursorVisible=true so the next hideAiCursor() retries and succeeds,
+      //          and subsequent 1000 idle events return to 0 window queries & 0 hide()!
+      const moveResSendFail = await ctrl.execCommand("mouse_move", { control_mode: "shared_hardware", x: 45, y: 45 });
+      assert.equal(moveResSendFail.ok, true);
+      assert.equal(cursorWin._visible, true);
+      resetCounters();
+      cursorWin.throwOnSend = true;
+      emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: ++mockEpoch, retryAfterMs: 1200 });
+      cursorWin.throwOnSend = false;
+      assert.equal(cursorWin.hideCalls, 1, `${testPlatform}: IPC send throw must NOT skip independent cursorWindow.hide()`);
+      assert.equal(cursorWin._visible, false, `${testPlatform}: cursor window must actually be hidden after IPC send error`);
+
+      const moveResHideFail = await ctrl.execCommand("mouse_move", { control_mode: "shared_hardware", x: 48, y: 48 });
+      assert.equal(moveResHideFail.ok, true);
+      assert.equal(cursorWin._visible, true);
+      resetCounters();
+      cursorWin.throwOnHide = true;
+      emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: ++mockEpoch, retryAfterMs: 1200 });
+      assert.equal(cursorWin.hideCalls, 1, `${testPlatform}: first hide attempt should have run and thrown`);
+      assert.equal(cursorWin._visible, true, `${testPlatform}: cursor still visible after failed hide`);
+      // Next event MUST retry hide() and succeed once throwOnHide clears!
+      cursorWin.throwOnHide = false;
+      emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: ++mockEpoch, retryAfterMs: 1200 });
+      assert.equal(cursorWin.hideCalls, 2, `${testPlatform}: failed hide must allow retry on subsequent hideAiCursor`);
+      assert.equal(cursorWin._visible, false, `${testPlatform}: cursor must be hidden after retry`);
+      // After successful retry, 1000 idle events must again make 0 window queries & 0 hides!
+      resetCounters();
+      for (let i = 0; i < 1000; i += 1) {
+        emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: ++mockEpoch, retryAfterMs: 1200 });
+      }
+      assert.equal(cursorWin.isDestroyedCalls, 0, `${testPlatform}: post-retry idle burst must trigger 0 cursorWin.isDestroyed()`);
+      assert.equal(cursorWin.isVisibleCalls, 0, `${testPlatform}: post-retry idle burst must trigger 0 cursorWin.isVisible()`);
+      assert.equal(cursorWin.hideCalls, 0, `${testPlatform}: post-retry idle burst must trigger 0 cursorWin.hide()`);
+      assert.equal(cursorWin.sent.length, 0, `${testPlatform}: post-retry idle burst must trigger 0 cursorWin IPC sends`);
+
+      // Safety fences & live explicit queries still work immediately!
+      const frameAfterIdle = ctrl.getFrameGeneration();
+      assert.notEqual(frameAfterIdle, frameBeforeIdle, "idle user_preempted must still advance frame_generation");
+
+      const staleRes = await ctrl.execCommand("mouse_move", {
+        control_mode: "shared_hardware",
+        x: 50,
+        y: 50,
+        expected_frame_generation: frameBeforeIdle,
+      });
+      assert.equal(staleRes.ok, false);
+      assert.equal(staleRes.errorCode, "stale_frame_generation");
+
+      mockCooldownMs = 1200;
+      const cooldownRes = await ctrl.execCommand("mouse_move", { control_mode: "shared_hardware", x: 50, y: 50 });
+      assert.equal(cooldownRes.ok, false);
+      assert.equal(cooldownRes.errorCode, "user_cooldown_active");
+      mockCooldownMs = 0;
+
+      // Explicit state query / screen_info remains live
+      resetCounters();
+      const snap = ctrl.getStateSnapshot();
+      assert.equal(snap.ok, true);
+      assert.ok(getStatusCalls >= 1, "explicit getStateSnapshot must call live getStatus");
+      assert.ok(readSettingCalls >= 1, "explicit getStateSnapshot must read live enabled setting");
+      assert.ok(getAllDisplaysCalls >= 1, "explicit getStateSnapshot must enumerate live displays");
+
+      resetCounters();
+      const infoRes = await ctrl.execCommand("screen_info", {});
+      assert.equal(infoRes.ok, true);
+      assert.ok(getStatusCalls >= 1, "explicit screen_info must call live getStatus");
+
+      // 3. Busy 1,000 user_preempted burst during in-flight activeInputTask -> ONCE, not 1,000!
+      const clickPromise = ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 100, y: 100 }, { taskId: "busy-burst-1" });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.ok(releasePendingClick, "mouse_click should be in flight");
+      assert.equal(ctrl.getHudObservationInternal().hud_mode, "active");
+      assert.equal(cursorWin.isVisible(), true);
+
+      resetCounters();
+      for (let i = 0; i < 1000; i += 1) {
+        mockEpoch += 1;
+        emitEvent({
+          event: "user_preempted",
+          preemptKind: "mouse_move",
+          controlEpoch: mockEpoch,
+          retryAfterMs: 1200,
+        });
+      }
+      assert.equal(activityEvents.length, 1, `${testPlatform}: busy burst must record user_preempted ONCE`);
+      assert.equal(activityEvents[0].command, "user_preempted");
+      assert.equal(stateChangedEvents.length, 1, `${testPlatform}: busy burst must broadcast state ONCE`);
+      assert.equal(getStatusCalls, 1, `${testPlatform}: busy burst must call getStatus ONCE`);
+      assert.equal(cursorWin.hideCalls, 1, `${testPlatform}: busy burst must hide AI cursor ONCE`);
+      assert.equal(ctrl.getHudObservationInternal().hud_mode, "preempt_grace", "HUD must immediately enter preempt_grace");
+
+      releasePendingClick();
+      const clickRes = await clickPromise;
+      assert.equal(clickRes.ok, false);
+      assert.equal(clickRes.errorCode, "user_preempted");
+
+      // 4. listener_fault while idle STILL broadcasts immediately (never suppressed)
+      resetCounters();
+      mockFaulted = true;
+      mockEpoch += 1;
+      const frameBeforeFault = ctrl.getFrameGeneration();
+      emitEvent({
+        event: "listener_fault",
+        controlEpoch: mockEpoch,
+        errorCode: "input_listener_unavailable",
+      });
+      assert.notEqual(ctrl.getFrameGeneration(), frameBeforeFault);
+      assert.equal(stateChangedEvents.length, 1, `${testPlatform}: listener_fault must broadcast immediately`);
+      assert.equal(stateChangedEvents[0].control_state, "fault_listener_lost");
+      mockFaulted = false;
+
+      // 5. Concurrent scoped Direct-UI active -> user_preempted immediately triggers per-window takeover WITHOUT state-changed storm
+      const scopedOwner = { account_id: "acct-1", conversation_id: "conv-burst-a" };
+      const scopedTarget = {
+        pid: 9101,
+        window_title: "Target A",
+        window_identifier: "win-burst-a",
+        ...(testPlatform === "darwin" ? { window_number: 4101 } : { window_native_handle: 4101 }),
+        allowed_element_identifiers: ["cb-a"],
+      };
+      const bindRes = ctrl.bindTrustedDirectUiSession({
+        sessionOwner: scopedOwner,
+        target: scopedTarget,
+      });
+      assert.equal(bindRes.ok, true, `bindTrustedDirectUiSession failed: ${JSON.stringify(bindRes)}`);
+
+      const scopedPromise = ctrl.executeScopedDirectUiCheckbox({
+        target: { ...scopedTarget, element_identifier: "cb-a" },
+        expected_frame_generation: bindRes.session_frame_generation,
+        expected_checked: false,
+        target_checked: true,
+      }, { sessionOwner: scopedOwner, bindingId: bindRes.binding_id, taskId: "scoped-burst-1" });
+
+      for (let t = 0; t < 40 && !releaseScopedOp; t += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(releaseScopedOp, "scoped Direct-UI op should be in flight");
+
+      resetCounters();
+      const drainsBefore = drainTakeoverCalls;
+      scopedSignalSeq += 1;
+      pendingScopedSignals.push({
+        seq: scopedSignalSeq,
+        kind: "mouse_button",
+        point: { x: 100, y: 100 },
+        hitWindow: { valid: true, pid: 9101, window_id: 4101 },
+        fgWindow: { pid: 9000, window_id: 99000 },
+      });
+      emitEvent({
+        event: "user_preempted",
+        preemptKind: "mouse_button",
+        controlEpoch: ++mockEpoch,
+        retryAfterMs: 1200,
+      });
+
+      const scopedRes = await scopedPromise;
+      assert.equal(scopedRes.ok, false);
+      assert.ok(drainTakeoverCalls > drainsBefore, `${testPlatform}: scoped takeover must drain immediately on user_preempted`);
+      assert.equal(stateChangedEvents.length, 0, `${testPlatform}: scoped takeover must not trigger idle broadcastState storm`);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+}

@@ -1,0 +1,4163 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const test = require("node:test");
+
+const { createComputerUseController } = require("../main/computerUse");
+const { createMacosComputerUseBackend } = require("../main/computerUseMacos");
+
+function httpJson(url, { method = "GET", headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers }, (res) => {
+      let raw = "";
+      res.on("data", (c) => { raw += c; });
+      res.on("end", () => {
+        try {
+          resolve({ status: res.statusCode, body: JSON.parse(raw || "{}") });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on("error", reject);
+    if (body != null) req.write(typeof body === "string" ? body : JSON.stringify(body));
+    req.end();
+  });
+}
+
+function makeFakeScreen() {
+  const screen = new EventEmitter();
+  const primary = {
+    id: 1,
+    bounds: { x: 0, y: 0, width: 1512, height: 982 },
+    workArea: { x: 0, y: 25, width: 1512, height: 900 },
+    scaleFactor: 2,
+    rotation: 0,
+  };
+  screen.getAllDisplays = () => [primary];
+  screen.getPrimaryDisplay = () => primary;
+  screen.getCursorScreenPoint = () => ({ x: 400, y: 300 });
+  return screen;
+}
+
+class MockHudWindow {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.title = opts.title || "";
+    this._visible = false;
+    this._destroyed = false;
+    this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+    this.sent = [];
+    this.webContents = new EventEmitter();
+    this.webContents.isDestroyed = () => this._destroyed;
+    this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+    MockHudWindow.instances.push(this);
+  }
+  loadFile() {
+    setImmediate(() => {
+      if (!this._destroyed) this.webContents.emit("did-finish-load");
+    });
+    return Promise.resolve();
+  }
+  setIgnoreMouseEvents() {}
+  setAlwaysOnTop() {}
+  setVisibleOnAllWorkspaces() {}
+  setBounds(b) { this.bounds = { ...b }; }
+  getBounds() { return { ...this.bounds }; }
+  showInactive() { this._visible = true; }
+  hide() { this._visible = false; }
+  isVisible() { return this._visible; }
+  isDestroyed() { return this._destroyed; }
+  destroy() { this._destroyed = true; this._visible = false; }
+}
+MockHudWindow.instances = [];
+
+function createWindowIndependentEnv({
+  windows = [
+    { window_id: 1001, pid: 5001, app_name: "Notes", bundle_id: "com.apple.Notes", title: "Work Notes", is_on_screen: true, bounds: { x: 100, y: 100, width: 600, height: 420 } },
+    { window_id: 1002, pid: 5002, app_name: "Calculator", bundle_id: "com.apple.calculator", title: "Calc", is_on_screen: true, bounds: { x: 760, y: 120, width: 320, height: 400 } },
+  ],
+  axTreesByWinId = null,
+  captureWindowHandler = null,
+  actionHandler = null,
+  coordActionHandler = null,
+  omitCoordAction = false,
+  keyboardActionHandler = null,
+  omitKeyboardAction = false,
+  listWindowsOverride = null,
+} = {}) {
+  MockHudWindow.instances = [];
+  let enabled = true;
+  let emitEvent = null;
+  let monitorGen = 0;
+  let nextSigSeq = 0;
+  let queuedSignals = [];
+  let fgWindow = { pid: 9999, app_name: "FlopsDesktop", title: "Chat", window_id: 9999 };
+  const sharedHardwareCalls = [];
+  const windowCaptureCalls = [];
+  const axInspectCalls = [];
+  const scopedActionCalls = [];
+  const scopedCoordActionCalls = [];
+  const scopedKeyboardActionCalls = [];
+  const cancelledOps = [];
+
+  const defaultTree = (wid, pid) => ({
+    ok: true,
+    pid,
+    window_id: wid,
+    window_title: windows.find((w) => w.window_id === wid)?.title || "Win",
+    window_identifier: `win-${wid}`,
+    window_bounds: windows.find((w) => w.window_id === wid)?.bounds || { x: 0, y: 0, width: 500, height: 400 },
+    direct_ui_capable: true,
+    truncated: false,
+    secure_fields_redacted: 1,
+    nodes: [
+      {
+        path: [0],
+        depth: 1,
+        role: "AXButton",
+        identifier: `btn-save-${wid}`,
+        title: "Save",
+        enabled: true,
+        focused: false,
+        secure: false,
+        supported_actions: ["press"],
+        frame: { x: 20, y: 20, screen_x: 120, screen_y: 120, width: 80, height: 30 },
+      },
+      {
+        path: [1],
+        depth: 1,
+        role: "AXCheckBox",
+        identifier: `chk-sync-${wid}`,
+        title: "Auto Sync",
+        enabled: true,
+        focused: false,
+        secure: false,
+        value: false,
+        supported_actions: ["set_checkbox", "press"],
+      },
+      {
+        path: [2],
+        depth: 1,
+        role: "AXTextField",
+        identifier: `txt-note-${wid}`,
+        title: "Title",
+        enabled: true,
+        focused: false,
+        secure: false,
+        value_settable: true,
+        value: "Old",
+        supported_actions: ["set_value"],
+      },
+      {
+        path: [3],
+        depth: 1,
+        role: "AXSecureTextField",
+        subrole: "AXSecureTextField",
+        enabled: false,
+        focused: false,
+        secure: true,
+        supported_actions: [],
+      },
+      {
+        path: [4],
+        depth: 1,
+        role: "AXGroup",
+        identifier: `canvas-${wid}`,
+        title: "OpaqueCanvas",
+        enabled: true,
+        focused: false,
+        secure: false,
+        supported_actions: [],
+      },
+    ],
+  });
+
+  const pushTakeoverSignal = (sig) => {
+    nextSigSeq += 1;
+    const entry = {
+      seq: nextSigSeq,
+      monitorGen: monitorGen || 1,
+      clockSource: "darwin_clock_uptime_raw_ns",
+      eventTimeNs: String(1_000_000_000n + BigInt(nextSigSeq * 1000)),
+      ...sig,
+    };
+    queuedSignals.push(entry);
+    emitEvent?.({
+      event: "user_preempted",
+      preemptKind: sig.kind,
+      controlEpoch: 10 + nextSigSeq,
+      retryAfterMs: 1500,
+      monitorGen: entry.monitorGen,
+      signalSeq: entry.seq,
+    });
+    return entry;
+  };
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    BrowserWindow: MockHudWindow,
+    screen: makeFakeScreen(),
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    hudAutoHideMs: 250,
+    preemptStopGraceMs: 250,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: ({ onEvent }) => {
+      emitEvent = onEvent;
+      return {
+        platform: "darwin",
+        getStatus: () => ({
+          nativeAvailable: true,
+          accessibility: { granted: true, status: "granted" },
+          screenRecording: { granted: true, status: "granted" },
+          listenerHealthy: true,
+          faultListenerLost: false,
+          secureInputActive: false,
+          sessionLocked: false,
+          controlEpoch: 1,
+          cooldownRemainingMs: 0,
+          foregroundWindow: fgWindow,
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getForegroundWindow: async () => fgWindow,
+        cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+        supportsConcurrentDirectUi: () => true,
+        supportsWindowDirectUi: () => true,
+        readMonotonicClockInternal: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000000" }),
+        setScopedTakeoverWatch: () => ({ ok: true }),
+        drainTakeoverSignals: async ({ afterSeq = 0, activateWatch = false }) => {
+          if (activateWatch) {
+            monitorGen += 1;
+            nextSigSeq = 0;
+            queuedSignals = [];
+          }
+          const signals = queuedSignals.filter((s) => s.monitorGen === monitorGen && s.seq > afterSeq);
+          return {
+            ok: true,
+            monitorGen,
+            nextSeq: nextSigSeq,
+            overflowed: false,
+            monitorGenMismatch: false,
+            signals,
+          };
+        },
+        listWindows: async (opts) => (
+          typeof listWindowsOverride === "function"
+            ? listWindowsOverride(opts)
+            : {
+                ok: true,
+                axTrusted: true,
+                screenRecordingGranted: true,
+                filteredSensitiveCount: 2,
+                windows: windows.map((w) => ({ ...w })),
+              }
+        ),
+        captureWindow: async (payload) => {
+          windowCaptureCalls.push(payload);
+          if (typeof captureWindowHandler === "function") {
+            return captureWindowHandler(payload);
+          }
+          return {
+            ok: true,
+            base64: Buffer.from("\x89PNG\r\n\x1a\nmock").toString("base64"),
+            mime_type: "image/png",
+            window_id: payload.windowNumber,
+            pid: payload.pid,
+            origin_x: 100,
+            origin_y: 100,
+            logical_width: 600,
+            logical_height: 420,
+            image_width: 1200,
+            image_height: 840,
+            scale_factor: 2,
+            coordinate_space: "window_logical",
+          };
+        },
+        inspectWindowAxTree: async (payload) => {
+          axInspectCalls.push(payload);
+          if (axTreesByWinId && axTreesByWinId[payload.windowNumber]) {
+            return axTreesByWinId[payload.windowNumber];
+          }
+          return defaultTree(payload.windowNumber, payload.pid);
+        },
+        performScopedAxAction: async (payload) => {
+          scopedActionCalls.push(payload);
+          if (typeof actionHandler === "function") {
+            return actionHandler(payload);
+          }
+          return {
+            ok: true,
+            dispatched: true,
+            changed: true,
+            alreadyInTargetState: false,
+            actualChecked: payload.action === "set_checkbox" ? payload.targetChecked : undefined,
+            actualValue: payload.action === "set_value" ? payload.value : undefined,
+            outcomeState: "verified",
+            sideEffectPossible: true,
+            retrySafe: false,
+            matchedTarget: {
+              role: payload.expectedRole,
+              elementIdentifier: payload.elementIdentifier,
+              elementTitle: payload.elementTitle,
+            },
+            pointerObservation: {
+              version: 1,
+              observationValid: true,
+              windowComplete: true,
+              invalidReasons: [],
+              observedExternalMouseEvents: 0,
+              observedOwnMouseEchoEvents: 0,
+              controlEpochDelta: 0,
+              netCursorDisplacement: 0,
+            },
+          };
+        },
+        ...(omitCoordAction
+          ? {}
+          : {
+              performScopedWindowCoordAction: async (payload) => {
+                scopedCoordActionCalls.push(payload);
+                if (typeof coordActionHandler === "function") {
+                  return coordActionHandler(payload);
+                }
+                return {
+                  ok: true,
+                  dispatched: true,
+                  changed: null,
+                  sideEffectPossible: true,
+                  retrySafe: false,
+                  outcomeState: "dispatched_coord",
+                  deliveryChannel: "macos_nsevent_post_to_pid",
+                  action: payload.action,
+                  focusStolenByTarget: false,
+                  stepsCompleted: payload.action === "drag" ? (payload.steps || 8) : 0,
+                  dragInterrupted: false,
+                  mouseUpReleased: true,
+                  pointerAnchor: {
+                    visibleOnScreen: true,
+                    visibilityReason: "visible",
+                    screenX: 100 + (payload.action === "drag" ? payload.toX : payload.x),
+                    screenY: 100 + (payload.action === "drag" ? payload.toY : payload.y),
+                  },
+                  pointerObservation: {
+                    version: 1,
+                    observationValid: true,
+                    windowComplete: true,
+                    invalidReasons: [],
+                    observedExternalMouseEvents: 0,
+                    observedOwnMouseEchoEvents: 0,
+                    controlEpochDelta: 0,
+                    netCursorDisplacement: 0,
+                  },
+                };
+              },
+            }),
+        ...(omitKeyboardAction
+          ? {}
+          : {
+              performScopedWindowKeyboardAction: async (payload) => {
+                scopedKeyboardActionCalls.push(payload);
+                if (typeof keyboardActionHandler === "function") {
+                  return keyboardActionHandler(payload);
+                }
+                return {
+                  ok: true,
+                  dispatched: true,
+                  changed: null,
+                  sideEffectPossible: true,
+                  retrySafe: false,
+                  outcomeState: "dispatched_keyboard",
+                  deliveryChannel: "macos_nsevent_post_to_pid",
+                  action: payload.action,
+                  focusStolenByTarget: false,
+                  charsDispatched: payload.action === "type" ? [...String(payload.text || "")].length : 1,
+                  keyboardInterrupted: false,
+                  keysReleased: true,
+                  modifiersReleased: true,
+                  pointerAnchor: payload.x !== undefined && payload.y !== undefined
+                    ? {
+                        visibleOnScreen: true,
+                        visibilityReason: "visible",
+                        screenX: 100 + payload.x,
+                        screenY: 100 + payload.y,
+                      }
+                    : undefined,
+                  pointerObservation: {
+                    version: 1,
+                    observationValid: true,
+                    windowComplete: true,
+                    invalidReasons: [],
+                    observedExternalMouseEvents: 0,
+                    observedOwnMouseEchoEvents: 0,
+                    controlEpochDelta: 0,
+                    netCursorDisplacement: 0,
+                  },
+                };
+              },
+            }),
+        cancelScopedDirectUi: async (opId, reason) => {
+          cancelledOps.push({ opId, reason });
+          return { ok: true, matched: true };
+        },
+        moveMouse: async (pt) => { sharedHardwareCalls.push({ cmd: "moveMouse", pt }); return { ok: true }; },
+        clickMouse: async (pt) => { sharedHardwareCalls.push({ cmd: "clickMouse", pt }); return { ok: true }; },
+        dragMouse: async (fromPt, toPt) => { sharedHardwareCalls.push({ cmd: "dragMouse", fromPt, toPt }); return { ok: true }; },
+        scrollMouse: async (pt) => { sharedHardwareCalls.push({ cmd: "scrollMouse", pt }); return { ok: true }; },
+        typeText: async (text) => { sharedHardwareCalls.push({ cmd: "typeText", text }); return { ok: true }; },
+        pressKey: async (spec) => { sharedHardwareCalls.push({ cmd: "pressKey", spec }); return { ok: true }; },
+        captureDisplay: async () => ({ ok: true, base64: "AA==" }),
+        destroy: () => {},
+      };
+    },
+  });
+
+  return {
+    ctrl,
+    emitEvent: (ev) => emitEvent?.(ev),
+    pushTakeoverSignal,
+    setFgWindow: (w) => { fgWindow = w; },
+    sharedHardwareCalls,
+    windowCaptureCalls,
+    axInspectCalls,
+    scopedActionCalls,
+    scopedCoordActionCalls,
+    scopedKeyboardActionCalls,
+    cancelledOps,
+  };
+}
+
+test("Hard shared_hardware gate: all 6 real-mouse/keyboard commands refuse without explicit control_mode='shared_hardware' (zero silent fallback)", async () => {
+  const env = createWindowIndependentEnv();
+  try {
+    const cases = [
+      ["mouse_move", { x: 10, y: 10 }],
+      ["mouse_click", { x: 10, y: 10 }],
+      ["mouse_drag", { from_x: 10, from_y: 10, to_x: 50, to_y: 50 }],
+      ["mouse_scroll", { x: 10, y: 10, delta_y: 120 }],
+      ["type", { text: "hello" }],
+      ["press_key", { key: "enter" }],
+    ];
+
+    // Missing control_mode or wrong control_mode MUST fail synchronously BEFORE HUD/cursor/native
+    for (const [cmd, args] of cases) {
+      const rMissing = await env.ctrl.execCommand(cmd, args);
+      assert.equal(rMissing.ok, false, `${cmd} without control_mode must fail`);
+      assert.equal(rMissing.errorCode, "shared_hardware_mode_required");
+      assert.equal(rMissing.required_control_mode, "shared_hardware");
+
+      const rWrong = await env.ctrl.execCommand(cmd, { ...args, control_mode: "independent_window" });
+      assert.equal(rWrong.ok, false, `${cmd} with non-shared control_mode must fail`);
+      assert.equal(rWrong.errorCode, "shared_hardware_mode_required");
+    }
+    assert.equal(env.sharedHardwareCalls.length, 0, "refused shared commands must make ZERO native mouse/key calls");
+    assert.equal(env.ctrl.getHudObservationInternal().hud_mode, "hidden", "refused shared commands must NOT pop HUD");
+
+    // Explicit control_mode='shared_hardware' succeeds with full protection
+    const okClick = await env.ctrl.execCommand("mouse_click", {
+      control_mode: "shared_hardware",
+      shared_reason: "canvas draw",
+      x: 20,
+      y: 30,
+    });
+    assert.equal(okClick.ok, true);
+    assert.equal(env.sharedHardwareCalls.length, 1);
+  } finally {
+    env.ctrl.destroy();
+  }
+});
+
+test("P0-1 & P0-2 end-to-end: list_windows, bind_window privacy/conflict, window_observe secure redaction, and concurrent 2-session window_action with zero real-mouse fallback", async () => {
+  const ownerA = { account_id: "acct-1", conversation_id: "conv-A" };
+  const ownerB = { account_id: "acct-1", conversation_id: "conv-B" };
+  let activeInFlight = 0;
+  let maxConcurrent = 0;
+  const resolvers = [];
+
+  const env = createWindowIndependentEnv({
+    actionHandler: async (payload) => {
+      activeInFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeInFlight);
+      await new Promise((r) => resolvers.push(r));
+      activeInFlight -= 1;
+      return {
+        ok: true,
+        dispatched: true,
+        changed: true,
+        alreadyInTargetState: false,
+        actualChecked: payload.action === "set_checkbox" ? payload.targetChecked : undefined,
+        actualValue: payload.action === "set_value" ? payload.value : undefined,
+        outcomeState: "verified",
+        sideEffectPossible: true,
+        retrySafe: false,
+        matchedTarget: { role: payload.expectedRole, elementIdentifier: payload.elementIdentifier, elementTitle: payload.elementTitle },
+        pointerObservation: {
+          version: 1,
+          observationValid: true,
+          windowComplete: true,
+          invalidReasons: [],
+          observedExternalMouseEvents: 0,
+          observedOwnMouseEchoEvents: 0,
+          controlEpochDelta: 0,
+          netCursorDisplacement: 0,
+        },
+      };
+    },
+  });
+
+  const bridge = await env.ctrl.startBridgeServer();
+  try {
+    // 0. /health advertises window_direct_ui_supported=true on macOS
+    const health = await httpJson(`${bridge.url}/health`);
+    assert.equal(health.body.ok, true);
+    assert.equal(health.body.window_direct_ui_supported, true);
+
+    // 1. list_windows returns sanitized windows + display_id + filtered_sensitive_count without lighting HUD
+    const listRes = await env.ctrl.execCommand("list_windows", {}, { sessionOwner: ownerA });
+    assert.equal(listRes.ok, true);
+    assert.equal(listRes.mode, "independent_window");
+    assert.equal(listRes.filtered_sensitive_count, 2);
+    assert.equal(listRes.windows.length, 2);
+    assert.equal(listRes.windows[0].display_id, "1");
+    assert.equal(env.ctrl.getHudObservationInternal().hud_mode, "hidden", "list_windows must NOT pop HUD");
+
+    // 2. bind_window rejects missing owner, forged/sensitive window, and cross-session conflict without leaking owner IDs
+    const noOwner = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 });
+    assert.equal(noOwner.ok, false);
+    assert.equal(noOwner.errorCode, "session_owner_required");
+
+    const sensitiveOrMissing = await env.ctrl.execCommand("bind_window", { pid: 999, window_id: 99999 }, { sessionOwner: ownerA });
+    assert.equal(sensitiveOrMissing.ok, false);
+    assert.equal(sensitiveOrMissing.errorCode, "target_not_found_or_sensitive");
+
+    const bindA = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+    assert.equal(bindA.ok, true);
+    assert.equal(bindA.mode, "independent_window");
+
+    // Idempotent re-bind by same conversation returns existing binding
+    const bindAAgain = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+    assert.equal(bindAAgain.ok, true);
+    assert.equal(bindAAgain.reused, true);
+    assert.equal(bindAAgain.binding_id, bindA.binding_id);
+
+    // Different conversation binding same window is rejected without leaking ownerA's IDs
+    const conflict = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerB });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.errorCode, "target_window_conflict");
+    assert.equal(String(conflict.error).includes("conv-A"), false);
+
+    // Session B binds Window B cleanly
+    const bindB = await env.ctrl.execCommand("bind_window", { pid: 5002, window_id: 1002 }, { sessionOwner: ownerB });
+    assert.equal(bindB.ok, true);
+
+    // 3. window_observe returns screenshot + privacy-filtered AX tree (secure password field has NO element_ref & NO value)
+    const obsA = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id }, { sessionOwner: ownerA });
+    const obsB = await env.ctrl.execCommand("window_observe", { binding_id: bindB.binding_id }, { sessionOwner: ownerB });
+    assert.equal(obsA.ok, true);
+    assert.equal(obsB.ok, true);
+    assert.equal(obsA.screenshot.ok, true);
+    assert.equal(obsA.ui_tree.ok, true);
+    assert.equal(obsA.ui_tree.secure_fields_redacted, 1);
+
+    const secureNodeA = obsA.ui_tree.nodes.find((n) => n.secure === true);
+    assert.ok(secureNodeA);
+    assert.equal(secureNodeA.element_ref, null);
+    assert.equal(secureNodeA.actionable, false);
+    assert.equal("value" in secureNodeA, false);
+
+    // Unsupported action on element refuses cleanly with independent_action_unsupported & fallback_refused=true
+    const btnA = obsA.ui_tree.nodes.find((n) => n.identifier === "btn-save-1001");
+    const unsupRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA.session_frame_generation,
+      element_ref: btnA.element_ref,
+      action: "set_value",
+      value: "nope",
+    }, { sessionOwner: ownerA });
+    assert.equal(unsupRes.ok, false);
+    assert.equal(unsupRes.errorCode, "independent_action_unsupported");
+    assert.equal(unsupRes.fallback_refused, true);
+    assert.equal(env.sharedHardwareCalls.length, 0);
+
+    // 4. True concurrent 2-session window_action (Session A set_checkbox on Win A, Session B set_value on Win B)
+    const chkA = obsA.ui_tree.nodes.find((n) => n.identifier === "chk-sync-1001");
+    const txtB = obsB.ui_tree.nodes.find((n) => n.identifier === "txt-note-1002");
+
+    const pActA = env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA.session_frame_generation,
+      element_ref: chkA.element_ref,
+      action: "set_checkbox",
+      expected_checked: false,
+      target_checked: true,
+    }, { sessionOwner: ownerA, taskId: "task-a1" });
+
+    const pActB = env.ctrl.execCommand("window_action", {
+      binding_id: bindB.binding_id,
+      expected_session_frame_generation: obsB.session_frame_generation,
+      element_ref: txtB.element_ref,
+      action: "set_value",
+      value: "Updated Note",
+    }, { sessionOwner: ownerB, taskId: "task-b1" });
+
+    // Wait until BOTH native workers are concurrently executing
+    for (let i = 0; i < 40 && resolvers.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(maxConcurrent, 2, "Session A and Session B must overlap concurrently on distinct windows");
+
+    while (resolvers.length > 0) resolvers.shift()();
+    const [resA, resB] = await Promise.all([pActA, pActB]);
+    assert.equal(resA.ok, true);
+    assert.equal(resA.actual_checked, true);
+    assert.equal(resB.ok, true);
+    assert.equal(resB.actual_value, "Updated Note");
+    assert.equal(env.sharedHardwareCalls.length, 0, "independent actions must NEVER touch real mouse/keyboard");
+
+    // 5. After dispatch, old frame_generation and element_ref are invalidated
+    const staleAct = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA.session_frame_generation,
+      element_ref: chkA.element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA });
+    assert.equal(staleAct.ok, false);
+    assert.equal(staleAct.errorCode, "stale_frame_generation");
+
+    // 6. Unbind cleans up binding
+    const unbindA = await env.ctrl.execCommand("unbind_window", { binding_id: bindA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(unbindA.ok, true);
+    assert.equal(unbindA.unbound, true);
+  } finally {
+    env.ctrl.destroy();
+  }
+});
+
+test("Human takeover rules in independent mode: casual mouse_move keeps sessions & HUD alive; click A stops ONLY A while B continues; keyboard event-time target vs unproven macOS HID refusal", async () => {
+  const ownerA = { account_id: "acct-1", conversation_id: "conv-A" };
+  const ownerB = { account_id: "acct-1", conversation_id: "conv-B" };
+  const runId = "run-indep-1";
+  const visualIdA = "a".repeat(32);
+  const visualIdB = "b".repeat(32);
+
+  // Part 1: Casual mouse_move + Click Window A -> ONLY A aborts, B completes & keeps independent HUD alive!
+  {
+    const resolversByWin = new Map();
+    const env = createWindowIndependentEnv({
+      actionHandler: async (payload) => {
+        await new Promise((r) => resolversByWin.set(payload.windowNumber, r));
+        if (env.cancelledOps.some((c) => c.opId === payload.operationId)) {
+          return {
+            ok: false,
+            errorCode: "human_window_priority",
+            error: "Aborted by human window priority",
+            dispatched: false,
+            changed: false,
+            sideEffectPossible: false,
+            retrySafe: true,
+            outcomeState: "rejected_before_dispatch",
+          };
+        }
+        return { ok: true, dispatched: true, changed: true, outcomeState: "verified", sideEffectPossible: true, retrySafe: false };
+      },
+    });
+    try {
+      const bindA = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+      const bindB = await env.ctrl.execCommand("bind_window", { pid: 5002, window_id: 1002 }, { sessionOwner: ownerB });
+      const obsA = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id }, { sessionOwner: ownerA, runId, computerUseVisualId: visualIdA });
+      const obsB = await env.ctrl.execCommand("window_observe", { binding_id: bindB.binding_id }, { sessionOwner: ownerB, runId, computerUseVisualId: visualIdB });
+
+      // Independent visual holds are active on HUD!
+      assert.equal(env.ctrl.getHudObservationInternal().hud_mode, "active");
+
+      // Casual mouse_move MUST NOT hide independent visual hold HUD!
+      env.emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: 5, retryAfterMs: 1500 });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(env.ctrl.getHudObservationInternal().hud_mode, "active", "casual mouse_move must NOT kill independent HUD");
+
+      const btnA = obsA.ui_tree.nodes.find((n) => n.identifier === "btn-save-1001");
+      const btnB = obsB.ui_tree.nodes.find((n) => n.identifier === "btn-save-1002");
+
+      const pA = env.ctrl.execCommand("window_action", {
+        binding_id: bindA.binding_id,
+        expected_session_frame_generation: obsA.session_frame_generation,
+        element_ref: btnA.element_ref,
+        action: "press",
+      }, { sessionOwner: ownerA, runId, computerUseVisualId: visualIdA });
+
+      const pB = env.ctrl.execCommand("window_action", {
+        binding_id: bindB.binding_id,
+        expected_session_frame_generation: obsB.session_frame_generation,
+        element_ref: btnB.element_ref,
+        action: "press",
+      }, { sessionOwner: ownerB, runId, computerUseVisualId: visualIdB });
+
+      for (let i = 0; i < 40 && resolversByWin.size < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(resolversByWin.size, 2);
+
+      // Casual mouse_move while BOTH are in flight -> ZERO cancellations!
+      env.emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: 6, retryAfterMs: 1500 });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(env.cancelledOps.length, 0, "casual mouse_move must NOT cancel independent ops");
+
+      // Human clicks Window A -> ONLY Session A is cancelled, Session B stays uncancelled!
+      env.pushTakeoverSignal({
+        kind: "mouse_button",
+        eventTimeTargetProven: true,
+        hitWindow: { valid: true, pid: 5001, window_id: 1001 },
+        fgWindow: { valid: true, pid: 9999, window_id: 9999 },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(env.cancelledOps.length, 1, "only Window A op must be cancelled");
+
+      resolversByWin.get(1001)();
+      resolversByWin.get(1002)();
+      const [rA, rB] = await Promise.all([pA, pB]);
+      assert.equal(rA.ok, false);
+      assert.equal(rA.errorCode, "human_window_priority");
+      assert.equal(rB.ok, true, "Window B must continue and succeed when human clicks Window A");
+    } finally {
+      env.ctrl.destroy();
+    }
+  }
+
+  // Part 2: Keyboard with reliable event-time target Window A -> ONLY A stops, B continues;
+  //         Keyboard WITHOUT event-time target (macOS HID tap) -> safe refusal with explicit keyboard_target_attribution
+  {
+    const resolversByWin = new Map();
+    const env = createWindowIndependentEnv({
+      actionHandler: async (payload) => {
+        await new Promise((r) => resolversByWin.set(payload.windowNumber, r));
+        const cancelEntry = env.cancelledOps.find((c) => c.opId === payload.operationId);
+        if (cancelEntry) {
+          return {
+            ok: false,
+            errorCode: cancelEntry.reason,
+            error: "Aborted",
+            dispatched: false,
+            changed: false,
+            sideEffectPossible: false,
+            retrySafe: true,
+            outcomeState: "rejected_before_dispatch",
+          };
+        }
+        return { ok: true, dispatched: true, changed: true, outcomeState: "verified", sideEffectPossible: true, retrySafe: false };
+      },
+    });
+    try {
+      const bindA = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+      const bindB = await env.ctrl.execCommand("bind_window", { pid: 5002, window_id: 1002 }, { sessionOwner: ownerB });
+      const obsA = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id }, { sessionOwner: ownerA });
+      const obsB = await env.ctrl.execCommand("window_observe", { binding_id: bindB.binding_id }, { sessionOwner: ownerB });
+      const btnA = obsA.ui_tree.nodes.find((n) => n.identifier === "btn-save-1001");
+      const btnB = obsB.ui_tree.nodes.find((n) => n.identifier === "btn-save-1002");
+
+      // 2a. Reliably attributed keyboard event on Window A -> ONLY A cancelled, B succeeds!
+      const pA1 = env.ctrl.execCommand("window_action", {
+        binding_id: bindA.binding_id,
+        expected_session_frame_generation: obsA.session_frame_generation,
+        element_ref: btnA.element_ref,
+        action: "press",
+      }, { sessionOwner: ownerA });
+      const pB1 = env.ctrl.execCommand("window_action", {
+        binding_id: bindB.binding_id,
+        expected_session_frame_generation: obsB.session_frame_generation,
+        element_ref: btnB.element_ref,
+        action: "press",
+      }, { sessionOwner: ownerB });
+      for (let i = 0; i < 40 && resolversByWin.size < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      env.pushTakeoverSignal({
+        kind: "keyboard",
+        eventTimeTargetProven: true,
+        fgWindow: { valid: true, pid: 5001, window_id: 1001 },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(env.cancelledOps.length, 1);
+      resolversByWin.get(1001)();
+      resolversByWin.get(1002)();
+      const [rA1, rB1] = await Promise.all([pA1, pB1]);
+      assert.equal(rA1.ok, false);
+      assert.equal(rA1.errorCode, "human_window_priority");
+      assert.equal(rB1.ok, true);
+
+      // 2b. Unproven macOS HID keyboard event -> safe refusal with explicit attribution metadata (honest platform limitation)
+      resolversByWin.clear();
+      const obsB2 = await env.ctrl.execCommand("window_observe", { binding_id: bindB.binding_id }, { sessionOwner: ownerB });
+      const btnB2 = obsB2.ui_tree.nodes.find((n) => n.identifier === "btn-save-1002");
+      const pB2 = env.ctrl.execCommand("window_action", {
+        binding_id: bindB.binding_id,
+        expected_session_frame_generation: obsB2.session_frame_generation,
+        element_ref: btnB2.element_ref,
+        action: "press",
+      }, { sessionOwner: ownerB });
+      for (let i = 0; i < 40 && !resolversByWin.has(1002); i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      env.pushTakeoverSignal({
+        kind: "keyboard",
+        eventTimeTargetProven: false,
+        fgWindow: { valid: false, ambiguous: true, pid: 0, window_id: 0 },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      resolversByWin.get(1002)();
+      const rB2 = await pB2;
+      assert.equal(rB2.ok, false);
+      assert.equal(rB2.errorCode, "human_keyboard_conservative_pause");
+      assert.equal(rB2.keyboard_target_attribution, "unproven_event_time_target");
+      assert.match(rB2.error, /事件时刻目标窗口/);
+    } finally {
+      env.ctrl.destroy();
+    }
+  }
+});
+
+test("macOS adapter & native macos.mm source contracts: legacy addon fails closed; sensitive windows & AXSecureTextField privacy invariants enforced", async () => {
+  // Legacy addon lacking listWindows/captureWindow/inspectWindowAxTree/performScopedAxAction fails closed cleanly
+  const legacyBackend = createMacosComputerUseBackend({
+    addonPath: "/fake/legacy.node",
+    loadAddon: () => ({
+      abiVersion: 2,
+      getStatus: () => ({
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        listenerHealthy: true,
+        faultListenerLost: false,
+      }),
+      startMonitor: async () => ({ ok: true }),
+      setEventCallback: () => {},
+    }),
+    systemPreferences: {
+      isTrustedAccessibilityClient: () => true,
+      getMediaAccessStatus: () => "granted",
+    },
+  });
+  assert.equal(legacyBackend.supportsWindowDirectUi(), false);
+  assert.equal((await legacyBackend.listWindows()).errorCode, "window_direct_ui_unsupported");
+  assert.equal((await legacyBackend.captureWindow({ pid: 100, windowNumber: 200 })).errorCode, "window_direct_ui_unsupported");
+  assert.equal((await legacyBackend.inspectWindowAxTree({ pid: 100, windowNumber: 200 })).errorCode, "window_direct_ui_unsupported");
+  assert.equal((await legacyBackend.performScopedAxAction({
+    operationId: "op1",
+    targetKey: "pid:100|wid_num:200",
+    pid: 100,
+    windowNumber: 200,
+    action: "press",
+    baselineSignalSeq: 0,
+    baselineMonitorGen: 1,
+  })).errorCode, "window_direct_ui_unsupported");
+  legacyBackend.destroy();
+
+  // Static native source contract verification on macos.mm
+  const src = fs.readFileSync(path.join(__dirname, "../native/computer-use/macos.mm"), "utf8");
+  assert.match(src, /IsSensitiveMacosProcess/);
+  assert.match(src, /com\.apple\.securityagent/);
+  assert.match(src, /com\.1password/);
+  assert.match(src, /IsSensitiveAxElement/);
+  assert.match(src, /axsecuretextfield/);
+  assert.match(src, /initWithDesktopIndependentWindow:/);
+  assert.match(src, /SCScreenshotManager captureImageWithFilter:/);
+  assert.match(src, /\{"listWindows",\s*nullptr,\s*ListWindowsApi/);
+  assert.match(src, /\{"captureWindow",\s*nullptr,\s*CaptureWindowApi/);
+  assert.match(src, /\{"inspectWindowAxTree",\s*nullptr,\s*InspectWindowAxTreeApi/);
+  assert.match(src, /\{"performScopedAxAction",\s*nullptr,\s*PerformScopedAxActionApi/);
+  assert.match(src, /EvaluateTargetPointVisibility/);
+  assert.match(src, /target_point_occluded/);
+  assert.match(src, /window_minimized_or_offscreen/);
+  assert.match(src, /kCGWindowListOptionIncludingWindow/);
+  assert.match(src, /targetWindowId/);
+  assert.match(src, /SetPropBool\(env,\s*obj,\s*"exactLookup"/);
+  assert.match(src, /QueryExactCgWindowBoundsForPid/);
+  assert.match(src, /IsSystemWindowChromeNode/);
+  assert.match(src, /IsKnownChromiumBrowserBundle/);
+  assert.match(src, /CFSTR\("AXManualAccessibility"\)/);
+  assert.match(src, /CFSTR\("AXEnhancedUserInterface"\)/);
+  assert.match(src, /SetPropBool\(env,\s*obj,\s*"only_system_window_chrome"/);
+  assert.match(src, /SetPropString\(env,\s*obj,\s*"ax_activation"/);
+  // Security invariant: sensitive-process check MUST precede any Chromium/Electron AX wake-up write
+  const inspectStart = src.indexOf("InspectWindowAxTreeApi(");
+  assert.ok(inspectStart > 0);
+  const inspectBody = src.slice(inspectStart, inspectStart + 24000);
+  const sensIdx = inspectBody.indexOf("IsSensitiveMacosProcess(");
+  const manualIdx = inspectBody.indexOf('CFSTR("AXManualAccessibility")');
+  const enhIdx = inspectBody.indexOf('CFSTR("AXEnhancedUserInterface")');
+  assert.ok(sensIdx > 0 && manualIdx > sensIdx && enhIdx > manualIdx, "IsSensitiveMacosProcess MUST guard AXManualAccessibility and AXEnhancedUserInterface");
+});
+
+test("Multi-display independent HUD/Stop + per-session click-through AI pointers + occluded/moved/minimized accuracy + fail-closed click-through", async () => {
+  const { createSessionPointerOverlayManager } = require("../main/computerUsePointers");
+
+  // Dual-display screen: Display 1 [0..1512), Display 2 [1512..3432)
+  const dualScreen = new EventEmitter();
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea: { x: 0, y: 25, width: 1512, height: 900 }, scaleFactor: 2, rotation: 0 };
+  const disp2 = { id: 2, bounds: { x: 1512, y: 0, width: 1920, height: 1080 }, workArea: { x: 1512, y: 25, width: 1920, height: 1000 }, scaleFactor: 1, rotation: 0 };
+  dualScreen.getAllDisplays = () => [disp1, disp2];
+  dualScreen.getPrimaryDisplay = () => disp1;
+  dualScreen.getCursorScreenPoint = () => ({ x: 400, y: 300 });
+
+  const windowsCreated = [];
+  let failNextPointerClickThrough = false;
+  class DualMockWin {
+    constructor(opts = {}) {
+      this.opts = opts;
+      this.title = opts.title || "";
+      this._visible = false;
+      this._destroyed = false;
+      this.clickThrough = false;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.sent = [];
+      this.loadedFile = "";
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+      windowsCreated.push(this);
+    }
+    loadFile(fp) {
+      this.loadedFile = fp;
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents(flag) {
+      if (failNextPointerClickThrough && this.title.includes("Independent AI Pointers")) {
+        failNextPointerClickThrough = false;
+        throw new Error("simulated click-through failure");
+      }
+      this.clickThrough = Boolean(flag);
+    }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() {
+      assert.equal(this.opts.focusable, false, "overlay window MUST be non-focusable");
+      if (this.title.includes("Independent AI Pointers")) {
+        assert.equal(this.clickThrough, true, "pointer overlay MUST enable click-through BEFORE showInactive");
+      }
+      this._visible = true;
+    }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this._visible = false; }
+  }
+
+  let enabled = true;
+  let emitEvent = null;
+  let monitorGen = 0;
+  let nextSigSeq = 0;
+  let queuedSignals = [];
+  const resolvers = new Map();
+  let nextAnchorOverride = new Map();
+  const ipcHandlers = new Map();
+  const mockIpcMain = { handle: (ch, fn) => ipcHandlers.set(ch, fn) };
+
+  const winList = [
+    { window_id: 2001, pid: 6001, app_name: "SecretTitleAppA", bundle_id: "com.example.a", title: "Private Doc A", is_on_screen: true, bounds: { x: 100, y: 100, width: 600, height: 420 } },
+    { window_id: 2002, pid: 6002, app_name: "SecretTitleAppB", bundle_id: "com.example.b", title: "Private Doc B", is_on_screen: true, bounds: { x: 1700, y: 150, width: 600, height: 420 } },
+  ];
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    BrowserWindow: DualMockWin,
+    screen: dualScreen,
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    hudAutoHideMs: 300,
+    preemptStopGraceMs: 300,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: ({ onEvent }) => {
+      emitEvent = onEvent;
+      return {
+        platform: "darwin",
+        getStatus: () => ({
+          nativeAvailable: true,
+          accessibility: { granted: true },
+          screenRecording: { granted: true },
+          listenerHealthy: true,
+          faultListenerLost: false,
+          secureInputActive: false,
+          sessionLocked: false,
+          controlEpoch: 1,
+          cooldownRemainingMs: 0,
+          foregroundWindow: { pid: 9999, app_name: "Chat", window_id: 9999 },
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getForegroundWindow: async () => ({ pid: 9999, app_name: "Chat", window_id: 9999 }),
+        cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+        supportsConcurrentDirectUi: () => true,
+        supportsWindowDirectUi: () => true,
+        readMonotonicClockInternal: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "2000000000" }),
+        setScopedTakeoverWatch: () => ({ ok: true }),
+        drainTakeoverSignals: async ({ afterSeq = 0, activateWatch = false }) => {
+          if (activateWatch) { monitorGen += 1; nextSigSeq = 0; queuedSignals = []; }
+          return { ok: true, monitorGen, nextSeq: nextSigSeq, overflowed: false, monitorGenMismatch: false, signals: queuedSignals.filter((s) => s.monitorGen === monitorGen && s.seq > afterSeq) };
+        },
+        listWindows: async () => ({ ok: true, axTrusted: true, screenRecordingGranted: true, filteredSensitiveCount: 0, windows: winList }),
+        captureWindow: async (p) => ({ ok: true, base64: "iVBORw0KGgo=", mime_type: "image/png", window_id: p.windowNumber, pid: p.pid, logical_width: 600, logical_height: 420 }),
+        inspectWindowAxTree: async (p) => {
+          const w = winList.find((x) => x.window_id === p.windowNumber);
+          const customAnchor = nextAnchorOverride.get(p.windowNumber);
+          return {
+            ok: true,
+            pid: p.pid,
+            window_id: p.windowNumber,
+            window_title: w.title,
+            window_bounds: w.bounds,
+            window_visible_on_screen: customAnchor ? customAnchor.visibleOnScreen : true,
+            window_visibility_reason: customAnchor ? customAnchor.visibilityReason : "visible",
+            direct_ui_capable: true,
+            truncated: false,
+            secure_fields_redacted: 0,
+            nodes: [
+              {
+                path: [0],
+                depth: 1,
+                role: "AXButton",
+                identifier: `btn-${p.windowNumber}`,
+                title: "Go",
+                enabled: true,
+                focused: false,
+                secure: false,
+                frame: {
+                  x: 40,
+                  y: 40,
+                  screen_x: w.bounds.x + 40,
+                  screen_y: w.bounds.y + 40,
+                  width: 80,
+                  height: 30,
+                  visible_on_screen: customAnchor ? customAnchor.visibleOnScreen : true,
+                  visibility_reason: customAnchor ? customAnchor.visibilityReason : "visible",
+                },
+                supported_actions: ["press"],
+              },
+            ],
+          };
+        },
+        performScopedAxAction: async (p) => {
+          await new Promise((r) => resolvers.set(p.windowNumber, r));
+          const w = winList.find((x) => x.window_id === p.windowNumber);
+          const anchor = nextAnchorOverride.get(p.windowNumber) || {
+            visibleOnScreen: true,
+            visibilityReason: "visible",
+            screenX: w.bounds.x + 80,
+            screenY: w.bounds.y + 55,
+            width: 80,
+            height: 30,
+          };
+          return {
+            ok: true,
+            dispatched: true,
+            changed: true,
+            outcomeState: "verified",
+            sideEffectPossible: true,
+            retrySafe: false,
+            pointerAnchor: anchor,
+          };
+        },
+        cancelScopedDirectUi: async () => ({ ok: true, matched: true }),
+        destroy: () => {},
+      };
+    },
+  });
+
+  ctrl.registerIpcHandlers(mockIpcMain);
+  const ownerA = { account_id: "acct-secret-A", conversation_id: "conv-secret-A" };
+  const ownerB = { account_id: "acct-secret-B", conversation_id: "conv-secret-B" };
+
+  try {
+    // 1. Bind & observe Window A on Display 1 and Window B on Display 2 concurrently!
+    const bA = await ctrl.execCommand("bind_window", { pid: 6001, window_id: 2001 }, { sessionOwner: ownerA });
+    const bB = await ctrl.execCommand("bind_window", { pid: 6002, window_id: 2002 }, { sessionOwner: ownerB });
+    assert.equal(bA.ok, true);
+    assert.equal(bB.ok, true);
+    assert.equal(bA.window.display_id, "1");
+    assert.equal(bB.window.display_id, "2");
+
+    const obsA = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA, runId: "r1", computerUseVisualId: "1".repeat(32) });
+    const obsB = await ctrl.execCommand("window_observe", { binding_id: bB.binding_id }, { sessionOwner: ownerB, runId: "r2", computerUseVisualId: "2".repeat(32) });
+    assert.equal(obsA.ok, true);
+    assert.equal(obsB.ok, true);
+    assert.equal(obsA.pointer_indicator.visible_on_screen, true);
+    assert.equal(obsA.pointer_indicator.display_id, "1");
+    assert.equal(obsA.pointer_indicator.is_os_hardware_cursor, false);
+    assert.equal(obsB.pointer_indicator.visible_on_screen, true);
+    assert.equal(obsB.pointer_indicator.display_id, "2");
+    assert.notEqual(obsA.pointer_indicator.slot_number, obsB.pointer_indicator.slot_number);
+    assert.notEqual(obsA.pointer_indicator.accent_color, obsB.pointer_indicator.accent_color);
+
+    // Verify ZERO sensitive strings leaked into pointer overlay IPC payloads!
+    const pointerWins = windowsCreated.filter((w) => w.title.includes("Independent AI Pointers"));
+    assert.equal(pointerWins.length, 2, "Display 1 and Display 2 each have their own click-through pointer overlay");
+    const serializedPayloads = JSON.stringify(pointerWins.flatMap((w) => w.sent));
+    for (const secret of ["acct-secret-A", "conv-secret-A", "acct-secret-B", "conv-secret-B", "Private Doc A", "Private Doc B", "SecretTitleAppA"]) {
+      assert.equal(serializedPayloads.includes(secret), false, `pointer overlay must NEVER leak '${secret}'`);
+    }
+
+    // 2. Concurrent cross-display window_action on Display 1 + Display 2 BOTH succeed (no hud_cross_display_conflict!)
+    const pA = ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA.session_frame_generation,
+      element_ref: obsA.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA, runId: "r1", computerUseVisualId: "1".repeat(32) });
+
+    const pB = ctrl.execCommand("window_action", {
+      binding_id: bB.binding_id,
+      expected_session_frame_generation: obsB.session_frame_generation,
+      element_ref: obsB.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerB, runId: "r2", computerUseVisualId: "2".repeat(32) });
+
+    for (let i = 0; i < 40 && resolvers.size < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(resolvers.size, 2, "Display 1 & Display 2 product window_actions run concurrently");
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal().sort(), ["1", "2"], "BOTH displays have active HUD/Emergency Stop simultaneously");
+
+    // Casual mouse_move keeps BOTH independent pointers & BOTH display HUDs alive!
+    emitEvent({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch: 9, retryAfterMs: 1500 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctrl.getSessionPointersSnapshotInternal().visible_pointer_count, 2);
+
+    // 3. Window A moved to Display 2 during action, Window B became occluded during action -> live pointerAnchor updates accurately!
+    nextAnchorOverride.set(2001, { visibleOnScreen: true, visibilityReason: "visible", screenX: 1900, screenY: 300, width: 80, height: 30 });
+    nextAnchorOverride.set(2002, { visibleOnScreen: false, visibilityReason: "target_point_occluded" });
+    resolvers.get(2001)();
+    resolvers.get(2002)();
+    const [resA, resB] = await Promise.all([pA, pB]);
+    assert.equal(resA.ok, true);
+    assert.equal(resA.pointer_indicator.visible_on_screen, true);
+    assert.equal(resA.pointer_indicator.display_id, "2", "moved Window A pointer migrated accurately to Display 2");
+    assert.equal(resB.ok, true);
+    assert.equal(resB.pointer_indicator.visible_on_screen, false, "occluded Window B pointer MUST hide instead of floating over foreground app");
+    assert.equal(resB.pointer_indicator.visibility_reason, "target_point_occluded");
+
+    // 4. Minimized window observation also hides pointer honestly!
+    nextAnchorOverride.set(2001, { visibleOnScreen: false, visibilityReason: "window_minimized_or_offscreen" });
+    const obsMin = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(obsMin.ok, true);
+    assert.equal(obsMin.pointer_indicator.visible_on_screen, false);
+    assert.equal(obsMin.pointer_indicator.visibility_reason, "window_minimized_or_offscreen");
+    assert.equal(ctrl.getSessionPointersSnapshotInternal().visible_pointer_count, 0);
+
+    // 5. Clicking Display 2's Emergency Stop IPC sender is authorized & disables everything immediately!
+    const stopWins = windowsCreated.filter((w) => String(w.loadedFile).endsWith("computer-use-hud.html"));
+    assert.ok(stopWins.length >= 2, "Each active display must have its own Emergency Stop window");
+    const stopHandler = ipcHandlers.get("computer-use:hud:emergency-stop");
+    const stopRes = stopHandler({ sender: stopWins[stopWins.length - 1].webContents });
+    assert.equal(stopRes.ok, true);
+    assert.equal(enabled, false);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
+  } finally {
+    ctrl.destroy();
+  }
+
+  // 6. Fail-closed click-through test on pointer overlay manager
+  failNextPointerClickThrough = true;
+  const failMgr = createSessionPointerOverlayManager({
+    BrowserWindow: DualMockWin,
+    platform: "darwin",
+    isEnabled: () => true,
+    isDestroyed: () => false,
+  });
+  const failRes = failMgr.updateSessionPointer("b-fail", {
+    anchor: { visibleOnScreen: true, visibilityReason: "visible", screenX: 200, screenY: 200 },
+    resolveDisplayForPoint: () => ({ display_id: "1", origin_x: 0, origin_y: 0, logical_width: 1512, logical_height: 982 }),
+  });
+  assert.equal(failRes.visible_on_screen, false);
+  assert.equal(failRes.visibility_reason, "overlay_click_through_failed");
+  failMgr.destroy();
+
+  // 7. Execute real computerUseCursorPreload.js against minimal DOM verifying simultaneous 2-session pointer rendering & single-slot removal
+  const Module = require("node:module");
+  const listeners = new Map();
+  const mockIpcRenderer = { on: (ch, fn) => listeners.set(ch, fn) };
+  const makeNode = (tag) => {
+    const node = {
+      tagName: tag,
+      className: "",
+      dataset: {},
+      style: {},
+      attrs: {},
+      children: [],
+      textContent: "",
+      removed: false,
+      classList: {
+        set: new Set(),
+        add(c) { this.set.add(c); },
+        remove(c) { this.set.delete(c); },
+      },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      appendChild(c) { this.children.push(c); c.parent = this; return c; },
+      remove() {
+        this.removed = true;
+        if (this.parent) {
+          this.parent.children = this.parent.children.filter((x) => x !== this);
+        }
+      },
+    };
+    return node;
+  };
+  const domById = {
+    "ai-cursor": makeNode("div"),
+    "cursor-badge": makeNode("span"),
+    canvas: makeNode("div"),
+    "drag-line": makeNode("line"),
+    "drag-start-dot": makeNode("circle"),
+    "session-pointers-layer": makeNode("div"),
+  };
+  const origWin = global.window;
+  const origDoc = global.document;
+  const origLoad = Module._load;
+  let domReadyCb = null;
+  try {
+    global.window = { addEventListener: (ev, fn) => { if (ev === "DOMContentLoaded") domReadyCb = fn; } };
+    global.document = {
+      getElementById: (id) => domById[id] || null,
+      createElement: (tag) => makeNode(tag),
+      createElementNS: (_ns, tag) => makeNode(tag),
+    };
+    Module._load = function patchedLoad(req, parent, isMain) {
+      if (req === "electron") return { ipcRenderer: mockIpcRenderer };
+      return origLoad.call(this, req, parent, isMain);
+    };
+    const preloadPath = require.resolve("../bridge/computerUseCursorPreload.js");
+    delete require.cache[preloadPath];
+    require(preloadPath);
+    assert.equal(typeof domReadyCb, "function");
+    domReadyCb();
+
+    const syncHandler = listeners.get("computer-use:pointers:sync");
+    assert.equal(typeof syncHandler, "function");
+
+    // Render 2 simultaneous independent pointers with distinct colors & badges
+    syncHandler({}, {
+      pointers: [
+        { pointerId: "slot_1", slotNumber: 1, accentColor: "#0ea5e9", x: 110, y: 220, badge: "AI #1 · 点击", active: true, ripple: true },
+        { pointerId: "slot_2", slotNumber: 2, accentColor: "#8b5cf6", x: 480, y: 310, badge: "AI #2 · 填值", active: true, ripple: false },
+      ],
+    });
+    assert.equal(domById["session-pointers-layer"].children.length, 2);
+    assert.equal(domById["session-pointers-layer"].children[0].style.transform, "translate3d(110px, 220px, 0)");
+    assert.equal(domById["session-pointers-layer"].children[1].style.transform, "translate3d(480px, 310px, 0)");
+    assert.ok(domById.canvas.children.some((c) => c.className === "ripple" && c.style.borderColor === "#0ea5e9"));
+
+    // Remove slot_1 only -> slot_2 remains untouched!
+    syncHandler({}, {
+      pointers: [
+        { pointerId: "slot_2", slotNumber: 2, accentColor: "#8b5cf6", x: 500, y: 320, badge: "AI #2 · 填值", active: true, ripple: false },
+      ],
+    });
+    assert.equal(domById["session-pointers-layer"].children.length, 1);
+    assert.equal(domById["session-pointers-layer"].children[0].dataset.pointerId, "slot_2");
+  } finally {
+    Module._load = origLoad;
+    global.window = origWin;
+    global.document = origDoc;
+  }
+});
+
+test("bind_window avoids 64-window offscreen truncation while preserving sensitive-window & overlay rejection", async () => {
+  const { createMacosComputerUseBackend } = require("../main/computerUseMacos");
+
+  // 1. Verify macOS adapter forwards targetPid and targetWindowId to native addon.listWindows
+  const forwardedCalls = [];
+  const macBackend = createMacosComputerUseBackend({
+    addonPath: "/fake/modern.node",
+    loadAddon: () => ({
+      abiVersion: 2,
+      getStatus: () => ({
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        sessionLocked: false,
+        secureInputActive: false,
+        listenerHealthy: true,
+        faultListenerLost: false,
+      }),
+      startMonitor: async () => ({ ok: true }),
+      stopMonitor: async () => ({ ok: true }),
+      getForegroundWindow: () => ({ pid: 9999 }),
+      cancelActive: () => ({ ok: true }),
+      emergencyRelease: () => ({ ok: true }),
+      listWindows: async (opts) => {
+        forwardedCalls.push(opts);
+        return { ok: true, axTrusted: true, screenRecordingGranted: true, exactLookup: true, filteredSensitiveCount: 0, windows: [] };
+      },
+      captureWindow: async () => ({ ok: true }),
+      inspectWindowAxTree: async () => ({ ok: true }),
+      performScopedAxAction: async () => ({ ok: true }),
+      cancelScopedDirectUi: () => ({ ok: true }),
+      drainTakeoverSignals: async () => ({ ok: true, signals: [] }),
+      readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1" }),
+      setEventCallback: () => {},
+    }),
+    systemPreferences: {
+      isTrustedAccessibilityClient: () => true,
+      getMediaAccessStatus: () => "granted",
+    },
+  });
+  await macBackend.listWindows({ excludeWindowIds: [777], includeOffscreen: false, maxWindows: 64, targetPid: 45907, targetWindowId: 19172 });
+  assert.equal(forwardedCalls.length, 1);
+  assert.equal(forwardedCalls[0].targetPid, 45907);
+  assert.equal(forwardedCalls[0].targetWindowId, 19172);
+  assert.deepEqual(forwardedCalls[0].excludeWindowIds, [777]);
+  macBackend.destroy();
+
+  // 2. Reproduce exact real-Mac scenario: 110 offscreen layer-0 windows truncate at 64 in includeOffscreen=true,
+  //    while target (pid=45907, wid=19172) is on-screen and returned by list_windows (includeOffscreen=false).
+  const offscreenFiller = Array.from({ length: 80 }, (_, idx) => ({
+    window_id: 50000 + idx,
+    pid: 70000 + idx,
+    app_name: `HiddenHelper${idx}`,
+    bundle_id: `com.example.helper.${idx}`,
+    title: "",
+    is_on_screen: false,
+    bounds: { x: 0, y: 0, width: 300, height: 200 },
+  }));
+  const targetA = {
+    window_id: 19172,
+    pid: 45907,
+    app_name: "flops-macos-direct-ui-sandbox-target-appkit",
+    bundle_id: "",
+    title: "FlopsDirectUiSandbox-A",
+    is_on_screen: true,
+    bounds: { x: 40, y: 80, width: 420, height: 260 },
+  };
+  const deepOffscreenTarget = {
+    window_id: 29999,
+    pid: 45999,
+    app_name: "MinimizedEditor",
+    bundle_id: "com.example.editor",
+    title: "Minimized Doc",
+    is_on_screen: false,
+    bounds: { x: 100, y: 100, width: 500, height: 400 },
+  };
+  const sensitiveTarget = {
+    window_id: 39999,
+    pid: 46000,
+    app_name: "1Password",
+    bundle_id: "com.1password.1password",
+    title: "Vault",
+    is_on_screen: true,
+    sensitive: true,
+    bounds: { x: 120, y: 120, width: 500, height: 400 },
+  };
+
+  let simulateExactLookup = false;
+  const listCalls = [];
+  const { ctrl } = createWindowIndependentEnv({
+    windows: [],
+    listWindowsOverride: async (opts = {}) => {
+        listCalls.push(opts);
+        const excludeSet = new Set(Array.isArray(opts.excludeWindowIds) ? opts.excludeWindowIds : []);
+        const allCandidates = [...offscreenFiller, targetA, deepOffscreenTarget, sensitiveTarget];
+
+        if (simulateExactLookup && opts.targetWindowId > 0) {
+          const hit = allCandidates.find(
+            (w) => w.window_id === opts.targetWindowId && (!opts.targetPid || w.pid === opts.targetPid),
+          );
+          if (!hit || excludeSet.has(hit.window_id)) {
+            return { ok: true, axTrusted: true, screenRecordingGranted: true, exactLookup: true, filteredSensitiveCount: 0, windows: [] };
+          }
+          if (hit.sensitive) {
+            return { ok: true, axTrusted: true, screenRecordingGranted: true, exactLookup: true, filteredSensitiveCount: 1, windows: [] };
+          }
+          return { ok: true, axTrusted: true, screenRecordingGranted: true, exactLookup: true, filteredSensitiveCount: 0, windows: [hit] };
+        }
+
+        const cap = Math.max(1, Math.min(64, Number(opts.maxWindows) || 48));
+        const pool = opts.includeOffscreen ? allCandidates : allCandidates.filter((w) => w.is_on_screen);
+        const out = [];
+        let filteredSensitive = 0;
+        for (const w of pool) {
+          if (out.length >= cap) break;
+          if (excludeSet.has(w.window_id)) continue;
+          if (w.sensitive) {
+            filteredSensitive += 1;
+            continue;
+          }
+          out.push(w);
+        }
+        return {
+          ok: true,
+          axTrusted: true,
+          screenRecordingGranted: true,
+          exactLookup: false,
+          filteredSensitiveCount: filteredSensitive,
+          windows: out,
+        };
+      },
+  });
+
+  try {
+    const owner = { account_id: "acct_1", conversation_id: "conv_trunc" };
+
+    // Case A: Legacy backend (exactLookup=false) where includeOffscreen=true truncates targetA past 64
+    simulateExactLookup = false;
+    const listed = await ctrl.execCommand("list_windows", {}, { sessionOwner: owner });
+    assert.equal(listed.ok, true);
+    assert.ok(listed.windows.some((w) => w.pid === 45907 && w.window_id === 19172));
+
+    const bindA = await ctrl.execCommand("bind_window", { pid: 45907, window_id: 19172 }, { sessionOwner: owner });
+    assert.equal(bindA.ok, true, "on-screen target MUST bind even when includeOffscreen=true would truncate past 64");
+    assert.equal(bindA.window.window_id, 19172);
+    await ctrl.execCommand("unbind_window", { binding_id: bindA.binding_id }, { sessionOwner: owner });
+
+    // Case B: Native exactLookup=true binds even deep offscreen window (index > 64) in 1 call!
+    simulateExactLookup = true;
+    listCalls.length = 0;
+    const bindDeep = await ctrl.execCommand("bind_window", { pid: 45999, window_id: 29999 }, { sessionOwner: owner });
+    assert.equal(bindDeep.ok, true);
+    assert.equal(bindDeep.window.window_id, 29999);
+    assert.equal(listCalls.length, 1, "exactLookup=true should bind in a single O(1) native query");
+    await ctrl.execCommand("unbind_window", { binding_id: bindDeep.binding_id }, { sessionOwner: owner });
+
+    // Case C: Sensitive password-manager window MUST still be rejected with target_not_found_or_sensitive!
+    listCalls.length = 0;
+    const bindSensitive = await ctrl.execCommand("bind_window", { pid: 46000, window_id: 39999 }, { sessionOwner: owner });
+    assert.equal(bindSensitive.ok, false);
+    assert.equal(bindSensitive.errorCode, "target_not_found_or_sensitive");
+    assert.equal(listCalls.length, 1, "exactLookup=true rejection must not retry redundantly");
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Daily-app window matching ignores volatile CGWindowName drift on window_action & surfaces Chromium AX visibility diagnostics", async () => {
+  // Reproduces Device Hub (PID 29481, window 8467): bind_window sees CGWindowName="Device Hub — Overview",
+  // while AX kAXTitleAttribute is "" (hidden titlebar) or changes dynamically after navigation.
+  const deviceHubWin = {
+    window_id: 8467,
+    pid: 29481,
+    app_name: "Device Hub",
+    bundle_id: "com.example.devicehub",
+    title: "Device Hub — Overview",
+    is_on_screen: true,
+    bounds: { x: 80, y: 80, width: 960, height: 680 },
+  };
+  const chromeWin = {
+    window_id: 9501,
+    pid: 31200,
+    app_name: "Google Chrome",
+    bundle_id: "com.google.Chrome",
+    title: "Example Page - Google Chrome",
+    is_on_screen: true,
+    bounds: { x: 120, y: 100, width: 1200, height: 800 },
+  };
+
+  let observedDepth = null;
+  let lastActionPayload = null;
+  const env = createWindowIndependentEnv({
+    windows: [deviceHubWin, chromeWin],
+    axTreesByWinId: {
+      8467: {
+        ok: true,
+        pid: 29481,
+        window_id: 8467,
+        window_title: "", // AX title differs from CGWindowName "Device Hub — Overview"!
+        window_bounds: deviceHubWin.bounds,
+        window_visible_on_screen: true,
+        window_visibility_reason: "visible",
+        direct_ui_capable: true,
+        only_system_window_chrome: false,
+        ax_activation: "none",
+        truncated: false,
+        secure_fields_redacted: 0,
+        nodes: [
+          {
+            path: [0, 2],
+            depth: 2,
+            role: "AXButton",
+            identifier: "btn-hide-sidebar",
+            title: "Hide Sidebar",
+            enabled: true,
+            focused: false,
+            secure: false,
+            supported_actions: ["press"],
+            frame: { x: 20, y: 12, screen_x: 100, screen_y: 92, width: 96, height: 28, visible_on_screen: true, visibility_reason: "visible" },
+          },
+        ],
+      },
+      9501: {
+        ok: true,
+        pid: 31200,
+        window_id: 9501,
+        window_title: "Example Page - Google Chrome",
+        window_bounds: chromeWin.bounds,
+        window_visible_on_screen: true,
+        window_visibility_reason: "visible",
+        direct_ui_capable: true,
+        only_system_window_chrome: false,
+        ax_activation: "chromium_enhanced_ui",
+        truncated: false,
+        secure_fields_redacted: 1,
+        nodes: [
+          {
+            path: [0, 0, 1, 0, 0, 2, 1],
+            depth: 7,
+            role: "AXLink",
+            title: "Docs",
+            enabled: true,
+            focused: false,
+            secure: false,
+            supported_actions: ["press"],
+            frame: { x: 200, y: 180, screen_x: 320, screen_y: 280, width: 60, height: 24, visible_on_screen: true, visibility_reason: "visible" },
+          },
+          {
+            path: [0, 0, 1, 0, 0, 3],
+            depth: 6,
+            role: "AXTextField",
+            subrole: "AXSecureTextField",
+            enabled: false,
+            focused: false,
+            secure: true,
+            supported_actions: [],
+          },
+        ],
+      },
+    },
+    actionHandler: async (payload) => {
+      lastActionPayload = payload;
+      // Simulate strict macOS AX resolver: if caller wrongly passed stale CGWindowName as windowTitle,
+      // reject with target_not_found because AX title is ""!
+      if (payload.windowNumber === 8467 && payload.windowTitle && payload.windowTitle !== "") {
+        return {
+          ok: false,
+          errorCode: "target_not_found",
+          error: "Pinned target window was not found via macOS AX.",
+          dispatched: false,
+          changed: false,
+          sideEffectPossible: false,
+          retrySafe: true,
+        };
+      }
+      return {
+        ok: true,
+        dispatched: true,
+        changed: true,
+        sideEffectPossible: true,
+        retrySafe: false,
+        outcomeState: "dispatched_ok",
+        action: payload.action,
+        matchedTarget: { role: payload.expectedRole, elementIdentifier: payload.elementIdentifier, elementTitle: payload.elementTitle },
+        pointerObservation: {
+          version: 1,
+          observationValid: true,
+          windowComplete: true,
+          invalidReasons: [],
+          observedExternalMouseEvents: 0,
+          observedOwnMouseEchoEvents: 0,
+          controlEpochDelta: 0,
+          netCursorDisplacement: 0,
+        },
+      };
+    },
+  });
+
+  try {
+    const owner1 = { account_id: "acct_1", conversation_id: "conv_devicehub" };
+    const owner2 = { account_id: "acct_1", conversation_id: "conv_chrome" };
+
+    // 1. Device Hub: bind -> observe -> press Hide Sidebar succeeds even though CGWindowName != AXTitle
+    const bindDH = await env.ctrl.execCommand("bind_window", { pid: 29481, window_id: 8467 }, { sessionOwner: owner1 });
+    assert.equal(bindDH.ok, true);
+    const obsDH = await env.ctrl.execCommand("window_observe", { binding_id: bindDH.binding_id }, { sessionOwner: owner1 });
+    assert.equal(obsDH.ok, true);
+    assert.equal(obsDH.ui_tree.direct_ui_capable, true);
+    assert.equal(obsDH.ui_tree.only_system_window_chrome, false);
+    assert.equal(obsDH.ui_tree.ax_activation, "none");
+    assert.equal(env.axInspectCalls[0].maxDepth, 10, "default maxDepth must be >= 10 for deep Electron/Chromium trees");
+
+    const hideBtn = obsDH.ui_tree.nodes.find((n) => n.title === "Hide Sidebar");
+    assert.ok(hideBtn && hideBtn.element_ref);
+    const pressDH = await env.ctrl.execCommand("window_action", {
+      binding_id: bindDH.binding_id,
+      expected_session_frame_generation: obsDH.session_frame_generation,
+      element_ref: hideBtn.element_ref,
+      action: "press",
+    }, { sessionOwner: owner1 });
+    assert.equal(pressDH.ok, true, `Device Hub press must succeed (got ${pressDH.errorCode}: ${pressDH.error})`);
+    assert.equal(lastActionPayload.windowNumber, 8467);
+    assert.equal(lastActionPayload.windowTitle, "", "product_window action pinned by window_id must not pass volatile CGWindowName");
+
+    // 2. Chrome child conversation: surfaces ax_activation="chromium_enhanced_ui" & redacts web password field
+    const bindCh = await env.ctrl.execCommand("bind_window", { pid: 31200, window_id: 9501 }, { sessionOwner: owner2 });
+    assert.equal(bindCh.ok, true);
+    const obsCh = await env.ctrl.execCommand("window_observe", { binding_id: bindCh.binding_id }, { sessionOwner: owner2 });
+    assert.equal(obsCh.ok, true);
+    assert.equal(obsCh.ui_tree.ax_activation, "chromium_enhanced_ui");
+    assert.equal(obsCh.ui_tree.only_system_window_chrome, false);
+    assert.equal(obsCh.ui_tree.secure_fields_redacted, 1);
+    const secNode = obsCh.ui_tree.nodes.find((n) => n.secure === true);
+    assert.ok(secNode && secNode.element_ref === null && secNode.actionable === false);
+    const linkNode = obsCh.ui_tree.nodes.find((n) => n.role === "AXLink" && n.title === "Docs");
+    assert.ok(linkNode && linkNode.element_ref);
+  } finally {
+    env.ctrl.destroy();
+  }
+});
+
+test("Window-scoped border lifecycle (bound vs observing vs operating), fullscreen shared-mode separation, per-session unbind & visual-clear isolation, and zero sensitive leakage", async () => {
+  const dualScreen = new EventEmitter();
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea: { x: 0, y: 25, width: 1512, height: 900 }, scaleFactor: 2, rotation: 0 };
+  const disp2 = { id: 2, bounds: { x: 1512, y: 0, width: 1920, height: 1080 }, workArea: { x: 1512, y: 25, width: 1920, height: 1000 }, scaleFactor: 1, rotation: 0 };
+  dualScreen.getAllDisplays = () => [disp1, disp2];
+  dualScreen.getPrimaryDisplay = () => disp1;
+  dualScreen.getCursorScreenPoint = () => ({ x: 400, y: 300 });
+
+  const windowsCreated = [];
+  class BorderMockWin {
+    constructor(opts = {}) {
+      this.opts = opts;
+      this.title = opts.title || "";
+      this._visible = false;
+      this._destroyed = false;
+      this.clickThrough = false;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.sent = [];
+      this.loadedFile = "";
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+      windowsCreated.push(this);
+    }
+    loadFile(fp) {
+      this.loadedFile = fp;
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents(flag) { this.clickThrough = Boolean(flag); }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() {
+      assert.equal(this.opts.focusable, false, "overlay window MUST be non-focusable");
+      this._visible = true;
+    }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this._visible = false; }
+  }
+
+  let enabled = true;
+  let monitorGen = 0;
+  let observeGate = null;
+  let actionGate = null;
+  let actionEntered = false;
+  let observeEntered = false;
+  const winList = [
+    { window_id: 4101, pid: 7101, app_name: "SecretEditorA", bundle_id: "com.secret.a", title: "Confidential Plan A", is_on_screen: true, bounds: { x: 120, y: 90, width: 640, height: 480 } },
+    { window_id: 4102, pid: 7102, app_name: "SecretBrowserB", bundle_id: "com.secret.b", title: "Confidential Doc B", is_on_screen: true, bounds: { x: 1700, y: 120, width: 700, height: 500 } },
+  ];
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    BrowserWindow: BorderMockWin,
+    screen: dualScreen,
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    hudAutoHideMs: 250,
+    preemptStopGraceMs: 250,
+    windowFrameTrackIntervalMs: 0, // deterministic manual/call-driven check in this test
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: () => ({
+      platform: "darwin",
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true },
+        screenRecording: { granted: true },
+        listenerHealthy: true,
+        faultListenerLost: false,
+        secureInputActive: false,
+        sessionLocked: false,
+        controlEpoch: 1,
+        cooldownRemainingMs: 0,
+        foregroundWindow: { pid: 9999, app_name: "Chat", window_id: 9999 },
+      }),
+      startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+      stopMonitor: async () => ({ ok: true }),
+      getForegroundWindow: async () => ({ pid: 9999, app_name: "Chat", window_id: 9999 }),
+      cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      moveMouse: async () => ({ ok: true }),
+      captureDisplay: async (disp) => ({ ok: true, base64: "iVBORw0KGgo=", mime_type: "image/png", logical_width: disp.logical_width, logical_height: disp.logical_height }),
+      supportsConcurrentDirectUi: () => true,
+      supportsWindowDirectUi: () => true,
+      readMonotonicClockInternal: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "3000000000" }),
+      setScopedTakeoverWatch: () => ({ ok: true }),
+      drainTakeoverSignals: async ({ activateWatch = false }) => {
+        if (activateWatch) monitorGen += 1;
+        return { ok: true, monitorGen, nextSeq: 0, overflowed: false, monitorGenMismatch: false, signals: [] };
+      },
+      listWindows: async () => ({ ok: true, axTrusted: true, screenRecordingGranted: true, filteredSensitiveCount: 0, windows: winList }),
+      queryWindowsVisibility: async ({ targets }) => ({
+        ok: true,
+        results: targets.map((t) => {
+          const w = winList.find((x) => x.pid === t.pid && x.window_id === t.windowId);
+          return w
+            ? { pid: w.pid, window_id: w.window_id, exists: true, visible_on_screen: true, visibility_reason: "visible", bounds: w.bounds }
+            : { pid: t.pid, window_id: t.windowId, exists: false, visible_on_screen: false, visibility_reason: "window_closed", bounds: null };
+        }),
+      }),
+      captureWindow: async (p) => ({ ok: true, base64: "iVBORw0KGgo=", mime_type: "image/png", window_id: p.windowNumber, pid: p.pid, logical_width: 640, logical_height: 480 }),
+      inspectWindowAxTree: async (p) => {
+        if (p.windowNumber === 4101 && observeGate) {
+          observeEntered = true;
+          await observeGate;
+        }
+        const w = winList.find((x) => x.window_id === p.windowNumber);
+        return {
+          ok: true,
+          pid: p.pid,
+          window_id: p.windowNumber,
+          window_title: w.title,
+          window_bounds: w.bounds,
+          window_visible_on_screen: true,
+          window_visibility_reason: "visible",
+          direct_ui_capable: true,
+          truncated: false,
+          secure_fields_redacted: 0,
+          nodes: [
+            {
+              path: [0],
+              depth: 1,
+              role: "AXButton",
+              identifier: `btn-${p.windowNumber}`,
+              title: "Apply",
+              enabled: true,
+              focused: false,
+              secure: false,
+              frame: { x: 40, y: 40, screen_x: w.bounds.x + 40, screen_y: w.bounds.y + 40, width: 80, height: 30, visible_on_screen: true, visibility_reason: "visible" },
+              supported_actions: ["press"],
+            },
+          ],
+        };
+      },
+      performScopedAxAction: async (p) => {
+        if (p.windowNumber === 4101 && actionGate) {
+          actionEntered = true;
+          await actionGate;
+        }
+        const w = winList.find((x) => x.window_id === p.windowNumber);
+        return {
+          ok: true,
+          dispatched: true,
+          changed: true,
+          outcomeState: "verified",
+          sideEffectPossible: true,
+          retrySafe: false,
+          pointerAnchor: { visibleOnScreen: true, visibilityReason: "visible", screenX: w.bounds.x + 80, screenY: w.bounds.y + 55, width: 80, height: 30 },
+        };
+      },
+      cancelScopedDirectUi: async () => ({ ok: true, matched: true }),
+      destroy: () => {},
+    }),
+  });
+
+  const ownerA = { account_id: "acct_secret_border_A", conversation_id: "conv_secret_border_A" };
+  const ownerB = { account_id: "acct_secret_border_B", conversation_id: "conv_secret_border_B" };
+  const visA = "a".repeat(32);
+  const visB = "b".repeat(32);
+
+  const visibleFullscreenBorders = () => windowsCreated.filter(
+    (w) => w.loadedFile.endsWith("computer-use-border.html") && w.isVisible() && !w.isDestroyed(),
+  );
+
+  try {
+    // 1. Bind Window A (Display 1) and Window B (Display 2) -> window-scoped "bound" borders, ZERO fullscreen borders!
+    const bA = await ctrl.execCommand("bind_window", { pid: 7101, window_id: 4101 }, { sessionOwner: ownerA, runId: "runA", computerUseVisualId: visA });
+    const bB = await ctrl.execCommand("bind_window", { pid: 7102, window_id: 4102 }, { sessionOwner: ownerB, runId: "runB", computerUseVisualId: visB });
+    assert.equal(bA.ok, true);
+    assert.equal(bB.ok, true);
+    assert.equal(bA.window_border.mode, "window_scoped");
+    assert.equal(bA.window_border.phase, "bound");
+    assert.equal(bA.window_border.visible_on_screen, true);
+    assert.deepEqual(bA.window_border.display_ids, ["1"]);
+    assert.equal(bB.window_border.phase, "bound");
+    assert.deepEqual(bB.window_border.display_ids, ["2"]);
+    assert.notEqual(bA.window_border.slot_number, bB.window_border.slot_number);
+    assert.notEqual(bA.window_border.accent_color, bB.window_border.accent_color);
+    assert.equal(visibleFullscreenBorders().length, 0, "Independent window binding MUST NEVER light fullscreen border");
+    assert.equal(ctrl.getHudObservationInternal().border_mode, "stop_only");
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal().sort(), ["1", "2"], "Both displays expose Emergency Stop dock");
+
+    // 2. Observing Window A transitions A -> "observing", then back to "bound" (ZERO fullscreen border)
+    let releaseObserve;
+    observeGate = new Promise((r) => { releaseObserve = r; });
+    const obsPromise = ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA, runId: "runA", computerUseVisualId: visA });
+    for (let i = 0; i < 30 && !observeEntered; i += 1) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(observeEntered, true);
+    const midObsSnap = ctrl.getWindowFramesSnapshotInternal();
+    const frameAMidObs = midObsSnap.frames.find((f) => f.binding_id === bA.binding_id);
+    const frameBMidObs = midObsSnap.frames.find((f) => f.binding_id === bB.binding_id);
+    assert.equal(frameAMidObs.phase, "observing");
+    assert.ok(frameAMidObs.badge.includes("观察"));
+    assert.equal(frameBMidObs.phase, "bound", "Observing A must not alter B's phase");
+    assert.equal(visibleFullscreenBorders().length, 0);
+    releaseObserve();
+    observeGate = null;
+    const obsA = await obsPromise;
+    assert.equal(obsA.ok, true);
+    assert.equal(obsA.window_border.phase, "bound");
+    assert.equal(visibleFullscreenBorders().length, 0);
+
+    // 3. Operating Window A elevates A -> "operating" ("AI #1 · 点击") mid-flight, then returns to "bound" (ZERO fullscreen border)
+    let releaseAction;
+    actionGate = new Promise((r) => { releaseAction = r; });
+    const actPromise = ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA.session_frame_generation,
+      element_ref: obsA.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA, runId: "runA", computerUseVisualId: visA });
+    for (let i = 0; i < 40 && !actionEntered; i += 1) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(actionEntered, true);
+    const midActSnap = ctrl.getWindowFramesSnapshotInternal();
+    const frameAMidAct = midActSnap.frames.find((f) => f.binding_id === bA.binding_id);
+    assert.equal(frameAMidAct.phase, "operating");
+    assert.ok(frameAMidAct.badge.includes("点击"), `expected operating badge with 点击, got '${frameAMidAct.badge}'`);
+    assert.equal(visibleFullscreenBorders().length, 0, "Independent window_action MUST NOT light fullscreen border");
+    releaseAction();
+    actionGate = null;
+    const actA = await actPromise;
+    assert.equal(actA.ok, true);
+    assert.equal(actA.window_border.phase, "bound");
+    assert.ok(actA.window_border.badge.includes("已绑定"));
+    assert.equal(visibleFullscreenBorders().length, 0);
+
+    // 4. Verify ZERO sensitive strings leaked to overlay windows
+    const overlayWins = windowsCreated.filter((w) => w.title.includes("Independent AI Pointers"));
+    const allPayloads = JSON.stringify(overlayWins.flatMap((w) => w.sent));
+    for (const secret of ["acct_secret_border_A", "conv_secret_border_A", "Confidential Plan A", "Confidential Doc B", "SecretEditorA", bA.binding_id, bB.binding_id]) {
+      assert.equal(allPayloads.includes(secret), false, `overlay IPC must NEVER leak '${secret}'`);
+    }
+
+    // 5. Unbind A clears ONLY A's border + Display 1 stop_only HUD; B on Display 2 stays lit!
+    const unbindA = await ctrl.execCommand("unbind_window", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(unbindA.ok, true);
+    const afterUnbindA = ctrl.getWindowFramesSnapshotInternal();
+    assert.equal(afterUnbindA.tracked_frame_count, 1);
+    assert.equal(afterUnbindA.frames[0].binding_id, bB.binding_id);
+    assert.equal(afterUnbindA.frames[0].visible_on_screen, true);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), ["2"], "Display 1 stop_only HUD clears while Display 2 stays active for B");
+
+    // 6. POST /visual-clear for B clears B's window border & Display 2 HUD cleanly!
+    const clearB = ctrl.clearVisualHold({ session_owner: ownerB, run_id: "runB", computer_use_visual_id: visB });
+    assert.equal(clearB.ok, true);
+    assert.equal(clearB.cleared, true);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
+
+    // 7. Shared-hardware mode STILL lights the FULLSCREEN gradient border!
+    const moveRes = await ctrl.execCommand("mouse_move", {
+      display_id: "1",
+      x: 300,
+      y: 250,
+      control_mode: "shared_hardware",
+    }, { sessionOwner: ownerA });
+    assert.equal(moveRes.ok, true);
+    assert.equal(ctrl.getHudObservationInternal().border_mode, "fullscreen");
+    assert.equal(visibleFullscreenBorders().length, 1, "Shared hardware mode MUST still display the fullscreen gradient border");
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Window-scoped border live tracker: move, resize, cross-display migration, occlusion (no fake box), minimize, uncover, human takeover isolation, close, and zero idle timers", async () => {
+  const dualScreen = new EventEmitter();
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea: { x: 0, y: 25, width: 1512, height: 900 }, scaleFactor: 2, rotation: 0 };
+  const disp2 = { id: 2, bounds: { x: 1512, y: 0, width: 1920, height: 1080 }, workArea: { x: 1512, y: 25, width: 1920, height: 1000 }, scaleFactor: 1, rotation: 0 };
+  dualScreen.getAllDisplays = () => [disp1, disp2];
+  dualScreen.getPrimaryDisplay = () => disp1;
+  dualScreen.getCursorScreenPoint = () => ({ x: 400, y: 300 });
+
+  const windowsCreated = [];
+  class TrackerMockWin {
+    constructor(opts = {}) {
+      this.opts = opts;
+      this.title = opts.title || "";
+      this._visible = false;
+      this._destroyed = false;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.sent = [];
+      this.loadedFile = "";
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+      windowsCreated.push(this);
+    }
+    loadFile(fp) {
+      this.loadedFile = fp;
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() { this._visible = true; }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this._visible = false; }
+  }
+
+  let enabled = true;
+  let emitEvent = null;
+  let monitorGen = 0;
+  let nextSigSeq = 0;
+  let queuedSignals = [];
+  let visQueryCalls = 0;
+  let releaseOccAct = null;
+  let occActEntered = false;
+  let releaseTakeoverAct = null;
+  let takeoverActEntered = false;
+
+  const liveState = {
+    5101: { pid: 8101, window_id: 5101, exists: true, visible_on_screen: true, visibility_reason: "visible", bounds: { x: 100, y: 100, width: 500, height: 360 } },
+    5102: { pid: 8102, window_id: 5102, exists: true, visible_on_screen: true, visibility_reason: "visible", bounds: { x: 700, y: 120, width: 480, height: 360 } },
+  };
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    BrowserWindow: TrackerMockWin,
+    screen: dualScreen,
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    hudAutoHideMs: 250,
+    preemptStopGraceMs: 250,
+    windowFrameTrackIntervalMs: 25,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: ({ onEvent }) => {
+      emitEvent = onEvent;
+      return {
+        platform: "darwin",
+        getStatus: () => ({
+          nativeAvailable: true,
+          accessibility: { granted: true },
+          screenRecording: { granted: true },
+          listenerHealthy: true,
+          faultListenerLost: false,
+          secureInputActive: false,
+          sessionLocked: false,
+          controlEpoch: 1,
+          cooldownRemainingMs: 0,
+          foregroundWindow: { pid: 9999, app_name: "Chat", window_id: 9999 },
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getForegroundWindow: async () => ({ pid: 9999, app_name: "Chat", window_id: 9999 }),
+        cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+        supportsConcurrentDirectUi: () => true,
+        supportsWindowDirectUi: () => true,
+        readMonotonicClockInternal: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "4000000000" }),
+        setScopedTakeoverWatch: () => ({ ok: true }),
+        drainTakeoverSignals: async ({ afterSeq = 0, activateWatch = false }) => {
+          if (activateWatch) { monitorGen += 1; nextSigSeq = 0; queuedSignals = []; }
+          return { ok: true, monitorGen, nextSeq: nextSigSeq, overflowed: false, monitorGenMismatch: false, signals: queuedSignals.filter((s) => s.monitorGen === monitorGen && s.seq > afterSeq) };
+        },
+        listWindows: async () => ({
+          ok: true,
+          axTrusted: true,
+          screenRecordingGranted: true,
+          filteredSensitiveCount: 0,
+          windows: Object.values(liveState).filter((w) => w.exists).map((w) => ({
+            window_id: w.window_id,
+            pid: w.pid,
+            app_name: `App${w.window_id}`,
+            bundle_id: `com.test.${w.window_id}`,
+            title: `Win ${w.window_id}`,
+            is_on_screen: w.visible_on_screen,
+            bounds: w.bounds,
+          })),
+        }),
+        queryWindowsVisibility: async ({ targets }) => {
+          visQueryCalls += 1;
+          return {
+            ok: true,
+            results: targets.map((t) => {
+              const s = liveState[t.windowId];
+              return s ? { ...s, bounds: s.bounds ? { ...s.bounds } : null } : { pid: t.pid, window_id: t.windowId, exists: false, visible_on_screen: false, visibility_reason: "window_closed", bounds: null };
+            }),
+          };
+        },
+        captureWindow: async (p) => ({ ok: true, base64: "iVBORw0KGgo=", mime_type: "image/png", window_id: p.windowNumber, pid: p.pid, logical_width: 500, logical_height: 360 }),
+        inspectWindowAxTree: async (p) => {
+          const s = liveState[p.windowNumber];
+          return {
+            ok: true,
+            pid: p.pid,
+            window_id: p.windowNumber,
+            window_title: `Win ${p.windowNumber}`,
+            window_bounds: s.bounds,
+            window_visible_on_screen: s.visible_on_screen,
+            window_visibility_reason: s.visibility_reason,
+            direct_ui_capable: true,
+            truncated: false,
+            secure_fields_redacted: 0,
+            nodes: [
+              {
+                path: [0],
+                depth: 1,
+                role: "AXButton",
+                identifier: `btn-${p.windowNumber}`,
+                title: "OK",
+                enabled: true,
+                focused: false,
+                secure: false,
+                frame: { x: 20, y: 20, screen_x: s.bounds.x + 20, screen_y: s.bounds.y + 20, width: 60, height: 24, visible_on_screen: s.visible_on_screen, visibility_reason: s.visibility_reason },
+                supported_actions: ["press"],
+              },
+            ],
+          };
+        },
+        performScopedAxAction: async (p) => {
+          if (p.windowNumber === 5101 && releaseOccAct === "ARMED") {
+            occActEntered = true;
+            await new Promise((r) => { releaseOccAct = r; });
+          } else if (p.windowNumber === 5101 && releaseTakeoverAct === "ARMED") {
+            takeoverActEntered = true;
+            await new Promise((r) => { releaseTakeoverAct = r; });
+            return { ok: false, errorCode: "cancelled", dispatched: false, changed: false, sideEffectPossible: false, retrySafe: true };
+          }
+          const s = liveState[p.windowNumber];
+          return {
+            ok: true,
+            dispatched: true,
+            changed: true,
+            outcomeState: "verified",
+            sideEffectPossible: true,
+            retrySafe: false,
+            pointerAnchor: s.visible_on_screen
+              ? { visibleOnScreen: true, visibilityReason: "visible", screenX: s.bounds.x + 40, screenY: s.bounds.y + 30, width: 60, height: 24 }
+              : { visibleOnScreen: false, visibilityReason: s.visibility_reason },
+          };
+        },
+        cancelScopedDirectUi: async () => {
+          if (typeof releaseTakeoverAct === "function") releaseTakeoverAct();
+          return { ok: true, matched: true };
+        },
+        destroy: () => {},
+      };
+    },
+  });
+
+  const ownerA = { account_id: "acct_tr", conversation_id: "conv_tr_A" };
+  const ownerB = { account_id: "acct_tr", conversation_id: "conv_tr_B" };
+
+  try {
+    // Before any binding: tracker MUST NOT run!
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(visQueryCalls, 0, "Zero idle tracker polls when 0 windows are bound");
+
+    const bA = await ctrl.execCommand("bind_window", { pid: 8101, window_id: 5101 }, { sessionOwner: ownerA });
+    const bB = await ctrl.execCommand("bind_window", { pid: 8102, window_id: 5102 }, { sessionOwner: ownerB });
+    assert.equal(bA.ok, true);
+    assert.equal(bB.ok, true);
+
+    // 1. Move + resize Window A -> tracker updates live frame geometry!
+    liveState[5101].bounds = { x: 240, y: 180, width: 720, height: 500 };
+    await new Promise((r) => setTimeout(r, 70));
+    let fA = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bA.binding_id);
+    assert.deepEqual(fA.bounds, { x: 240, y: 180, width: 720, height: 500 });
+    assert.deepEqual(fA.display_ids, ["1"]);
+
+    // 2. Move Window A across Display 1 -> Display 2 -> border & stop_only HUD migrate to Display 2!
+    liveState[5101].bounds = { x: 1800, y: 140, width: 650, height: 420 };
+    await new Promise((r) => setTimeout(r, 70));
+    fA = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bA.binding_id);
+    assert.deepEqual(fA.display_ids, ["2"], "Window A border migrated to Display 2");
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal().sort(), ["1", "2"], "Both Display 1 (B) and Display 2 (A) have stop_only HUD");
+
+    // 3. Occlude Window A -> border hides immediately (NO fake box over covering app!) and shows status chip "AI #1 已遮挡"
+    liveState[5101].visible_on_screen = false;
+    liveState[5101].visibility_reason = "window_occluded";
+    await new Promise((r) => setTimeout(r, 70));
+    fA = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bA.binding_id);
+    assert.equal(fA.visible_on_screen, false, "Occluded window MUST NOT draw fake box over covering app");
+    assert.equal(fA.visibility_reason, "window_occluded");
+    assert.ok(fA.status_chip && fA.status_chip.includes("已遮挡"), `expected occluded status chip, got '${fA.status_chip}'`);
+
+    // 4. While occluded, running window_action on A shows background operating chip "后台运行中（已遮挡）" and zero visible frame!
+    const obsA = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(obsA.ok, true);
+    releaseOccAct = "ARMED";
+    const occActPromise = ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA.session_frame_generation,
+      element_ref: obsA.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA });
+    for (let i = 0; i < 40 && !occActEntered; i += 1) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(occActEntered, true);
+    fA = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bA.binding_id);
+    assert.equal(fA.visible_on_screen, false);
+    assert.ok(fA.status_chip && fA.status_chip.includes("后台运行中（已遮挡）"), `expected occluded operating chip, got '${fA.status_chip}'`);
+    releaseOccAct();
+    releaseOccAct = null;
+    await occActPromise;
+
+    // 5. Uncover Window A -> border restores cleanly & status chip clears!
+    liveState[5101].visible_on_screen = true;
+    liveState[5101].visibility_reason = "visible";
+    await new Promise((r) => setTimeout(r, 70));
+    fA = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bA.binding_id);
+    assert.equal(fA.visible_on_screen, true);
+    assert.equal(fA.status_chip, null);
+
+    // 6. Minimize Window B -> B's border hides and shows "AI #2 已最小化"
+    liveState[5102].visible_on_screen = false;
+    liveState[5102].visibility_reason = "window_minimized_or_offscreen";
+    await new Promise((r) => setTimeout(r, 70));
+    let fB = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bB.binding_id);
+    assert.equal(fB.visible_on_screen, false);
+    assert.ok(fB.status_chip && fB.status_chip.includes("已最小化"), `expected minimized status chip, got '${fB.status_chip}'`);
+
+    // 7. Human clicks Window A during A's action -> ONLY A is preempted & A's border clears; B stays bound!
+    const obsA2 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    releaseTakeoverAct = "ARMED";
+    const takeActP = ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA2.session_frame_generation,
+      element_ref: obsA2.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA });
+    for (let i = 0; i < 40 && !takeoverActEntered; i += 1) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(takeoverActEntered, true);
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_button",
+      eventTimeTargetProven: true,
+      fgWindow: { pid: 9999, window_id: 9999, valid: true },
+      hitWindow: { pid: 8101, window_id: 5101, valid: true },
+    });
+    emitEvent({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 15, retryAfterMs: 1500 });
+    const takeRes = await takeActP;
+    assert.equal(takeRes.ok, false);
+    assert.equal(takeRes.errorCode, "human_window_priority");
+    const afterTakeover = ctrl.getWindowFramesSnapshotInternal();
+    assert.equal(afterTakeover.frames.find((f) => f.binding_id === bA.binding_id), undefined, "Preempted A's border MUST clear");
+    assert.ok(afterTakeover.frames.find((f) => f.binding_id === bB.binding_id), "Unaffected B's frame/chip MUST remain alive");
+
+    // 8. Close Window B -> tracker detects window_closed and clears B's border/chip & Display 1 stop_only HUD immediately!
+    liveState[5102].exists = false;
+    liveState[5102].visible_on_screen = false;
+    liveState[5102].visibility_reason = "window_closed";
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0);
+    assert.equal(ctrl.getActiveHudDisplaysInternal().includes("1"), false, "Display 1 stop_only HUD clears immediately on Window B close");
+    // Display 2 kept one-shot preempt_grace Emergency Stop for A's human takeover; after grace expires, all HUDs clear!
+    await new Promise((r) => setTimeout(r, 260));
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
+
+    // Unbind remaining session records -> tracker MUST stop completely (zero idle polling!)
+    await ctrl.execCommand("unbind_window", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    await ctrl.execCommand("unbind_window", { binding_id: bB.binding_id }, { sessionOwner: ownerB });
+    const callsAfterUnbind = visQueryCalls;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(visQueryCalls, callsAfterUnbind, "Tracker MUST stop completely once 0 product bindings remain");
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Real computerUseCursorPreload.js DOM rendering for window-scoped frames & status chips + macos.mm QueryWindowsVisibilityApi static contract", () => {
+  const vm = require("node:vm");
+  const preloadSrc = fs.readFileSync(path.resolve(__dirname, "..", "bridge", "computerUseCursorPreload.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.resolve(__dirname, "..", "bridge", "computer-use-cursor.html"), "utf8");
+  const macosMmSrc = fs.readFileSync(path.resolve(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+
+  // 1. HTML strict CSP & window-frame/status-dock markup
+  assert.ok(htmlSrc.includes("script-src 'none'"), "cursor/frame overlay HTML MUST keep script-src 'none'");
+  assert.ok(htmlSrc.includes('id="session-window-frames-layer"'));
+  assert.ok(htmlSrc.includes('id="session-status-dock"'));
+  assert.ok(htmlSrc.includes(".session-window-frame.phase-bound"));
+  assert.ok(htmlSrc.includes(".session-window-frame.phase-operating"));
+
+  // 2. macos.mm native occlusion & geometry query static contract
+  assert.ok(macosMmSrc.includes("QueryWindowsVisibilityApi"));
+  assert.ok(macosMmSrc.includes('"queryWindowsVisibility"'));
+  assert.ok(macosMmSrc.includes("SnapshotOnScreenLayer0Windows()"));
+  assert.ok(macosMmSrc.includes("CGRectIntersection"));
+  assert.ok(macosMmSrc.includes('"window_occluded"'));
+  assert.ok(macosMmSrc.includes('"window_minimized_or_offscreen"'));
+  assert.ok(macosMmSrc.includes('"window_closed"'));
+
+  // 3. Execute real computerUseCursorPreload.js against a lightweight fake DOM to verify DOM sync!
+  const makeEl = (tag, id = "") => {
+    const classes = new Set();
+    const styleProps = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      dataset: {},
+      children: [],
+      textContent: "",
+      style: {
+        setProperty: (k, v) => styleProps.set(k, String(v)),
+        getPropertyValue: (k) => styleProps.get(k) || "",
+      },
+      attributes: new Map(),
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+        if (k === "class") this.className = String(v);
+      },
+      removeAttribute(k) {
+        this.attributes.delete(k);
+      },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      appendChild(child) { child.parentNode = el; el.children.push(child); return child; },
+      remove() {
+        if (!el.parentNode) return;
+        const idx = el.parentNode.children.indexOf(el);
+        if (idx >= 0) el.parentNode.children.splice(idx, 1);
+        el.parentNode = null;
+      },
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : "";
+        return el.children.find((c) => cls && c.classList.contains(cls)) || null;
+      },
+      offsetWidth: 100,
+    };
+    return el;
+  };
+
+  const elementsById = {
+    "ai-cursor": makeEl("div", "ai-cursor"),
+    "ripple": makeEl("div", "ripple"),
+    "session-pointers-layer": makeEl("div", "session-pointers-layer"),
+    "session-window-frames-layer": makeEl("div", "session-window-frames-layer"),
+    "session-status-dock": makeEl("div", "session-status-dock"),
+  };
+  const ipcHandlers = new Map();
+  const domReadyCbs = [];
+  const fakeWindow = {
+    addEventListener: (ev, fn) => {
+      if (ev === "DOMContentLoaded" && typeof fn === "function") domReadyCbs.push(fn);
+    },
+  };
+  const fakeDocument = {
+    getElementById: (id) => elementsById[id] || null,
+    createElement: (tag) => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+  };
+
+  const sandbox = {
+    window: fakeWindow,
+    document: fakeDocument,
+    require: (mod) => {
+      if (mod === "electron") {
+        return {
+          ipcRenderer: {
+            on: (ch, fn) => ipcHandlers.set(ch, fn),
+          },
+        };
+      }
+      throw new Error(`unexpected require: ${mod}`);
+    },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(preloadSrc, sandbox, { filename: "computerUseCursorPreload.js" });
+  for (const fn of domReadyCbs) fn();
+  const syncHandler = ipcHandlers.get("computer-use:pointers:sync");
+  assert.equal(typeof syncHandler, "function");
+
+  // Render 2 window-scoped frames (partially-occluded explicit edge_segments + full_rect operating) + 1 occluded status chip
+  syncHandler(null, {
+    pointers: [],
+    frames: [
+      {
+        frameId: "frame_slot_1",
+        slotNumber: 1,
+        accentColor: "#0ea5e9",
+        renderMode: "edge_segments",
+        x: 100,
+        y: 80,
+        width: 600,
+        height: 420,
+        phase: "bound",
+        badge: "AI #1 · 已绑定",
+        badgeAnchor: { x: 420, y: 88 },
+        strokeSegments: [
+          { edge: "top", x: 320, y: 80, length: 380 },
+          { edge: "right", x: 700, y: 80, length: 420 },
+          { edge: "bottom", x: 100, y: 500, length: 600 },
+        ],
+        glowSegments: [
+          { edge: "top", x: 320, y: 80, length: 380 },
+          { edge: "right", x: 700, y: 80, length: 420 },
+        ],
+      },
+      {
+        frameId: "frame_slot_2",
+        slotNumber: 2,
+        accentColor: "#10b981",
+        renderMode: "full_rect",
+        x: 760,
+        y: 120,
+        width: 520,
+        height: 380,
+        phase: "operating",
+        badge: "AI #2 · 点击",
+        badgeAnchor: { x: 770, y: 128 },
+        strokeSegments: [],
+        glowSegments: [],
+      },
+    ],
+    statusChips: [
+      { chipId: "chip_slot_3", slotNumber: 3, accentColor: "#F59E0B", text: "AI #3 已遮挡" },
+    ],
+    dockOffset: { bottom: 64, left: 20 },
+  });
+
+  const framesLayer = elementsById["session-window-frames-layer"];
+  const statusDock = elementsById["session-status-dock"];
+  assert.equal(framesLayer.children.length, 2);
+  assert.equal(framesLayer.children[0].classList.contains("phase-bound"), true);
+  assert.equal(framesLayer.children[0].classList.contains("mode-edge-segments"), true);
+  assert.equal(framesLayer.children[0].dataset.renderMode, "edge_segments");
+  assert.equal(framesLayer.children[0].querySelector(".window-frame-badge").textContent, "AI #1 · 已绑定");
+  assert.equal(framesLayer.children[0].querySelector(".window-frame-badge").style.left, "420px");
+  // Verify explicit exposed-edge SVG rects drawn ONLY for exposed segments (2 glow + 3 stroke = 5 rects, ZERO mask!)
+  const svg1 = framesLayer.children[0].querySelector(".window-frame-svg");
+  assert.ok(svg1);
+  const segGroup1 = svg1.children[1];
+  assert.equal(segGroup1.classList.contains("frame-segments-group"), true);
+  assert.equal(segGroup1.children.length, 5, "Explicitly draws 2 glow + 3 stroke exposed edge segments with zero covered segments");
+  assert.equal(segGroup1.children.filter((c) => c.getAttribute("data-edge") === "left").length, 0, "Covered left edge MUST NOT be drawn");
+  const topStroke = segGroup1.children.find((c) => c.classList.contains("edge-stroke-seg") && c.getAttribute("data-edge") === "top");
+  assert.equal(topStroke.getAttribute("x"), "320");
+  assert.equal(topStroke.getAttribute("width"), "380");
+
+  assert.equal(framesLayer.children[1].classList.contains("phase-operating"), true);
+  assert.equal(framesLayer.children[1].classList.contains("mode-full-rect"), true);
+  assert.equal(framesLayer.children[1].style.transform, "translate3d(760px, 120px, 0)");
+  assert.equal(framesLayer.children[1].style.width, "520px");
+  assert.equal(framesLayer.children[1].style.height, "380px");
+  assert.equal(framesLayer.children[1].querySelector(".window-frame-badge").textContent, "AI #2 · 点击");
+  assert.equal(statusDock.children.length, 1);
+  assert.equal(statusDock.style.bottom, "64px");
+  assert.equal(statusDock.children[0].children[1].textContent, "AI #3 已遮挡");
+
+  // Verify 1px/2px/5px exposed edge segments render cleanly in preload with exact maxThickness clamping & rx=0 on narrow slivers
+  syncHandler(null, {
+    pointers: [],
+    frames: [
+      {
+        frameId: "frame_slot_1",
+        slotNumber: 1,
+        accentColor: "#0ea5e9",
+        renderMode: "edge_segments",
+        x: 100,
+        y: 100,
+        width: 500,
+        height: 400,
+        phase: "operating",
+        badge: "AI #1 · 点击",
+        badgeAnchor: null,
+        strokeSegments: [
+          { edge: "top", x: 599, y: 100, length: 1, maxThickness: 1 },
+          { edge: "right", x: 600, y: 100, length: 400, maxThickness: 2 },
+          { edge: "bottom", x: 595, y: 500, length: 5, maxThickness: 3.5 },
+        ],
+        glowSegments: [],
+      },
+    ],
+    statusChips: [],
+    dockOffset: { bottom: 64, left: 20 },
+  });
+  const segGroupThin = framesLayer.children[0].querySelector(".window-frame-svg").children[1];
+  assert.equal(segGroupThin.children.length, 3, "1px, 2px, and 5px segments MUST all render in DOM");
+  assert.equal(segGroupThin.children[0].getAttribute("width"), "1");
+  assert.equal(segGroupThin.children[0].getAttribute("height"), "1");
+  assert.equal(segGroupThin.children[0].getAttribute("rx"), "0");
+  assert.equal(segGroupThin.children[1].getAttribute("x"), "598", "2px right-edge stroke stays strictly inside [598..600] (0px spill!)");
+  assert.equal(segGroupThin.children[1].getAttribute("width"), "2");
+  assert.equal(segGroupThin.children[2].getAttribute("width"), "5");
+
+  // Unbind slot 1 -> ONLY slot 1 removed, slot 2 stays intact!
+  syncHandler(null, {
+    pointers: [],
+    frames: [
+      { frameId: "frame_slot_2", slotNumber: 2, accentColor: "#10b981", renderMode: "full_rect", x: 760, y: 120, width: 520, height: 380, phase: "bound", badge: "AI #2 · 已绑定", strokeSegments: [], glowSegments: [] },
+    ],
+    statusChips: [],
+    dockOffset: { bottom: 64, left: 20 },
+  });
+  assert.equal(framesLayer.children.length, 1);
+  assert.equal(framesLayer.children[0].dataset.frameId, "frame_slot_2");
+  assert.equal(framesLayer.children[0].classList.contains("phase-bound"), true);
+  assert.equal(statusDock.children.length, 0);
+
+  // Additional macos.mm static contracts for exact 1D edge-segment occlusion (ZERO area-ratio or 6px/4px cutoff!)
+  assert.ok(macosMmSrc.includes("EvaluateWindowVisibilityWithOccluders"));
+  assert.ok(macosMmSrc.includes("SubtractIntervals1D"));
+  assert.ok(macosMmSrc.includes("ComputeVisibleEdgeSegments"));
+  assert.ok(!macosMmSrc.includes("visibleRatio < 0.15"), "MUST NOT use an area-ratio cutoff (like 15%) to hide exposed edges");
+  assert.ok(!macosMmSrc.includes("exposedLen < 6.0"), "MUST NOT hide non-zero exposed edges with a 6px cutoff");
+  assert.ok(macosMmSrc.includes('"max_thickness"'), "Native edge segments MUST report exact inward max_thickness to prevent narrow-strip spill");
+  assert.ok(macosMmSrc.includes('"partially_occluded"'));
+  assert.ok(macosMmSrc.includes('"visible_edge_segments"'));
+  assert.ok(macosMmSrc.includes('"glow_edge_segments"'));
+  assert.ok(macosMmSrc.includes('"window_visible_edge_segments"'));
+  assert.ok(macosMmSrc.includes('"occluder_rects"'));
+  assert.ok(macosMmSrc.includes('"window_occluder_rects"'));
+  assert.ok(macosMmSrc.includes('"ax_novalue_target_win_focused"'));
+  assert.ok(macosMmSrc.includes('"native_signal_pointer_hit"'));
+  assert.ok(macosMmSrc.includes('SetPropString(env, item, "visibility_reason", w.visibilityReason)'));
+  assert.ok(macosMmSrc.includes('napi_set_named_property(env, obj, "windows", arr)'));
+});
+
+test("Native windows-key contract, simultaneous dual partially-overlapping borders, privacy-safe screen_info summary, and human_window_priority takeover_diagnostic", async () => {
+  const dualScreen = new EventEmitter();
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea: { x: 0, y: 25, width: 1512, height: 900 }, scaleFactor: 2, rotation: 0 };
+  const disp2 = { id: 2, bounds: { x: 1512, y: 0, width: 1920, height: 1080 }, workArea: { x: 1512, y: 25, width: 1920, height: 1000 }, scaleFactor: 1, rotation: 0 };
+  dualScreen.getAllDisplays = () => [disp1, disp2];
+  dualScreen.getPrimaryDisplay = () => disp1;
+  dualScreen.getCursorScreenPoint = () => ({ x: 400, y: 300 });
+
+  const createdWins = [];
+  class OverlapMockWin {
+    constructor(opts = {}) {
+      this.opts = opts;
+      this.title = opts.title || "";
+      this._visible = false;
+      this._destroyed = false;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.setBoundsCalls = [];
+      this.sent = [];
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+      createdWins.push(this);
+    }
+    loadFile() {
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; this.setBoundsCalls.push({ ...b }); }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() { this._visible = true; }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this._visible = false; }
+  }
+
+  let enabled = true;
+  let monitorGen = 0;
+  let currentFg = { pid: 9999, app_name: "FlopsDesktop", window_id: 9999, valid: true };
+  let nativeActionOverride = null;
+
+  // Device Hub (6101) & Chrome (6102) partially overlap each other on Display 1 (30% overlap -> 70% visible!)
+  const liveVis = {
+    6101: {
+      pid: 9101,
+      window_id: 6101,
+      exists: true,
+      visible_on_screen: true,
+      visibility_reason: "partially_occluded",
+      visible_ratio: 0.72,
+      bounds: { x: 100, y: 100, width: 600, height: 420 },
+      occluder_rects: [{ x: 100, y: 100, width: 220, height: 260 }], // covers top-left corner -> badge slides to top-right!
+    },
+    6102: {
+      pid: 9102,
+      window_id: 6102,
+      exists: true,
+      visible_on_screen: true,
+      visibility_reason: "visible",
+      visible_ratio: 1.0,
+      bounds: { x: 480, y: 140, width: 640, height: 460 },
+      occluder_rects: [],
+    },
+  };
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    BrowserWindow: OverlapMockWin,
+    screen: dualScreen,
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    windowFrameTrackIntervalMs: 25,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+    },
+    backendOverride: () => ({
+      platform: "darwin",
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true },
+        screenRecording: { granted: true },
+        listenerHealthy: true,
+        faultListenerLost: false,
+        secureInputActive: false,
+        sessionLocked: false,
+        controlEpoch: 1,
+        cooldownRemainingMs: 0,
+        foregroundWindow: currentFg,
+      }),
+      startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+      stopMonitor: async () => ({ ok: true }),
+      getForegroundWindow: async () => currentFg,
+      cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      supportsConcurrentDirectUi: () => true,
+      supportsWindowDirectUi: () => true,
+      readMonotonicClockInternal: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "5000000000" }),
+      setScopedTakeoverWatch: () => ({ ok: true }),
+      drainTakeoverSignals: async ({ activateWatch = false }) => {
+        if (activateWatch) monitorGen += 1;
+        return { ok: true, monitorGen, nextSeq: 0, overflowed: false, monitorGenMismatch: false, signals: [] };
+      },
+      listWindows: async () => ({
+        ok: true,
+        axTrusted: true,
+        screenRecordingGranted: true,
+        filteredSensitiveCount: 0,
+        windows: Object.values(liveVis).map((w) => ({
+          window_id: w.window_id,
+          pid: w.pid,
+          app_name: w.window_id === 6101 ? "SecretDeviceHub" : "SecretChromeApp",
+          bundle_id: "com.test.app",
+          title: w.window_id === 6101 ? "Private DH Title" : "Private Chrome Tab",
+          is_on_screen: true,
+          bounds: w.bounds,
+        })),
+      }),
+      // Intentionally return EXACT native macos.mm shape { ok: true, windows: [...] } WITHOUT .results!
+      queryWindowsVisibility: async ({ targets }) => ({
+        ok: true,
+        windows: targets.map((t) => ({ ...liveVis[t.windowId] })),
+      }),
+      captureWindow: async (p) => ({ ok: true, base64: "iVBORw0KGgo=", mime_type: "image/png", window_id: p.windowNumber, pid: p.pid, logical_width: 600, logical_height: 420 }),
+      inspectWindowAxTree: async (p) => {
+        const w = liveVis[p.windowNumber];
+        return {
+          ok: true,
+          pid: p.pid,
+          window_id: p.windowNumber,
+          window_title: "Private Title",
+          window_bounds: w.bounds,
+          window_visible_on_screen: w.visible_on_screen,
+          window_visibility_reason: w.visibility_reason,
+          window_occluder_rects: w.occluder_rects,
+          direct_ui_capable: true,
+          truncated: false,
+          secure_fields_redacted: 0,
+          nodes: [
+            {
+              path: [0],
+              depth: 1,
+              role: "AXButton",
+              identifier: `reload-${p.windowNumber}`,
+              title: "Reload",
+              enabled: true,
+              focused: false,
+              secure: false,
+              frame: { x: 40, y: 40, screen_x: w.bounds.x + 40, screen_y: w.bounds.y + 40, width: 60, height: 24, visible_on_screen: true, visibility_reason: "visible" },
+              supported_actions: ["press"],
+            },
+          ],
+        };
+      },
+      performScopedAxAction: async (p) => {
+        if (nativeActionOverride) return nativeActionOverride(p);
+        return { ok: true, dispatched: true, changed: true, outcomeState: "verified", sideEffectPossible: true, retrySafe: false };
+      },
+      cancelScopedDirectUi: async () => ({ ok: true, matched: true }),
+      destroy: () => {},
+    }),
+  });
+
+  const ownerDH = { account_id: "acct_secret_dh", conversation_id: "conv_secret_dh" };
+  const ownerCh = { account_id: "acct_secret_ch", conversation_id: "conv_secret_ch" };
+
+  try {
+    // 1. Bind BOTH partially-overlapping windows -> BOTH frames render simultaneously with distinct high-contrast colors!
+    const bDH = await ctrl.execCommand("bind_window", { pid: 9101, window_id: 6101 }, { sessionOwner: ownerDH });
+    const bCh = await ctrl.execCommand("bind_window", { pid: 9102, window_id: 6102 }, { sessionOwner: ownerCh });
+    assert.equal(bDH.ok, true);
+    assert.equal(bCh.ok, true);
+    assert.equal(bDH.window_border.visible_on_screen, true, "Partially overlapped Device Hub MUST stay visible (clipped, not vanished!)");
+    assert.equal(bDH.window_border.visibility_reason, "partially_occluded");
+    assert.equal(bDH.window_border.occluder_count, 1);
+    assert.equal(bCh.window_border.visible_on_screen, true);
+    assert.equal(bDH.window_border.accent_color, "#0ea5e9");
+    assert.equal(bCh.window_border.accent_color, "#10b981");
+
+    // Verify overlay IPC payload sent BOTH frames simultaneously with frame-local occluderRects & uncovered badgeCorner!
+    const ptrWin = createdWins.find((w) => w.title.includes("Independent AI Pointers"));
+    assert.ok(ptrWin);
+    assert.ok(ptrWin.setBoundsCalls.length >= 1, "Overlay window stabilizes bounds via setBounds after creation");
+    assert.equal(ptrWin.opts.fullscreenable, false);
+    const lastSync = ptrWin.sent[ptrWin.sent.length - 1].payload;
+    assert.equal(lastSync.frames.length, 2, "BOTH windows rendered simultaneously in the same overlay frame");
+    const dhFrameIpc = lastSync.frames.find((f) => f.slotNumber === 1);
+    assert.equal(dhFrameIpc.renderMode, "edge_segments", "Partially occluded window draws explicit exposed edge segments");
+    assert.ok(dhFrameIpc.strokeSegments.length >= 3, "Exposed top/bottom/left-lower/right segments present");
+    // Top edge [100..700] minus occluder [100..320] => ONLY [320..700] (length 380)!
+    const dhTopSeg = dhFrameIpc.strokeSegments.find((s) => s.edge === "top");
+    assert.deepEqual(dhTopSeg, { edge: "top", x: 320, y: 100, length: 380, maxThickness: 4 });
+    // Badge MUST NOT overlap the occluder [100..320, 100..360]!
+    assert.ok(dhFrameIpc.badgeAnchor && dhFrameIpc.badgeAnchor.x >= 320, "Badge slides away from top-left occluder");
+
+    // Verify screen_info exposes privacy-safe window_borders_summary proving 2 concurrent visible frames!
+    const info = await ctrl.execCommand("screen_info", {}, { sessionOwner: ownerDH });
+    assert.equal(info.window_borders_summary.tracked_frame_count, 2);
+    assert.equal(info.window_borders_summary.visible_frame_count, 2);
+    const summaryStr = JSON.stringify(info.window_borders_summary);
+    for (const secret of ["acct_secret_dh", "conv_secret_ch", "SecretDeviceHub", "Private Chrome Tab", bDH.binding_id, bCh.binding_id]) {
+      assert.equal(summaryStr.includes(secret), false, `screen_info window_borders_summary must NEVER leak '${secret}'`);
+    }
+
+    // Verify live tracker consumes native { windows: [...] } shape (move Chrome -> bounds update!)
+    liveVis[6102].bounds = { x: 520, y: 160, width: 700, height: 500 };
+    await new Promise((r) => setTimeout(r, 70));
+    const chFrameAfterTrack = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bCh.binding_id);
+    assert.deepEqual(chFrameAfterTrack.bounds, { x: 520, y: 160, width: 700, height: 500 });
+
+    // 2. human_window_priority diagnostic — Case A: Chrome IS live foreground window (same_window, zero physical input!)
+    const obsCh = await ctrl.execCommand("window_observe", { binding_id: bCh.binding_id }, { sessionOwner: ownerCh });
+    assert.equal(obsCh.ok, true);
+    currentFg = { pid: 9102, app_name: "SecretChromeApp", window_id: 6102, valid: true };
+    const rejSameWin = await ctrl.execCommand("window_action", {
+      binding_id: bCh.binding_id,
+      expected_session_frame_generation: obsCh.session_frame_generation,
+      element_ref: obsCh.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerCh });
+    assert.equal(rejSameWin.ok, false);
+    assert.equal(rejSameWin.dispatched, false);
+    assert.equal(rejSameWin.errorCode, "human_window_priority");
+    assert.equal(rejSameWin.takeover_diagnostic.stage, "js_init_drain_live_fg");
+    assert.equal(rejSameWin.takeover_diagnostic.trigger_source, "live_foreground");
+    assert.equal(rejSameWin.takeover_diagnostic.collision, "same_window");
+    assert.equal(rejSameWin.takeover_diagnostic.target_is_frontmost_pid, true);
+    assert.equal(rejSameWin.takeover_diagnostic.fg_window_id_known, true);
+
+    // 3. human_window_priority diagnostic — Case B: Same PID Chrome foreground with unresolved window_id: 0 (ambiguous_same_pid)
+    currentFg = { pid: 9102, app_name: "SecretChromeApp", window_id: 0, valid: true };
+    const rejAmbig = await ctrl.execCommand("window_action", {
+      binding_id: bCh.binding_id,
+      expected_session_frame_generation: obsCh.session_frame_generation,
+      element_ref: obsCh.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerCh });
+    assert.equal(rejAmbig.errorCode, "human_window_priority");
+    assert.equal(rejAmbig.takeover_diagnostic.collision, "ambiguous_same_pid");
+    assert.equal(rejAmbig.takeover_diagnostic.fg_window_id_known, false);
+
+    // 4. human_window_priority diagnostic — Case C: Native worker kAXErrorNoValue target_win_focused
+    currentFg = { pid: 9999, app_name: "FlopsDesktop", window_id: 9999, valid: true };
+    nativeActionOverride = () => ({
+      ok: false,
+      dispatched: false,
+      changed: false,
+      sideEffectPossible: false,
+      retrySafe: true,
+      errorCode: "human_window_priority",
+      error: "Human currently focuses this exact target window; yielding to human priority.",
+      diagnosticStage: "native_worker_focused_app",
+      diagnosticAxError: "ax_novalue_target_win_focused",
+    });
+    const rejNative = await ctrl.execCommand("window_action", {
+      binding_id: bCh.binding_id,
+      expected_session_frame_generation: obsCh.session_frame_generation,
+      element_ref: obsCh.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerCh });
+    assert.equal(rejNative.errorCode, "human_window_priority");
+    assert.equal(rejNative.takeover_diagnostic.stage, "native_worker_focused_app");
+    assert.equal(rejNative.takeover_diagnostic.trigger_source, "native_focus_check");
+    assert.equal(rejNative.takeover_diagnostic.native_diag_code, "ax_novalue_target_win_focused");
+
+    // Verify ZERO sensitive strings leaked into takeover_diagnostic!
+    const diagStr = JSON.stringify([rejSameWin.takeover_diagnostic, rejAmbig.takeover_diagnostic, rejNative.takeover_diagnostic]);
+    for (const secret of ["SecretChromeApp", "Private Chrome Tab", "9102", "acct_secret_ch"]) {
+      assert.equal(diagStr.includes(secret), false, `takeover_diagnostic must NEVER leak '${secret}'`);
+    }
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Chrome slow AXPress tab-switch timeout diagnostics, zero blind retry, and safe post-timeout drain recovery", async () => {
+  const { normalizeWindowActionArgs } = require("../main/computerUseProtocol");
+  const macosMmSrc = fs.readFileSync(path.resolve(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+
+  // 1. Default window_action timeout upgraded to realistic bounded 2500ms (max 5000ms), while checkbox acceptance stays untouched
+  const parsedDefault = normalizeWindowActionArgs({
+    binding_id: "b1",
+    expected_session_frame_generation: "abc:b1:1",
+    element_ref: "el_1",
+    action: "press",
+  });
+  assert.equal(parsedDefault.ok, true);
+  assert.equal(parsedDefault.timeout_ms, 2500);
+  const parsedClamped = normalizeWindowActionArgs({
+    binding_id: "b1",
+    expected_session_frame_generation: "abc:b1:1",
+    element_ref: "el_1",
+    action: "press",
+    timeout_ms: 99999,
+  });
+  assert.equal(parsedClamped.timeout_ms, 5000);
+
+  // 2. Native macos.mm static contract for bounded dispatch timeout, pre-commit abort check, dispatchEndNs, and 120ms post-press readback cap
+  assert.ok(macosMmSrc.includes("ApplyAxRemainingTimeoutBounded(el.ref, deadlineMs, 4.5f)"));
+  assert.ok(macosMmSrc.includes("const uint64_t dispatchEndNs = NowUptimeRawNs();"));
+  assert.ok(macosMmSrc.includes('"dispatchEndNs"'));
+  assert.ok(macosMmSrc.includes("needsValueReadback ? 0.20f : 0.12f"));
+
+  // 3. Behavioral scenarios on REAL controller:
+  //    (a) Native kAXErrorCannotComplete after AXPress -> outcome_unknown, dispatched=true, retry_safe=false,
+  //        dispatch_error_code="kAXErrorCannotComplete", timeout_origin="native_ax_dispatch_error",
+  //        window_draining=false, timing_ms present, immediate window_observe sees action_draining=false & recovers cleanly!
+  //    (b) Hung native worker -> JS watchdog fires -> outcome_unknown, timeout_origin="js_watchdog_undrained",
+  //        window_draining=true; concurrent action rejected with control_busy; mid-drain observe reports action_draining=true;
+  //        late drain completion auto-bumps session_frame_generation so pre-drain observation is rejected (stale_session_frame_generation)
+  //        and fresh post-drain observe reports action_draining=false and unlocks safely!
+  let mode = "native_ax_err";
+  let releaseHung = null;
+  let hungEntered = false;
+  let tabTitle = "Flops Docs - Google Chrome";
+
+  const env = createWindowIndependentEnv({
+    windows: [
+      { window_id: 9601, pid: 32001, app_name: "Google Chrome", bundle_id: "com.google.Chrome", title: tabTitle, is_on_screen: true, bounds: { x: 80, y: 60, width: 1000, height: 700 } },
+    ],
+    axTreesByWinId: {
+      9601: {
+        ok: true,
+        pid: 32001,
+        window_id: 9601,
+        window_title: tabTitle,
+        window_bounds: { x: 80, y: 60, width: 1000, height: 700 },
+        window_visible_on_screen: true,
+        window_visibility_reason: "visible",
+        direct_ui_capable: true,
+        truncated: false,
+        secure_fields_redacted: 0,
+        nodes: [
+          {
+            path: [0, 1],
+            depth: 2,
+            role: "AXRadioButton",
+            title: "New Tab",
+            enabled: true,
+            focused: false,
+            secure: false,
+            supported_actions: ["press"],
+            frame: { x: 140, y: 12, screen_x: 220, screen_y: 72, width: 180, height: 32, visible_on_screen: true, visibility_reason: "visible" },
+          },
+        ],
+      },
+    },
+    actionHandler: async () => {
+      if (mode === "native_ax_err") {
+        // Simulate Chrome tab actually switching right as AXPress returns kAXErrorCannotComplete!
+        tabTitle = "New Tab - Google Chrome";
+        return {
+          ok: false,
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          errorCode: "outcome_unknown",
+          error: "AX action 'press' returned kAXErrorCannotComplete; side effects cannot be ruled out, do not retry blindly.",
+          outcomeState: "unknown",
+          dispatchErrorCode: "kAXErrorCannotComplete",
+          workerTiming: {
+            clockSource: "darwin_clock_uptime_raw_ns",
+            enterNs: "10000000000",
+            dispatchStartNs: "10240000000",
+            dispatchEndNs: "11490000000",
+            exitNs: "11500000000",
+          },
+        };
+      }
+      if (mode === "hung_watchdog") {
+        hungEntered = true;
+        await new Promise((r) => { releaseHung = r; });
+        return {
+          ok: true,
+          dispatched: true,
+          changed: true,
+          sideEffectPossible: true,
+          retrySafe: false,
+          outcomeState: "dispatched_ok",
+        };
+      }
+      return {
+        ok: true,
+        dispatched: true,
+        changed: true,
+        sideEffectPossible: true,
+        retrySafe: false,
+        outcomeState: "dispatched_ok",
+      };
+    },
+  });
+
+  const owner = { account_id: "acct_ch", conversation_id: "conv_ch_tab" };
+  try {
+    const bindRes = await env.ctrl.execCommand("bind_window", { pid: 32001, window_id: 9601 }, { sessionOwner: owner });
+    assert.equal(bindRes.ok, true);
+    const obs1 = await env.ctrl.execCommand("window_observe", { binding_id: bindRes.binding_id }, { sessionOwner: owner });
+    assert.equal(obs1.ok, true);
+    assert.equal(obs1.window.action_draining, false);
+
+    // (a) Native AX kAXErrorCannotComplete -> strict outcome_unknown + exact diagnostics + immediate re-observe recovery!
+    const actErr = await env.ctrl.execCommand("window_action", {
+      binding_id: bindRes.binding_id,
+      expected_session_frame_generation: obs1.session_frame_generation,
+      element_ref: obs1.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: owner });
+    assert.equal(actErr.ok, false);
+    assert.equal(actErr.dispatched, true);
+    assert.equal(actErr.side_effect_possible, true);
+    assert.equal(actErr.retry_safe, false, "MUST NOT allow blind retry on dispatched outcome_unknown");
+    assert.equal(actErr.errorCode, "outcome_unknown");
+    assert.equal(actErr.dispatch_error_code, "kAXErrorCannotComplete");
+    assert.equal(actErr.timeout_origin, "native_ax_dispatch_error");
+    assert.equal(actErr.recovery_guidance, "reobserve_before_next_action");
+    assert.equal(actErr.window_draining, false, "Native already exited -> window is NOT stuck draining");
+    assert.deepEqual(actErr.timing_ms, { total_ms: 1500, pre_dispatch_ms: 240, dispatch_ms: 1250 });
+
+    // Re-observe immediately succeeds & sees action_draining=false
+    const obs2 = await env.ctrl.execCommand("window_observe", { binding_id: bindRes.binding_id }, { sessionOwner: owner });
+    assert.equal(obs2.ok, true);
+    assert.equal(obs2.window.action_draining, false);
+
+    // (b) True hung native worker -> JS watchdog fires with bounded timeout (timeout_ms: 200 -> watchdog ~700ms)
+    mode = "hung_watchdog";
+    const hungRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindRes.binding_id,
+      expected_session_frame_generation: obs2.session_frame_generation,
+      element_ref: obs2.ui_tree.nodes[0].element_ref,
+      action: "press",
+      timeout_ms: 200,
+    }, { sessionOwner: owner });
+    assert.equal(hungEntered, true);
+    assert.equal(hungRes.ok, false);
+    assert.equal(hungRes.dispatched, true);
+    assert.equal(hungRes.retry_safe, false);
+    assert.equal(hungRes.errorCode, "outcome_unknown");
+    assert.equal(hungRes.timeout_origin, "js_watchdog_undrained");
+    assert.equal(hungRes.recovery_guidance, "wait_drain_and_reobserve");
+    assert.equal(hungRes.window_draining, true);
+
+    // Mid-drain: BOTH window_observe and window_action are strictly blocked with control_busy until native worker drains!
+    const obsMidDrain = await env.ctrl.execCommand("window_observe", { binding_id: bindRes.binding_id }, { sessionOwner: owner });
+    assert.equal(obsMidDrain.ok, false);
+    assert.equal(obsMidDrain.errorCode, "control_busy");
+    assert.equal(obsMidDrain.window_draining, true);
+
+    const blockedWhileDraining = await env.ctrl.execCommand("window_action", {
+      binding_id: bindRes.binding_id,
+      expected_session_frame_generation: hungRes.session_frame_generation,
+      element_ref: obs2.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: owner });
+    assert.equal(blockedWhileDraining.ok, false);
+    assert.equal(blockedWhileDraining.dispatched, false);
+    assert.equal(blockedWhileDraining.errorCode, "control_busy");
+
+    // Release hung native worker -> late drain settles AND auto-bumps frameSeq so pre-drain gen is invalidated!
+    mode = "ok";
+    releaseHung();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const staleAfterDrain = await env.ctrl.execCommand("window_action", {
+      binding_id: bindRes.binding_id,
+      expected_session_frame_generation: hungRes.session_frame_generation,
+      element_ref: obs2.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: owner });
+    assert.equal(staleAfterDrain.ok, false);
+    assert.equal(staleAfterDrain.dispatched, false);
+    assert.equal(staleAfterDrain.errorCode, "stale_frame_generation", "Late drain MUST bump session_frame_generation");
+
+    // Fresh post-drain observe reports action_draining=false and unlocks next action cleanly!
+    const obsPostDrain = await env.ctrl.execCommand("window_observe", { binding_id: bindRes.binding_id }, { sessionOwner: owner });
+    assert.equal(obsPostDrain.ok, true);
+    assert.equal(obsPostDrain.window.action_draining, false);
+    const nextOk = await env.ctrl.execCommand("window_action", {
+      binding_id: bindRes.binding_id,
+      expected_session_frame_generation: obsPostDrain.session_frame_generation,
+      element_ref: obsPostDrain.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: owner });
+    assert.equal(nextOk.ok, true);
+    assert.equal(nextOk.dispatched, true);
+  } finally {
+    if (typeof releaseHung === "function") releaseHung();
+    env.ctrl.destroy();
+  }
+});
+
+test("Edge-segment partial occlusion (5% narrow exposed strip, zero area cutoff, negative-origin multi-display straddling, target_point_occluded preserves border, full occlusion -> status chip)", () => {
+  const { createSessionPointerOverlayManager } = require("../main/computerUsePointers");
+
+  const overlayWins = [];
+  class SegMockWin {
+    constructor(opts = {}) {
+      this.opts = opts;
+      this._visible = false;
+      this._destroyed = false;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.sent = [];
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+      overlayWins.push(this);
+    }
+    loadFile() {
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() { this._visible = true; }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this._visible = false; }
+  }
+
+  // Dual displays with NEGATIVE origin on Display L: [-1920..0] and Display R: [0..1512]
+  const dispL = { display_id: "left", origin_x: -1920, origin_y: 0, logical_width: 1920, logical_height: 1080, is_primary: false };
+  const dispR = { display_id: "right", origin_x: 0, origin_y: 0, logical_width: 1512, logical_height: 982, is_primary: true };
+  const displays = [dispL, dispR];
+
+  const mgr = createSessionPointerOverlayManager({
+    BrowserWindow: SegMockWin,
+    platform: "darwin",
+    appRoot: path.resolve(__dirname, ".."),
+    isEnabled: () => true,
+    isDestroyed: () => false,
+  });
+
+  try {
+    // 1. 95%-covered background window (1000x800 at x=100, y=100) with ONLY a 50px right strip exposed [1050..1100]!
+    //    Center (600, 500) is buried AND exposed area is only 5% (< old 15% cutoff!), yet exposed edges MUST render!
+    const winBounds = { x: 100, y: 100, width: 1000, height: 800 };
+    const covering95 = [{ x: 100, y: 100, width: 950, height: 800 }];
+    const res5pct = mgr.updateSessionWindowFrame("bind_narrow", {
+      bounds: winBounds,
+      phase: "bound",
+      visibleOnScreen: true,
+      visibilityReason: "partially_occluded",
+      occluderRects: covering95,
+      displays,
+      preferredDisplay: dispR,
+    });
+    assert.equal(res5pct.visible_on_screen, true, "5% exposed edge strip MUST render partial border (NO 15% area cutoff!)");
+    assert.equal(res5pct.visibility_reason, "partially_occluded");
+    assert.equal(res5pct.visible_edge_segment_count, 3, "Exposed top(50px) + bottom(50px) + right(800px) segments");
+    assert.equal(res5pct.visible_edge_length_px, 900);
+
+    const rightWin = overlayWins.find((w) => w.bounds.x === 0);
+    const narrowPayload = rightWin.sent[rightWin.sent.length - 1].payload;
+    const narrowFrame = narrowPayload.frames.find((f) => f.slotNumber === 1);
+    assert.equal(narrowFrame.renderMode, "edge_segments");
+    assert.equal(narrowFrame.strokeSegments.filter((s) => s.edge === "left").length, 0, "Covered left edge MUST NOT be drawn");
+    assert.deepEqual(narrowFrame.strokeSegments.find((s) => s.edge === "top"), { edge: "top", x: 1050, y: 100, length: 50, maxThickness: 4 });
+    assert.deepEqual(narrowFrame.strokeSegments.find((s) => s.edge === "right"), { edge: "right", x: 1100, y: 100, length: 800, maxThickness: 4 });
+    assert.equal(narrowFrame.badgeAnchor, null, "Badge hides cleanly when 50px sliver is too narrow so it never pokes onto covering app");
+
+    // 1b. Ultra-narrow 1px, 2px, 3px, and 5px exposed edge segments MUST ALL render (ZERO 4px/6px cutoff!)
+    //     AND inward stroke maxThickness MUST clamp strictly to the exposed width (0px spill onto covering window!).
+    for (const exposedPx of [1, 2, 3, 5]) {
+      const stripRes = mgr.updateSessionWindowFrame(`bind_strip_${exposedPx}`, {
+        bounds: { x: 100, y: 100, width: 500, height: 400 }, // [100..600] x [100..500]
+        phase: "operating",
+        actionName: "press",
+        visibleOnScreen: true,
+        visibilityReason: "partially_occluded",
+        // Covering window covers [100 .. 600 - exposedPx], leaving ONLY a `${exposedPx}px` right strip exposed!
+        occluderRects: [{ x: 100, y: 100, width: 500 - exposedPx, height: 400 }],
+        displays,
+        preferredDisplay: dispR,
+      });
+      assert.equal(stripRes.visible_on_screen, true, `${exposedPx}px exposed edge strip MUST stay visible`);
+      assert.equal(stripRes.visibility_reason, "partially_occluded");
+      assert.equal(stripRes.visible_edge_segment_count, 3, `${exposedPx}px strip exposes top(${exposedPx}px) + bottom(${exposedPx}px) + right(400px)`);
+      const latestRight = rightWin.sent[rightWin.sent.length - 1].payload;
+      const f = latestRight.frames.find((fr) => fr.strokeSegments.some((s) => s.edge === "top" && s.length === exposedPx));
+      assert.ok(f, `Expected rendered frame containing ${exposedPx}px top exposed segment`);
+      const rightSeg = f.strokeSegments.find((s) => s.edge === "right");
+      assert.equal(rightSeg.length, 400);
+      assert.equal(rightSeg.maxThickness, Math.min(4, exposedPx), `${exposedPx}px strip MUST clamp inward thickness to <= ${exposedPx}px (0px spill onto covering app!)`);
+      mgr.clearSessionWindowFrame(`bind_strip_${exposedPx}`);
+    }
+
+    // 1c. Isolated single 1px-long exposed edge notch (total exposed edge = 1px across entire window!) -> STILL visible!
+    const notch1px = mgr.updateSessionWindowFrame("bind_notch_1px", {
+      bounds: { x: 100, y: 100, width: 500, height: 400 },
+      phase: "bound",
+      visibleOnScreen: true,
+      visibilityReason: "partially_occluded",
+      // Two occluders cover everything except a 1px gap at top edge x=[299..300], y=[100..102]
+      occluderRects: [
+        { x: 100, y: 100, width: 199, height: 400 },
+        { x: 300, y: 100, width: 300, height: 400 },
+        { x: 299, y: 102, width: 1, height: 398 },
+      ],
+      displays,
+      preferredDisplay: dispR,
+    });
+    assert.equal(notch1px.visible_on_screen, true, "Even a single 1px exposed edge segment MUST remain visible (no 4px/6px floor!)");
+    assert.equal(notch1px.visible_edge_segment_count, 1);
+    assert.equal(notch1px.visible_edge_length_px, 1);
+    mgr.clearSessionWindowFrame("bind_notch_1px");
+
+    // 2. Window straddling negative-origin Display L [-1920..0] & Display R [0..1512], partially covered on Display R!
+    const straddleRes = mgr.updateSessionWindowFrame("bind_straddle", {
+      bounds: { x: -400, y: 120, width: 800, height: 500 }, // [-400..400] x [120..620]
+      phase: "operating",
+      actionName: "press",
+      visibleOnScreen: true,
+      visibilityReason: "partially_occluded",
+      occluderRects: [{ x: 100, y: 120, width: 300, height: 500 }], // covers right 300px on Display R
+      displays,
+      preferredDisplay: dispL,
+    });
+    assert.equal(straddleRes.visible_on_screen, true);
+    assert.deepEqual(straddleRes.display_ids.sort(), ["left", "right"], "Straddling window splits exposed edge segments across BOTH displays");
+    const leftWin = overlayWins.find((w) => w.bounds.x === -1920);
+    assert.ok(leftWin, "Negative-origin Display L created its own overlay window");
+    const leftFrame = leftWin.sent[leftWin.sent.length - 1].payload.frames.find((f) => f.slotNumber === straddleRes.slot_number);
+    // Display L local X for [-400..0] is [1520..1920] (length 400)!
+    assert.deepEqual(leftFrame.strokeSegments.find((s) => s.edge === "top"), { edge: "top", x: 1520, y: 120, length: 400, maxThickness: 4 });
+    assert.deepEqual(leftFrame.strokeSegments.find((s) => s.edge === "left"), { edge: "left", x: 1520, y: 120, length: 500, maxThickness: 4 });
+    // Display R local X for [0..100] (covered from 100..400) has top/bottom length 100 and NO right edge!
+    const rightStraddle = rightWin.sent[rightWin.sent.length - 1].payload.frames.find((f) => f.slotNumber === straddleRes.slot_number);
+    assert.deepEqual(rightStraddle.strokeSegments.find((s) => s.edge === "top"), { edge: "top", x: 0, y: 120, length: 100, maxThickness: 4 });
+    assert.equal(rightStraddle.strokeSegments.filter((s) => s.edge === "right").length, 0, "Covered right edge on Display R MUST NOT be drawn");
+
+    // 3. Complete occlusion (all 4 edges 100% covered) -> hides border completely & shows bottom-left status chip!
+    const fullOcc = mgr.updateSessionWindowFrame("bind_narrow", {
+      bounds: winBounds,
+      phase: "bound",
+      visibleOnScreen: true,
+      visibilityReason: "partially_occluded",
+      occluderRects: [{ x: 80, y: 80, width: 1040, height: 840 }],
+      displays,
+      preferredDisplay: dispR,
+    });
+    assert.equal(fullOcc.visible_on_screen, false, "100%-covered window MUST hide border");
+    assert.equal(fullOcc.visibility_reason, "window_occluded");
+    assert.ok(fullOcc.status_chip && fullOcc.status_chip.includes("已遮挡"));
+  } finally {
+    mgr.destroy();
+  }
+});
+
+test("P0 js_watchdog_undrained fix: macOS backend queryWindowsVisibility avoids main-thread getStatus, preserves 5000ms cap, +1000ms watchdog headroom, and exposes privacy-safe last_late_drain", async () => {
+  const { createMacosComputerUseBackend } = require("../main/computerUseMacos");
+
+  let getStatusCalls = 0;
+  let capturedNativeTimeoutMs = null;
+  const fakeAddon = {
+    abiVersion: 2,
+    setEventCallback: () => {},
+    startMonitor: async () => ({ ok: true }),
+    getStatus: () => {
+      getStatusCalls += 1;
+      return {
+        ok: true,
+        abiVersion: 2,
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        listenerHealthy: true,
+        faultListenerLost: false,
+        sessionLocked: false,
+        secureInputActive: false,
+      };
+    },
+    queryWindowsVisibility: async ({ targets }) => ({
+      ok: true,
+      windows: targets.map((t) => ({
+        pid: t.pid,
+        window_id: t.windowId,
+        exists: true,
+        visible_on_screen: true,
+        visibility_reason: "visible",
+        bounds: { x: 100, y: 100, width: 600, height: 400 },
+        visible_edge_segments: [],
+        glow_edge_segments: [],
+        occluder_rects: [],
+      })),
+    }),
+    performScopedAxAction: async (args) => {
+      capturedNativeTimeoutMs = args.timeoutMs;
+      return { ok: true, dispatched: true, changed: true, outcomeState: "dispatched_ok" };
+    },
+    cancelScopedDirectUi: () => ({ ok: true }),
+    drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, signals: [] }),
+    readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000000" }),
+  };
+
+  const macBackend = createMacosComputerUseBackend({
+    addonPath: "/fake/computer_use.node",
+    loadAddon: () => fakeAddon,
+  });
+
+  // 1. Repeated 180ms tracker ticks via queryWindowsVisibility MUST make ZERO getStatus() calls on the main thread!
+  for (let i = 0; i < 5; i++) {
+    const qRes = await macBackend.queryWindowsVisibility({
+      targets: [{ pid: 29481, windowId: 8467 }],
+      excludeWindowIds: [9001],
+    });
+    assert.equal(qRes.ok, true);
+    assert.equal(qRes.windows.length, 1);
+  }
+  assert.equal(getStatusCalls, 0, "queryWindowsVisibility MUST NOT call addon.getStatus() (which runs synchronous main-thread AX)");
+
+  // 2. performScopedAxAction honors up to 5000ms timeout (previously clamped to 3000ms!)
+  const actRes = await macBackend.performScopedAxAction({
+    operationId: "wui_cap_test",
+    targetKey: "win:29481:8467",
+    pid: 29481,
+    windowNumber: 8467,
+    elementPath: [0, 1],
+    action: "press",
+    timeoutMs: 4500,
+    baselineSignalSeq: 0,
+    baselineMonitorGen: 1,
+  });
+  assert.equal(actRes.ok, true);
+  assert.equal(capturedNativeTimeoutMs, 4500, "macOS backend must pass through timeoutMs up to 5000ms");
+  macBackend.destroy();
+
+  // 3. +1000ms JS watchdog headroom allows a native call settling at nativeTimeoutMs + 650ms to report real native AXError
+  //    instead of premature js_watchdog_undrained; AND a truly hung worker records privacy-safe last_late_drain!
+  let mode = "slow_native_settle";
+  let releaseHung = null;
+  const env = createWindowIndependentEnv({
+    windows: [
+      { window_id: 8467, pid: 29481, app_name: "Device Hub", bundle_id: "com.apple.dt.Devices", title: "SENSITIVE_TITLE_NEVER_IN_DRAIN", is_on_screen: true, bounds: { x: 100, y: 80, width: 800, height: 600 } },
+    ],
+    axTreesByWinId: {
+      8467: {
+        ok: true,
+        pid: 29481,
+        window_id: 8467,
+        window_title: "SENSITIVE_TITLE_NEVER_IN_DRAIN",
+        window_bounds: { x: 100, y: 80, width: 800, height: 600 },
+        window_visible_on_screen: true,
+        window_visibility_reason: "visible",
+        direct_ui_capable: true,
+        truncated: false,
+        secure_fields_redacted: 0,
+        nodes: [
+          {
+            path: [0, 1],
+            depth: 2,
+            role: "AXButton",
+            title: "Home",
+            enabled: true,
+            focused: false,
+            secure: false,
+            supported_actions: ["press"],
+            frame: { x: 20, y: 20, screen_x: 120, screen_y: 100, width: 60, height: 28, visible_on_screen: true, visibility_reason: "visible" },
+          },
+        ],
+      },
+    },
+    actionHandler: async () => {
+      if (mode === "slow_native_settle") {
+        // Settles at ~820ms (> 200ms + 500ms old headroom, < 200ms + 1000ms new headroom!)
+        await new Promise((r) => setTimeout(r, 760));
+        return {
+          ok: false,
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          errorCode: "outcome_unknown",
+          outcomeState: "unknown",
+          dispatchErrorCode: "kAXErrorCannotComplete",
+          workerTiming: {
+            clockSource: "darwin_clock_uptime_raw_ns",
+            enterNs: "1000000000",
+            dispatchStartNs: "1050000000",
+            dispatchEndNs: "1810000000",
+            exitNs: "1820000000",
+          },
+        };
+      }
+      if (mode === "hung_then_drain") {
+        await new Promise((r) => { releaseHung = r; });
+        return {
+          ok: false,
+          dispatched: false,
+          changed: false,
+          errorCode: "operation_timeout",
+          error: "SENSITIVE_TITLE_NEVER_IN_DRAIN raw error",
+          workerTiming: {
+            clockSource: "darwin_clock_uptime_raw_ns",
+            enterNs: "2000000000",
+            exitNs: "3400000000",
+          },
+        };
+      }
+      return { ok: true, dispatched: true, changed: true, outcomeState: "dispatched_ok" };
+    },
+  });
+
+  const owner = { account_id: "acct_p0", conversation_id: "conv_p0" };
+  try {
+    const bind = await env.ctrl.execCommand("bind_window", { pid: 29481, window_id: 8467 }, { sessionOwner: owner });
+    const obs1 = await env.ctrl.execCommand("window_observe", { binding_id: bind.binding_id }, { sessionOwner: owner });
+
+    const slowRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bind.binding_id,
+      expected_session_frame_generation: obs1.session_frame_generation,
+      element_ref: obs1.ui_tree.nodes[0].element_ref,
+      action: "press",
+      timeout_ms: 200,
+    }, { sessionOwner: owner });
+    assert.equal(slowRes.timeout_origin, "native_ax_dispatch_error", "New +1000ms headroom must let native AXError settle instead of premature js_watchdog_undrained");
+    assert.equal(slowRes.dispatch_error_code, "kAXErrorCannotComplete");
+    assert.deepEqual(slowRes.timing_ms, { total_ms: 820, pre_dispatch_ms: 50, dispatch_ms: 760 });
+
+    const obs2 = await env.ctrl.execCommand("window_observe", { binding_id: bind.binding_id }, { sessionOwner: owner });
+    mode = "hung_then_drain";
+    const hungRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bind.binding_id,
+      expected_session_frame_generation: obs2.session_frame_generation,
+      element_ref: obs2.ui_tree.nodes[0].element_ref,
+      action: "press",
+      timeout_ms: 200,
+    }, { sessionOwner: owner });
+    assert.equal(hungRes.timeout_origin, "js_watchdog_undrained");
+    assert.equal(hungRes.window_draining, true);
+
+    releaseHung();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const obs3 = await env.ctrl.execCommand("window_observe", { binding_id: bind.binding_id }, { sessionOwner: owner });
+    assert.equal(obs3.ok, true);
+    assert.equal(obs3.window.action_draining, false);
+    assert.ok(obs3.window.last_late_drain, "Post-drain observe must expose privacy-safe last_late_drain summary");
+    assert.equal(obs3.window.last_late_drain.operation_id, hungRes.operation_id);
+    assert.equal(obs3.window.last_late_drain.dispatched, false);
+    assert.equal(obs3.window.last_late_drain.error_code, "operation_timeout");
+    assert.deepEqual(obs3.window.last_late_drain.timing_ms, { total_ms: 1400 });
+    assert.ok(!JSON.stringify(obs3.window.last_late_drain).includes("SENSITIVE_TITLE_NEVER_IN_DRAIN"), "last_late_drain must never leak raw error strings or window titles");
+
+    // Subsequent successful action clears last_late_drain
+    mode = "ok";
+    const okAct = await env.ctrl.execCommand("window_action", {
+      binding_id: bind.binding_id,
+      expected_session_frame_generation: obs3.session_frame_generation,
+      element_ref: obs3.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: owner });
+    assert.equal(okAct.ok, true);
+    const obs4 = await env.ctrl.execCommand("window_observe", { binding_id: bind.binding_id }, { sessionOwner: owner });
+    assert.equal(obs4.window.last_late_drain, undefined, "Successful action clears stale last_late_drain");
+  } finally {
+    env.ctrl.destroy();
+  }
+
+  // 4. Static assertions on macos.mm P0 timeout/concurrency fixes
+  const macosMmSrc = fs.readFileSync(path.join(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+  assert.ok(macosMmSrc.includes("AXUIElementSetMessagingTimeout(focusedWin, 0.08f)"), "QueryForegroundWindow must bound focusedWin AX timeout");
+  assert.ok(macosMmSrc.includes("if (targetPid <= 0 || info.pid == targetPid)"), "QueryFocusedWindowThreadSafe must skip querying unrelated foreground app AXFocusedWindow");
+  assert.ok(macosMmSrc.includes("ScheduleDedicatedAsyncWork<ScopedAxActionResult>"), "performScopedAxAction must run on dedicated GCD queue isolated from 4-thread libuv pool");
+  assert.ok(macosMmSrc.includes("ScheduleDedicatedAsyncWork<QueryWindowsVisibilityResult>"), "queryWindowsVisibility must run on dedicated GCD queue");
+});
+
+test("Self-PID Electron SIGSEGV crash guard: macOS backend & controller refuse in-process AX/coord while keeping self-window screenshot observe working", async () => {
+  let nativeInspectCalls = 0;
+  let nativeAxActionCalls = 0;
+  let nativeCoordActionCalls = 0;
+  let nativeCaptureCalls = 0;
+
+  const fakeAddon = {
+    abiVersion: 2,
+    setEventCallback: () => {},
+    startMonitor: async () => ({ ok: true }),
+    getStatus: () => ({
+      ok: true,
+      abiVersion: 2,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      listenerHealthy: true,
+      faultListenerLost: false,
+      sessionLocked: false,
+      secureInputActive: false,
+    }),
+    captureWindow: async (args) => {
+      nativeCaptureCalls += 1;
+      return {
+        ok: true,
+        base64: Buffer.from("\x89PNG\r\n\x1a\nself").toString("base64"),
+        mime_type: "image/png",
+        window_id: args.windowNumber,
+        pid: args.pid,
+        origin_x: 0,
+        origin_y: 0,
+        logical_width: 900,
+        logical_height: 700,
+        image_width: 1800,
+        image_height: 1400,
+        scale_factor: 2,
+        coordinate_space: "window_logical",
+      };
+    },
+    inspectWindowAxTree: async () => {
+      nativeInspectCalls += 1;
+      throw new Error("MUST NEVER invoke native inspectWindowAxTree on self PID!");
+    },
+    performScopedAxAction: async () => {
+      nativeAxActionCalls += 1;
+      throw new Error("MUST NEVER invoke native performScopedAxAction on self PID!");
+    },
+    performScopedWindowCoordAction: async () => {
+      nativeCoordActionCalls += 1;
+      throw new Error("MUST NEVER invoke native performScopedWindowCoordAction on self PID!");
+    },
+    cancelScopedDirectUi: () => ({ ok: true }),
+    drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, signals: [] }),
+    readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000000" }),
+  };
+
+  const macBackend = createMacosComputerUseBackend({
+    addonPath: "/fake/computer_use.node",
+    loadAddon: () => fakeAddon,
+  });
+
+  try {
+    const axSelf = await macBackend.inspectWindowAxTree({ pid: process.pid, windowNumber: 12345 });
+    assert.equal(axSelf.ok, false);
+    assert.equal(axSelf.errorCode, "self_process_ax_unsupported");
+    assert.equal(nativeInspectCalls, 0);
+
+    const actSelf = await macBackend.performScopedAxAction({
+      operationId: "wui_self_ax",
+      targetKey: `win:${process.pid}:12345`,
+      pid: process.pid,
+      windowNumber: 12345,
+      elementPath: [0],
+      action: "press",
+      baselineSignalSeq: 0,
+      baselineMonitorGen: 1,
+    });
+    assert.equal(actSelf.ok, false);
+    assert.equal(actSelf.dispatched, false);
+    assert.equal(actSelf.errorCode, "self_process_ax_unsupported");
+    assert.equal(nativeAxActionCalls, 0);
+
+    const coordSelf = await macBackend.performScopedWindowCoordAction({
+      operationId: "wui_self_coord",
+      targetKey: `win:${process.pid}:12345`,
+      pid: process.pid,
+      windowNumber: 12345,
+      action: "click",
+      x: 50,
+      y: 50,
+      baselineSignalSeq: 0,
+      baselineMonitorGen: 1,
+    });
+    assert.equal(coordSelf.ok, false);
+    assert.equal(coordSelf.dispatched, false);
+    assert.equal(coordSelf.errorCode, "self_process_input_denied");
+    assert.equal(nativeCoordActionCalls, 0);
+
+    // ScreenCaptureKit captureWindow on self PID remains safe and functional!
+    const shotSelf = await macBackend.captureWindow({ pid: process.pid, windowNumber: 12345 });
+    assert.equal(shotSelf.ok, true);
+    assert.equal(nativeCaptureCalls, 1);
+  } finally {
+    macBackend.destroy();
+  }
+
+  // Controller-level observe on self PID window returns ok:true with screenshot + ui_tree self_process_ax_unsupported, and refuses coord action!
+  const selfWinId = 77701;
+  const env = createWindowIndependentEnv({
+    windows: [
+      { window_id: selfWinId, pid: process.pid, app_name: "FlopsDesktop", bundle_id: "com.flops.desktop", title: "Flops", is_on_screen: true, bounds: { x: 40, y: 40, width: 900, height: 700 } },
+    ],
+    axTreesByWinId: {
+      [selfWinId]: {
+        ok: false,
+        errorCode: "self_process_ax_unsupported",
+        error: "In-process macOS AX tree inspection on FlopsDesktop's own window is disabled.",
+      },
+    },
+  });
+  const owner = { account_id: "acct_self", conversation_id: "conv_self" };
+  try {
+    const bind = await env.ctrl.execCommand("bind_window", { pid: process.pid, window_id: selfWinId }, { sessionOwner: owner });
+    assert.equal(bind.ok, true);
+    const obs = await env.ctrl.execCommand("window_observe", { binding_id: bind.binding_id, include_screenshot: true, include_ui_tree: true }, { sessionOwner: owner });
+    assert.equal(obs.ok, true, "Observing self window MUST succeed with screenshot even when AX tree is disabled");
+    assert.equal(obs.screenshot.ok, true);
+    assert.equal(obs.ui_tree.ok, false);
+    assert.equal(obs.ui_tree.error_code, "self_process_ax_unsupported");
+
+    const coordDenied = await env.ctrl.execCommand("window_action", {
+      binding_id: bind.binding_id,
+      expected_session_frame_generation: obs.session_frame_generation,
+      action: "click",
+      x: 100,
+      y: 100,
+    }, { sessionOwner: owner });
+    assert.equal(coordDenied.ok, false);
+    assert.equal(coordDenied.dispatched, false);
+    assert.equal(coordDenied.errorCode, "self_process_input_denied");
+    assert.equal(env.scopedCoordActionCalls.length, 0);
+    assert.equal(env.sharedHardwareCalls.length, 0);
+  } finally {
+    env.ctrl.destroy();
+  }
+
+  // Static contract assertions on macos.mm for all self-PID guards & performScopedWindowCoordAction
+  const macosMmSrc = fs.readFileSync(path.join(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+  assert.ok(macosMmSrc.includes("self_process_ax_unsupported"), "macos.mm must reject self-PID AX calls");
+  assert.ok(macosMmSrc.includes("self_process_input_denied"), "macos.mm must reject self-PID coordinate input");
+  assert.ok(macosMmSrc.includes("if (targetAppEl != nullptr && targetPid > 0 && targetPid != selfPid)"), "QueryFocusedWindowThreadSafe must skip in-process AX on selfPid");
+  assert.ok(macosMmSrc.includes('{"performScopedWindowCoordAction", nullptr, PerformScopedWindowCoordActionApi'), "macos.mm Init must export performScopedWindowCoordAction");
+  assert.ok(macosMmSrc.includes("BuildPublicWindowMouseCgEventOnMainThread"), "NSEvent construction must be isolated to main thread helper");
+  assert.ok(macosMmSrc.includes("CGEventPostToPid(static_cast<pid_t>(op.pid)"), "Coord dispatch must use CGEventPostToPid and NEVER kCGHIDEventTap");
+});
+
+test("P2 generalized independent window-local coordinate click/double_click/right_click/drag: multi-session concurrency, bounds/stale-frame checks, mid-drag human takeover release, and zero shared_hardware fallback", async () => {
+  let dragStartedResolve = null;
+  const dragStarted = new Promise((r) => { dragStartedResolve = r; });
+  let allowDragFinish = null;
+  const dragGate = new Promise((r) => { allowDragFinish = r; });
+  let overlapObserved = false;
+  let activeInFlight = 0;
+
+  const env = createWindowIndependentEnv({
+    coordActionHandler: async (payload) => {
+      activeInFlight += 1;
+      if (activeInFlight >= 2) overlapObserved = true;
+      try {
+        if (payload.action === "drag" && payload.windowNumber === 1001 && payload.fromX === 40) {
+          dragStartedResolve();
+          await dragGate;
+          return {
+            ok: true,
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "dispatched_coord",
+            deliveryChannel: "macos_nsevent_post_to_pid",
+            action: "drag",
+            focusStolenByTarget: false,
+            stepsCompleted: payload.steps,
+            dragInterrupted: false,
+            mouseUpReleased: true,
+            pointerAnchor: { visibleOnScreen: true, visibilityReason: "visible", screenX: 100 + payload.toX, screenY: 100 + payload.toY },
+            pointerObservation: { version: 1, observationValid: true, windowComplete: true, invalidReasons: [], observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0 },
+          };
+        }
+        if (payload.action === "drag" && payload.fromX === 90) {
+          // Simulate mid-drag human same-window takeover with matching leftMouseUp release!
+          return {
+            ok: false,
+            errorCode: "human_window_priority",
+            error: "Unconsumed physical input targeted this window mid-drag.",
+            dispatched: true,
+            changed: null,
+            sideEffectPossible: true,
+            retrySafe: false,
+            outcomeState: "aborted_mid_dispatch",
+            deliveryChannel: "macos_nsevent_post_to_pid",
+            action: "drag",
+            focusStolenByTarget: false,
+            stepsCompleted: 3,
+            dragInterrupted: true,
+            mouseUpReleased: true,
+            diagnosticStage: "native_signal_pointer_hit",
+            diagnosticAxError: "same_window",
+            pointerObservation: { version: 1, observationValid: false, windowComplete: false, invalidReasons: ["cancelled"], observedExternalMouseEvents: null, observedOwnMouseEchoEvents: null, controlEpochDelta: null, netCursorDisplacement: null },
+          };
+        }
+        return {
+          ok: true,
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          outcomeState: "dispatched_coord",
+          deliveryChannel: "macos_nsevent_post_to_pid",
+          action: payload.action,
+          focusStolenByTarget: payload.action === "right_click",
+          stepsCompleted: 0,
+          dragInterrupted: false,
+          mouseUpReleased: true,
+          pointerAnchor: { visibleOnScreen: true, visibilityReason: "visible", screenX: 100 + payload.x, screenY: 100 + payload.y },
+          pointerObservation: { version: 1, observationValid: true, windowComplete: true, invalidReasons: [], observedExternalMouseEvents: 0, observedOwnMouseEchoEvents: 0, controlEpochDelta: 0, netCursorDisplacement: 0 },
+        };
+      } finally {
+        activeInFlight -= 1;
+      }
+    },
+  });
+
+  const ownerA = { account_id: "acct_1", conversation_id: "conv_A" };
+  const ownerB = { account_id: "acct_1", conversation_id: "conv_B" };
+
+  try {
+    const bindA = await env.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+    const bindB = await env.ctrl.execCommand("bind_window", { pid: 5002, window_id: 1002 }, { sessionOwner: ownerB });
+    assert.equal(bindA.ok, true);
+    assert.equal(bindB.ok, true);
+
+    const obsA1 = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id }, { sessionOwner: ownerA });
+    const obsB1 = await env.ctrl.execCommand("window_observe", { binding_id: bindB.binding_id }, { sessionOwner: ownerB });
+
+    // 1. Out-of-bounds click & drag rejected BEFORE dispatch
+    const oobClick = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "click",
+      x: 650,
+      y: 100,
+    }, { sessionOwner: ownerA });
+    assert.equal(oobClick.ok, false);
+    assert.equal(oobClick.dispatched, false);
+    assert.equal(oobClick.errorCode, "out_of_bounds");
+
+    const oobDrag = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "drag",
+      from_x: 20,
+      from_y: 20,
+      to_x: 200,
+      to_y: 999,
+    }, { sessionOwner: ownerA });
+    assert.equal(oobDrag.ok, false);
+    assert.equal(oobDrag.dispatched, false);
+    assert.equal(oobDrag.errorCode, "out_of_bounds");
+
+    // 2. Concurrent multi-session overlap: Session A drags on Win 1001 while Session B clicks on Win 1002!
+    const dragPromiseA = env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "drag",
+      from_x: 40,
+      from_y: 50,
+      to_x: 240,
+      to_y: 150,
+      duration_ms: 280,
+      steps: 6,
+    }, { sessionOwner: ownerA });
+    await dragStarted;
+
+    const clickResB = await env.ctrl.execCommand("window_action", {
+      binding_id: bindB.binding_id,
+      expected_session_frame_generation: obsB1.session_frame_generation,
+      action: "double_click",
+      x: 100,
+      y: 120,
+    }, { sessionOwner: ownerB });
+    assert.equal(clickResB.ok, true);
+    assert.equal(clickResB.dispatched, true);
+    assert.equal(clickResB.outcome_state, "dispatched_coord");
+    assert.equal(clickResB.delivery_channel, "macos_nsevent_post_to_pid");
+    assert.equal(clickResB.focus_stolen_by_target, false);
+    assert.equal(clickResB.mouse_up_released, true);
+    assert.equal(overlapObserved, true, "Two distinct bound windows MUST run coordinate actions concurrently!");
+
+    // Same-window overlapping call while A is dragging MUST be rejected (control_busy)
+    const busySameWin = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "click",
+      x: 50,
+      y: 50,
+    }, { sessionOwner: ownerA });
+    assert.equal(busySameWin.ok, false);
+    assert.equal(busySameWin.dispatched, false);
+    assert.equal(busySameWin.errorCode, "control_busy");
+
+    allowDragFinish();
+    const dragResA = await dragPromiseA;
+    assert.equal(dragResA.ok, true);
+    assert.equal(dragResA.dispatched, true);
+    assert.equal(dragResA.outcome_state, "dispatched_coord");
+    assert.equal(dragResA.coord_steps_completed, 6);
+    assert.equal(dragResA.drag_interrupted, false);
+    assert.equal(dragResA.mouse_up_released, true);
+    assert.equal(dragResA.retry_safe, false);
+
+    // 3. Stale session_frame_generation after dispatch MUST be rejected
+    const staleAfterDrag = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "click",
+      x: 50,
+      y: 50,
+    }, { sessionOwner: ownerA });
+    assert.equal(staleAfterDrag.ok, false);
+    assert.equal(staleAfterDrag.errorCode, "stale_frame_generation");
+
+    // 4. Honest focus_stolen_by_target reporting on right_click + mid-drag human takeover release
+    const obsA2 = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id }, { sessionOwner: ownerA });
+    const rightClickRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA2.session_frame_generation,
+      action: "right_click",
+      x: 120,
+      y: 120,
+    }, { sessionOwner: ownerA });
+    assert.equal(rightClickRes.ok, true);
+    assert.equal(rightClickRes.focus_stolen_by_target, true);
+
+    const obsA3 = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id }, { sessionOwner: ownerA });
+    const abortedDrag = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA3.session_frame_generation,
+      action: "drag",
+      from_x: 90,
+      from_y: 90,
+      to_x: 260,
+      to_y: 190,
+    }, { sessionOwner: ownerA });
+    assert.equal(abortedDrag.ok, false);
+    assert.equal(abortedDrag.dispatched, true);
+    assert.equal(abortedDrag.errorCode, "human_window_priority");
+    assert.equal(abortedDrag.outcome_state, "aborted_mid_dispatch");
+    assert.equal(abortedDrag.drag_interrupted, true);
+    assert.equal(abortedDrag.mouse_up_released, true);
+    assert.equal(abortedDrag.coord_steps_completed, 3);
+    assert.equal(abortedDrag.retry_safe, false);
+
+    assert.equal(env.sharedHardwareCalls.length, 0, "Independent coordinate actions MUST NEVER invoke shared_hardware input");
+  } finally {
+    allowDragFinish();
+    env.ctrl.destroy();
+  }
+
+  // 5. Backend lacking performScopedWindowCoordAction MUST refuse with fallback_refused=true (ZERO shared_hardware fallback!)
+  const legacyEnv = createWindowIndependentEnv({ omitCoordAction: true });
+  try {
+    const bindL = await legacyEnv.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+    const obsL = await legacyEnv.ctrl.execCommand("window_observe", { binding_id: bindL.binding_id }, { sessionOwner: ownerA });
+    const refused = await legacyEnv.ctrl.execCommand("window_action", {
+      binding_id: bindL.binding_id,
+      expected_session_frame_generation: obsL.session_frame_generation,
+      action: "click",
+      x: 50,
+      y: 50,
+    }, { sessionOwner: ownerA });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.dispatched, false);
+    assert.equal(refused.errorCode, "window_coord_action_unsupported");
+    assert.equal(refused.fallback_refused, true);
+    assert.equal(legacyEnv.sharedHardwareCalls.length, 0);
+  } finally {
+    legacyEnv.ctrl.destroy();
+  }
+});
+
+test("window_observe bounded end-to-end termination & cancel when native captureWindow / AX never returns (prevents 299s hang & stuck observing phase)", async () => {
+  // 1. macOS backend captureWindow & inspectWindowAxTree JS watchdogs when native addon NEVER settles
+  const neverResolvingAddon = {
+    abiVersion: 2,
+    setEventCallback: () => {},
+    startMonitor: async () => ({ ok: true }),
+    getStatus: () => ({
+      ok: true,
+      abiVersion: 2,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      listenerHealthy: true,
+      faultListenerLost: false,
+      sessionLocked: false,
+      secureInputActive: false,
+    }),
+    captureWindow: () => new Promise(() => {}),
+    inspectWindowAxTree: () => new Promise(() => {}),
+  };
+  const macBackend = createMacosComputerUseBackend({
+    addonPath: "/fake/computer_use.node",
+    loadAddon: () => neverResolvingAddon,
+  });
+  try {
+    const t0 = Date.now();
+    const [capRes, axRes] = await Promise.all([
+      macBackend.captureWindow({ pid: 29481, windowNumber: 8467, timeoutMs: 500 }),
+      macBackend.inspectWindowAxTree({ pid: 29481, windowNumber: 8467, timeoutMs: 200 }),
+    ]);
+    const elapsed = Date.now() - t0;
+    assert.equal(capRes.ok, false);
+    assert.equal(capRes.errorCode, "operation_timeout");
+    assert.equal(capRes.timeoutOrigin, "js_capture_watchdog");
+    assert.equal(axRes.ok, false);
+    assert.equal(axRes.errorCode, "operation_timeout");
+    assert.equal(axRes.timeoutOrigin, "js_ax_inspect_watchdog");
+    assert.ok(elapsed < 4000, `Expected bounded JS watchdog <4000ms, got ${elapsed}ms`);
+  } finally {
+    macBackend.destroy();
+  }
+
+  // 2. Controller observeBoundWindow with never-returning captureWindow:
+  //    (a) immediate abort on per-task cancel (/cancel), (b) bounded watchdog timeout, (c) late resolution ignored!
+  let lateResolveCapture = null;
+  let captureCallCount = 0;
+  const env = createWindowIndependentEnv({
+    windows: [
+      { window_id: 8467, pid: 29481, app_name: "Device Hub", bundle_id: "com.apple.dt.Devices", title: "Device Hub", is_on_screen: true, bounds: { x: 100, y: 80, width: 800, height: 600 } },
+    ],
+    captureWindowHandler: () => {
+      captureCallCount += 1;
+      if (captureCallCount === 1) {
+        return new Promise((resolve) => { lateResolveCapture = resolve; });
+      }
+      if (captureCallCount === 2) {
+        return new Promise(() => {});
+      }
+      return Promise.resolve({
+        ok: true,
+        base64: Buffer.from("\x89PNG\r\n\x1a\nok").toString("base64"),
+        mime_type: "image/png",
+        window_id: 8467,
+        pid: 29481,
+        origin_x: 100,
+        origin_y: 80,
+        logical_width: 800,
+        logical_height: 600,
+        image_width: 1600,
+        image_height: 1200,
+        scale_factor: 2,
+        coordinate_space: "window_logical",
+      });
+    },
+  });
+  const owner = { account_id: "acct_obs", conversation_id: "conv_obs" };
+  try {
+    const bind = await env.ctrl.execCommand("bind_window", { pid: 29481, window_id: 8467 }, { sessionOwner: owner });
+    assert.equal(bind.ok, true);
+
+    // (a) Per-task cancel via HTTP /cancel aborts hung window_observe immediately!
+    const bridge = await env.ctrl.startBridgeServer();
+    const tCancelStart = Date.now();
+    const obsCancelPromise = env.ctrl.execCommand("window_observe", {
+      binding_id: bind.binding_id,
+      include_screenshot: true,
+      include_ui_tree: false,
+      timeout_ms: 4000,
+    }, { sessionOwner: owner, taskId: "task-obs-cancel-1" });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const cancelHttp = await httpJson(`${bridge.url}/cancel`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Flops-Computer-Use-Token": bridge.token,
+      },
+      body: {
+        task_id: "task-obs-cancel-1",
+        reason: "cancel_tool",
+        session_owner: owner,
+      },
+    });
+    assert.equal(cancelHttp.status, 200);
+    const obsCancelled = await obsCancelPromise;
+    const cancelElapsed = Date.now() - tCancelStart;
+    assert.equal(obsCancelled.ok, false);
+    assert.equal(obsCancelled.errorCode, "cancelled");
+    assert.ok(cancelElapsed < 1000, `Expected immediate cancel (<1000ms), got ${cancelElapsed}ms`);
+
+    // Late resolution of cancelled capture must not crash or leak state
+    lateResolveCapture({ ok: true, base64: "AA==" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // (b) Bounded JS observe watchdog when captureWindow never settles (timeout_ms=500 -> watchdog 2000ms)
+    const tWdStart = Date.now();
+    const obsTimedOut = await env.ctrl.execCommand("window_observe", {
+      binding_id: bind.binding_id,
+      include_screenshot: true,
+      include_ui_tree: false,
+      timeout_ms: 500,
+    }, { sessionOwner: owner, taskId: "task-obs-wd-2" });
+    const wdElapsed = Date.now() - tWdStart;
+    assert.equal(obsTimedOut.ok, false);
+    assert.equal(obsTimedOut.errorCode, "operation_timeout");
+    assert.equal(obsTimedOut.timeout_origin, "js_observe_watchdog");
+    assert.ok(wdElapsed < 3500, `Expected bounded observe watchdog (<3500ms), got ${wdElapsed}ms`);
+
+    // (c) Subsequent normal observe succeeds cleanly (session not stuck in observing phase!)
+    const obsOk = await env.ctrl.execCommand("window_observe", {
+      binding_id: bind.binding_id,
+      include_screenshot: true,
+      include_ui_tree: false,
+      timeout_ms: 2000,
+    }, { sessionOwner: owner, taskId: "task-obs-ok-3" });
+    assert.equal(obsOk.ok, true);
+    assert.equal(obsOk.screenshot.ok, true);
+  } finally {
+    env.ctrl.destroy();
+  }
+
+  // 3. Static contract assertion on macos.mm CaptureWindowApi leak-free abandoned-callback guard
+  const macosMmSrc = fs.readFileSync(path.join(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+  assert.ok(macosMmSrc.includes("struct ScShotWaitState"), "CaptureWindowApi must guard SCScreenshotManager completion with mutex + abandoned flag");
+  assert.ok(macosMmSrc.includes("if (!shotState->abandoned)"), "Late SCScreenshotManager completion must NEVER CGImageRetain after timeout/cancel");
+  assert.ok(macosMmSrc.includes("startEmergencySeq"), "CaptureWindowApi must honor global emergency cancellation");
+});
+
+test("Independent bound-window keyboard (type/press_key), screenshot-only resize bounds sync, concurrency, privacy, same-PID safety & legacy refusal", async () => {
+  const ownerA = { account_id: "acct_k1", conversation_id: "conv_kA" };
+  const ownerB = { account_id: "acct_k2", conversation_id: "conv_kB" };
+  const ownerC = { account_id: "acct_k3", conversation_id: "conv_kC" };
+
+  let resizedCapture = false;
+  let holdTypeA = false;
+  let notifyTypeAEntered = null;
+  let releaseTypeA = null;
+  const typeAEntered = new Promise((resolve) => { notifyTypeAEntered = resolve; });
+  const typeARelease = new Promise((resolve) => { releaseTypeA = resolve; });
+  let modeOverride = null;
+
+  const env = createWindowIndependentEnv({
+    windows: [
+      { window_id: 2001, pid: 6001, app_name: "EditorApp", bundle_id: "com.test.editor", title: "Doc A", is_on_screen: true, bounds: { x: 100, y: 80, width: 600, height: 420 } },
+      { window_id: 2002, pid: 6002, app_name: "BrowserApp", bundle_id: "com.test.browser", title: "Page B", is_on_screen: true, bounds: { x: 740, y: 80, width: 640, height: 460 } },
+      { window_id: 2003, pid: 6001, app_name: "EditorApp", bundle_id: "com.test.editor", title: "Doc A2 (same PID)", is_on_screen: true, bounds: { x: 120, y: 520, width: 500, height: 320 } },
+    ],
+    captureWindowHandler: async (payload) => ({
+      ok: true,
+      base64: Buffer.from("\x89PNG\r\n\x1a\nmock").toString("base64"),
+      mime_type: "image/png",
+      window_id: payload.windowNumber,
+      pid: payload.pid,
+      origin_x: payload.windowNumber === 2001 ? 100 : 740,
+      origin_y: 80,
+      logical_width: (payload.windowNumber === 2001 && resizedCapture) ? 920 : 600,
+      logical_height: (payload.windowNumber === 2001 && resizedCapture) ? 680 : 420,
+      image_width: (payload.windowNumber === 2001 && resizedCapture) ? 1840 : 1200,
+      image_height: (payload.windowNumber === 2001 && resizedCapture) ? 1360 : 840,
+      scale_factor: 2,
+      coordinate_space: "window_logical",
+    }),
+    keyboardActionHandler: async (payload) => {
+      if (modeOverride === "secure_field") {
+        return {
+          ok: false,
+          errorCode: "secure_field_denied",
+          error: "Focused control is a password/secure text field.",
+          dispatched: false,
+          changed: false,
+          sideEffectPossible: false,
+          retrySafe: true,
+          outcomeState: "rejected_before_dispatch",
+          deliveryChannel: "macos_nsevent_post_to_pid",
+          action: payload.action,
+          charsDispatched: 0,
+          keyboardInterrupted: false,
+          keysReleased: true,
+          modifiersReleased: true,
+        };
+      }
+      if (modeOverride === "mid_interrupt") {
+        return {
+          ok: false,
+          errorCode: "human_window_priority",
+          error: "Human took over target window during typing.",
+          dispatched: true,
+          changed: null,
+          sideEffectPossible: true,
+          retrySafe: false,
+          outcomeState: "aborted_mid_dispatch",
+          deliveryChannel: "macos_nsevent_post_to_pid",
+          action: payload.action,
+          charsDispatched: 3,
+          keyboardInterrupted: true,
+          keysReleased: true,
+          modifiersReleased: true,
+        };
+      }
+      if (holdTypeA && payload.windowNumber === 2001) {
+        notifyTypeAEntered();
+        await typeARelease;
+      }
+      return {
+        ok: true,
+        dispatched: true,
+        changed: null,
+        sideEffectPossible: true,
+        retrySafe: false,
+        outcomeState: "dispatched_keyboard",
+        deliveryChannel: "macos_nsevent_post_to_pid",
+        action: payload.action,
+        focusStolenByTarget: false,
+        charsDispatched: payload.action === "type" ? [...String(payload.text || "")].length : 1,
+        keyboardInterrupted: false,
+        keysReleased: true,
+        modifiersReleased: true,
+      };
+    },
+  });
+
+  try {
+    // 1. Screenshot-only observe (include_ui_tree=false) refreshes sess.bounds after window resize!
+    const bindA = await env.ctrl.execCommand("bind_window", { pid: 6001, window_id: 2001 }, { sessionOwner: ownerA });
+    const bindB = await env.ctrl.execCommand("bind_window", { pid: 6002, window_id: 2002 }, { sessionOwner: ownerB });
+    assert.equal(bindA.ok, true);
+    assert.equal(bindB.ok, true);
+
+    resizedCapture = true;
+    const obsResized = await env.ctrl.execCommand("window_observe", {
+      binding_id: bindA.binding_id,
+      include_screenshot: true,
+      include_ui_tree: false,
+    }, { sessionOwner: ownerA });
+    assert.equal(obsResized.ok, true);
+    assert.equal(obsResized.window.bounds.width, 920);
+    assert.equal(obsResized.window.bounds.height, 680);
+
+    // Coordinate inside newly resized region (800, 600) MUST succeed (previously failed stale 600x420 bounds!)
+    const clickResized = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsResized.session_frame_generation,
+      action: "click",
+      x: 800,
+      y: 600,
+    }, { sessionOwner: ownerA });
+    assert.equal(clickResized.ok, true);
+    assert.equal(clickResized.outcome_state, "dispatched_coord");
+
+    // 2. Concurrent typing across two different PIDs (ASCII + Chinese Unicode + optional click point)
+    //    AND verify typed text NEVER leaks into any HUD IPC message!
+    const obsA1 = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const obsB1 = await env.ctrl.execCommand("window_observe", { binding_id: bindB.binding_id, include_ui_tree: false }, { sessionOwner: ownerB });
+    const secretSentinel = "SECRET_TYPED_TEXT_你好世界_991827";
+
+    holdTypeA = true;
+    const pTypeA = env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "type",
+      x: 240,
+      y: 160,
+      text: secretSentinel,
+    }, { sessionOwner: ownerA });
+    await typeAEntered;
+
+    // Session B types concurrently on a different PID while Session A is in-flight!
+    const resTypeB = await env.ctrl.execCommand("window_action", {
+      binding_id: bindB.binding_id,
+      expected_session_frame_generation: obsB1.session_frame_generation,
+      action: "press_key",
+      key: "a",
+      modifiers: ["primary", "shift"],
+    }, { sessionOwner: ownerB });
+    assert.equal(resTypeB.ok, true);
+    assert.equal(resTypeB.outcome_state, "dispatched_keyboard");
+    assert.equal(resTypeB.delivery_channel, "macos_nsevent_post_to_pid");
+    assert.equal(resTypeB.keys_released, true);
+    assert.equal(resTypeB.modifiers_released, true);
+    const bCall = env.scopedKeyboardActionCalls.find((c) => c.windowNumber === 2002);
+    assert.equal(bCall.action, "press_key");
+    assert.equal(bCall.keyCode, 0x00, "macOS kVK_ANSI_A == 0x00");
+    assert.equal(bCall.modifierMask, (1 << 3) | (1 << 0), "primary on darwin maps to MOD_SUPER (Cmd) | MOD_SHIFT");
+
+    releaseTypeA();
+    const resTypeA = await pTypeA;
+    assert.equal(resTypeA.ok, true);
+    assert.equal(resTypeA.outcome_state, "dispatched_keyboard");
+    assert.equal(resTypeA.chars_dispatched, [...secretSentinel].length);
+    const aCall = env.scopedKeyboardActionCalls.find((c) => c.windowNumber === 2001);
+    assert.equal(aCall.x, 240);
+    assert.equal(aCall.y, 160);
+    assert.equal(aCall.text, secretSentinel);
+
+    // Privacy check: typed text MUST NEVER appear in any MockHudWindow IPC payload!
+    for (const win of MockHudWindow.instances) {
+      const serialized = JSON.stringify(win.sent);
+      assert.equal(serialized.includes(secretSentinel), false, "Typed text MUST NEVER leak into HUD IPC payloads");
+    }
+
+    // 3. Stale frame generation after typing + out_of_bounds optional click point
+    const staleRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      action: "type",
+      text: "stale",
+    }, { sessionOwner: ownerA });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.errorCode, "stale_frame_generation");
+
+    const obsA2 = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const oobRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA2.session_frame_generation,
+      action: "type",
+      x: 5000,
+      y: 100,
+      text: "oob",
+    }, { sessionOwner: ownerA });
+    assert.equal(oobRes.ok, false);
+    assert.equal(oobRes.errorCode, "out_of_bounds");
+
+    // 4. Password / secure field refusal (dispatched=false, retry_safe=true)
+    modeOverride = "secure_field";
+    const secRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA2.session_frame_generation,
+      action: "type",
+      x: 150,
+      y: 220,
+      text: "pw-should-not-type",
+    }, { sessionOwner: ownerA });
+    assert.equal(secRes.ok, false);
+    assert.equal(secRes.dispatched, false);
+    assert.equal(secRes.errorCode, "secure_field_denied");
+
+    // 5. Mid-dispatch human takeover abort reports keys_released & modifiers_released & retry_safe=false
+    modeOverride = "mid_interrupt";
+    const intRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA2.session_frame_generation,
+      action: "type",
+      text: "abcdef",
+    }, { sessionOwner: ownerA });
+    assert.equal(intRes.ok, false);
+    assert.equal(intRes.dispatched, true);
+    assert.equal(intRes.errorCode, "human_window_priority");
+    assert.equal(intRes.outcome_state, "aborted_mid_dispatch");
+    assert.equal(intRes.keyboard_interrupted, true);
+    assert.equal(intRes.keys_released, true);
+    assert.equal(intRes.modifiers_released, true);
+    assert.equal(intRes.chars_dispatched, 3);
+    assert.equal(intRes.retry_safe, false);
+    modeOverride = null;
+
+    // 6. Same-PID multi-window keyboard ambiguity gate: binding sibling window 2003 (same PID 6001)
+    //    MUST refuse keyboard actions on either window with same_pid_keyboard_window_ambiguous!
+    const bindA2 = await env.ctrl.execCommand("bind_window", { pid: 6001, window_id: 2003 }, { sessionOwner: ownerC });
+    assert.equal(bindA2.ok, true);
+    const obsA3 = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const ambigRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA3.session_frame_generation,
+      action: "type",
+      text: "must-reject-same-pid",
+    }, { sessionOwner: ownerA });
+    assert.equal(ambigRes.ok, false);
+    assert.equal(ambigRes.dispatched, false);
+    assert.equal(ambigRes.errorCode, "same_pid_keyboard_window_ambiguous");
+    assert.equal(ambigRes.fallback_refused, true);
+
+    assert.equal(env.sharedHardwareCalls.length, 0, "Independent window keyboard actions MUST NEVER invoke shared_hardware");
+  } finally {
+    releaseTypeA?.();
+    env.ctrl.destroy();
+  }
+
+  // 7. Legacy backend lacking performScopedWindowKeyboardAction refuses with fallback_refused=true
+  const legacyEnv = createWindowIndependentEnv({ omitKeyboardAction: true });
+  try {
+    const bindL = await legacyEnv.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+    const obsL = await legacyEnv.ctrl.execCommand("window_observe", { binding_id: bindL.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const refused = await legacyEnv.ctrl.execCommand("window_action", {
+      binding_id: bindL.binding_id,
+      expected_session_frame_generation: obsL.session_frame_generation,
+      action: "type",
+      text: "no-fallback",
+    }, { sessionOwner: ownerA });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.dispatched, false);
+    assert.equal(refused.errorCode, "window_keyboard_action_unsupported");
+    assert.equal(refused.fallback_refused, true);
+    assert.equal(legacyEnv.sharedHardwareCalls.length, 0);
+  } finally {
+    legacyEnv.ctrl.destroy();
+  }
+
+  // 8. macOS backend self_process_input_denied gate on performScopedWindowKeyboardAction
+  const macBackend = createMacosComputerUseBackend({
+    addonPath: "/fake/computer_use.node",
+    loadAddon: () => ({ abiVersion: 2, setEventCallback: () => {}, getStatus: () => ({ ok: true, abiVersion: 2 }) }),
+  });
+  try {
+    const selfDenied = await macBackend.performScopedWindowKeyboardAction({
+      operationId: "wui_self_1",
+      targetKey: `pid:${process.pid}|wid_num:10`,
+      pid: process.pid,
+      windowNumber: 10,
+      action: "type",
+      text: "nope",
+      baselineSignalSeq: 0,
+      baselineMonitorGen: 1,
+    });
+    assert.equal(selfDenied.ok, false);
+    assert.equal(selfDenied.dispatched, false);
+    assert.equal(selfDenied.errorCode, "self_process_input_denied");
+  } finally {
+    macBackend.destroy();
+  }
+
+  // 9. Static contract checks on macos.mm for generalized window keyboard + drag delta fix
+  const macosMmSrc = fs.readFileSync(path.join(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+  assert.ok(macosMmSrc.includes("PerformScopedWindowKeyboardActionApi"));
+  assert.ok(macosMmSrc.includes("RunScopedWindowKeyboardActionWorker"));
+  assert.ok(macosMmSrc.includes("BuildPublicWindowKeyCgEventOnMainThread"));
+  assert.ok(macosMmSrc.includes("IsTargetFocusedElementSecureAx"));
+  assert.ok(macosMmSrc.includes("CGEventKeyboardSetUnicodeString"));
+  assert.ok(macosMmSrc.includes("kCGMouseEventDeltaX"));
+  assert.ok(macosMmSrc.includes("kCGMouseEventDeltaY"));
+});
+
+
+
+
+
+

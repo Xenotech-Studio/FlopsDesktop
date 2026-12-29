@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none';" />
   <title>Flops AI Cursor Overlay</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -26,6 +27,107 @@
       width: 100%;
       height: 100%;
       pointer-events: none;
+    }
+    #session-window-frames-layer {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .session-window-frame {
+      position: fixed;
+      left: 0;
+      top: 0;
+      pointer-events: none;
+      will-change: transform, width, height, opacity;
+      transition: transform 80ms cubic-bezier(0.22, 1, 0.36, 1), width 80ms ease, height 80ms ease, opacity 140ms ease;
+    }
+    .session-window-frame.mode-edge-segments {
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transition: opacity 140ms ease;
+    }
+    .window-frame-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      pointer-events: none;
+    }
+    .session-window-frame.phase-bound {
+      opacity: 0.92;
+    }
+    .session-window-frame.phase-observing {
+      opacity: 0.97;
+    }
+    .session-window-frame.phase-operating {
+      opacity: 1;
+      animation: frame-operating-pulse 1.35s ease-in-out infinite;
+    }
+    @keyframes frame-operating-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.84; }
+    }
+    .window-frame-badge {
+      position: absolute;
+      left: 10px;
+      top: 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+      pointer-events: none;
+    }
+    .window-frame-badge.hidden-badge { display: none; }
+    .session-window-frame.phase-bound .window-frame-badge {
+      opacity: 0.92;
+      font-weight: 600;
+    }
+    #session-status-dock {
+      position: fixed;
+      left: 108px;
+      bottom: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      max-width: 560px;
+      pointer-events: none;
+    }
+    .session-status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.86);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.28);
+      pointer-events: none;
+    }
+    .session-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      flex-shrink: 0;
     }
     #ai-cursor {
       position: fixed;
@@ -81,6 +183,25 @@
       0% { transform: scale(0.5); opacity: 0.95; }
       100% { transform: scale(3.2); opacity: 0; }
     }
+    #session-pointers-layer {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .session-ai-pointer {
+      position: fixed;
+      left: 0;
+      top: 0;
+      transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+      opacity: 1;
+      will-change: transform, opacity;
+      pointer-events: none;
+    }
+    .session-ai-pointer .cursor-badge {
+      border: 1px solid rgba(255, 255, 255, 0.55);
+    }
   </style>
 </head>
 <body>
@@ -89,6 +210,7 @@
     <circle id="drag-start-dot" cx="0" cy="0" r="5" fill="#0284c7" stroke="#ffffff" stroke-width="1.5" opacity="0" />
   </svg>
   <div id="canvas">
+    <div id="session-window-frames-layer"></div>
     <div id="ai-cursor">
       <div class="cursor-wrap">
         <svg class="cursor-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -97,6 +219,8 @@
         <span id="cursor-badge" class="cursor-badge">AI</span>
       </div>
     </div>
+    <div id="session-pointers-layer"></div>
+    <div id="session-status-dock"></div>
   </div>
 </body>
 </html>

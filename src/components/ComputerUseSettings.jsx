@@ -134,8 +134,8 @@ export default function ComputerUseSettings({ coreApi }) {
       </div>
 
       <p className="settings-card-desc">
-        默认关闭，不会在后台静默截屏或控制键鼠。开启后仅在您显式指定的对话设备调用时生效，
-        操作期间桌面顶部持续显示可见提示条，可随时点击「立即停止」撤回授权。
+        默认关闭，不会在后台静默截屏或控制键鼠。开启后仅在您显式指定的对话设备实际执行桌面操作时生效，
+        操作期间受控屏幕四周显示穿透式蓝色渐变光边，左下角保留可随时点击的「立即停止」按钮以立即撤回授权。
       </p>
 
       <div className="settings-pref-list">

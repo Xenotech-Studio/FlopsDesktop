@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
   <title>Flops Computer Use</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -13,76 +14,146 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
       user-select: none;
     }
-    .pill {
+
+    /* Compact edge-docked non-pill emergency-stop surface (new dual-window HUD) */
+    .dock {
+      width: 100%;
+      height: 100%;
       display: flex;
       align-items: center;
-      gap: 10px;
-      height: 40px;
-      padding: 0 12px 0 14px;
-      border-radius: 999px;
-      background: rgba(24, 26, 32, 0.92);
-      color: #f4f5f7;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-      font-size: 12.5px;
-      line-height: 1;
+      justify-content: flex-start;
     }
-    html[data-theme="light"] .pill {
-      background: rgba(255, 255, 255, 0.95);
-      color: #181a20;
-      border-color: rgba(24, 26, 32, 0.14);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+
+    .legacy-meta {
+      display: none;
     }
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #f59e0b;
-      flex-shrink: 0;
-      animation: pulse 1.2s ease-in-out infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.82); }
-    }
-    .title {
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .sep {
-      opacity: 0.35;
-    }
-    .action {
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      opacity: 0.88;
-    }
+
     .stop-btn {
-      flex-shrink: 0;
-      border: none;
-      border-radius: 999px;
-      background: #dc2626;
+      width: 100%;
+      height: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(220, 38, 38, 0.96);
       color: #ffffff;
       font-size: 12px;
-      font-weight: 600;
-      padding: 6px 11px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      line-height: 1;
+      white-space: nowrap;
       cursor: pointer;
+      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.34);
+      transition: background-color 110ms ease, border-color 110ms ease;
     }
+
     .stop-btn:hover {
       background: #b91c1c;
+      border-color: rgba(255, 255, 255, 0.45);
+    }
+
+    .stop-btn:active {
+      background: #991b1b;
+    }
+
+    .stop-icon {
+      width: 8px;
+      height: 8px;
+      border-radius: 1.5px;
+      background: #ffffff;
+      flex-shrink: 0;
+    }
+
+    html[data-state="preempted"] .stop-btn {
+      border-color: rgba(251, 191, 36, 0.92);
+      box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.45), 0 3px 10px rgba(15, 23, 42, 0.36);
+    }
+
+    .sr-action {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* Legacy compatibility: if an older already-running main process lazy-loads this file into a wide 440x44 window */
+    @media (min-width: 181px) {
+      html:not([data-mode="compact"]) .dock {
+        gap: 10px;
+        height: 40px;
+        padding: 0 10px 0 12px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.92);
+        color: #f8fafc;
+        border: 1px solid rgba(84, 156, 255, 0.55);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+        font-size: 12px;
+      }
+      html:not([data-mode="compact"])[data-theme="light"] .dock {
+        background: rgba(255, 255, 255, 0.95);
+        color: #0f172a;
+        border-color: rgba(59, 130, 246, 0.48);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+      }
+      html:not([data-mode="compact"]) .legacy-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      html:not([data-mode="compact"]) .legacy-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 2px;
+        background: #38bdf8;
+      }
+      html:not([data-mode="compact"]) .sr-action {
+        position: static;
+        width: auto;
+        height: auto;
+        margin: 0;
+        clip-path: none;
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        opacity: 0.9;
+      }
+      html:not([data-mode="compact"]) .stop-btn {
+        width: auto;
+        height: 28px;
+        flex-shrink: 0;
+        padding: 0 10px;
+        box-shadow: none;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .stop-btn {
+        transition: none !important;
+      }
     }
   </style>
 </head>
 <body>
-  <div class="pill" role="status" aria-live="polite">
-    <span class="dot"></span>
-    <span class="title">Flops AI 桌面控制</span>
-    <span class="sep">·</span>
-    <span id="cu-hud-action" class="action">正在操作桌面</span>
-    <button id="cu-hud-stop" class="stop-btn" type="button">立即停止</button>
+  <div class="dock" role="status" aria-live="polite">
+    <span class="legacy-meta"><span class="legacy-dot"></span><span>Flops AI 桌面控制</span></span>
+    <span id="cu-hud-action" class="sr-action">正在操作桌面</span>
+    <button id="cu-hud-stop" class="stop-btn" type="button" title="立即停止 AI 桌面控制">
+      <span class="stop-icon" aria-hidden="true"></span>
+      <span>立即停止</span>
+    </button>
   </div>
 </body>
 </html>

@@ -57,8 +57,47 @@ function createWindowsComputerUseBackend(deps = {}) {
   let destroyed = false;
   let cancelEpoch = 0;
   let stopSeq = 0;
+  let daemonSpawnGen = 0;
+  const COMPOSITE_GEN_STRIDE = 100000;
+  let ignoredOverlayHwnds = [];
   let checkboxTokenSeq = 0;
   let checkboxInFlight = null; // { reqId, procState, token } — stays active across JS timeout until daemon replies or process exits/stops
+  const activeScopedOps = new Map(); // operationId -> { targetKey, reqId, procState, token }
+  const activeScopedTargets = new Map(); // targetKey -> operationId
+  const scopedOpByReqId = new Map(); // reqId -> { operationId, targetKey, procState, token }
+  const cancelledScopedOpIds = new Set(); // bounded early-cancel tombstone set
+  let scopedUnsupportedLatched = false;
+
+  function rememberCancelledScopedOp(opId) {
+    if (!opId) return;
+    cancelledScopedOpIds.add(opId);
+    while (cancelledScopedOpIds.size > 256) {
+      const oldest = cancelledScopedOpIds.values().next().value;
+      if (oldest === undefined) break;
+      cancelledScopedOpIds.delete(oldest);
+    }
+  }
+
+  function releaseScopedOpLock(opId, targetKey, token, reqId = null) {
+    const cur = activeScopedOps.get(opId);
+    if (cur && cur.token === token) {
+      activeScopedOps.delete(opId);
+    }
+    if (activeScopedTargets.get(targetKey) === opId) {
+      activeScopedTargets.delete(targetKey);
+    }
+    if (reqId && scopedOpByReqId.get(reqId)?.token === token) {
+      scopedOpByReqId.delete(reqId);
+    }
+  }
+
+  function releaseAllScopedOpsForProc(procState) {
+    for (const [reqId, entry] of [...scopedOpByReqId.entries()]) {
+      if (entry.procState === procState) {
+        releaseScopedOpLock(entry.operationId, entry.targetKey, entry.token, reqId);
+      }
+    }
+  }
   let daemonProc = null;
   let daemonProcState = null;
   let daemonReady = false;
@@ -124,6 +163,61 @@ function createWindowsComputerUseBackend(deps = {}) {
     return Boolean(checkboxInFlight && daemonProcState && checkboxInFlight.procState === daemonProcState);
   }
 
+  function hasActiveScopedDirectUi() {
+    return activeScopedOps.size > 0;
+  }
+
+  function toCompositeMonitorGen(nativeGen) {
+    const ng = Number(nativeGen);
+    if (!Number.isSafeInteger(ng) || ng <= 0 || ng >= COMPOSITE_GEN_STRIDE) return 0;
+    return daemonSpawnGen * COMPOSITE_GEN_STRIDE + ng;
+  }
+
+  function fromCompositeMonitorGen(compGen) {
+    const cg = Number(compGen);
+    if (!Number.isSafeInteger(cg) || cg <= 0) return { ok: false, nativeGen: 0 };
+    const spawnPart = Math.floor(cg / COMPOSITE_GEN_STRIDE);
+    const nativePart = cg % COMPOSITE_GEN_STRIDE;
+    if (spawnPart !== daemonSpawnGen || nativePart <= 0) {
+      return { ok: false, nativeGen: 0 };
+    }
+    return { ok: true, nativeGen: nativePart };
+  }
+
+  function pushOverlayHwndsToActiveDaemon({ skipIfEmpty = false } = {}) {
+    if (skipIfEmpty && ignoredOverlayHwnds.length === 0) return;
+    if (!useDaemon || destroyed || !daemonProc || daemonProc.killed || !daemonReady || !daemonProcState || daemonProcState.stopping) {
+      return;
+    }
+    const csv = ignoredOverlayHwnds.join(",");
+    void sendDaemonCommand(["set-overlay-hwnds", String(process.pid), csv], 1500, {
+      allowWhenFaulted: true,
+      writeSyncIfReady: true,
+    }).catch(() => {});
+  }
+
+  function setClickThroughOverlayWindowIds(hwnds = []) {
+    const next = [];
+    for (const raw of Array.isArray(hwnds) ? hwnds : []) {
+      const n = Number(raw);
+      if (Number.isSafeInteger(n) && n > 0 && !next.includes(n)) {
+        next.push(n);
+        if (next.length >= 16) break;
+      }
+    }
+    ignoredOverlayHwnds = next;
+    pushOverlayHwndsToActiveDaemon();
+  }
+
+  function supportsConcurrentDirectUi() {
+    if (!useDaemon || destroyed || scopedUnsupportedLatched) return false;
+    if (cachedDaemonStatus && cachedDaemonStatus.scopedTakeoverSignalsSupported !== true) {
+      return false;
+    }
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    return Boolean(resolved.exists);
+  }
+
   function handleDaemonLine(line, procState) {
     if (procState !== daemonProcState || procState.stopping) return;
     const trimmed = String(line || "").trim();
@@ -142,7 +236,14 @@ function createWindowsComputerUseBackend(deps = {}) {
         cachedDaemonStatus = msg.status;
         updateCooldownDeadline(msg.status.cooldownRemainingMs);
         daemonFaulted = Boolean(msg.status.faultListenerLost || msg.status.listenerHealthy === false);
+      } else if (typeof msg.scopedTakeoverSignalsSupported === "boolean") {
+        cachedDaemonStatus = {
+          ...(cachedDaemonStatus || {}),
+          scopedTakeoverSignalsSupported: msg.scopedTakeoverSignalsSupported,
+          listenerHealthy: msg.listenerHealthy !== false,
+        };
       }
+      pushOverlayHwndsToActiveDaemon({ skipIfEmpty: true });
       return;
     }
 
@@ -183,6 +284,12 @@ function createWindowsComputerUseBackend(deps = {}) {
 
     if (checkboxInFlight && checkboxInFlight.procState === procState && msg.id != null && String(msg.id) === checkboxInFlight.reqId) {
       checkboxInFlight = null;
+    }
+    if (msg.id != null && scopedOpByReqId.has(String(msg.id))) {
+      const sc = scopedOpByReqId.get(String(msg.id));
+      if (sc.procState === procState) {
+        releaseScopedOpLock(sc.operationId, sc.targetKey, sc.token, String(msg.id));
+      }
     }
 
     if (msg.id != null && pendingReqs.has(String(msg.id))) {
@@ -260,6 +367,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       }
 
       const procState = { proc, stopping: false, killTimer: null };
+      daemonSpawnGen += 1;
       daemonProc = proc;
       daemonProcState = procState;
       daemonReady = false;
@@ -333,6 +441,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         if (checkboxInFlight && checkboxInFlight.procState === procState) {
           checkboxInFlight = null;
         }
+        releaseAllScopedOpsForProc(procState);
         rejectAllPending("input_listener_unavailable", "Windows Computer Use helper daemon exited unexpectedly.");
         try {
           onDaemonEvent?.({ event: "listener_fault", errorCode: "input_listener_unavailable" });
@@ -359,6 +468,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         if (checkboxInFlight && checkboxInFlight.procState === procState) {
           checkboxInFlight = null;
         }
+        releaseAllScopedOpsForProc(procState);
         rejectAllPending("helper_exec_failed", err?.message || String(err));
         try {
           onDaemonEvent?.({ event: "listener_fault", errorCode: "helper_exec_failed" });
@@ -493,7 +603,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         error: "Windows Computer Use backend has been destroyed.",
       };
     }
-    if (isDirectUiBusy()) {
+    if (isDirectUiBusy() || hasActiveScopedDirectUi()) {
       return {
         ok: false,
         errorCode: "control_busy",
@@ -518,7 +628,7 @@ function createWindowsComputerUseBackend(deps = {}) {
               error: "Windows Computer Use backend has been destroyed.",
             };
           }
-          if (isDirectUiBusy()) {
+          if (isDirectUiBusy() || hasActiveScopedDirectUi()) {
             return {
               ok: false,
               errorCode: "control_busy",
@@ -654,6 +764,7 @@ function createWindowsComputerUseBackend(deps = {}) {
   function stopMonitor() {
     cancelEpoch += 1;
     stopSeq += 1;
+    daemonSpawnGen += 1;
     daemonStartPromise = null;
     checkboxInFlight = null;
     cachedDaemonStatus = null;
@@ -824,6 +935,16 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function setCheckboxState(payload = {}) {
+    const makeInvalidWinObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason || "window_incomplete"],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
     if (destroyed) {
       return Promise.resolve({
         ok: false,
@@ -833,6 +954,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("disconnected"),
       });
     }
     const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
@@ -845,6 +967,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("legacy_backend_missing_evidence"),
       });
     }
     const timeoutMs = Math.max(200, Math.min(3000, Math.round(Number(payload.timeoutMs) || 1500)));
@@ -852,6 +975,15 @@ function createWindowsComputerUseBackend(deps = {}) {
     const startCancelEpoch = cancelEpoch;
     const startStopSeq = stopSeq;
     const deadlineMs = now() + timeoutMs;
+
+    const mapWinCodeToPointerReason = (code) => {
+      if (code === "unsupported_operation") return "legacy_backend_missing_evidence";
+      if (code === "input_desktop_unavailable" || code === "uipi_elevated_target") return "permission_missing";
+      if (code === "input_listener_unavailable") return daemonFaulted ? "listener_faulted" : "listener_unhealthy";
+      if (code === "cancelled" || code === "interrupted_by_user") return "cancelled";
+      if (code === "operation_timeout" || code === "helper_timeout") return "timeout";
+      return "window_incomplete";
+    };
 
     const makePreAbort = (code, error) => ({
       ok: false,
@@ -863,6 +995,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       outcomeState: "rejected_before_dispatch",
       sideEffectPossible: false,
       retrySafe: true,
+      pointerObservation: makeInvalidWinObs(mapWinCodeToPointerReason(code)),
     });
 
     const checkBeforeWrite = () => {
@@ -937,12 +1070,16 @@ function createWindowsComputerUseBackend(deps = {}) {
           outcomeState: "unknown",
           sideEffectPossible: true,
           retrySafe: false,
+          pointerObservation: makeInvalidWinObs("timeout"),
         };
       }
       // Strict fail-closed (P0-1 & S2A/B/C): once command was written to helper/daemon, ANY reply without explicit
       // boolean res.dispatched (e.g., daemon exit/crash, stopMonitor rejectAllPending, exec failure)
       // MUST resolve as outcome_unknown (dispatched: true, sideEffectPossible: true, retrySafe: false).
       if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+        const reason = res?.errorCode === "cancelled"
+          ? "cancelled"
+          : (useDaemon ? "disconnected" : "exception");
         return {
           ok: false,
           errorCode: "outcome_unknown",
@@ -953,6 +1090,19 @@ function createWindowsComputerUseBackend(deps = {}) {
           outcomeState: "unknown",
           sideEffectPossible: true,
           retrySafe: false,
+          pointerObservation: makeInvalidWinObs(reason),
+        };
+      }
+      if (!useDaemon) {
+        return {
+          ...res,
+          pointerObservation: makeInvalidWinObs("listener_unhealthy"),
+        };
+      }
+      if (res.pointerObservation === undefined) {
+        return {
+          ...res,
+          pointerObservation: makeInvalidWinObs("legacy_backend_missing_evidence"),
         };
       }
       return res;
@@ -975,6 +1125,7 @@ function createWindowsComputerUseBackend(deps = {}) {
           outcomeState: "unknown",
           sideEffectPossible: true,
           retrySafe: false,
+          pointerObservation: makeInvalidWinObs("exception"),
         }));
     }
 
@@ -988,6 +1139,7 @@ function createWindowsComputerUseBackend(deps = {}) {
           outcomeState: "rejected_before_dispatch",
           sideEffectPossible: false,
           retrySafe: true,
+          pointerObservation: makeInvalidWinObs(mapWinCodeToPointerReason(started.errorCode) || "disconnected"),
         };
       }
       const pre = checkBeforeWrite();
@@ -1006,8 +1158,439 @@ function createWindowsComputerUseBackend(deps = {}) {
         outcomeState: "unknown",
         sideEffectPossible: true,
         retrySafe: false,
+        pointerObservation: makeInvalidWinObs("exception"),
       }));
     });
+  }
+
+  async function getPointerTargetWindow() {
+    if (!useDaemon || destroyed || !daemonProc || daemonProc.killed || !daemonReady) {
+      return null;
+    }
+    try {
+      const res = await sendDaemonCommand(["pointer-window"], 1500, {
+        allowWhenFaulted: true,
+        writeSyncIfReady: true,
+      });
+      const win = res?.pointerWindow || res;
+      if (!win || win.valid !== true || win.ambiguous === true) return null;
+      const pid = Number(win.pid);
+      const wid = Number(win.window_id !== undefined ? win.window_id : win.windowId);
+      if (!Number.isInteger(pid) || pid <= 0) return null;
+      return { valid: true, pid, window_id: Number.isSafeInteger(wid) && wid > 0 ? wid : 0 };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async function setScopedTakeoverWatch(active) {
+    if (!useDaemon || destroyed || !daemonProc || daemonProc.killed || !daemonReady) {
+      return { ok: false, errorCode: "input_listener_unavailable" };
+    }
+    try {
+      const res = await sendDaemonCommand(["set-scoped-watch", active ? "1" : "0"], 1500, {
+        allowWhenFaulted: true,
+        writeSyncIfReady: true,
+      });
+      return res || { ok: false, errorCode: "takeover_signal_unavailable" };
+    } catch (error) {
+      return { ok: false, errorCode: "takeover_signal_unavailable", error: error?.message || String(error) };
+    }
+  }
+
+  async function drainTakeoverSignals({ afterSeq = 0, expectedMonitorGen = 0, activateWatch = false } = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "Windows Computer Use backend has been destroyed." };
+    }
+    if (!useDaemon || scopedUnsupportedLatched) {
+      return {
+        ok: false,
+        errorCode: "independent_direct_ui_unsupported",
+        error: "Windows takeover signal queue requires daemon mode with scopedTakeoverSignalsSupported.",
+      };
+    }
+    if (cachedDaemonStatus && cachedDaemonStatus.scopedTakeoverSignalsSupported !== true) {
+      return {
+        ok: false,
+        errorCode: "independent_direct_ui_unsupported",
+        error: "Loaded Windows computer-use.exe does not advertise scopedTakeoverSignalsSupported; rebuild Windows helper.",
+      };
+    }
+    if (!daemonProc || daemonProc.killed || !daemonReady) {
+      return { ok: false, errorCode: "input_listener_unavailable", error: "Windows helper daemon is not ready." };
+    }
+    const cleanAfterSeq = Math.max(0, Math.floor(Number(afterSeq) || 0));
+    const cleanExpectedGen = Math.max(0, Math.floor(Number(expectedMonitorGen) || 0));
+    let nativeExpectedGen = 0;
+    if (cleanExpectedGen > 0) {
+      const decoded = fromCompositeMonitorGen(cleanExpectedGen);
+      if (!decoded.ok) {
+        return {
+          ok: true,
+          monitorGen: toCompositeMonitorGen(1),
+          nextSeq: cleanAfterSeq,
+          latestSeq: cleanAfterSeq,
+          overflowed: false,
+          monitorGenMismatch: true,
+          signals: [],
+        };
+      }
+      nativeExpectedGen = decoded.nativeGen;
+    }
+    const spawnGenAtSend = daemonSpawnGen;
+    try {
+      const res = await sendDaemonCommand(
+        ["drain-takeover-signals", String(cleanAfterSeq), String(nativeExpectedGen), activateWatch ? "1" : "0"],
+        1500,
+        { allowWhenFaulted: true, writeSyncIfReady: true },
+      );
+      if (
+        res &&
+        res.ok === false &&
+        (res.errorCode === "unknown_command" ||
+          res.errorCode === "unsupported_operation" ||
+          (res.errorCode === "invalid_arguments" && typeof res.error === "string" && res.error.toLowerCase().includes("unsupported command")))
+      ) {
+        scopedUnsupportedLatched = true;
+        return {
+          ok: false,
+          errorCode: "independent_direct_ui_unsupported",
+          error: "Loaded Windows computer-use.exe does not support drain-takeover-signals; rebuild Windows helper.",
+        };
+      }
+      if (!res || res.ok !== true) {
+        return {
+          ok: false,
+          errorCode: res?.errorCode || "takeover_signal_unavailable",
+          error: res?.error || "Windows daemon failed to drain takeover signals.",
+        };
+      }
+      if (daemonSpawnGen !== spawnGenAtSend) {
+        return {
+          ok: true,
+          monitorGen: toCompositeMonitorGen(1),
+          nextSeq: cleanAfterSeq,
+          latestSeq: cleanAfterSeq,
+          overflowed: false,
+          monitorGenMismatch: true,
+          signals: [],
+        };
+      }
+      const compGen = toCompositeMonitorGen(res.monitorGen);
+      if (compGen <= 0) {
+        return { ok: false, errorCode: "takeover_signal_evidence_inconsistent", error: "Invalid native monitorGen from Windows daemon." };
+      }
+      const mappedSignals = Array.isArray(res.signals)
+        ? res.signals.map((s) => ({
+            ...s,
+            monitorGen: toCompositeMonitorGen(s?.monitorGen),
+          }))
+        : null;
+      return {
+        ...res,
+        monitorGen: compGen,
+        signals: mappedSignals,
+      };
+    } catch (error) {
+      return { ok: false, errorCode: "takeover_signal_unavailable", error: error?.message || String(error) };
+    }
+  }
+
+  function cancelScopedDirectUi(operationId, reason = "cancelled") {
+    const opId = typeof operationId === "string" ? operationId.trim() : "";
+    if (!opId) return Promise.resolve({ ok: false, errorCode: "invalid_arguments", error: "operationId is required." });
+    rememberCancelledScopedOp(opId);
+    if (useDaemon && daemonProc && !daemonProc.killed && daemonReady) {
+      return sendDaemonCommand(["cancel-scoped-op", opId], 2000, {
+        allowWhenFaulted: true,
+        writeSyncIfReady: true,
+      }).then((res) => ({ ok: Boolean(res?.ok !== false), ...(res || {}), operationId: opId, reason }));
+    }
+    return Promise.resolve({ ok: true, operationId: opId, reason, daemonNotRunning: true });
+  }
+
+  function setScopedCheckboxState(payload = {}) {
+    const makeInvalidWinObs = (reason) => ({
+      version: 1,
+      observationValid: false,
+      windowComplete: false,
+      invalidReasons: [reason || "window_incomplete"],
+      observedExternalMouseEvents: null,
+      observedOwnMouseEchoEvents: null,
+      controlEpochDelta: null,
+      netCursorDisplacement: null,
+    });
+    if (destroyed) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "cancelled",
+        error: "Windows Computer Use backend has been destroyed.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("disconnected"),
+      });
+    }
+    if (!useDaemon || scopedUnsupportedLatched || (cachedDaemonStatus && cachedDaemonStatus.scopedTakeoverSignalsSupported !== true)) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "independent_direct_ui_unsupported",
+        error: "Windows concurrent scoped Direct-UI requires active daemon mode with scopedTakeoverSignalsSupported.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("legacy_backend_missing_evidence"),
+      });
+    }
+    const opId = typeof payload.operationId === "string" ? payload.operationId.trim() : "";
+    const targetKey = typeof payload.targetKey === "string" ? payload.targetKey.trim() : "";
+    if (!opId || !targetKey) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "invalid_arguments",
+        error: "Windows setScopedCheckboxState requires non-empty operationId and targetKey.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("window_incomplete"),
+      });
+    }
+    if (isDirectUiBusy() || activeScopedTargets.has(targetKey)) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "control_busy",
+        error: "Target window or exclusive UIA operation is currently busy/draining.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("window_incomplete"),
+      });
+    }
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    if (!resolved.exists) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "native_helper_missing",
+        error: `Windows Computer Use native helper not found (${resolved.path}).`,
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("legacy_backend_missing_evidence"),
+      });
+    }
+
+    const baselineSignalSeq = Number(payload.baselineSignalSeq);
+    const baselineMonitorGen = Number(payload.baselineMonitorGen);
+    if (
+      !Number.isSafeInteger(baselineSignalSeq) ||
+      baselineSignalSeq < 0 ||
+      !Number.isSafeInteger(baselineMonitorGen) ||
+      baselineMonitorGen <= 0
+    ) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "takeover_signal_evidence_inconsistent",
+        error: "Windows setScopedCheckboxState requires valid baselineSignalSeq and baselineMonitorGen.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("window_incomplete"),
+      });
+    }
+    const decodedBaselineGen = fromCompositeMonitorGen(baselineMonitorGen);
+    if (!decodedBaselineGen.ok) {
+      return Promise.resolve({
+        ok: false,
+        errorCode: "takeover_signal_evidence_inconsistent",
+        error: "Windows setScopedCheckboxState baselineMonitorGen belongs to a previous daemon lifecycle.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidWinObs("window_incomplete"),
+      });
+    }
+
+    const timeoutMs = Math.max(200, Math.min(3000, Math.round(Number(payload.timeoutMs) || 1500)));
+    const startStopSeq = stopSeq;
+    const startDaemonSpawnGen = daemonSpawnGen;
+    const deadlineMs = now() + timeoutMs;
+
+    const makePreAbort = (code, error, reason = "cancelled") => ({
+      ok: false,
+      errorCode: code,
+      error,
+      dispatched: false,
+      changed: false,
+      actualChecked: null,
+      outcomeState: "rejected_before_dispatch",
+      sideEffectPossible: false,
+      retrySafe: true,
+      pointerObservation: makeInvalidWinObs(reason),
+    });
+
+    const checkBeforeWrite = () => {
+      if (destroyed || stopSeq !== startStopSeq || cancelledScopedOpIds.has(opId)) {
+        return makePreAbort("cancelled", "Windows backend cancelled/stopped before writing set-scoped-checkbox-b64.");
+      }
+      if (daemonSpawnGen !== startDaemonSpawnGen) {
+        return makePreAbort("takeover_signal_evidence_inconsistent", "Windows daemon restarted before writing set-scoped-checkbox-b64.");
+      }
+      if (cachedDaemonStatus && cachedDaemonStatus.scopedTakeoverSignalsSupported !== true) {
+        return makePreAbort(
+          "independent_direct_ui_unsupported",
+          "Loaded Windows computer-use.exe lacks scopedTakeoverSignalsSupported.",
+          "legacy_backend_missing_evidence",
+        );
+      }
+      if (typeof payload.shouldAbort === "function" && payload.shouldAbort()) {
+        return makePreAbort("cancelled", "Windows setScopedCheckboxState aborted before writing to daemon stdin.");
+      }
+      if (now() >= deadlineMs) {
+        return makePreAbort("operation_timeout", "Windows setScopedCheckboxState expired before dispatch.", "timeout");
+      }
+      return null;
+    };
+
+    const sanitizeKv = (s) => String(s || "").replace(/[\r\n=]/g, " ");
+    const encodeStr = (s) => Buffer.from(String(s || ""), "utf8").toString("base64");
+    const kvLines = [
+      "scoped_mode=1",
+      `operation_id=${sanitizeKv(opId)}`,
+      `target_key=${sanitizeKv(targetKey)}`,
+      `pid=${Math.round(Number(payload.pid) || 0)}`,
+      `window_title_b64=${encodeStr(payload.window_title)}`,
+      `window_identifier_b64=${encodeStr(payload.window_identifier)}`,
+      `window_native_handle=${Math.round(Number(payload.window_native_handle) || 0)}`,
+      `element_identifier_b64=${encodeStr(payload.element_identifier)}`,
+      `element_title_b64=${encodeStr(payload.element_title)}`,
+      `expected_checked=${payload.expectedChecked ? 1 : 0}`,
+      `target_checked=${payload.targetChecked ? 1 : 0}`,
+      `timeout_ms=${timeoutMs}`,
+      `baseline_signal_seq=${baselineSignalSeq}`,
+      `baseline_monitor_gen=${decodedBaselineGen.nativeGen}`,
+    ].join("\n");
+    const b64 = Buffer.from(kvLines, "utf8").toString("base64");
+
+    const myToken = {};
+    let writtenReqId = null;
+    let keepLockedUntilDaemonReplies = false;
+    activeScopedOps.set(opId, { targetKey, reqId: null, procState: null, token: myToken });
+    activeScopedTargets.set(targetKey, opId);
+
+    const finalize = (res) => {
+      if (
+        res &&
+        typeof res === "object" &&
+        (res.errorCode === "unknown_command" ||
+          res.errorCode === "unsupported_operation" ||
+          (res.errorCode === "invalid_arguments" && typeof res.error === "string" && res.error.toLowerCase().includes("unsupported command")))
+      ) {
+        scopedUnsupportedLatched = true;
+        return makePreAbort(
+          "independent_direct_ui_unsupported",
+          "Loaded Windows computer-use.exe does not support concurrent set-scoped-checkbox-b64; rebuild helper.",
+          "legacy_backend_missing_evidence",
+        );
+      }
+      if (!res || typeof res !== "object" || typeof res.dispatched !== "boolean") {
+        const isTimeout = res?.errorCode === "helper_timeout" || res?.errorCode === "operation_timeout";
+        if (isTimeout && writtenReqId && scopedOpByReqId.has(writtenReqId)) {
+          // Keep targetKey pinned until the real daemon NDJSON reply arrives or daemon exits!
+          keepLockedUntilDaemonReplies = true;
+          void cancelScopedDirectUi(opId, "timeout");
+        }
+        const reason = isTimeout
+          ? "timeout"
+          : (res?.errorCode === "cancelled" ? "cancelled" : "disconnected");
+        return {
+          ok: false,
+          errorCode: "outcome_unknown",
+          error: res?.error || "Windows UIA setScopedCheckboxState ended without verifiable pre-dispatch proof.",
+          dispatched: true,
+          changed: null,
+          actualChecked: null,
+          outcomeState: "unknown",
+          sideEffectPossible: true,
+          retrySafe: false,
+          pointerObservation: makeInvalidWinObs(reason),
+        };
+      }
+      if (res.pointerObservation === undefined) {
+        return { ...res, pointerObservation: makeInvalidWinObs("legacy_backend_missing_evidence") };
+      }
+      return res;
+    };
+
+    const writeScopedNow = () => new Promise((resolve) => {
+      const pre = checkBeforeWrite();
+      if (pre) return resolve(pre);
+      if (!daemonProc || daemonProc.killed || !daemonProcState || daemonProcState.stopping || daemonProcState.proc !== daemonProc) {
+        return resolve(makePreAbort("input_listener_unavailable", "Windows daemon not running.", "disconnected"));
+      }
+      const reqId = `r${++daemonSeq}`;
+      writtenReqId = reqId;
+      const procState = daemonProcState;
+      activeScopedOps.set(opId, { targetKey, reqId, procState, token: myToken });
+      scopedOpByReqId.set(reqId, { operationId: opId, targetKey, procState, token: myToken });
+
+      const timer = setTimeout(() => {
+        pendingReqs.delete(reqId);
+        resolve({ ok: false, errorCode: "helper_timeout", error: `Windows helper daemon timed out on set-scoped-checkbox-b64 after ${timeoutMs + 2000}ms` });
+      }, timeoutMs + 2000);
+      timer.unref?.();
+      pendingReqs.set(reqId, { resolve, timer });
+      try {
+        daemonProc.stdin.write(`${reqId}\tset-scoped-checkbox-b64\t${b64}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        pendingReqs.delete(reqId);
+        releaseScopedOpLock(opId, targetKey, myToken, reqId);
+        resolve({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
+      }
+    });
+
+    return ensureDaemonStarted()
+      .then((started) => {
+        if (!started.ok) {
+          return {
+            ...started,
+            dispatched: false,
+            changed: false,
+            actualChecked: null,
+            outcomeState: "rejected_before_dispatch",
+            sideEffectPossible: false,
+            retrySafe: true,
+            pointerObservation: makeInvalidWinObs("disconnected"),
+          };
+        }
+        const pre = checkBeforeWrite();
+        if (pre) return pre;
+        return writeScopedNow().then(finalize);
+      })
+      .catch((error) => ({
+        ok: false,
+        errorCode: "outcome_unknown",
+        error: error?.message || String(error),
+        dispatched: true,
+        changed: null,
+        actualChecked: null,
+        outcomeState: "unknown",
+        sideEffectPossible: true,
+        retrySafe: false,
+        pointerObservation: makeInvalidWinObs("exception"),
+      }))
+      .finally(() => {
+        if (!keepLockedUntilDaemonReplies) {
+          releaseScopedOpLock(opId, targetKey, myToken, writtenReqId);
+        }
+      });
   }
 
   function destroy() {
@@ -1022,6 +1605,10 @@ function createWindowsComputerUseBackend(deps = {}) {
     startMonitor,
     stopMonitor,
     getForegroundWindow,
+    getPointerTargetWindow,
+    setClickThroughOverlayWindowIds,
+    drainTakeoverSignals,
+    setScopedTakeoverWatch,
     cancelActive,
     emergencyRelease,
     captureDisplay,
@@ -1032,6 +1619,10 @@ function createWindowsComputerUseBackend(deps = {}) {
     typeText,
     pressKey,
     setCheckboxState,
+    setScopedCheckboxState,
+    cancelScopedDirectUi,
+    supportsConcurrentDirectUi,
+    hasActiveScopedDirectUi,
     isDirectUiBusy,
     destroy,
   };

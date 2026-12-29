@@ -51,6 +51,36 @@ let nativeScroll;
 let nativeWorkspaceKeys;
 let macosComputerUsePermissions = null;
 let computerUse = null;
+let macosYarnDevAcceptanceHost = null;
+
+function getMacosYarnDevAcceptanceHost() {
+  if (macosYarnDevAcceptanceHost !== null) return macosYarnDevAcceptanceHost;
+  if (
+    process.platform !== "darwin" ||
+    app.isPackaged !== false ||
+    IS_TRAY_STARTUP_MODE ||
+    !process.argv.includes("--flops-development-instance")
+  ) {
+    macosYarnDevAcceptanceHost = false;
+    return false;
+  }
+  try {
+    const { createMacosYarnDevMainProcessHost } = require("./tests/checkbox-acceptance/yarnDevMenuAdapter");
+    const host = createMacosYarnDevMainProcessHost({
+      app,
+      BrowserWindow,
+      screen,
+      dialog,
+      getMainWindow,
+      getComputerUse: () => computerUse,
+      argv: process.argv,
+    });
+    macosYarnDevAcceptanceHost = host && host.isEligible() ? host : false;
+  } catch (_e) {
+    macosYarnDevAcceptanceHost = false;
+  }
+  return macosYarnDevAcceptanceHost;
+}
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
 // 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
@@ -543,6 +573,7 @@ async function clearMainWindowUiLayoutCacheFromMenu() {
 
 function setupMainMenu() {
   if (IS_TRAY_STARTUP_MODE) return;
+  const devAcceptanceHost = getMacosYarnDevAcceptanceHost();
   const template = [
     {
       label: app.name,
@@ -597,6 +628,14 @@ function setupMainMenu() {
             toggleDevToolsDetached(browserWindow);
           },
         },
+        ...(devAcceptanceHost
+          ? [
+              { type: "separator" },
+              ...(typeof devAcceptanceHost.getViewMenuItemSpecs === "function"
+                ? devAcceptanceHost.getViewMenuItemSpecs()
+                : [devAcceptanceHost.getViewMenuItemSpec()]),
+            ]
+          : []),
       ],
     },
     {
@@ -1431,6 +1470,14 @@ app.whenReady().then(async () => {
     getMainWindow,
     effectiveAppearanceIsDark,
     appRoot: __dirname,
+    ...(getMacosYarnDevAcceptanceHost()
+      ? {
+          experimentalDirectUiEnabled: true,
+          ...(getMacosYarnDevAcceptanceHost().supportsDualAcceptance?.()
+            ? { multiSessionDirectUiEnabled: true }
+            : {}),
+        }
+      : {}),
   });
   await computerUse.startBridgeServer();
   runtime.setComputerUseBridgeProvider(() => computerUse?.getBridgeInfo?.() || null);
@@ -1588,7 +1635,13 @@ app.on("before-quit", (event) => {
   if (!isForceQuitRequested) {
     event.preventDefault();
     isQuitting = false;
+    if (macosYarnDevAcceptanceHost) {
+      macosYarnDevAcceptanceHost.handleAppHide();
+    }
     hideAllWindowsToBackground();
+    return;
+  }
+  if (macosYarnDevAcceptanceHost && macosYarnDevAcceptanceHost.interceptBeforeForceQuit(event, () => app.quit())) {
     return;
   }
   isQuitting = true;

@@ -17,6 +17,8 @@ const DEFAULT_DRAG_DURATION_MS = 400;
 const MIN_DIRECT_UI_TIMEOUT_MS = 200;
 const MAX_DIRECT_UI_TIMEOUT_MS = 3000;
 const DEFAULT_DIRECT_UI_TIMEOUT_MS = 1500;
+const DEFAULT_WINDOW_ACTION_TIMEOUT_MS = 2500;
+const MAX_WINDOW_ACTION_TIMEOUT_MS = 5000;
 
 // macOS Carbon Events.h kVK_* virtual keycodes (ANSI layout)
 const MACOS_KEYCODES = Object.freeze({
@@ -429,6 +431,201 @@ function resolveDisplayPoint({ screenApi, displayId, x, y, platform = process.pl
   };
 }
 
+const WINDOW_DIRECT_UI_ACTIONS = Object.freeze([
+  "press",
+  "set_checkbox",
+  "set_value",
+  "increment",
+  "decrement",
+  "confirm",
+  "cancel",
+  "scroll_to_visible",
+]);
+
+const WINDOW_DIRECT_UI_COORD_ACTIONS = Object.freeze([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+]);
+
+const WINDOW_DIRECT_UI_KEYBOARD_ACTIONS = Object.freeze([
+  "type",
+  "press_key",
+]);
+
+const MIN_WINDOW_DRAG_STEPS = 2;
+const MAX_WINDOW_DRAG_STEPS = 30;
+const DEFAULT_WINDOW_DRAG_STEPS = 8;
+const DEFAULT_WINDOW_DRAG_DURATION_MS = 320;
+
+function normalizeWindowActionArgs(rawArgs = {}, platform = process.platform) {
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    return { ok: false, errorCode: "invalid_arguments", error: "window_action arguments must be an object" };
+  }
+  const bindingId = typeof rawArgs.binding_id === "string" ? rawArgs.binding_id.trim() : "";
+  if (!bindingId) {
+    return { ok: false, errorCode: "missing_binding_id", error: "binding_id is required for window_action" };
+  }
+  const expectedFrameGen = typeof rawArgs.expected_session_frame_generation === "string"
+    ? rawArgs.expected_session_frame_generation.trim()
+    : (typeof rawArgs.expected_frame_generation === "string" ? rawArgs.expected_frame_generation.trim() : "");
+  if (!expectedFrameGen) {
+    return {
+      ok: false,
+      errorCode: "missing_frame_generation",
+      error: "expected_session_frame_generation is required for window_action",
+    };
+  }
+  const action = typeof rawArgs.action === "string" ? rawArgs.action.trim().toLowerCase() : "";
+  const isSemanticAction = WINDOW_DIRECT_UI_ACTIONS.includes(action);
+  const isCoordAction = WINDOW_DIRECT_UI_COORD_ACTIONS.includes(action);
+  const isKeyboardAction = WINDOW_DIRECT_UI_KEYBOARD_ACTIONS.includes(action);
+  if (!isSemanticAction && !isCoordAction && !isKeyboardAction) {
+    return {
+      ok: false,
+      errorCode: "independent_action_unsupported",
+      error: `Unsupported independent window action '${rawArgs.action}'. Allowed coordinate: ${WINDOW_DIRECT_UI_COORD_ACTIONS.join(", ")}; keyboard: ${WINDOW_DIRECT_UI_KEYBOARD_ACTIONS.join(", ")}; semantic: ${WINDOW_DIRECT_UI_ACTIONS.join(", ")}`,
+    };
+  }
+
+  const out = {
+    ok: true,
+    binding_id: bindingId,
+    expected_session_frame_generation: expectedFrameGen,
+    action,
+    is_coord_action: isCoordAction,
+    is_keyboard_action: isKeyboardAction,
+    timeout_ms: DEFAULT_WINDOW_ACTION_TIMEOUT_MS,
+  };
+
+  const parseNonNegFinite = (val, name) => {
+    if (val === undefined || val === null || val === "" || typeof val === "boolean") {
+      return { ok: false, error: `${name} is required and must be a non-negative finite number` };
+    }
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) {
+      return { ok: false, error: `${name} must be a non-negative finite number (window-local logical pixels)` };
+    }
+    return { ok: true, value: n };
+  };
+
+  if (isCoordAction) {
+    if (action === "drag") {
+      const fx = parseNonNegFinite(rawArgs.from_x, "from_x");
+      const fy = parseNonNegFinite(rawArgs.from_y, "from_y");
+      const tx = parseNonNegFinite(rawArgs.to_x, "to_x");
+      const ty = parseNonNegFinite(rawArgs.to_y, "to_y");
+      for (const p of [fx, fy, tx, ty]) {
+        if (!p.ok) return { ok: false, errorCode: "invalid_arguments", error: p.error };
+      }
+      out.from_x = fx.value;
+      out.from_y = fy.value;
+      out.to_x = tx.value;
+      out.to_y = ty.value;
+      if (rawArgs.duration_ms != null && rawArgs.duration_ms !== "") {
+        const d = Number(rawArgs.duration_ms);
+        if (!Number.isFinite(d) || d <= 0) {
+          return { ok: false, errorCode: "invalid_arguments", error: "duration_ms must be a positive finite number" };
+        }
+        out.duration_ms = Math.max(MIN_DRAG_DURATION_MS, Math.min(MAX_DRAG_DURATION_MS, Math.round(d)));
+      } else {
+        out.duration_ms = DEFAULT_WINDOW_DRAG_DURATION_MS;
+      }
+      if (rawArgs.steps != null && rawArgs.steps !== "") {
+        const st = Number(rawArgs.steps);
+        if (!Number.isFinite(st) || st < 1) {
+          return { ok: false, errorCode: "invalid_arguments", error: "steps must be a positive integer" };
+        }
+        out.steps = Math.max(MIN_WINDOW_DRAG_STEPS, Math.min(MAX_WINDOW_DRAG_STEPS, Math.round(st)));
+      } else {
+        out.steps = DEFAULT_WINDOW_DRAG_STEPS;
+      }
+    } else {
+      const px = parseNonNegFinite(rawArgs.x, "x");
+      const py = parseNonNegFinite(rawArgs.y, "y");
+      if (!px.ok) return { ok: false, errorCode: "invalid_arguments", error: px.error };
+      if (!py.ok) return { ok: false, errorCode: "invalid_arguments", error: py.error };
+      out.x = px.value;
+      out.y = py.value;
+    }
+  } else if (isKeyboardAction) {
+    const hasX = rawArgs.x !== undefined && rawArgs.x !== null && rawArgs.x !== "";
+    const hasY = rawArgs.y !== undefined && rawArgs.y !== null && rawArgs.y !== "";
+    if (hasX || hasY) {
+      const px = parseNonNegFinite(rawArgs.x, "x");
+      const py = parseNonNegFinite(rawArgs.y, "y");
+      if (!px.ok) return { ok: false, errorCode: "invalid_arguments", error: px.error };
+      if (!py.ok) return { ok: false, errorCode: "invalid_arguments", error: py.error };
+      out.has_click_point = true;
+      out.x = px.value;
+      out.y = py.value;
+    } else {
+      out.has_click_point = false;
+    }
+    if (action === "type") {
+      const t = normalizeTypeText(rawArgs.text);
+      if (!t.ok) return t;
+      out.text = t.text;
+    } else {
+      const k = resolveKeyCode(rawArgs.key, platform);
+      if (!k.ok) return k;
+      const m = normalizeModifiers(rawArgs.modifiers, platform);
+      if (!m.ok) return m;
+      out.key = k.key;
+      out.key_code = k.keyCode;
+      out.modifiers = m.modifiers;
+      out.modifier_mask = m.mask;
+    }
+  } else {
+    const elementRef = typeof rawArgs.element_ref === "string" ? rawArgs.element_ref.trim() : "";
+    if (!elementRef || elementRef.length > 64) {
+      return { ok: false, errorCode: "invalid_arguments", error: "Valid element_ref from local_computer_window_observe is required" };
+    }
+    out.element_ref = elementRef;
+  }
+
+  if (action === "set_checkbox") {
+    if (typeof rawArgs.target_checked !== "boolean") {
+      return { ok: false, errorCode: "invalid_arguments", error: "set_checkbox requires strict boolean target_checked" };
+    }
+    out.target_checked = rawArgs.target_checked;
+    if (rawArgs.expected_checked !== undefined && rawArgs.expected_checked !== null) {
+      if (typeof rawArgs.expected_checked !== "boolean") {
+        return { ok: false, errorCode: "invalid_arguments", error: "expected_checked must be a boolean when provided" };
+      }
+      out.expected_checked = rawArgs.expected_checked;
+    }
+  } else if (action === "set_value") {
+    if (typeof rawArgs.value === "string") {
+      if (rawArgs.value.length > MAX_TYPE_TEXT_LENGTH) {
+        return { ok: false, errorCode: "text_too_long", error: `value exceeds max length of ${MAX_TYPE_TEXT_LENGTH} characters` };
+      }
+      out.value = rawArgs.value;
+    } else if (typeof rawArgs.value === "number" && Number.isFinite(rawArgs.value)) {
+      out.value = rawArgs.value;
+    } else {
+      return { ok: false, errorCode: "invalid_arguments", error: "set_value requires string or finite numeric value" };
+    }
+    if (rawArgs.expected_value !== undefined && rawArgs.expected_value !== null) {
+      if (typeof rawArgs.expected_value !== "string") {
+        return { ok: false, errorCode: "invalid_arguments", error: "expected_value must be a string when provided" };
+      }
+      out.expected_value = rawArgs.expected_value;
+    }
+  }
+
+  if (rawArgs.timeout_ms != null && rawArgs.timeout_ms !== "") {
+    const t = Number(rawArgs.timeout_ms);
+    if (!Number.isFinite(t) || t <= 0) {
+      return { ok: false, errorCode: "invalid_arguments", error: "timeout_ms must be a positive finite number" };
+    }
+    out.timeout_ms = Math.max(MIN_DIRECT_UI_TIMEOUT_MS, Math.min(MAX_WINDOW_ACTION_TIMEOUT_MS, Math.round(t)));
+  }
+
+  return out;
+}
+
 function describeActionForHud(command, args = {}) {
   switch (command) {
     case "screenshot":
@@ -461,6 +658,17 @@ function describeActionForHud(command, args = {}) {
     }
     case "experimental_set_checkbox_uncertain":
       return "复选框操作结果未确认，已停止自动重试";
+    case "window_observe": {
+      const app = args.app_name ? `「${String(args.app_name).slice(0, 24)}」` : "";
+      return `正在独立观察后台窗口${app}`;
+    }
+    case "window_action": {
+      const app = args.app_name ? `「${String(args.app_name).slice(0, 20)}」` : "";
+      const act = String(args.action || "操作");
+      return `正在独立操作窗口${app}（${act}）`;
+    }
+    case "window_action_uncertain":
+      return "独立窗口控件操作结果未确认，已停止自动重试";
     default:
       return "正在执行桌面操作";
   }
@@ -493,6 +701,10 @@ module.exports = {
   normalizeTypeText,
   normalizeDragDuration,
   normalizeSetCheckboxArgs,
+  WINDOW_DIRECT_UI_ACTIONS,
+  WINDOW_DIRECT_UI_COORD_ACTIONS,
+  WINDOW_DIRECT_UI_KEYBOARD_ACTIONS,
+  normalizeWindowActionArgs,
   computeDisplayTopologyHash,
   normalizeDisplayInfo,
   collectDisplays,

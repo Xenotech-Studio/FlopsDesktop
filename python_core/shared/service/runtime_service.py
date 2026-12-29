@@ -73,10 +73,15 @@ from ..skill_invoke_prepare import (
 from ..powershell_help_reference import build_local_powershell_help_result
 from .browser_bridge import bridge_health_ok, browser_bridge_available, call_browser, update_bridge
 from .computer_use_bridge import (
+    abort_active_computer_use_call,
     call_computer_use,
     cancel_computer_use,
+    clear_computer_use_visual,
     computer_use_bridge_available,
+    computer_use_bridge_health_info,
     computer_use_bridge_health_ok,
+    normalize_computer_use_run_id,
+    normalize_computer_use_visual_id,
     update_computer_use_bridge,
 )
 from ..chat_payload import (
@@ -483,6 +488,49 @@ def _http_post_chunks_streaming(
     h_lower["content-length"] = str(int(content_length))
 
     conn = direct_http_connection(url, timeout=timeout)
+    done_ev = threading.Event()
+    abort_reason: List[str] = []
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    watcher: Optional[threading.Thread] = None
+
+    def _force_abort_conn() -> None:
+        try:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if should_stop is not None or float(timeout) <= 120.0:
+        def _watch_abort() -> None:
+            while not done_ev.wait(0.1):
+                if should_stop is not None:
+                    try:
+                        if should_stop():
+                            abort_reason.append("cancelled")
+                            _force_abort_conn()
+                            return
+                    except Exception:  # noqa: BLE001
+                        pass
+                if time.monotonic() >= deadline:
+                    abort_reason.append("timeout")
+                    _force_abort_conn()
+                    return
+
+        watcher = threading.Thread(target=_watch_abort, daemon=True)
+        watcher.start()
+
     try:
         conn.putrequest("POST", path)
         for hk, hv in h_lower.items():
@@ -509,8 +557,20 @@ def _http_post_chunks_streaming(
         finally:
             resp.close()
         return int(resp.status), raw
+    except _UploadCancelled:
+        raise
+    except Exception as exc:
+        if abort_reason:
+            if abort_reason[0] == "cancelled":
+                raise _UploadCancelled() from exc
+            if abort_reason[0] == "timeout":
+                raise TimeoutError(f"upload timed out after {float(timeout):.1f}s") from exc
+        raise
     finally:
-        conn.close()
+        done_ev.set()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
+        _force_abort_conn()
 
 
 def _forward_f2u_cos_progress_sse(
@@ -1279,6 +1339,7 @@ class RuntimeService:
         # 执行端标记该 task 并在执行循环内 terminate 对应子进程（per-task 隔离，不影响同设备其他对话）。
         self._cancelled_tool_task_ids: Set[str] = set()
         self._active_computer_use_task_ids: Set[str] = set()
+        self._active_computer_use_task_owners: Dict[str, Tuple[str, str]] = {}
         # WSL2 保活：避免 distro 因空闲被 vmIdleTimeout 下电，导致零散命令反复吃 ~3s 冷启动。
         self._wsl_keepalive_thread: Optional[threading.Thread] = None
         self._wsl_keepalive_stop = threading.Event()
@@ -1324,6 +1385,7 @@ class RuntimeService:
             self._cancelled_tool_task_ids.add(tid)
             proc = self._active_processes.get(tid)
             is_computer_use_task = tid in self._active_computer_use_task_ids
+            cu_owner = self._active_computer_use_task_owners.get(tid)
         if proc is not None:
             try:
                 proc.terminate()
@@ -1338,10 +1400,19 @@ class RuntimeService:
         # ACP has no documented cancel/interrupt method.  In particular, do not
         # terminate its process: it may own other safely-queued messages.
         self.cancel_search(tid)
+        if is_computer_use_task:
+            _abort_fn = globals().get("abort_active_computer_use_call")
+            if callable(_abort_fn):
+                try:
+                    _abort_fn(tid)
+                except Exception:  # noqa: BLE001
+                    pass
         if is_computer_use_task and computer_use_bridge_available():
+            owner_uid, owner_cid = cu_owner if isinstance(cu_owner, tuple) else ("", "")
             threading.Thread(
                 target=cancel_computer_use,
                 args=(tid, "cancel_tool"),
+                kwargs={"conversation_id": owner_cid, "user_id": owner_uid},
                 daemon=True,
             ).start()
 
@@ -1483,10 +1554,13 @@ class RuntimeService:
             # 通知你"，回报却因为 404 被 fire-and-forget 吞掉，那条通知永远不会来。
             caps.append("executor.browser.wait")
         # 桌面控制（Computer Use，macOS / Windows）：仅当 Electron 主进程回环桥真实可达且平台受支持时上报。
-        if computer_use_bridge_health_ok():
+        cu_health = computer_use_bridge_health_info()
+        if cu_health.get("ok"):
             caps.append("executor.computer_use")
             caps.append("executor.computer_use.v1")
             caps.append("executor.computer_use.v2")
+            if cu_health.get("window_direct_ui_supported"):
+                caps.append("executor.computer_use.window_direct_ui.v1")
         return caps
 
     def _device_info(self) -> Dict[str, str]:
@@ -1507,6 +1581,12 @@ class RuntimeService:
 
     def _on_executor_disconnected(self, err: Optional[str]) -> None:
         self._set_executor_state(False, err or "disconnected")
+        _abort_fn = globals().get("abort_active_computer_use_call")
+        if callable(_abort_fn):
+            try:
+                _abort_fn("")
+            except Exception:  # noqa: BLE001
+                pass
         # Immediately abort any in-flight desktop drag/type and release held keys when WS drops
         if computer_use_bridge_available():
             threading.Thread(
@@ -1527,6 +1607,7 @@ class RuntimeService:
             raise RuntimeError("no session; waiting for login")
         device = self._device_info()
         return {"base_url": session.server_base_url, "access_token": session.access_token,
+                "user_id": session.user_id,
                 "device_id": device["device_id"], "device_name": device["device_name"], "workspace_root": device["workspace_root"]}
 
     def login(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -5884,11 +5965,27 @@ class RuntimeService:
             )
         return base + " 请确认它是完好的图片,或重新生成后再读。"
 
-    def _read_image_for_agent_vision(self, target_path: Path) -> Dict[str, Any]:
+    def _read_image_for_agent_vision(
+        self,
+        target_path: Path,
+        *,
+        task_id: Optional[str] = None,
+        upload_timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """local_read_file 命中图片扩展时:Pillow 量尺寸+按需缩放→走 local_file_to_attachment_url 上传 COS。
 
         返回结构里 kind="image" 是服务端注入 isMeta user image_url 的判别 key。
         """
+        eff_tid = str(task_id or "").strip() or None
+        if eff_tid and hasattr(self, "_f2u_tool_cancelled") and self._f2u_tool_cancelled(eff_tid):
+            return {
+                "ok": False,
+                "success": False,
+                "cancelled": True,
+                "error_code": "cancelled",
+                "error": "Cancelled",
+                "path": str(target_path),
+            }
         try:
             original_bytes = int(target_path.stat().st_size)
         except OSError as exc:
@@ -5910,8 +6007,12 @@ class RuntimeService:
                 "path": str(target_path),
             }
         try:
+            upload_payload: Dict[str, Any] = {"path": str(upload_path), "folder": "agent-vision"}
+            if upload_timeout_seconds is not None:
+                upload_payload["timeout_seconds"] = float(upload_timeout_seconds)
             upload_result = self.local_file_to_attachment_url(
-                {"path": str(upload_path), "folder": "agent-vision"},
+                upload_payload,
+                task_id=eff_tid,
             )
         finally:
             if tmp_to_clean is not None:
@@ -5921,12 +6022,21 @@ class RuntimeService:
                     pass
 
         if not upload_result.get("ok"):
-            return {
+            err_msg = str(upload_result.get("error") or "image upload failed")
+            is_cancelled = bool(upload_result.get("cancelled") or err_msg == "Cancelled")
+            is_timeout = "timed out" in err_msg.lower() or "timeout" in err_msg.lower()
+            out_err: Dict[str, Any] = {
                 "ok": False,
                 "success": False,
-                "error": upload_result.get("error") or "image upload failed",
+                "error": err_msg,
                 "path": str(target_path),
             }
+            if is_cancelled:
+                out_err["cancelled"] = True
+                out_err["error_code"] = "cancelled"
+            elif is_timeout:
+                out_err["error_code"] = "upload_timeout"
+            return out_err
 
         return {
             "ok": True,
@@ -6035,8 +6145,15 @@ class RuntimeService:
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
         headers = origin_headers(headers)
-        upload_timeout = float(int(payload.get("timeout_seconds") or 7200))
-        upload_timeout = max(60.0, min(upload_timeout, float(_TOOL_TIMEOUT_CAP_SEC)))
+        raw_upload_timeout = payload.get("timeout_seconds")
+        if raw_upload_timeout is not None:
+            try:
+                upload_timeout = float(raw_upload_timeout)
+            except (TypeError, ValueError):
+                upload_timeout = 7200.0
+            upload_timeout = max(0.5, min(upload_timeout, float(_TOOL_TIMEOUT_CAP_SEC)))
+        else:
+            upload_timeout = max(60.0, min(7200.0, float(_TOOL_TIMEOUT_CAP_SEC)))
 
         read_block = 256 * 1024
 
@@ -10655,11 +10772,35 @@ class RuntimeService:
         return call_browser(command, payload, timeout=timeout, conversation_id=str(conversation_id or ""), origin="user")
 
     def _run_local_computer_tool(
-        self, tool_name: str, arguments: Dict[str, Any], task_id: str = ""
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        task_id: str = "",
+        conversation_id: str = "",
+        user_id: str = "",
+        run_id: str = "",
+        computer_use_visual_id: str = "",
     ) -> Dict[str, Any]:
-        """桌面控制工具（Computer Use）：转发到 Electron 主进程回环桥执行。"""
+        """桌面控制工具（Computer Use）：转发到 Electron 主进程回环桥执行。
+
+        会话身份（user_id / conversation_id）与视觉生命周期标识（run_id / computer_use_visual_id）
+        仅从已认证 task 信封透传为顶层元数据，绝不从模型传入的 arguments 读取或信任。
+        """
         a = arguments if isinstance(arguments, dict) else {}
         tid = str(task_id or "").strip()
+        cid = str(conversation_id or "").strip()
+        uid = str(user_id or "").strip()
+        rid_raw = run_id.strip() if isinstance(run_id, str) else ""
+        rid = rid_raw if (rid_raw and len(rid_raw) <= 256 and "\r" not in rid_raw and "\n" not in rid_raw and "\x00" not in rid_raw) else ""
+        vid = (
+            computer_use_visual_id
+            if (
+                isinstance(computer_use_visual_id, str)
+                and len(computer_use_visual_id) == 32
+                and all(c in "0123456789abcdef" for c in computer_use_visual_id)
+            )
+            else ""
+        )
         if tid:
             with self._active_process_lock:
                 if tid in self._cancelled_tool_task_ids:
@@ -10671,10 +10812,13 @@ class RuntimeService:
                         "error": "Desktop control tool task was cancelled before execution.",
                     }
                 self._active_computer_use_task_ids.add(tid)
+                if uid or cid:
+                    self._active_computer_use_task_owners[tid] = (uid, cid)
         if not computer_use_bridge_available():
             if tid:
                 with self._active_process_lock:
                     self._active_computer_use_task_ids.discard(tid)
+                    self._active_computer_use_task_owners.pop(tid, None)
             return {
                 "ok": False,
                 "error_code": "computer_use_bridge_unavailable",
@@ -10682,6 +10826,10 @@ class RuntimeService:
             }
 
         def _with_shared_guards(payload: Dict[str, Any]) -> Dict[str, Any]:
+            if a.get("control_mode") is not None:
+                payload["control_mode"] = a.get("control_mode")
+            if a.get("shared_reason") is not None:
+                payload["shared_reason"] = a.get("shared_reason")
             if a.get("expected_frame_generation") is not None:
                 payload["expected_frame_generation"] = a.get("expected_frame_generation")
             if a.get("expected_foreground_pid") is not None:
@@ -10690,17 +10838,190 @@ class RuntimeService:
                 payload["restore_cursor"] = bool(a.get("restore_cursor"))
             return payload
 
+        def _invoke(command: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+            extra_kwargs: Dict[str, Any] = {}
+            if rid:
+                extra_kwargs["run_id"] = rid
+            if vid:
+                extra_kwargs["computer_use_visual_id"] = vid
+            return call_computer_use(
+                command,
+                payload,
+                timeout=timeout,
+                task_id=tid,
+                conversation_id=cid,
+                user_id=uid,
+                **extra_kwargs,
+            )
+
         try:
             if tool_name == "local_computer_screen_info":
-                return call_computer_use("screen_info", {}, timeout=10.0, task_id=tid)
+                return _invoke("screen_info", {}, timeout=10.0)
+
+            if tool_name == "local_computer_list_windows":
+                return _invoke(
+                    "list_windows",
+                    {
+                        **({"max_windows": a.get("max_windows")} if a.get("max_windows") is not None else {}),
+                        **({"include_offscreen": bool(a.get("include_offscreen"))} if a.get("include_offscreen") is not None else {}),
+                    },
+                    timeout=10.0,
+                )
+
+            if tool_name == "local_computer_bind_window":
+                return _invoke(
+                    "bind_window",
+                    {
+                        "pid": a.get("pid"),
+                        "window_id": a.get("window_id"),
+                    },
+                    timeout=10.0,
+                )
+
+            if tool_name == "local_computer_unbind_window":
+                return _invoke(
+                    "unbind_window",
+                    {"binding_id": a.get("binding_id")},
+                    timeout=10.0,
+                )
+
+            if tool_name == "local_computer_window_observe":
+                obs_payload: Dict[str, Any] = {
+                    "binding_id": a.get("binding_id"),
+                    "include_screenshot": True if a.get("include_screenshot") is None else bool(a.get("include_screenshot")),
+                    "include_ui_tree": True if a.get("include_ui_tree") is None else bool(a.get("include_ui_tree")),
+                }
+                if a.get("max_depth") is not None:
+                    obs_payload["max_depth"] = a.get("max_depth")
+                if a.get("max_nodes") is not None:
+                    obs_payload["max_nodes"] = a.get("max_nodes")
+                req_timeout_ms = 2500
+                if a.get("timeout_ms") is not None:
+                    obs_payload["timeout_ms"] = a.get("timeout_ms")
+                    try:
+                        req_timeout_ms = max(500, min(8000, int(a.get("timeout_ms"))))
+                    except (TypeError, ValueError):
+                        req_timeout_ms = 2500
+                bridge_timeout_s = max(4.0, min(15.0, (req_timeout_ms / 1000.0) + 4.0))
+                res = _invoke("window_observe", obs_payload, timeout=bridge_timeout_s)
+                if not res.get("ok"):
+                    return res
+                if tid and tid in self._cancelled_tool_task_ids:
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "error_code": "cancelled",
+                        "error": "Window observation cancelled before screenshot upload.",
+                    }
+                shot = res.get("screenshot")
+                if isinstance(shot, dict) and shot.get("ok") and shot.get("base64"):
+                    import inspect
+                    import tempfile
+
+                    tmp_path = None
+                    try:
+                        data = base64.b64decode(shot["base64"])
+                        fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-window-shot-")
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(data)
+                        tmp_path = Path(tmp_name)
+                        vision_fn = self._read_image_for_agent_vision
+                        try:
+                            sig = inspect.signature(vision_fn)
+                            has_kw = ("task_id" in sig.parameters) or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                            )
+                        except (TypeError, ValueError):
+                            has_kw = False
+                        if has_kw:
+                            vision = vision_fn(
+                                tmp_path,
+                                task_id=tid or None,
+                                upload_timeout_seconds=15.0,
+                            )
+                        else:
+                            vision = vision_fn(tmp_path)
+                        if isinstance(vision, dict) and vision.get("ok"):
+                            merged = dict(vision)
+                            merged["mode"] = res.get("mode") or "independent_window"
+                            merged["binding_id"] = res.get("binding_id")
+                            merged["session_frame_generation"] = res.get("session_frame_generation")
+                            merged["window"] = res.get("window")
+                            merged["coordinate_space"] = shot.get("coordinate_space") or "window_logical"
+                            merged["logical_width"] = shot.get("logical_width")
+                            merged["logical_height"] = shot.get("logical_height")
+                            merged["image_width"] = vision.get("width") or shot.get("image_width")
+                            merged["image_height"] = vision.get("height") or shot.get("image_height")
+                            merged["scale_factor"] = shot.get("scale_factor")
+                            if "ui_tree" in res:
+                                merged["ui_tree"] = res.get("ui_tree")
+                            return merged
+                        # If vision upload failed or cancelled, still return structured error/ui_tree without raw base64 bloat
+                        safe_res = {k: v for k, v in res.items() if k != "screenshot"}
+                        shot_err: Dict[str, Any] = {
+                            "ok": False,
+                            "error": (vision.get("error") if isinstance(vision, dict) else "vision upload failed"),
+                        }
+                        if isinstance(vision, dict) and vision.get("error_code"):
+                            shot_err["error_code"] = vision.get("error_code")
+                        if isinstance(vision, dict) and vision.get("cancelled"):
+                            safe_res["ok"] = False
+                            safe_res["cancelled"] = True
+                            safe_res["error_code"] = "cancelled"
+                            safe_res["error"] = shot_err["error"]
+                        elif not obs_payload["include_ui_tree"]:
+                            safe_res["ok"] = False
+                            safe_res["error_code"] = shot_err.get("error_code") or "vision_upload_failed"
+                            safe_res["error"] = shot_err["error"]
+                        safe_res["screenshot"] = shot_err
+                        return safe_res
+                    except Exception as e:  # noqa: BLE001
+                        safe_res = {k: v for k, v in res.items() if k != "screenshot"}
+                        safe_res["screenshot"] = {"ok": False, "error": f"window screenshot save/upload failed: {e}"}
+                        if not obs_payload["include_ui_tree"]:
+                            safe_res["ok"] = False
+                            safe_res["error_code"] = "vision_upload_failed"
+                            safe_res["error"] = safe_res["screenshot"]["error"]
+                        return safe_res
+                    finally:
+                        if tmp_path is not None:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                return res
+
+            if tool_name == "local_computer_window_action":
+                act_payload: Dict[str, Any] = {
+                    "binding_id": a.get("binding_id"),
+                    "expected_session_frame_generation": a.get("expected_session_frame_generation"),
+                    "action": a.get("action"),
+                }
+                for opt_key in (
+                    "element_ref",
+                    "target_checked",
+                    "expected_checked",
+                    "value",
+                    "expected_value",
+                    "x",
+                    "y",
+                    "from_x",
+                    "from_y",
+                    "to_x",
+                    "to_y",
+                    "duration_ms",
+                    "steps",
+                    "text",
+                    "key",
+                    "modifiers",
+                    "timeout_ms",
+                ):
+                    if a.get(opt_key) is not None:
+                        act_payload[opt_key] = a.get(opt_key)
+                return _invoke("window_action", act_payload, timeout=15.0)
 
             if tool_name == "local_computer_screenshot":
-                res = call_computer_use(
-                    "screenshot",
-                    {"display_id": a.get("display_id")},
-                    timeout=30.0,
-                    task_id=tid,
-                )
+                res = _invoke("screenshot", {"display_id": a.get("display_id")}, timeout=30.0)
                 if not res.get("ok"):
                     return res
                 b64 = res.get("base64") or ""
@@ -10715,7 +11036,23 @@ class RuntimeService:
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
                     tmp_path = Path(tmp_name)
-                    vision = self._read_image_for_agent_vision(tmp_path)
+                    import inspect
+                    vision_fn = self._read_image_for_agent_vision
+                    try:
+                        sig = inspect.signature(vision_fn)
+                        has_kw = ("task_id" in sig.parameters) or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        has_kw = False
+                    if has_kw:
+                        vision = vision_fn(
+                            tmp_path,
+                            task_id=tid or None,
+                            upload_timeout_seconds=15.0,
+                        )
+                    else:
+                        vision = vision_fn(tmp_path)
                     if isinstance(vision, dict) and vision.get("ok"):
                         logical_w = res.get("logical_width")
                         logical_h = res.get("logical_height")
@@ -10751,15 +11088,14 @@ class RuntimeService:
                             pass
 
             if tool_name == "local_computer_mouse_move":
-                return call_computer_use(
+                return _invoke(
                     "mouse_move",
                     _with_shared_guards({"x": a.get("x"), "y": a.get("y"), "display_id": a.get("display_id")}),
                     timeout=15.0,
-                    task_id=tid,
                 )
 
             if tool_name == "local_computer_mouse_click":
-                return call_computer_use(
+                return _invoke(
                     "mouse_click",
                     _with_shared_guards({
                         "x": a.get("x"),
@@ -10770,11 +11106,10 @@ class RuntimeService:
                         "display_id": a.get("display_id"),
                     }),
                     timeout=15.0,
-                    task_id=tid,
                 )
 
             if tool_name == "local_computer_mouse_drag":
-                return call_computer_use(
+                return _invoke(
                     "mouse_drag",
                     _with_shared_guards({
                         "from_x": a.get("from_x"),
@@ -10787,11 +11122,10 @@ class RuntimeService:
                         "display_id": a.get("display_id"),
                     }),
                     timeout=20.0,
-                    task_id=tid,
                 )
 
             if tool_name == "local_computer_mouse_scroll":
-                return call_computer_use(
+                return _invoke(
                     "mouse_scroll",
                     _with_shared_guards({
                         "x": a.get("x"),
@@ -10801,23 +11135,20 @@ class RuntimeService:
                         "display_id": a.get("display_id"),
                     }),
                     timeout=15.0,
-                    task_id=tid,
                 )
 
             if tool_name == "local_computer_type":
-                return call_computer_use(
+                return _invoke(
                     "type",
                     _with_shared_guards({"text": a.get("text")}),
                     timeout=25.0,
-                    task_id=tid,
                 )
 
             if tool_name == "local_computer_press_key":
-                return call_computer_use(
+                return _invoke(
                     "press_key",
                     _with_shared_guards({"key": a.get("key"), "modifiers": a.get("modifiers")}),
                     timeout=15.0,
-                    task_id=tid,
                 )
 
             return {"ok": False, "error": f"Unknown computer-use tool: {tool_name}"}
@@ -10825,6 +11156,7 @@ class RuntimeService:
             if tid:
                 with self._active_process_lock:
                     self._active_computer_use_task_ids.discard(tid)
+                    self._active_computer_use_task_owners.pop(tid, None)
                     self._cancelled_tool_task_ids.discard(tid)
 
     def _run_local_tool_task(
@@ -10843,8 +11175,21 @@ class RuntimeService:
             _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
         if tool_name.startswith("local_computer_"):
-            _ctid = str(((task or {}).get("task_id") if isinstance(task, dict) else "") or "")
-            return self._run_local_computer_tool(tool_name, arguments, task_id=_ctid)
+            _task = task if isinstance(task, dict) else {}
+            _ctid = str(_task.get("task_id") or "").strip()
+            _ccid = str(_task.get("conversation_id") or "").strip()
+            _cuid = str(_task.get("user_id") or "").strip()
+            _crid = normalize_computer_use_run_id(_task.get("run_id"))
+            _cvid = normalize_computer_use_visual_id(_task.get("computer_use_visual_id"))
+            return self._run_local_computer_tool(
+                tool_name,
+                arguments,
+                task_id=_ctid,
+                conversation_id=_ccid,
+                user_id=_cuid,
+                run_id=_crid,
+                computer_use_visual_id=_cvid,
+            )
         if tool_name == "local_git_query":
             tid = str((task or {}).get("task_id") or "")
             try:
@@ -11131,6 +11476,27 @@ class RuntimeService:
             return self.prepare_skill_invoke_for_flops(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
+    def _handle_ws_computer_use_visual_clear(
+        self,
+        *,
+        conversation_id: str = "",
+        account_id: str = "",
+        run_id: Any = "",
+        computer_use_visual_id: Any = "",
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """转发 WS computer_use_visual_clear 到 Electron 主进程 POST /visual-clear。
+
+        严格使用本条 WS 连接已认证账号 account_id，绝不读消息内用户或切换后的新登录会话。
+        """
+        return clear_computer_use_visual(
+            conversation_id=conversation_id,
+            user_id=account_id,
+            run_id=run_id,
+            computer_use_visual_id=computer_use_visual_id,
+            reason=reason,
+        )
+
     def _handle_ws_run_tool(
         self,
         send_chunk: Any,
@@ -11140,6 +11506,10 @@ class RuntimeService:
         send_meta: Optional[Any] = None,
         conversation_id: str = "",
         origin_device_id: Optional[str] = None,
+        *,
+        run_id: str = "",
+        computer_use_visual_id: str = "",
+        authenticated_user_id: str = "",
     ) -> Dict[str, Any]:
         session = self.store.load()
         if not session:
@@ -11153,13 +11523,23 @@ class RuntimeService:
         device = self._device_info()
         origin = current_origin_device_id() if origin_device_id is None else origin_device_id
         origin = origin.strip() if isinstance(origin, str) else ""
-        task = {
+        is_computer_use = str(tool_name or "").startswith("local_computer_")
+        pinned_uid = str(authenticated_user_id or "").strip()
+        effective_uid = pinned_uid if (is_computer_use and pinned_uid) else session.user_id
+        task: Dict[str, Any] = {
             "task_id": task_id,
             "origin_device_id": origin,
-            "user_id": session.user_id,
+            "user_id": effective_uid,
             "device_id": device["device_id"],
             "conversation_id": str(conversation_id or "").strip(),
         }
+        if is_computer_use:
+            clean_rid = normalize_computer_use_run_id(run_id)
+            clean_vid = normalize_computer_use_visual_id(computer_use_visual_id)
+            if clean_rid:
+                task["run_id"] = clean_rid
+            if clean_vid:
+                task["computer_use_visual_id"] = clean_vid
         with bind_origin_device_id(origin):
             return self._run_local_tool_task(
                 tool_name,
@@ -11607,6 +11987,7 @@ class RuntimeService:
                             conversation_id=conversation_id,
                             origin="agent",
                         ),
+                        on_computer_use_visual_clear=self._handle_ws_computer_use_visual_clear,
                     )
                 except Exception as e:
                     import sys

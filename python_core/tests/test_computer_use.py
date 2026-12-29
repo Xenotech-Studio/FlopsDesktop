@@ -123,10 +123,26 @@ def test_computer_use_bridge_roundtrip_and_auth():
 
 def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     calls: List[Any] = []
+    call_kwargs: List[Dict[str, Any]] = []
     fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
 
-    def fake_call(command: str, args: Dict[str, Any], timeout: float = 30.0, task_id: str = "") -> Dict[str, Any]:
+    def fake_call(
+        command: str,
+        args: Dict[str, Any],
+        timeout: float = 30.0,
+        task_id: str = "",
+        conversation_id: str = "",
+        user_id: str = "",
+        run_id: str = "",
+        computer_use_visual_id: str = "",
+    ) -> Dict[str, Any]:
         calls.append((command, args, timeout, task_id))
+        call_kwargs.append({
+            "conversation_id": conversation_id,
+            "user_id": user_id,
+            "run_id": run_id,
+            "computer_use_visual_id": computer_use_visual_id,
+        })
         if command == "screenshot":
             return {
                 "ok": True,
@@ -151,6 +167,7 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
             self._active_process_lock = threading.Lock()
             self._cancelled_tool_task_ids: set[str] = set()
             self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
             self._active_processes: Dict[str, Any] = {}
             self._codex_sessions = None
             self._claude_sessions = None
@@ -178,7 +195,7 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
         ["_run_local_computer_tool"],
         extra_scope={"computer_use_bridge_available": lambda: True, "call_computer_use": fake_call},
     )
-    runner = lambda name, args, task_id="": methods["_run_local_computer_tool"](svc, name, args, task_id=task_id)
+    runner = lambda name, args, task_id="", **kw: methods["_run_local_computer_tool"](svc, name, args, task_id=task_id, **kw)
 
     shot = runner("local_computer_screenshot", {"display_id": "1001"}, task_id="t-shot")
     assert shot["ok"] is True
@@ -194,6 +211,7 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     assert shot["coord_scale_x"] == pytest.approx(2.0)
     assert shot["coord_scale_y"] == pytest.approx(2.0)
     assert "t-shot" not in svc._active_computer_use_task_ids
+    assert "t-shot" not in svc._active_computer_use_task_owners
 
     click = runner(
         "local_computer_mouse_click",
@@ -250,14 +268,58 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     assert pressed["ok"] is True
     assert calls[-1][0] == "press_key"
 
+    # Trusted identity & 256-char run_id / 32-hex visual_id forwarding and post-run owner cleanup
+    run_id_256 = "r" * 256
+    vid_32 = "0123456789abcdef0123456789abcdef"
+    fwd = runner(
+        "local_computer_mouse_move",
+        {"x": 12, "y": 34},
+        task_id="t-fwd",
+        conversation_id="conv-fwd",
+        user_id="acct-fwd",
+        run_id=run_id_256,
+        computer_use_visual_id=vid_32,
+    )
+    assert fwd["ok"] is True
+    assert call_kwargs[-1] == {
+        "conversation_id": "conv-fwd",
+        "user_id": "acct-fwd",
+        "run_id": run_id_256,
+        "computer_use_visual_id": vid_32,
+    }
+    assert "t-fwd" not in svc._active_computer_use_task_ids
+    assert "t-fwd" not in svc._active_computer_use_task_owners
+
+    # 257-char run_id is dropped without breaking tool execution
+    fwd_over = runner(
+        "local_computer_screen_info",
+        {},
+        task_id="t-over",
+        conversation_id="conv-fwd",
+        user_id="acct-fwd",
+        run_id="r" * 257,
+        computer_use_visual_id=vid_32,
+    )
+    assert fwd_over["ok"] is True
+    assert call_kwargs[-1]["run_id"] == ""
+    assert call_kwargs[-1]["computer_use_visual_id"] == vid_32
+    assert "t-over" not in svc._active_computer_use_task_owners
+
 
 def test_scoped_cancel_and_ws_disconnect_cancellation():
     cancel_calls: List[Any] = []
+    cancel_owners: List[Any] = []
     cancel_ev = threading.Event()
     disconnect_ev = threading.Event()
 
-    def fake_cancel(tid: str = "", reason: str = "cancelled") -> Dict[str, Any]:
+    def fake_cancel(
+        tid: str = "",
+        reason: str = "cancelled",
+        conversation_id: str = "",
+        user_id: str = "",
+    ) -> Dict[str, Any]:
         cancel_calls.append((tid, reason))
+        cancel_owners.append((tid, reason, user_id, conversation_id))
         if reason == "cancel_tool":
             cancel_ev.set()
         if reason == "ws_disconnected":
@@ -270,6 +332,7 @@ def test_scoped_cancel_and_ws_disconnect_cancellation():
             self._active_processes: Dict[str, Any] = {}
             self._cancelled_tool_task_ids: set[str] = set()
             self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
             self._codex_sessions = None
             self._claude_sessions = None
             self.executor_states: List[Any] = []
@@ -295,16 +358,19 @@ def test_scoped_cancel_and_ws_disconnect_cancellation():
     assert cancel_calls == []
     assert "git-query-999" in svc._cancelled_tool_task_ids
 
-    # 2. Cancelling an active local_computer_* task MUST call cancel_computer_use with its task_id
+    # 2. Cancelling an active local_computer_* task MUST call cancel_computer_use with its task_id & owner metadata
     svc._active_computer_use_task_ids.add("cu-drag-1")
+    svc._active_computer_use_task_owners["cu-drag-1"] = ("acct-cancel", "conv-cancel")
     methods["cancel_executor_tool_task"](svc, "cu-drag-1")
     assert cancel_ev.wait(timeout=2.0)
     assert ("cu-drag-1", "cancel_tool") in cancel_calls
+    assert ("cu-drag-1", "cancel_tool", "acct-cancel", "conv-cancel") in cancel_owners
 
     # 3. WS disconnect MUST immediately trigger global cancel_computer_use("", "ws_disconnected")
     methods["_on_executor_disconnected"](svc, "socket dropped")
     assert disconnect_ev.wait(timeout=2.0)
     assert ("", "ws_disconnected") in cancel_calls
+    assert ("", "ws_disconnected", "", "") in cancel_owners
     assert svc.executor_states[-1] == (False, "socket dropped")
 
 
@@ -314,11 +380,419 @@ def test_run_local_computer_tool_refuses_when_bridge_unavailable():
             self._active_process_lock = threading.Lock()
             self._cancelled_tool_task_ids: set[str] = set()
             self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
 
+    svc = DummySvc()
     methods = _load_runtime_methods(
         ["_run_local_computer_tool"],
         extra_scope={"computer_use_bridge_available": lambda: False, "call_computer_use": lambda *_a, **_kw: {"ok": True}},
     )
-    res = methods["_run_local_computer_tool"](DummySvc(), "local_computer_screen_info", {}, task_id="t-unavail")
+    res = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_screen_info",
+        {},
+        task_id="t-unavail",
+        conversation_id="conv-u",
+        user_id="acct-u",
+    )
     assert res["ok"] is False
     assert res["error_code"] == "computer_use_bridge_unavailable"
+    assert "t-unavail" not in svc._active_computer_use_task_ids
+    assert "t-unavail" not in svc._active_computer_use_task_owners
+
+
+def test_run_local_computer_window_independent_tools_and_explicit_shared_passthrough():
+    calls: List[Any] = []
+    fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\nwinshot").decode("ascii")
+
+    def fake_call(
+        command: str,
+        args: Dict[str, Any],
+        timeout: float = 30.0,
+        task_id: str = "",
+        conversation_id: str = "",
+        user_id: str = "",
+        run_id: str = "",
+        computer_use_visual_id: str = "",
+    ) -> Dict[str, Any]:
+        calls.append((command, args, user_id, conversation_id))
+        if command == "window_observe":
+            return {
+                "ok": True,
+                "mode": "independent_window",
+                "binding_id": args["binding_id"],
+                "session_frame_generation": "s1:b1:2",
+                "window": {"pid": 777, "window_id": 888, "app_name": "Notes", "title": "Scratch"},
+                "screenshot": {
+                    "ok": True,
+                    "base64": fake_png,
+                    "logical_width": 600,
+                    "logical_height": 400,
+                    "image_width": 1200,
+                    "image_height": 800,
+                    "scale_factor": 2,
+                    "coordinate_space": "window_logical",
+                },
+                "ui_tree": {"ok": True, "direct_ui_capable": True, "nodes": [{"element_ref": "el_1", "role": "AXButton"}]},
+            }
+        return {"ok": True, "command": command, "args": args}
+
+    class FakeService:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
+
+        def _read_image_for_agent_vision(self, target_path: Path) -> Dict[str, Any]:
+            assert target_path.exists()
+            assert target_path.read_bytes().startswith(b"\x89PNG")
+            return {"ok": True, "attachment_url": "https://example.invalid/win.png", "width": 1200, "height": 800}
+
+    svc = FakeService()
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={"computer_use_bridge_available": lambda: True, "call_computer_use": fake_call},
+    )
+    run_tool = methods["_run_local_computer_tool"]
+
+    assert run_tool(svc, "local_computer_list_windows", {"max_windows": 12}, task_id="t1", conversation_id="c1", user_id="u1")["ok"] is True
+    assert run_tool(svc, "local_computer_bind_window", {"pid": 777, "window_id": 888}, task_id="t2", conversation_id="c1", user_id="u1")["ok"] is True
+
+    obs = run_tool(svc, "local_computer_window_observe", {"binding_id": "b1"}, task_id="t3", conversation_id="c1", user_id="u1")
+    assert obs["ok"] is True
+    assert obs["mode"] == "independent_window"
+    assert obs["attachment_url"] == "https://example.invalid/win.png"
+    assert obs["session_frame_generation"] == "s1:b1:2"
+    assert obs["ui_tree"]["direct_ui_capable"] is True
+    assert "base64" not in obs
+
+    act = run_tool(
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b1",
+            "expected_session_frame_generation": "s1:b1:2",
+            "element_ref": "el_1",
+            "action": "press",
+        },
+        task_id="t4",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert act["ok"] is True
+
+    # Independent window-local coordinate click & drag forward without element_ref
+    coord_click = run_tool(
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b1",
+            "expected_session_frame_generation": "s1:b1:3",
+            "action": "click",
+            "x": 120,
+            "y": 84,
+        },
+        task_id="t4b",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert coord_click["ok"] is True
+    assert calls[-1][0] == "window_action"
+    assert calls[-1][1] == {
+        "binding_id": "b1",
+        "expected_session_frame_generation": "s1:b1:3",
+        "action": "click",
+        "x": 120,
+        "y": 84,
+    }
+    assert "element_ref" not in calls[-1][1]
+
+    coord_drag = run_tool(
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b1",
+            "expected_session_frame_generation": "s1:b1:4",
+            "action": "drag",
+            "from_x": 30,
+            "from_y": 40,
+            "to_x": 220,
+            "to_y": 140,
+            "duration_ms": 350,
+            "steps": 10,
+        },
+        task_id="t4c",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert coord_drag["ok"] is True
+    assert calls[-1][1]["from_x"] == 30
+    assert calls[-1][1]["to_x"] == 220
+    assert calls[-1][1]["duration_ms"] == 350
+    assert calls[-1][1]["steps"] == 10
+
+    # Independent bound-window keyboard type (with optional click x,y) and press_key forward without element_ref
+    kbd_type = run_tool(
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b1",
+            "expected_session_frame_generation": "s1:b1:5",
+            "action": "type",
+            "x": 140,
+            "y": 95,
+            "text": "你好 world",
+        },
+        task_id="t4d",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert kbd_type["ok"] is True
+    assert calls[-1][0] == "window_action"
+    assert calls[-1][1] == {
+        "binding_id": "b1",
+        "expected_session_frame_generation": "s1:b1:5",
+        "action": "type",
+        "x": 140,
+        "y": 95,
+        "text": "你好 world",
+    }
+    assert "element_ref" not in calls[-1][1]
+
+    kbd_key = run_tool(
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b1",
+            "expected_session_frame_generation": "s1:b1:6",
+            "action": "press_key",
+            "key": "a",
+            "modifiers": ["primary"],
+        },
+        task_id="t4e",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert kbd_key["ok"] is True
+    assert calls[-1][1]["key"] == "a"
+    assert calls[-1][1]["modifiers"] == ["primary"]
+    assert "element_ref" not in calls[-1][1]
+
+    assert run_tool(svc, "local_computer_unbind_window", {"binding_id": "b1"}, task_id="t5", conversation_id="c1", user_id="u1")["ok"] is True
+
+    # Shared pointer tool WITHOUT control_mode MUST NOT inject default control_mode='shared_hardware'!
+    run_tool(svc, "local_computer_mouse_click", {"x": 10, "y": 20}, task_id="t6", conversation_id="c1", user_id="u1")
+    assert "control_mode" not in calls[-1][1]
+
+    # Shared pointer tool WITH explicit control_mode='shared_hardware' forwards it cleanly
+    run_tool(
+        svc,
+        "local_computer_mouse_click",
+        {"x": 10, "y": 20, "control_mode": "shared_hardware", "shared_reason": "canvas draw"},
+        task_id="t7",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert calls[-1][1]["control_mode"] == "shared_hardware"
+    assert calls[-1][1]["shared_reason"] == "canvas draw"
+
+
+def test_computer_use_bridge_non_returning_timeout_and_active_cancel():
+    """When Electron loopback /exec hangs without replying, bridge must bound timeout and immediately abort on cancel."""
+    release_server = threading.Event()
+    entered_exec = threading.Event()
+
+    class HangingHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            entered_exec.set()
+            # Never respond until test teardown
+            release_server.wait(timeout=15.0)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        cu_bridge.update_computer_use_bridge(f"http://127.0.0.1:{port}", "t" * 32)
+
+        # 1. Bounded socket timeout returns operation_timeout
+        t0 = time.monotonic()
+        res_to = cu_bridge.call_computer_use("window_observe", {"binding_id": "b1"}, timeout=0.6, task_id="hang-to-1")
+        dt_to = time.monotonic() - t0
+        assert res_to["ok"] is False
+        assert res_to["error_code"] == "operation_timeout"
+        assert dt_to < 2.5
+
+        # 2. Active cancel unblocks hung /exec immediately (<0.5s even with 10s timeout) and leaks zero conns!
+        entered_exec.clear()
+        cancel_out: Dict[str, Any] = {}
+
+        def _run_call() -> None:
+            cancel_out["res"] = cu_bridge.call_computer_use(
+                "window_observe",
+                {"binding_id": "b1"},
+                timeout=10.0,
+                task_id="hang-cancel-2",
+            )
+
+        worker = threading.Thread(target=_run_call, daemon=True)
+        t1 = time.monotonic()
+        worker.start()
+        assert entered_exec.wait(timeout=2.0)
+        closed = cu_bridge.abort_active_computer_use_call("hang-cancel-2")
+        assert closed == 1
+        worker.join(timeout=2.0)
+        dt_cancel = time.monotonic() - t1
+        assert not worker.is_alive()
+        assert cancel_out["res"]["ok"] is False
+        assert cancel_out["res"]["cancelled"] is True
+        assert cancel_out["res"]["error_code"] == "cancelled"
+        assert dt_cancel < 1.5
+        assert "hang-cancel-2" not in cu_bridge._active_exec_conns
+    finally:
+        release_server.set()
+        cu_bridge.update_computer_use_bridge("", "")
+        server.shutdown()
+        server.server_close()
+
+
+def test_window_observe_bounded_bridge_and_vision_upload_timeout_and_cancel():
+    """Verify window_observe bounds both bridge timeout and vision upload timeout, supports cancel, and never leaks temp PNGs."""
+    from python_core.shared.service.runtime_service import _UploadCancelled, _http_post_chunks_streaming
+
+    # 1. _http_post_chunks_streaming against a TCP HTTP server that accepts POST body and NEVER replies
+    release_upload = threading.Event()
+    body_received = threading.Event()
+
+    class HangingUploadHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                _ = self.rfile.read(length)
+            body_received.set()
+            release_upload.wait(timeout=15.0)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingUploadHandler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        # 1a. Wall-clock timeout aborts blocked getresponse() cleanly (not 7200s!)
+        t0 = time.monotonic()
+        with pytest.raises((TimeoutError, OSError)):
+            _http_post_chunks_streaming(
+                f"http://127.0.0.1:{port}/api/file_to_url",
+                [b"abc123"],
+                6,
+                {"Content-Type": "application/octet-stream"},
+                0.5,
+                None,
+                should_stop=lambda: False,
+            )
+        assert (time.monotonic() - t0) < 2.0
+
+        # 1b. should_stop becoming True mid-getresponse() immediately closes socket and raises _UploadCancelled
+        body_received.clear()
+        stop_flag = threading.Event()
+        err_box: List[BaseException] = []
+
+        def _do_upload() -> None:
+            try:
+                _http_post_chunks_streaming(
+                    f"http://127.0.0.1:{port}/api/file_to_url",
+                    [b"abc123"],
+                    6,
+                    {"Content-Type": "application/octet-stream"},
+                    15.0,
+                    None,
+                    should_stop=stop_flag.is_set,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+
+        up_thread = threading.Thread(target=_do_upload, daemon=True)
+        t1 = time.monotonic()
+        up_thread.start()
+        assert body_received.wait(timeout=2.0)
+        stop_flag.set()
+        up_thread.join(timeout=2.0)
+        assert not up_thread.is_alive()
+        assert len(err_box) == 1 and isinstance(err_box[0], _UploadCancelled)
+        assert (time.monotonic() - t1) < 1.5
+    finally:
+        release_upload.set()
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. _run_local_computer_tool for local_computer_window_observe bounds bridge timeout from timeout_ms,
+    #    passes task_id + bounded upload_timeout_seconds=15.0 to _read_image_for_agent_vision, and deletes temp PNG!
+    seen_bridge_timeouts: List[float] = []
+    seen_vision_kwargs: List[Dict[str, Any]] = []
+    seen_tmp_paths: List[Path] = []
+    fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\nwinshot").decode("ascii")
+
+    def fake_call(command: str, args: Dict[str, Any], timeout: float = 30.0, **_kw: Any) -> Dict[str, Any]:
+        seen_bridge_timeouts.append(timeout)
+        return {
+            "ok": True,
+            "mode": "independent_window",
+            "binding_id": args["binding_id"],
+            "session_frame_generation": "s1:b1:9",
+            "window": {"pid": 29481, "window_id": 8467, "app_name": "Device Hub"},
+            "screenshot": {
+                "ok": True,
+                "base64": fake_png,
+                "logical_width": 800,
+                "logical_height": 600,
+                "image_width": 1600,
+                "image_height": 1200,
+                "scale_factor": 2,
+                "coordinate_space": "window_logical",
+            },
+        }
+
+    class FakeService:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
+
+        def _read_image_for_agent_vision(
+            self,
+            target_path: Path,
+            *,
+            task_id: Optional[str] = None,
+            upload_timeout_seconds: Optional[float] = None,
+        ) -> Dict[str, Any]:
+            seen_tmp_paths.append(target_path)
+            seen_vision_kwargs.append({"task_id": task_id, "upload_timeout_seconds": upload_timeout_seconds})
+            return {"ok": False, "error_code": "upload_timeout", "error": "Upload failed: upload timed out after 15.0s"}
+
+    svc = FakeService()
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={"computer_use_bridge_available": lambda: True, "call_computer_use": fake_call},
+    )
+    res = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_observe",
+        {"binding_id": "cb998cb1d705c55b", "include_screenshot": True, "include_ui_tree": False, "timeout_ms": 2000},
+        task_id="t-obs-timeout",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert seen_bridge_timeouts == [6.0], f"Expected bridge timeout 6.0s for timeout_ms=2000, got {seen_bridge_timeouts}"
+    assert seen_vision_kwargs == [{"task_id": "t-obs-timeout", "upload_timeout_seconds": 15.0}]
+    assert res["ok"] is False
+    assert res["error_code"] == "upload_timeout"
+    assert len(seen_tmp_paths) == 1 and not seen_tmp_paths[0].exists(), "Temp PNG must be cleaned up on upload failure"
