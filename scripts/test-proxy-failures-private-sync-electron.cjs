@@ -101,6 +101,8 @@ app.whenReady().then(async () => {
   let holdNextOnlineResponse = false;
   let releaseHeldOnlineResponse = null;
   let heldProxyStreamRes = null;
+  let onlineHttpStatus = 200;
+  let mutationHttpStatus = 200;
 
   const origin = http.createServer((req, res) => {
     openSockets.add(req.socket);
@@ -113,10 +115,15 @@ app.whenReady().then(async () => {
       network.push({ via: 'origin', host, path: req.url, method: req.method, body: Buffer.concat(chunks).toString() });
       if (u.pathname === '/api/cobrowser/proxy-preferences') {
         res.setHeader('Content-Type', 'application/json');
+        if (onlineHttpStatus !== 200) {
+          res.statusCode = onlineHttpStatus;
+          res.end(JSON.stringify({ ok: false, error: `online_http_${onlineHttpStatus}` }));
+          return;
+        }
         const body = JSON.stringify({
           ok: true,
           user_id: 'audit',
-          owned: [preference],
+          owned: prefStatus === 'deleted' ? [] : [preference],
           active: {
             status: prefStatus,
             has_selection: true,
@@ -134,6 +141,42 @@ app.whenReady().then(async () => {
           return;
         }
         res.end(body);
+        return;
+      }
+      if (u.pathname.startsWith('/api/cobrowser/proxy-preferences/')) {
+        res.setHeader('Content-Type', 'application/json');
+        if (mutationHttpStatus !== 200) {
+          res.statusCode = mutationHttpStatus;
+          res.end(JSON.stringify({ ok: false, error: `mutation_http_${mutationHttpStatus}` }));
+          return;
+        }
+        if (req.method === 'DELETE' && u.pathname.endsWith('/active')) {
+          prefStatus = 'none';
+          res.end(JSON.stringify({ ok: true, active: { status: 'none', has_selection: true, preference_id: null, is_owner: false, readonly: false, approved_addresses: [], unapproved_addresses: [], preference: null } }));
+          return;
+        }
+        if (req.method === 'DELETE') {
+          prefStatus = 'deleted';
+          res.end(JSON.stringify({ ok: true, deleted: true }));
+          return;
+        }
+        if (u.pathname.endsWith('/tokens') && req.method === 'GET') {
+          res.end(JSON.stringify({ ok: true, tokens: [] }));
+          return;
+        }
+        res.end(JSON.stringify({
+          ok: true,
+          active: {
+            status: prefStatus,
+            has_selection: true,
+            preference_id: preference.id,
+            is_owner: true,
+            readonly: false,
+            approved_addresses: preference.sources.map(s => s.address),
+            unapproved_addresses: [],
+            preference: prefStatus === 'active' ? preference : null,
+          },
+        }));
         return;
       }
       if (req.url.startsWith('/api/')) {
@@ -261,8 +304,14 @@ app.whenReady().then(async () => {
 
   const ordinary = session.fromPartition('persist:flopsbrowser');
   let ordinarySetProxyFaults = 0;
+  let holdOrdinarySetProxy = null;
   const rawOrdSetProxy = ordinary.setProxy.bind(ordinary);
   ordinary.setProxy = async cfg => {
+    const hold = holdOrdinarySetProxy;
+    if (hold) {
+      holdOrdinarySetProxy = null;
+      await hold(cfg);
+    }
     if (ordinarySetProxyFaults > 0) {
       ordinarySetProxyFaults -= 1;
       throw new Error('injected ordinary setProxy failure');
@@ -350,22 +399,112 @@ app.whenReady().then(async () => {
   assert.equal((await fetchText(wcA, U, '/ping-glob-direct'))[1], 'DIRECT');
   assert.equal((await fetchText(wcA, P, '/ping-glob-direct'))[1], 'PROXY-A');
 
-  // --- Source removal fail-closed ---
+  // --- Source removal fail-closed EVEN WHILE ordinary.setProxy is delayed ---
   await fetchText(wcA, E, '/fail-e');
   await until(() => privRows(tabA).some(r => r.domain === E), 'E failed');
   assert.equal((await privCmd('applyProxyFailures', { id: tabA, domains: [E], target: 'src_b' })).ok, true);
+  let releaseOrdSrcRemove, ordSrcRemoveEntered = false;
+  holdOrdinarySetProxy = () => { ordSrcRemoveEntered = true; return new Promise(r => { releaseOrdSrcRemove = r; }); };
   preference = { ...preference, revision: preference.revision + 1, sources: [mkSrc('src_b', 'Proxy B', portB)] };
-  assert.equal((await proxy.syncOnline()).ok, true);
+  const srcRemoveSync = proxy.syncOnline();
+  await until(() => ordSrcRemoveEntered, 'ordinary setProxy waiting during source removal');
+  // While ordinary.setProxy is delayed, private traffic to removed src_a MUST ALREADY be blocked by synchronous pre-gate!
+  assert.equal((await fetchText(wcA, P, '/ping-src-remove-during-ord'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-src-remove-during-ord'), [], 'ZERO packets to PROXY-A while ordinary setProxy delayed on source removal');
+  releaseOrdSrcRemove();
+  assert.equal((await srcRemoveSync).ok, true);
   assert.equal(await rpc(privateSession, P), 'PROXY 127.0.0.1:1');
   assert.equal((await fetchText(wcA, P, '/ping-src-removed'))[0], 'ERR');
   assert.deepEqual(wireFor('/ping-src-removed').filter(x => x.host === P), [], 'ZERO packets for removed source P');
-  assert.equal((await fetchText(wcA, E, '/ping-src-removed'))[1], 'PROXY-B');
+  assert.equal((await fetchText(wcA, E, '/ping-src-removed'))[1], 'PROXY-B', 'authorized src_b NOT permanently locked after pre-gate release');
+  assert.equal((await fetchText(wcA, D, '/ping-src-removed'))[1], 'DIRECT', 'direct rule NOT permanently locked after pre-gate release');
 
   // Restore both sources and switch to auto
   preference = { ...preference, revision: preference.revision + 1, sources: [mkSrc('src_a', 'Proxy A', portA), mkSrc('src_b', 'Proxy B', portB)] };
   assert.equal((await proxy.syncOnline()).ok, true);
   assert.equal(await proxy.setMode('auto'), true);
   assert.equal((await fetchText(wcA, P, '/ping-auto-restored'))[1], 'PROXY-A');
+
+  // --- P1 #1 (9ace audit): Synchronous pre-gate on revocation BEFORE applyQueue while ordinary.setProxy is delayed ---
+  let releaseOrdRevoke, ordRevokeEntered = false;
+  holdOrdinarySetProxy = () => { ordRevokeEntered = true; return new Promise(r => { releaseOrdRevoke = r; }); };
+  prefStatus = 'revoked';
+  const revokeDuringOrd = proxy.syncOnline();
+  await until(() => ordRevokeEntered && proxy.publicState().online.active.status === 'revoked', 'revocation accepted, ordinary setProxy waiting');
+  assert.equal((await fetchText(wcA, P, '/ping-revoke-during-ord'))[0], 'ERR', 'private request MUST be blocked synchronously while ordinary setProxy is delayed');
+  assert.deepEqual(wireFor('/ping-revoke-during-ord'), [], 'ZERO packets to PROXY-A or origin during ordinary setProxy delay');
+  releaseOrdRevoke();
+  assert.equal((await revokeDuringOrd).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-revoke-after-ord'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-revoke-after-ord'), []);
+  // Restore active & verify normal use is NOT permanently locked
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-revoke-recovered'))[1], 'PROXY-A', 'normal traffic recovers after revocation lifted');
+
+  // --- P1 #2 (9ace audit): All online entrypoints 401/403, delete+503, deactivate, transient 503 ---
+  // 2a. Transient 503 on syncOnline MUST NOT falsely revoke active proxy
+  onlineHttpStatus = 503;
+  const transient503 = await proxy.syncOnline();
+  onlineHttpStatus = 200;
+  assert.equal(transient503.ok, false);
+  assert.equal(proxy.publicState().online.active.status, 'active', 'transient 503 MUST NOT falsely revoke active scheme');
+  assert.equal((await fetchText(wcA, P, '/ping-after-transient-503'))[1], 'PROXY-A', 'active proxy continues working after transient 503');
+
+  // 2b. approveActiveAddresses 401 -> shared unauthorized handler clears auth & fail-closed immediately
+  mutationHttpStatus = 401;
+  const approve401 = await proxy.approveActiveAddresses({ approvedAddresses: [] });
+  mutationHttpStatus = 200;
+  assert.equal(approve401.ok, false);
+  assert.equal(approve401.status, 401);
+  assert.notEqual(proxy.publicState().online.active.status, 'active', '401 on approve MUST revoke local active state');
+  assert.equal((await fetchText(wcA, P, '/ping-approve-401'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-approve-401'), [], 'ZERO packets escape after approve 401');
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-approve-401-rec'))[1], 'PROXY-A');
+
+  // 2c. listTokens 401 -> shared unauthorized handler also clears auth & fail-closed immediately
+  mutationHttpStatus = 401;
+  const list401 = await proxy.listTokens(preference.id);
+  mutationHttpStatus = 200;
+  assert.equal(list401.ok, false);
+  assert.equal(list401.status, 401);
+  assert.equal((await fetchText(wcA, P, '/ping-tokens-401'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-tokens-401'), [], 'ZERO packets escape after listTokens 401');
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+
+  // 2d. deactivatePreference while ordinary.setProxy delayed -> synchronous pre-gate blocks immediately
+  let releaseOrdDeact, ordDeactEntered = false;
+  holdOrdinarySetProxy = () => { ordDeactEntered = true; return new Promise(r => { releaseOrdDeact = r; }); };
+  const deactPromise = proxy.deactivatePreference();
+  await until(() => ordDeactEntered, 'deactivate waiting on ordinary setProxy');
+  assert.equal((await fetchText(wcA, P, '/ping-deact-during-ord'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-deact-during-ord'), [], 'ZERO packets escape during deactivate ordinary delay');
+  releaseOrdDeact();
+  assert.equal((await deactPromise).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-deact-after'))[0], 'ERR');
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-deact-rec'))[1], 'PROXY-A');
+
+  // 2e. deletePreference succeeds (200) on active preference, then follow-up syncOnline returns 503
+  onlineHttpStatus = 503;
+  const del503 = await proxy.deletePreference(preference.id);
+  assert.equal(del503.ok, false, 'receipt MUST reflect follow-up sync failure');
+  assert.equal(del503.deleted, true, 'receipt MUST confirm server deletion succeeded');
+  assert.equal(del503.serverUpdated, true, 'receipt MUST distinguish server mutation succeeded');
+  assert.equal(del503.synced, false, 'receipt MUST distinguish local follow-up sync failed');
+  assert.equal(proxy.publicState().online.active.status, 'deleted', 'deleted active preference MUST NOT stay active');
+  assert.equal((await fetchText(wcA, P, '/ping-delete-followup-503'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-delete-followup-503'), [], 'ZERO packets escape after active preference deleted despite follow-up 503');
+  onlineHttpStatus = 200;
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-delete-still-closed'))[0], 'ERR');
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-delete-rec'))[1], 'PROXY-A');
 
   // --- P1 #2: Out-of-order concurrent syncOnline() (slow active arriving AFTER newer revoked) ---
   holdNextOnlineResponse = true;
@@ -503,6 +642,24 @@ app.whenReady().then(async () => {
   assert.equal((await fetchText(wcA, U, '/ping-priv-mode-rec'))[1], 'PROXY-B');
   assert.equal(await proxy.setMode('direct'), true);
 
+  // --- P1 #3 (9ace audit): Transaction trial + rollback + fallback failure exposes real reason (never generic '未找到或不可用') ---
+  privateSetProxyFaults = 1;
+  const singleTxFail = await privCmd('applyProxyFailures', { id: tabA, domains: [U], target: 'direct' });
+  assert.equal(singleTxFail.ok, false);
+  assert.equal(singleTxFail.reason, 'proxy_apply_failed_rolled_back', `single tx failure with healthy rollback must expose real reason, got: ${JSON.stringify(singleTxFail)}`);
+  assert.equal((await fetchText(wcA, P, '/ping-after-tx-rollback'))[1], 'PROXY-A', 'healthy rollback does NOT lock session');
+
+  privateSetProxyFaults = 3;
+  const tripleTxFail = await privCmd('applyProxyFailures', { id: tabA, domains: [U], target: 'direct' });
+  assert.equal(tripleTxFail.ok, false);
+  assert.equal(tripleTxFail.reason, 'proxy_apply_failed_request_blocked', `triple tx/rollback/fallback failure must expose real reason, got: ${JSON.stringify(tripleTxFail)}`);
+  assert.notEqual(tripleTxFail.error, '未找到或不可用');
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true);
+  assert.equal((await fetchText(wcA, P, '/ping-after-tx-triple-fail'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-after-tx-triple-fail'), [], 'ZERO packets escape after triple tx/rollback/fallback failure');
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await fetchText(wcA, P, '/ping-after-tx-triple-rec'))[1], 'PROXY-A', 'retry recovers cleanly after triple tx failure');
+
   // --- P1 #3: Transactional request gate during lease-rebind race (ZERO traffic escapes while setProxy(nextConfig) held) ---
   assert.equal(await rpc(privateSession, B), 'DIRECT');
   let releaseAfterNative, enteredAfterNative = false;
@@ -580,7 +737,8 @@ app.whenReady().then(async () => {
   assert.ok(failedRetireRes.startsWith('ERR:'), `failed retired session MUST block requests, got: ${failedRetireRes}`);
   assert.deepEqual(wireFor('/ping-retire-failed-wire'), [], 'ZERO packets may escape retired session when setProxy(FAIL_CLOSED) rejects');
 
-  // Opening a brand-new private session MUST NOT inherit the retired session or its permanent gate
+  // Opening a brand-new private session MUST NOT inherit the retired session or its permanent gate,
+  // AND retiring/registering while a synchronous pre-gate is armed during ordinary setProxy delay MUST cleanly detach & never permanently lock.
   assert.equal((await privCmd('new')).ok, true);
   await until(() => latestPriv().tabs.length === 1, 'third fresh session');
   const thirdEv = [...partitions.values()].at(-1);
@@ -589,8 +747,36 @@ app.whenReady().then(async () => {
   assert.equal((await privCmd('navigate', { id: thirdTabId, url: url('home.review.test', '/third-clean') })).ok, true);
   const thirdWc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === url('home.review.test', '/third-clean') && !w.isLoading()), 'thirdWc');
   assert.equal((await fetchText(thirdWc, P, '/ping-third-clean'))[1], 'DIRECT', 'new session MUST work cleanly without inheriting retired gate');
-  assert.equal((await privCmd('close', { id: thirdTabId })).ok, true);
-  await until(() => latestPriv().tabs.length === 0 && thirdEv.cleanup.includes('clearStorageData'), 'third session disposed');
+
+  // Race: arm synchronous pre-gate via revocation while ordinary.setProxy is held -> close third tab (retire) -> open fourth tab (register) -> release ordinary
+  assert.equal(await proxy.setMode('auto'), true);
+  let releaseOrdRace, ordRaceEntered = false;
+  holdOrdinarySetProxy = () => { ordRaceEntered = true; return new Promise(r => { releaseOrdRace = r; }); };
+  prefStatus = 'revoked';
+  const revokeWithRetireRace = proxy.syncOnline();
+  await until(() => ordRaceEntered, 'ordinary setProxy waiting during retire+register pre-gate race');
+  thirdWc.close({ waitForBeforeUnload: false });
+  await until(() => latestPriv().tabs.length === 0, 'third tab closed during pending pre-gate');
+  const fourthOpen = privCmd('new');
+  releaseOrdRace();
+  assert.equal((await revokeWithRetireRace).ok, true);
+  assert.equal((await fourthOpen).ok, true);
+  await until(() => thirdEv.applies.at(-1) === 'fixed_servers' && thirdEv.cleanup.includes('clearStorageData'), 'third session retired cleanly');
+  for (const m of webReqMethods) {
+    assert.deepEqual(thirdEv.registrations.filter(x => x[0] === m).map(x => x[1]), ['attach', 'detach'], `pre-gate + retire race cleanly detached ${m}`);
+  }
+  const fourthEv = [...partitions.values()].at(-1);
+  assert.notEqual(fourthEv.s, thirdEv.s);
+  const fourthTabId = latestPriv().active;
+  // Re-authorize & switch back to direct -> fourth session MUST work cleanly (never permanently locked by prior pre-gate!)
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await proxy.setMode('direct'), true);
+  assert.equal((await privCmd('navigate', { id: fourthTabId, url: url('home.review.test', '/fourth-clean') })).ok, true);
+  const fourthWc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === url('home.review.test', '/fourth-clean') && !w.isLoading()), 'fourthWc');
+  assert.equal((await fetchText(fourthWc, P, '/ping-fourth-clean'))[1], 'DIRECT', 'fourth session opened during pre-gate race MUST NOT be permanently locked');
+  assert.equal((await privCmd('close', { id: fourthTabId })).ok, true);
+  await until(() => latestPriv().tabs.length === 0 && fourthEv.cleanup.includes('clearStorageData'), 'fourth session disposed');
 
   // --- P2: stop() preservation (pre-stop timeout + already-observed 503 preserved; stop-induced & raw wc.stop() after main completed filtered) ---
   const ordCmd = (name, args = {}) => browser.execCommand(name, args, { origin: 'user', conversationId: 'stop-conv' });
@@ -625,8 +811,7 @@ app.whenReady().then(async () => {
 
   // --- Privacy disk & API scan: ZERO private domain leaks ---
   const sentinels = [D, P, U, B, E];
-  assert.equal(network.some(x => x.path.startsWith('/api/') && x.method !== 'GET'), false, 'ZERO non-GET API calls');
-  assert.equal(network.some(x => x.path.startsWith('/api/') && sentinels.some(d => JSON.stringify(x).includes(d))), false);
+  assert.equal(network.some(x => x.path.startsWith('/api/') && sentinels.some(d => JSON.stringify(x).includes(d))), false, 'ZERO private domains in any API call');
   assert.equal(sentinels.some(d => JSON.stringify(proxy.publicState()).includes(d)), false);
 
   for (const r of heldResponses) { try { r.destroy(); } catch {} }
@@ -664,12 +849,16 @@ app.whenReady().then(async () => {
     pass: true,
     verified: [
       'dual_proxy_wire_routing_and_global_mode_sync_context_consistent',
-      'source_removal_and_scheme_revocation_fail_closed_on_wire',
+      'synchronous_pre_gate_blocks_private_during_ordinary_setproxy_delay_on_revoke_source_remove_and_deactivate',
+      'pre_gate_concurrent_with_retire_and_register_clean_detach_no_permanent_lock',
+      'all_online_entrypoints_401_shared_unauthorized_and_delete_followup_503_fail_closed_with_honest_receipt',
+      'transient_503_does_not_falsely_revoke_active_proxy',
       'out_of_order_sync_online_stale_active_rejected',
       'open_keepalive_stream_closed_on_revocation',
       'ordinary_single_and_double_setproxy_reject_independent_private_sync_and_request_gate',
       'private_double_setproxy_reject_request_gate_zero_leak_and_retry_recovery',
       'private_single_setproxy_reject_on_mode_switch_honest_false_receipt_and_recovery',
+      'transaction_single_and_triple_setproxy_reject_expose_real_reason_and_recover',
       'transactional_request_gate_blocks_traffic_during_lease_rebind_rollback_window',
       'healthy_retire_clean_detach_and_failed_retire_permanent_request_gate_zero_leak_no_inherit',
       'private_open_proxy_settings_emits_management_tab_without_private_leak',

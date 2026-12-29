@@ -88,12 +88,16 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
         setError(
           result?.reason === 'limit' ? '规则已达上限，请先整理现有规则。' :
           result?.reason === 'readonly' ? '当前为只读共享方案，不能修改原方案规则。' :
-          result?.reason === 'revoked' ? '当前共享方案已失效，请先打开设置恢复。' :
-          result?.reason === 'approval_required' ? '共享方案代理地址已变更，请先打开设置确认。' :
+          result?.reason === 'revoked' || result?.reason === 'deleted' || result?.reason === 'online_revoked' ? '当前共享方案已失效，请先打开设置恢复。' :
+          result?.reason === 'approval_required' || result?.reason === 'online_approval_required' ? '共享方案代理地址已变更，请先打开设置确认。' :
           result?.reason === 'no_active_preference' ? '尚未激活代理方案，请先在设置中激活方案。' :
           result?.reason === 'invalid_source' ? '所选代理来源已移除或失效，请重新选择目标策略。' :
-          result?.reason === 'proxy_apply_failed_request_blocked' || result?.reason === 'proxy_apply_failed_fail_closed'
-            ? '代理配置下发失败，请求已阻断；请先打开代理设置恢复后重试。' :
+          result?.reason === 'lease_expired' ? '当前无痕标签状态已变更，规则未应用，请重试。' :
+          result?.reason === 'proxy_apply_failed_rolled_back' ? '代理配置下发失败，已回滚到原规则，请重试。' :
+          result?.reason === 'proxy_apply_failed_request_blocked'
+            ? '代理配置下发与回滚失败，已通过请求拦截阻断未安全生效的流量；请先打开代理设置恢复后重试。' :
+          result?.reason === 'proxy_apply_failed_fail_closed'
+            ? '代理配置下发与回滚失败，已进入阻断保护状态；请先打开代理设置恢复后重试。' :
           '未能应用规则，请重试。'
         );
       }

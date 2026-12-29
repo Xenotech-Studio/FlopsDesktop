@@ -352,9 +352,12 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, registerP
             if (!rows.length) return unavailable;
             const target = String(payload.target || '').trim();
             const ctx = typeof getProxyContext === 'function' ? getProxyContext(g.session) : { sources: [], failClosed: false };
-            if (ctx?.failClosed) return { ok: false, reason: ctx.applyError || ctx.effectiveAuto?.kind || 'no_active_preference' };
+            if (ctx?.failClosed) {
+              const reason = ctx.applyError || ctx.effectiveAuto?.kind || 'no_active_preference';
+              return { ok: false, reason, error: reason };
+            }
             const validSourceIds = new Set((ctx?.sources || []).map(x => String(x.id)));
-            if (target !== 'direct' && !validSourceIds.has(target)) return unavailable;
+            if (target !== 'direct' && !validSourceIds.has(target)) return { ok: false, reason: 'invalid_source', error: 'invalid_source' };
             // Ephemeral in-memory rules for this temporary private session only:
             // never written to disk, ordinary profile, or online proxy preferences.
             const byPattern = new Map(rows.map(row => [row.pattern, { type: 'host', pattern: row.pattern, target }]));
@@ -373,7 +376,10 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, registerP
             const validateLease = () => !g.closed && surfaces.get(cid)?.owner === owner && validHost(s.host);
             if (typeof updateProxyRules === 'function') {
               const applied = await updateProxyRules(g.session, nextRules, { validate: validateLease, target });
-              if (!applied?.ok) return applied?.reason ? { ok: false, reason: applied.reason } : unavailable;
+              if (!applied?.ok) {
+                const reason = applied?.reason || applied?.error || '';
+                return reason ? { ok: false, reason, error: applied?.error || reason } : unavailable;
+              }
             } else {
               const prevRules = g.tempProxyRules;
               await applyProxy(g.session, nextRules);

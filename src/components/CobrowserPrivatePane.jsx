@@ -57,7 +57,20 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
     await lease.ready;
     if (binding.current !== lease) return;
     const result = await bridge.command({ conversationId: lease.conversationId, owner: lease.owner, action, ...args });
-    if (!result?.ok) setError('操作不可用，请重试'); else setError('');
+    if (!result?.ok) {
+      const reason = result?.reason || result?.error || '';
+      setError(
+        reason === 'proxy_apply_failed_request_blocked'
+          ? '代理配置下发与回滚失败，已通过请求拦截阻断未安全生效的流量；请到代理设置恢复。'
+          : reason === 'proxy_apply_failed_fail_closed'
+            ? '代理配置下发与回滚失败，已进入阻断保护状态；请到代理设置恢复。'
+            : reason === 'proxy_apply_failed_rolled_back'
+              ? '代理配置下发失败，已回滚到原规则，请重试。'
+              : reason === 'invalid_source'
+                ? '所选代理来源已失效，请重新选择。'
+                : '操作不可用，请重试'
+      );
+    } else setError('');
     return result;
   }, [bridge]);
   useLayoutEffect(() => {
