@@ -453,64 +453,6 @@ test("Escape while holding preview modifier cancels preview and consumes event (
   f.dispose();
 });
 
-function createFakeClock() {
-  let now = 0;
-  let nextId = 1;
-  let maxConcurrentTimers = 0;
-  const timers = new Map();
-
-  const trackMax = () => {
-    if (timers.size > maxConcurrentTimers) maxConcurrentTimers = timers.size;
-  };
-
-  return {
-    get now() { return now; },
-    get activeCount() { return timers.size; },
-    get maxConcurrentTimers() { return maxConcurrentTimers; },
-    setTimeout(fn, ms) {
-      const id = nextId++;
-      timers.set(id, { fn, at: now + Math.max(0, ms), interval: null });
-      trackMax();
-      return id;
-    },
-    clearTimeout(id) {
-      timers.delete(id);
-    },
-    setInterval(fn, ms) {
-      const id = nextId++;
-      const step = Math.max(1, ms);
-      timers.set(id, { fn, at: now + step, interval: step });
-      trackMax();
-      return id;
-    },
-    clearInterval(id) {
-      timers.delete(id);
-    },
-    advance(ms) {
-      const target = now + ms;
-      while (true) {
-        let earliestId = null;
-        let earliest = null;
-        for (const [id, entry] of timers.entries()) {
-          if (entry.at <= target && (!earliest || entry.at < earliest.at || (entry.at === earliest.at && id < earliestId))) {
-            earliestId = id;
-            earliest = entry;
-          }
-        }
-        if (!earliest) break;
-        now = earliest.at;
-        if (earliest.interval === null) {
-          timers.delete(earliestId);
-        } else {
-          earliest.at += earliest.interval;
-        }
-        earliest.fn();
-      }
-      now = target;
-    },
-  };
-}
-
 function makeRepeatFixture({
   activeKey = "A",
   keys = ["A", "B", "C", "D", "E", "F", "G"],
@@ -520,7 +462,8 @@ function makeRepeatFixture({
   repeatDelayMs = KEYBOARD_REPEAT_DELAY_MS,
   repeatIntervalMs = KEYBOARD_REPEAT_INTERVAL_MS,
 } = {}) {
-  const clock = createFakeClock();
+  let nowMs = 0;
+  let timersCreated = 0;
   const dom = new JSDOM(`<!doctype html>
     <div id="root" class="chat-tab-layout">
       <div class="conversation-tabs">
@@ -531,6 +474,11 @@ function makeRepeatFixture({
   `);
   const { window } = dom;
   const { document, KeyboardEvent, WheelEvent, Event } = window;
+  const origSetTimeout = window.setTimeout.bind(window);
+  const origSetInterval = window.setInterval.bind(window);
+  window.setTimeout = (...args) => { timersCreated += 1; return origSetTimeout(...args); };
+  window.setInterval = (...args) => { timersCreated += 1; return origSetInterval(...args); };
+
   const root = document.getElementById("root");
   const msg = document.getElementById("msg");
 
@@ -567,10 +515,7 @@ function makeRepeatFixture({
     enableKeyboardRepeat,
     repeatDelayMs,
     repeatIntervalMs,
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout,
-    setInterval: clock.setInterval,
-    clearInterval: clock.clearInterval,
+    now: () => nowMs,
     read: () => (blocked ? null : { activeKey: currentActive, items: [...items], root }),
     isStepEvent,
     preview: (item) => {
@@ -588,7 +533,11 @@ function makeRepeatFixture({
   });
 
   return {
-    clock,
+    clock: {
+      get now() { return nowMs; },
+      advance(ms) { nowMs += ms; },
+    },
+    get timersCreated() { return timersCreated; },
     window,
     document,
     msg,
@@ -610,6 +559,9 @@ function makeRepeatFixture({
       window.dispatchEvent(e);
       return ctrl.stepByKeyboard(delta, e, { binding: activeBindings[actionId] });
     },
+    repeatKey(init) {
+      return this.dispatchKey("keydown", { ...init, repeat: true });
+    },
     wheel(init = {}) {
       const e = new WheelEvent("wheel", { bubbles: true, cancelable: true, metaKey: true, ...init });
       msg.dispatchEvent(e);
@@ -620,13 +572,39 @@ function makeRepeatFixture({
   };
 }
 
+test("macOS swallowed keyup regression: short tap while holding Command NEVER runs away even with zero arrow keyup", () => {
+  const f = makeRepeatFixture({ activeKey: "A", keys: ["A", "B", "C", "D", "E"], mac: true });
+
+  // Press Command + ArrowRight once, release ArrowRight physically (macOS swallows keyup -> NO keyup event!)
+  // Keep Command held down for 5 seconds -> must stay strictly on B with ZERO timers and ZERO extra steps!
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(f.highlighted(), "B");
+  assert.equal(f.timersCreated, 0, "must never arm blind setTimeout/setInterval timers");
+  f.clock.advance(5000);
+  assert.equal(f.highlighted(), "B", "short tap with swallowed keyup must stay on B forever while Command held");
+  assert.deepEqual(f.commits, []);
+
+  // Second discrete tap while still holding Command -> advances strictly 1 more tab (B -> C)
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(f.highlighted(), "C");
+  f.clock.advance(5000);
+  assert.equal(f.highlighted(), "C");
+  assert.deepEqual(f.commits, []);
+
+  // Release Command -> commits C once
+  f.dispatchKey("keyup", { key: "Meta", metaKey: false });
+  assert.deepEqual(f.commits, ["C"]);
+  assert.equal(f.highlighted(), null);
+  f.dispose();
+});
+
 for (const scenario of [
   { label: "macOS default Command+Arrows", mac: true, bindings: null, modInit: { metaKey: true }, modKey: "Meta", prev: { key: "ArrowLeft", code: "ArrowLeft" }, next: { key: "ArrowRight", code: "ArrowRight" } },
   { label: "Windows default Alt+Arrows", mac: false, bindings: null, modInit: { altKey: true }, modKey: "Alt", prev: { key: "ArrowLeft", code: "ArrowLeft" }, next: { key: "ArrowRight", code: "ArrowRight" } },
   { label: "Windows custom Mod(Ctrl)+Arrows", mac: false, bindings: { "chat.tab.previous": "Mod+ArrowLeft", "chat.tab.next": "Mod+ArrowRight" }, modInit: { ctrlKey: true }, modKey: "Control", prev: { key: "ArrowLeft", code: "ArrowLeft" }, next: { key: "ArrowRight", code: "ArrowRight" } },
   { label: "Custom Ctrl+Shift+[ / ]", mac: true, bindings: { "chat.tab.previous": "Ctrl+Shift+[", "chat.tab.next": "Ctrl+Shift+]" }, modInit: { ctrlKey: true, shiftKey: true }, modKey: "Control", prev: { key: "{", code: "BracketLeft" }, next: { key: "}", code: "BracketRight" } },
 ]) {
-  test(`hold-repeat (${scenario.label}): quick tap moves 1, pre-delay release cancels, long hold steps at fixed cadence, keyup stops immediately, release commits once`, () => {
+  test(`hold-repeat (${scenario.label}): short tap moves 1, real repeat advances at fixed cadence without double-trigger, arrow release stops immediately, modifier release commits once`, () => {
     const f = makeRepeatFixture({
       activeKey: "A",
       keys: ["A", "B", "C", "D", "E", "F", "G"],
@@ -634,16 +612,21 @@ for (const scenario of [
       bindings: scenario.bindings,
     });
 
-    // 1. Quick tap & release BEFORE startup delay -> moves exactly 1 tab (A -> B), no further steps
+    // 1. Short tap & release before delay -> moves strictly 1 tab (A -> B), no extra steps
     f.step(1, { ...scenario.next, ...scenario.modInit });
     assert.equal(f.highlighted(), "B");
-    assert.equal(f.clock.activeCount, 1);
-    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS - 1);
-    assert.equal(f.highlighted(), "B", "must not repeat before startup delay");
+    assert.equal(f.timersCreated, 0);
+    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS - 10);
+    // Even an early pre-delay bounce repeat must be prevented without stepping
+    const earlyRep = f.repeatKey({ ...scenario.next, ...scenario.modInit });
+    assert.equal(earlyRep.defaultPrevented, true);
+    assert.equal(f.highlighted(), "B", "must not repeat before startup delay floor");
     f.dispatchKey("keyup", { ...scenario.next, ...scenario.modInit });
-    assert.equal(f.clock.activeCount, 0, "step keyup before delay must clear timer immediately");
-    f.clock.advance(2000);
-    assert.equal(f.highlighted(), "B", "no steps after pre-delay release");
+    // Even a late stale repeat arriving AFTER arrow keyup must never step
+    f.clock.advance(500);
+    const staleRep = f.repeatKey({ ...scenario.next, ...scenario.modInit });
+    assert.equal(staleRep.defaultPrevented, true);
+    assert.equal(f.highlighted(), "B", "no steps after arrow keyup");
     assert.deepEqual(f.commits, []);
 
     // Release modifier -> commits B once
@@ -652,132 +635,136 @@ for (const scenario of [
     assert.equal(f.getActive(), "B");
     assert.equal(f.highlighted(), null);
 
-    // 2. Long hold past delay -> fixed cadence B -> C (initial), D (delay), E (+interval), F (+interval)
-    f.step(1, { ...scenario.next, ...scenario.modInit });
+    // 2. Long hold with fast 33ms OS key-repeat stream -> paced strictly to fixed cadence (>= 80ms)
+    f.step(1, { ...scenario.next, ...scenario.modInit }); // B -> C at t
     assert.equal(f.highlighted(), "C");
-    // OS key-repeat events during hold must be suppressed and must NOT double-trigger or create extra timers
-    for (let i = 0; i < 4; i++) {
-      const rep = f.dispatchKey("keydown", { ...scenario.next, ...scenario.modInit, repeat: true });
-      assert.equal(rep.defaultPrevented, true);
-    }
-    const directRep = f.ctrl.stepByKeyboard(1, new f.window.KeyboardEvent("keydown", { ...scenario.next, ...scenario.modInit, repeat: true, cancelable: true }), { binding: scenario.bindings?.["chat.tab.next"] || "Nav+ArrowRight" });
-    assert.equal(directRep.handled, true);
-    assert.equal(f.highlighted(), "C", "OS repeat must never over-step");
-    assert.equal(f.clock.maxConcurrentTimers, 1, "must never schedule multiple concurrent timers");
+    // OS startup delay elapses (e.g. 250ms) -> first OS repeat advances C -> D
+    f.clock.advance(250);
+    const firstRep = f.repeatKey({ ...scenario.next, ...scenario.modInit });
+    assert.equal(firstRep.defaultPrevented, true);
+    assert.equal(f.highlighted(), "D", "first repeat after startup delay advances C -> D");
+    // Direct repeat call on same timestamp must NOT double-trigger
+    f.ctrl.stepByKeyboard(1, new f.window.KeyboardEvent("keydown", { ...scenario.next, ...scenario.modInit, repeat: true, cancelable: true }), { binding: scenario.bindings?.["chat.tab.next"] || "Nav+ArrowRight" });
+    assert.equal(f.highlighted(), "D", "same-timestamp repeat must never double-trigger");
 
-    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
-    assert.equal(f.highlighted(), "D", "first repeat step at startup delay");
-    assert.equal(f.clock.maxConcurrentTimers, 1);
-
-    // More OS repeat events mid-interval must not double-trigger
-    f.dispatchKey("keydown", { ...scenario.next, ...scenario.modInit, repeat: true });
+    // 33ms OS repeat ticks: +33ms (skip), +66ms (skip), +99ms (advance D -> E)
+    f.clock.advance(33);
+    assert.equal(f.repeatKey({ ...scenario.next, ...scenario.modInit }).defaultPrevented, true);
     assert.equal(f.highlighted(), "D");
-
-    f.clock.advance(KEYBOARD_REPEAT_INTERVAL_MS);
+    f.clock.advance(33);
+    assert.equal(f.repeatKey({ ...scenario.next, ...scenario.modInit }).defaultPrevented, true);
+    assert.equal(f.highlighted(), "D");
+    f.clock.advance(33);
+    assert.equal(f.repeatKey({ ...scenario.next, ...scenario.modInit }).defaultPrevented, true);
     assert.equal(f.highlighted(), "E");
-    f.clock.advance(KEYBOARD_REPEAT_INTERVAL_MS);
+
+    // macOS default ~90ms OS repeat tick -> every 90ms advances smoothly (E -> F) without halving
+    f.clock.advance(90);
+    assert.equal(f.repeatKey({ ...scenario.next, ...scenario.modInit }).defaultPrevented, true);
     assert.equal(f.highlighted(), "F");
     assert.deepEqual(f.commits, ["B"], "no commit while modifier remains held");
 
-    // Release step key -> stops immediately on F while keeping preview highlight
+    // Release step key (or stop receiving repeat when macOS swallows keyup) -> stays on F
     f.dispatchKey("keyup", { ...scenario.next, ...scenario.modInit });
-    assert.equal(f.clock.activeCount, 0);
     f.clock.advance(1000);
-    assert.equal(f.highlighted(), "F", "must stay on F after arrow keyup");
+    assert.equal(f.highlighted(), "F");
 
     // Release modifier -> commits F once
     f.dispatchKey("keyup", { key: scenario.modKey, metaKey: false, altKey: false, ctrlKey: false, shiftKey: false });
     assert.deepEqual(f.commits, ["B", "F"]);
     assert.equal(f.getActive(), "F");
     assert.equal(f.highlighted(), null);
-    assert.equal(f.clock.activeCount, 0);
-    assert.equal(f.clock.maxConcurrentTimers, 1);
 
-    // 3. Long hold left (prev) back toward A
-    f.step(-1, { ...scenario.prev, ...scenario.modInit });
+    // 3. Long hold left (prev) back toward A, then release modifier BEFORE arrow keyup
+    f.step(-1, { ...scenario.prev, ...scenario.modInit }); // F -> E
     assert.equal(f.highlighted(), "E");
-    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS + KEYBOARD_REPEAT_INTERVAL_MS);
+    f.clock.advance(300);
+    f.repeatKey({ ...scenario.prev, ...scenario.modInit }); // E -> D
+    assert.equal(f.highlighted(), "D");
+    f.clock.advance(90);
+    f.repeatKey({ ...scenario.prev, ...scenario.modInit }); // D -> C
     assert.equal(f.highlighted(), "C");
-    // Release modifier BEFORE releasing arrow key -> stops timers immediately and commits C once
+    // Release modifier -> commits C once; any further events do nothing
     f.dispatchKey("keyup", { key: scenario.modKey, metaKey: false, altKey: false, ctrlKey: false, shiftKey: false });
-    assert.equal(f.clock.activeCount, 0);
     assert.deepEqual(f.commits, ["B", "F", "C"]);
-    f.clock.advance(1000);
-    assert.deepEqual(f.commits, ["B", "F", "C"]);
+    assert.equal(f.highlighted(), null);
 
     f.dispose();
   });
 }
 
-test("hold-repeat boundary behavior: clamps at edges, stops timer automatically, and does not spam preview", () => {
+test("hold-repeat boundary behavior: clamps at edges without spamming preview", () => {
   const f = makeRepeatFixture({ activeKey: "B", keys: ["A", "B", "C", "D"], mac: true });
-  // Hold right: B -> C (tap) -> D (delay) -> stops automatically at right edge
+  // Hold right: B -> C (tap) -> D (first repeat) -> clamped at D
   f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
   assert.equal(f.highlighted(), "C");
-  f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
+  f.clock.advance(300);
+  f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
   assert.equal(f.highlighted(), "D");
-  assert.equal(f.clock.activeCount, 0, "timer must stop immediately upon reaching right edge");
   const previewsAtEdge = f.previews.length;
-  f.clock.advance(1000);
+  for (let i = 0; i < 4; i++) {
+    f.clock.advance(100);
+    assert.equal(f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true }).defaultPrevented, true);
+  }
   assert.equal(f.highlighted(), "D");
   assert.equal(f.previews.length, previewsAtEdge, "must not spam preview at boundary");
-  f.dispatchKey("keyup", { key: "ArrowRight", code: "ArrowRight", metaKey: true });
 
-  // Pressing right again at right edge highlights D without starting a background timer
-  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
-  assert.equal(f.highlighted(), "D");
-  assert.equal(f.clock.activeCount, 0);
-
-  // Hold left from D -> C -> B -> A -> stops automatically at left edge
+  // Hold left from D -> C -> B -> A -> clamped at A
   f.step(-1, { key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
   assert.equal(f.highlighted(), "C");
-  f.clock.advance(KEYBOARD_REPEAT_DELAY_MS + KEYBOARD_REPEAT_INTERVAL_MS * 5);
+  f.clock.advance(300);
+  f.repeatKey({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
+  assert.equal(f.highlighted(), "B");
+  f.clock.advance(100);
+  f.repeatKey({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
   assert.equal(f.highlighted(), "A");
-  assert.equal(f.clock.activeCount, 0, "timer must stop immediately upon reaching left edge");
+  const previewsAtLeftEdge = f.previews.length;
+  f.clock.advance(100);
+  f.repeatKey({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
+  assert.equal(f.highlighted(), "A");
+  assert.equal(f.previews.length, previewsAtLeftEdge);
   f.dispatchKey("keyup", { key: "Meta", metaKey: false });
   assert.deepEqual(f.commits, ["A"]);
   f.dispose();
 });
 
-test("holding both directions simultaneously stays stable without jitter or snap-back", () => {
+test("holding both directions simultaneously stays stable without jitter or snap-back (with or without swallowed keyup)", () => {
   const f = makeRepeatFixture({ activeKey: "C", keys: ["A", "B", "C", "D", "E", "F"], mac: true });
 
-  // Hold ArrowRight: C -> D (initial), E (after delay)
+  // Hold ArrowRight: C -> D (initial), E (after delay repeat)
   f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
   assert.equal(f.highlighted(), "D");
-  f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
+  f.clock.advance(300);
+  f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
   assert.equal(f.highlighted(), "E");
 
-  // While ArrowRight is still held, press & hold ArrowLeft -> immediately steps E -> D, switches direction cleanly
+  // While ArrowRight is still held, press & hold ArrowLeft -> immediately steps E -> D, switches active direction cleanly
   f.step(-1, { key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
   assert.equal(f.highlighted(), "D");
-  assert.equal(f.clock.activeCount, 1);
 
-  // Interleaved OS repeats from BOTH keys must not oscillate or double-step
-  f.dispatchKey("keydown", { key: "ArrowRight", code: "ArrowRight", metaKey: true, repeat: true });
-  f.dispatchKey("keydown", { key: "ArrowLeft", code: "ArrowLeft", metaKey: true, repeat: true });
-  assert.equal(f.highlighted(), "D");
+  // Stale OS repeats from older ArrowRight must be suppressed & ignored (zero oscillation!)
+  f.clock.advance(300);
+  assert.equal(f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true }).defaultPrevented, true);
+  assert.equal(f.highlighted(), "D", "older ArrowRight repeat must never hijack active ArrowLeft");
 
   // Releasing older ArrowRight while still holding ArrowLeft keeps ArrowLeft smoothly running
   f.dispatchKey("keyup", { key: "ArrowRight", code: "ArrowRight", metaKey: true });
-  assert.equal(f.clock.activeCount, 1);
-  f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
+  assert.equal(f.repeatKey({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true }).defaultPrevented, true);
   assert.equal(f.highlighted(), "C");
-  f.clock.advance(KEYBOARD_REPEAT_INTERVAL_MS);
+  f.clock.advance(90);
+  f.repeatKey({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
   assert.equal(f.highlighted(), "B");
 
   // Now press ArrowRight again while holding ArrowLeft (now ArrowRight is active: B -> C)
   f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
   assert.equal(f.highlighted(), "C");
-  // Release active ArrowRight while ArrowLeft is still held -> stops immediately (no snap-back left!)
+  // Release active ArrowRight (via keyup OR even if swallowed) while stale ArrowLeft repeats arrive -> stops immediately, no snap-back!
   f.dispatchKey("keyup", { key: "ArrowRight", code: "ArrowRight", metaKey: true });
-  assert.equal(f.clock.activeCount, 0);
-  f.clock.advance(1000);
+  f.clock.advance(400);
+  assert.equal(f.repeatKey({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true }).defaultPrevented, true);
   assert.equal(f.highlighted(), "C", "releasing active direction must stop immediately without snapping back");
 
-  // Releasing remaining ArrowLeft leaves session intact on C; releasing Meta returns to active C (no commit)
-  f.dispatchKey("keyup", { key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
-  assert.equal(f.highlighted(), "C");
+  // Release Meta while back on active tab C -> no commit
   f.dispatchKey("keyup", { key: "Meta", metaKey: false });
   assert.deepEqual(f.commits, []);
   f.dispose();
@@ -799,34 +786,37 @@ test("hold-repeat stops cleanly on blur, visibilitychange, pointerdown, Escape, 
   for (const [label, interrupt] of cancelCases) {
     const f = makeRepeatFixture({ activeKey: "A", keys: ["A", "B", "C", "D", "E"], mac: true });
     f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
-    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
+    f.clock.advance(300);
+    f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
     assert.equal(f.highlighted(), "C", label);
-    assert.equal(f.clock.activeCount, 1, label);
 
     interrupt(f);
-    assert.equal(f.clock.activeCount, 0, `${label} must clear timers immediately`);
     assert.equal(f.highlighted(), null, `${label} must clear highlight`);
-    f.clock.advance(1000);
+    f.clock.advance(200);
+    f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
+    assert.equal(f.highlighted(), null, `${label} must not resume on repeat`);
     assert.deepEqual(f.commits, [], `${label} must not commit`);
     f.dispose();
   }
 
-  // Enter confirms once and clears active repeat timers
+  // Enter confirms once and clears active hold
   {
     const f = makeRepeatFixture({ activeKey: "A", keys: ["A", "B", "C", "D", "E"], mac: true });
     f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
-    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
+    f.clock.advance(300);
+    f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
     assert.equal(f.highlighted(), "C");
     const enterEv = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true });
     assert.equal(enterEv.defaultPrevented, true);
-    assert.equal(f.clock.activeCount, 0);
     assert.deepEqual(f.commits, ["C"]);
-    f.clock.advance(1000);
+    f.clock.advance(200);
+    f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
     assert.deepEqual(f.commits, ["C"]);
+    assert.equal(f.highlighted(), null);
     f.dispose();
   }
 
-  // Mid-repeat modal block (read() returns null) or tab list mutation cancels cleanly on next tick
+  // Mid-repeat modal block (read() returns null) or tab list mutation cancels cleanly on next repeat
   for (const mutate of [
     (f) => f.setBlocked(true),
     (f) => f.setItems(["A", "B", "X"]),
@@ -834,26 +824,24 @@ test("hold-repeat stops cleanly on blur, visibilitychange, pointerdown, Escape, 
   ]) {
     const f = makeRepeatFixture({ activeKey: "A", keys: ["A", "B", "C", "D", "E"], mac: true });
     f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
-    assert.equal(f.clock.activeCount, 1);
     mutate(f);
-    f.clock.advance(KEYBOARD_REPEAT_DELAY_MS);
-    assert.equal(f.clock.activeCount, 0);
+    f.clock.advance(300);
+    f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
     assert.equal(f.highlighted(), null);
     assert.deepEqual(f.commits, []);
     f.dispose();
   }
 
-  // Command+wheel takeover during keyboard hold stops keyboard repeat timer while keeping preview session
+  // Command+wheel takeover during keyboard hold clears keyboard activePress while keeping preview session
   {
     const f = makeRepeatFixture({ activeKey: "A", keys: ["A", "B", "C", "D", "E"], mac: true });
     f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
     assert.equal(f.highlighted(), "B");
-    assert.equal(f.clock.activeCount, 1);
     assert.equal(f.wheel({ deltaY: 120, metaKey: true }).defaultPrevented, true);
     assert.equal(f.highlighted(), "C");
-    assert.equal(f.clock.activeCount, 0, "wheel takeover must stop keyboard repeat timer");
-    f.clock.advance(1000);
-    assert.equal(f.highlighted(), "C");
+    f.clock.advance(400);
+    f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
+    assert.equal(f.highlighted(), "C", "wheel takeover must stop keyboard repeat");
     f.dispatchKey("keyup", { key: "Meta", metaKey: false });
     assert.deepEqual(f.commits, ["C"]);
     f.dispose();
@@ -869,9 +857,10 @@ test("workspace tab preview & legacy callers stay unaffected (enableKeyboardRepe
   });
   f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
   assert.equal(f.highlighted(), "B");
-  assert.equal(f.clock.activeCount, 0);
-  f.clock.advance(2000);
-  assert.equal(f.highlighted(), "B", "disabled keyboard repeat must never auto-step");
+  f.clock.advance(400);
+  const rep = f.repeatKey({ key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(rep.defaultPrevented, true);
+  assert.equal(f.highlighted(), "B", "disabled keyboard repeat must never auto-step on repeat");
   f.dispose();
 
   const convHookSrc = readFileSync(new URL("../src/components/useCommandWheelTabPreview.js", import.meta.url), "utf8");

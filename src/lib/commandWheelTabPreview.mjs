@@ -3,8 +3,12 @@ import { isConversationNavModifier } from '../utils/navModifiers.js';
 const STEP_DISTANCE = 13.3;
 const LINE_PIXELS = 14;
 export const PREVIEW_CANCEL_EVENT = 'flops:conversation-preview-cancel';
-export const KEYBOARD_REPEAT_DELAY_MS = 320;
-export const KEYBOARD_REPEAT_INTERVAL_MS = 95;
+// Minimum startup delay floor before the first OS repeat step (real macOS/Windows
+// InitialKeyRepeat is typically 225–500ms) and fixed pacing interval between
+// subsequent repeat steps (chosen at 80ms so both 33ms fast repeat and macOS
+// default ~90ms repeat land in a steady ~85–100ms/tab cadence without halving).
+export const KEYBOARD_REPEAT_DELAY_MS = 180;
+export const KEYBOARD_REPEAT_INTERVAL_MS = 80;
 
 const MODIFIER_NAMES = ['Meta', 'Ctrl', 'Alt', 'Shift'];
 const activeEscapeHandlers = new Set();
@@ -155,12 +159,6 @@ function matchesStepKeyEvent(entry, event) {
   return (!!entry.key && evKey === entry.key) || (!!entry.bindingKey && evKey === entry.bindingKey);
 }
 
-function isSameStepKeyEntry(a, b) {
-  if (!a || !b) return false;
-  if (a.code && b.code) return a.code === b.code;
-  return (!!a.key && a.key === b.key) || (!!a.bindingKey && a.bindingKey === b.bindingKey);
-}
-
 /**
  * Unified conversation tab preview controller shared by:
  * - macOS Command + wheel / trackpad scroll (mac only, identical to legacy attachCommandWheelTabPreview)
@@ -178,10 +176,7 @@ export function createConversationTabPreview({
   enableKeyboardRepeat = false,
   repeatDelayMs = KEYBOARD_REPEAT_DELAY_MS,
   repeatIntervalMs = KEYBOARD_REPEAT_INTERVAL_MS,
-  setTimeout: customSetTimeout = null,
-  clearTimeout: customClearTimeout = null,
-  setInterval: customSetInterval = null,
-  clearInterval: customClearInterval = null,
+  now: customNow = null,
   read,
   preview,
   commit,
@@ -196,10 +191,9 @@ export function createConversationTabPreview({
     };
   }
 
-  const scheduleTimeout = customSetTimeout || ((fn, ms) => view.setTimeout(fn, ms));
-  const cancelTimeout = customClearTimeout || ((id) => view.clearTimeout(id));
-  const scheduleInterval = customSetInterval || ((fn, ms) => view.setInterval(fn, ms));
-  const cancelInterval = customClearInterval || ((id) => view.clearInterval(id));
+  const nowFn = typeof customNow === 'function'
+    ? customNow
+    : () => (typeof view.performance?.now === 'function' ? view.performance.now() : Date.now());
   const resolvedRepeatDelayMs = Number.isFinite(repeatDelayMs) && repeatDelayMs >= 0
     ? repeatDelayMs
     : KEYBOARD_REPEAT_DELAY_MS;
@@ -209,92 +203,51 @@ export function createConversationTabPreview({
 
   let session = null;
   let lastHandledStepEvent = null;
-  let repeatDelayTimer = null;
-  let repeatIntervalTimer = null;
-  let repeatGeneration = 0;
-
-  function clearRepeatTimers() {
-    repeatGeneration += 1;
-    if (repeatDelayTimer !== null) {
-      cancelTimeout(repeatDelayTimer);
-      repeatDelayTimer = null;
-    }
-    if (repeatIntervalTimer !== null) {
-      cancelInterval(repeatIntervalTimer);
-      repeatIntervalTimer = null;
-    }
-  }
 
   function clearKeyboardHold() {
-    clearRepeatTimers();
     if (session) {
-      session.activeHold = null;
-      session.heldStepKeys = [];
+      session.activePress = null;
     }
   }
 
-  function canAdvanceInDirection(currentSession, step) {
-    if (!currentSession) return false;
-    const nextIndex = Math.max(0, Math.min(currentSession.snapshot.items.length - 1, currentSession.index + step));
-    return nextIndex !== currentSession.index;
-  }
-
-  function advanceRepeatStep(expectedGen, step) {
-    if (expectedGen !== repeatGeneration || !session || !session.activeHold || session.activeHold.delta !== step) {
-      clearRepeatTimers();
+  // Long-press repeat is strictly gated on real OS `keydown (repeat: true)` events
+  // rather than a blind timer armed on `repeat: false`. On macOS, AppKit's
+  // -[NSApplication sendEvent:] drops NSEventTypeKeyUp while Command (Meta) is held;
+  // gating on real repeat events guarantees a short tap while holding Command NEVER
+  // runs away even when keyup is swallowed or a live dev main process was not restarted.
+  function handleRepeatKeyDown(event) {
+    if (!enableKeyboardRepeat || !session || !session.activePress) return false;
+    if (!matchesStepKeyEvent(session.activePress, event)) return false;
+    if (!session.heldModifiers.every((mod) => isModifierHeldOnEvent(event, mod))) {
+      cancel();
       return false;
     }
     if (!valid(session.snapshot)) {
       cancel();
       return false;
     }
-    const nextIndex = Math.max(0, Math.min(session.snapshot.items.length - 1, session.index + step));
-    if (nextIndex === session.index) {
-      clearRepeatTimers();
+    const ts = nowFn();
+    const active = session.activePress;
+    if (!active.repeating) {
+      if (ts - active.pressedAt < resolvedRepeatDelayMs) return false;
+      active.repeating = true;
+    } else if (ts - active.lastStepAt < resolvedRepeatIntervalMs) {
       return false;
     }
+    active.lastStepAt = ts;
+    const step = active.delta;
+    const nextIndex = Math.max(0, Math.min(session.snapshot.items.length - 1, session.index + step));
+    if (nextIndex === session.index) return false;
     session.index = nextIndex;
     session.candidate = session.snapshot.items[nextIndex];
     preview(session.candidate);
-    if (!canAdvanceInDirection(session, step)) {
-      clearRepeatTimers();
-      return false;
-    }
     return true;
   }
 
-  function armKeyboardRepeat(entry) {
-    clearRepeatTimers();
-    if (!enableKeyboardRepeat || !session || !entry) return;
-    if (!canAdvanceInDirection(session, entry.delta)) return;
-    const gen = repeatGeneration;
-    const step = entry.delta;
-    repeatDelayTimer = scheduleTimeout(() => {
-      repeatDelayTimer = null;
-      if (!advanceRepeatStep(gen, step)) return;
-      if (gen !== repeatGeneration) return;
-      repeatIntervalTimer = scheduleInterval(() => {
-        advanceRepeatStep(gen, step);
-      }, resolvedRepeatIntervalMs);
-    }, resolvedRepeatDelayMs);
-  }
-
   function handleStepKeyUp(event) {
-    if (!session || !Array.isArray(session.heldStepKeys) || session.heldStepKeys.length === 0) return;
-    let releasedActive = false;
-    const remaining = [];
-    for (const entry of session.heldStepKeys) {
-      if (matchesStepKeyEvent(entry, event)) {
-        if (session.activeHold === entry) releasedActive = true;
-      } else {
-        remaining.push(entry);
-      }
-    }
-    if (remaining.length === session.heldStepKeys.length) return;
-    session.heldStepKeys = remaining;
-    if (releasedActive || remaining.length === 0) {
-      session.activeHold = null;
-      clearRepeatTimers();
+    if (!session || !session.activePress) return;
+    if (matchesStepKeyEvent(session.activePress, event)) {
+      session.activePress = null;
     }
   }
 
@@ -307,10 +260,10 @@ export function createConversationTabPreview({
   }
 
   function cancel() {
-    clearRepeatTimers();
     lastHandledStepEvent = null;
     activeEscapeHandlers.delete(tryConsumeEscape);
     if (!session) return;
+    session.activePress = null;
     if (session.candidate) preview(null);
     session = null;
   }
@@ -347,11 +300,13 @@ export function createConversationTabPreview({
       return;
     }
     if (typeof isStepEvent === 'function' && isStepEvent(event)) {
-      // Keep the preview session alive for subsequent step presses and ignore OS key-repeat
-      // without leaking cursor jumps into the composer/editor.
+      // Keep the preview session alive for subsequent step presses and consume OS key-repeat
+      // without leaking cursor jumps into the composer/editor; when keyboard hold-repeat is
+      // enabled, real OS repeat events advance preview at a fixed cadence.
       if (event.repeat) {
         if (event.cancelable) event.preventDefault();
         event.stopPropagation?.();
+        handleRepeatKeyDown(event);
       }
       return;
     }
@@ -397,7 +352,7 @@ export function createConversationTabPreview({
       const startIndex = snapshot?.items?.findIndex(item => item.key === snapshot.activeKey) ?? -1;
       if (!snapshot || !(startIndex >= 0) || snapshot.items.length < 2 ||
           !allowsCommandWheelTabPreview(event.target, snapshot.root)) return;
-      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'], heldStepKeys: [], activeHold: null });
+      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'], activePress: null });
     } else if (!valid(session.snapshot) || !allowsCommandWheelTabPreview(event.target, session.snapshot.root)) {
       cancel();
       return;
@@ -435,9 +390,11 @@ export function createConversationTabPreview({
   }
 
   function stepByKeyboard(delta, event, { binding } = {}) {
-    if (enableKeyboardRepeat && event?.repeat) {
+    if (event?.repeat) {
       if (event.cancelable) event.preventDefault();
       event.stopPropagation?.();
+      lastHandledStepEvent = event;
+      if (enableKeyboardRepeat) handleRepeatKeyDown(event);
       return { handled: true, candidate: session?.candidate ?? null };
     }
     const heldModifiers = extractHeldModifiersForBinding(binding, event, mac);
@@ -460,7 +417,7 @@ export function createConversationTabPreview({
       cancel();
     }
     if (!session) {
-      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers, heldStepKeys: [], activeHold: null });
+      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers, activePress: null });
     } else {
       session.heldModifiers = heldModifiers;
       session.accum = 0;
@@ -475,11 +432,13 @@ export function createConversationTabPreview({
 
     if (enableKeyboardRepeat) {
       const entry = createStepKeyEntry(step, event, binding);
-      const prevHeld = Array.isArray(session.heldStepKeys) ? session.heldStepKeys : [];
-      session.heldStepKeys = prevHeld.filter((existing) => !isSameStepKeyEntry(existing, entry));
-      session.heldStepKeys.push(entry);
-      session.activeHold = entry;
-      armKeyboardRepeat(entry);
+      const ts = nowFn();
+      session.activePress = {
+        ...entry,
+        pressedAt: ts,
+        repeating: false,
+        lastStepAt: ts,
+      };
     }
 
     return { handled: true, candidate: session.candidate };

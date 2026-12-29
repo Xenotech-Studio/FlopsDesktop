@@ -2,6 +2,7 @@
 
 const { app, BrowserWindow } = require('electron');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -11,6 +12,7 @@ const { pathToFileURL } = require('node:url');
 const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), `flops-tab-preview-probe-${crypto.randomUUID().slice(0, 8)}-`));
 app.setPath('userData', path.join(probeDir, 'user-data'));
 app.disableHardwareAcceleration();
+if (process.platform === 'darwin') app.dock?.hide?.();
 
 let exitCode = 1;
 const watchdog = setTimeout(() => {
@@ -32,28 +34,154 @@ function cleanupProbeDir() {
   } catch {}
 }
 
+// Compile a disposable macOS AppKit NSEvent injector in probeDir so we exercise
+// the REAL RenderWidgetHostViewCocoa + NSApplication sendEvent: path — including
+// AppKit genuinely swallowing NSEventTypeKeyUp while NSEventModifierFlagCommand
+// is held — without activating NSApp or disturbing the user's running windows.
+function buildMacAppKitInjector() {
+  if (process.platform !== 'darwin') return null;
+  const mmPath = path.join(probeDir, 'appkit_key_injector.mm');
+  const nodePath = path.join(probeDir, 'appkit_key_injector.node');
+  fs.writeFileSync(
+    mmPath,
+    `
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#include <node_api.h>
+
+static NSView* FindRWHV(NSView* root) {
+  if (!root) return nil;
+  NSString* cls = NSStringFromClass([root class]);
+  if ([cls containsString:@"RenderWidgetHostViewCocoa"]) return root;
+  for (NSView* sub in root.subviews) {
+    NSView* found = FindRWHV(sub);
+    if (found) return found;
+  }
+  return nil;
+}
+
+static napi_value DispatchNSEvent(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value argv[5];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+  void* buf = nullptr;
+  size_t len = 0;
+  napi_get_buffer_info(env, argv[0], &buf, &len);
+  NSView* view = *reinterpret_cast<NSView* __unsafe_unretained *>(buf);
+  NSWindow* win = view ? view.window : nil;
+  NSView* rwhv = FindRWHV(win.contentView);
+
+  int32_t kind = 0; // 0=keyDown, 1=keyUp, 2=flagsChanged
+  int32_t keyCode = 0;
+  bool isRepeat = false;
+  uint32_t mods = 0;
+  napi_get_value_int32(env, argv[1], &kind);
+  napi_get_value_int32(env, argv[2], &keyCode);
+  napi_get_value_bool(env, argv[3], &isRepeat);
+  napi_get_value_uint32(env, argv[4], &mods);
+
+  NSEventModifierFlags flags = 0;
+  if (mods & 1) flags |= NSEventModifierFlagCommand;
+  if (mods & 2) flags |= NSEventModifierFlagOption;
+  if (mods & 4) flags |= NSEventModifierFlagControl;
+  if (mods & 8) flags |= NSEventModifierFlagShift;
+  if (keyCode == kVK_LeftArrow || keyCode == kVK_RightArrow) {
+    flags |= NSEventModifierFlagNumericPad | NSEventModifierFlagFunction;
+  }
+
+  NSString* chars = @"";
+  if (keyCode == kVK_LeftArrow) chars = [NSString stringWithFormat:@"%C", (unichar)NSLeftArrowFunctionKey];
+  else if (keyCode == kVK_RightArrow) chars = [NSString stringWithFormat:@"%C", (unichar)NSRightArrowFunctionKey];
+
+  NSEventType evType = (kind == 2) ? NSEventTypeFlagsChanged
+    : (kind == 0) ? NSEventTypeKeyDown : NSEventTypeKeyUp;
+  NSEvent* ev = [NSEvent keyEventWithType:evType
+                                 location:NSZeroPoint
+                            modifierFlags:flags
+                                timestamp:[[NSProcessInfo processInfo] systemUptime]
+                             windowNumber:win.windowNumber
+                                  context:nil
+                               characters:chars
+              charactersIgnoringModifiers:chars
+                                isARepeat:isRepeat ? YES : NO
+                                  keyCode:(unsigned short)keyCode];
+
+  if (rwhv && win.firstResponder != rwhv) {
+    [win makeFirstResponder:rwhv];
+  }
+  if (kind == 0 && (mods & 1)) {
+    if (![win performKeyEquivalent:ev]) {
+      [win sendEvent:ev];
+    }
+  } else if (kind == 1 && (mods & 1)) {
+    // Exercise real NSApplication sendEvent: which drops Command+keyUp before NSWindow!
+    [NSApp sendEvent:ev];
+  } else {
+    [win sendEvent:ev];
+  }
+  return nullptr;
+}
+
+static napi_value Init(napi_env env, napi_value exports) {
+  napi_value fn = nullptr;
+  napi_create_function(env, "dispatchNSEvent", NAPI_AUTO_LENGTH, DispatchNSEvent, nullptr, &fn);
+  napi_set_named_property(env, exports, "dispatchNSEvent", fn);
+  return exports;
+}
+
+NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)
+`,
+  );
+
+  const version = require(path.resolve(__dirname, '../node_modules/electron/package.json')).version;
+  const headers = path.join(os.homedir(), 'Library/Caches/node-gyp', version, 'include/node');
+  execFileSync(
+    'xcrun',
+    [
+      'clang++',
+      '-std=c++17',
+      '-ObjC++',
+      '-fobjc-arc',
+      '-O2',
+      '-arch',
+      process.arch === 'x64' ? 'x86_64' : process.arch,
+      '-mmacosx-version-min=12.0',
+      '-bundle',
+      '-undefined',
+      'dynamic_lookup',
+      '-DNAPI_VERSION=8',
+      '-I',
+      headers,
+      mmPath,
+      '-framework',
+      'AppKit',
+      '-framework',
+      'Carbon',
+      '-o',
+      nodePath,
+    ],
+    { stdio: 'pipe' },
+  );
+  return require(nodePath);
+}
+
 async function run() {
   const { registerNativeWorkspaceKeys } = require('../main/nativeWorkspaceKeys');
   let win = null;
-  const nativeKeys = registerNativeWorkspaceKeys({
-    app,
-    getMainWindow: () => win,
-  });
 
-  if (process.platform === 'darwin') {
-    assert.equal(nativeKeys.available, true, 'native mac-workspace-keys addon must load on darwin');
-  }
-
-  win = new BrowserWindow({
+  const winInit = {
     show: false,
+    x: -2000,
+    y: -2000,
     width: 900,
     height: 600,
     webPreferences: {
       nodeIntegration: true,
       contextIsolation: false,
     },
-  });
-  nativeKeys.attach(win);
+  };
+  win = new BrowserWindow(winInit);
 
   const htmlPath = path.join(probeDir, 'tab-preview.html');
   fs.writeFileSync(
@@ -79,17 +207,18 @@ async function run() {
   );
 
   await win.loadFile(htmlPath);
+  win.webContents.focus();
+  await sleep(60);
 
   const previewModuleUrl = pathToFileURL(path.resolve(__dirname, '../src/lib/commandWheelTabPreview.mjs')).href;
   const shortcutsModuleUrl = pathToFileURL(path.resolve(__dirname, '../main/shortcuts.mjs')).href;
 
-  // Install renderer harness with real Chromium timers and real dispatcher capture order.
   await win.webContents.executeJavaScript(`(async () => {
     const previewMod = await import(${JSON.stringify(previewModuleUrl)});
     const shortcutsMod = await import(${JSON.stringify(shortcutsModuleUrl)});
 
     window.__tabProbe = {
-      mount({ mac, bindings = null, activeKey = 'A', repeatDelayMs = 200, repeatIntervalMs = 70 }) {
+      mount({ mac, bindings = null, activeKey = 'A', repeatDelayMs = previewMod.KEYBOARD_REPEAT_DELAY_MS, repeatIntervalMs = previewMod.KEYBOARD_REPEAT_INTERVAL_MS }) {
         if (window.__tabProbe._cleanup) window.__tabProbe._cleanup();
         const root = document.getElementById('root');
         const keys = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
@@ -101,9 +230,15 @@ async function run() {
 
         let currentActive = activeKey;
         let blocked = false;
+        let arrowKeyUpCount = 0;
         const previews = [];
         const commits = [];
         let highlightedEl = null;
+
+        const onTrackKeyUp = (e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') arrowKeyUpCount += 1;
+        };
+        window.addEventListener('keyup', onTrackKeyUp, true);
 
         const d = shortcutsMod.createDispatcher({ mac, getBinding });
         const releaseScope = d.pushScope('chat');
@@ -157,9 +292,9 @@ async function run() {
           previews: previews.map((p) => p.key),
           previewCount: previews.length,
           commits: [...commits],
+          arrowKeyUpCount,
           editorSelectionStart: document.getElementById('editor').selectionStart,
         });
-        window.__tabProbe.setBlocked = (v) => { blocked = !!v; };
         window.__tabProbe.triggerBlur = () => window.dispatchEvent(new Event('blur'));
         window.__tabProbe.dispose = () => ctrl.dispose();
         window.__tabProbe._cleanup = () => {
@@ -167,6 +302,7 @@ async function run() {
           unregNext();
           ctrl.dispose();
           window.removeEventListener('keydown', onHostKey, true);
+          window.removeEventListener('keyup', onTrackKeyUp, true);
           releaseScope();
           window.__tabProbe._cleanup = null;
         };
@@ -174,173 +310,226 @@ async function run() {
     };
   })()`);
 
-  const sendKey = (type, keyCode, modifiers = []) => {
-    win.webContents.sendInputEvent({ type, keyCode, modifiers });
-  };
   const readState = () => win.webContents.executeJavaScript('window.__tabProbe.state()');
 
-  async function verifyPlatformProfile({ label, mac, bindings, modName, modKeyCode }) {
+  // ── Part 1: Real macOS AppKit NSEvent path (WITHOUT native keyUp relay!) ──
+  // Exercises genuine macOS AppKit Command+Arrow keyUp swallowing (DOM receives
+  // ZERO arrow keyup events while Command stays held — exact live HMR dev state!).
+  if (process.platform === 'darwin') {
+    const injector = buildMacAppKitInjector();
+    const handle = win.getNativeWindowHandle();
+    const CMD = 1;
+    const VK_CMD = 55;
+    const VK_LEFT = 123;
+    const VK_RIGHT = 124;
+
     await win.webContents.executeJavaScript(
-      `window.__tabProbe.mount(${JSON.stringify({ mac, bindings, activeKey: 'A', repeatDelayMs: 200, repeatIntervalMs: 70 })})`,
+      `window.__tabProbe.mount(${JSON.stringify({ mac: true, bindings: null, activeKey: 'A' })})`,
     );
 
-    // 1. Plain editor arrow navigation must NOT be hijacked
+    // 1a. Plain Left arrow in textarea must NOT be hijacked
     await win.webContents.executeJavaScript(`(() => {
       const ed = document.getElementById('editor');
       ed.focus();
       ed.setSelectionRange(5, 5);
     })()`);
-    sendKey('keyDown', 'Left', []);
-    sendKey('keyUp', 'Left', []);
+    injector.dispatchNSEvent(handle, 0, VK_LEFT, false, 0);
+    injector.dispatchNSEvent(handle, 1, VK_LEFT, false, 0);
     await sleep(40);
     let st = await readState();
-    assert.equal(st.highlighted, null, `${label}: plain Left must not activate preview`);
-    assert.equal(st.editorSelectionStart, 4, `${label}: plain Left must keep native textarea caret movement`);
+    assert.equal(st.highlighted, null, 'macOS AppKit: plain Left must not activate preview');
+    assert.equal(st.editorSelectionStart, 4, 'macOS AppKit: plain Left must preserve native textarea caret');
 
-    // 2. Quick tap & pre-delay release: moves strictly 1 tab (A -> B), stops before delay, commits B on modifier release
-    sendKey('keyDown', modKeyCode, [modName]);
-    sendKey('keyDown', 'Right', [modName]);
-    await sleep(90); // < 200ms startup delay
+    // 1b. EXACT USER BUG REGRESSION: Short tap ArrowRight while Command STAYS HELD!
+    // AppKit genuinely swallows Command+ArrowRight keyUp (DOM arrowKeyUpCount === 0).
+    // Even after waiting 700ms with Command held, highlight MUST stay strictly on B!
+    await win.webContents.executeJavaScript(`window.__tabProbe.mount(${JSON.stringify({ mac: true, bindings: null, activeKey: 'A' })})`);
+    injector.dispatchNSEvent(handle, 2, VK_CMD, false, CMD); // Command down
+    injector.dispatchNSEvent(handle, 0, VK_RIGHT, false, CMD); // ArrowRight down (repeat=false) -> A -> B
+    await sleep(60);
+    injector.dispatchNSEvent(handle, 1, VK_RIGHT, false, CMD); // ArrowRight up while Command held -> SWALLOWED by NSApp!
+    await sleep(700); // Wait far past any startup delay while Command stays held
     st = await readState();
-    assert.equal(st.highlighted, 'B', `${label}: initial tap must virtual-select B`);
-    assert.deepEqual(st.commits, [], `${label}: must not commit while modifier held`);
-    sendKey('keyUp', 'Right', [modName]);
-    await sleep(260); // well past startup delay
+    assert.equal(st.arrowKeyUpCount, 0, 'macOS AppKit must genuinely drop Command+ArrowRight keyUp in this test');
+    assert.equal(st.highlighted, 'B', 'short tap with swallowed keyUp while Command held MUST stay strictly on B (no runaway!)');
+    assert.deepEqual(st.commits, [], 'must not commit while Command stays held');
+
+    // Release Command -> commits B once
+    injector.dispatchNSEvent(handle, 2, VK_CMD, false, 0);
+    await sleep(50);
     st = await readState();
-    assert.equal(st.highlighted, 'B', `${label}: pre-delay release must not repeat`);
-    sendKey('keyUp', modKeyCode, []);
-    await sleep(40);
-    st = await readState();
-    assert.deepEqual(st.commits, ['B'], `${label}: modifier release commits B once`);
+    assert.deepEqual(st.commits, ['B']);
     assert.equal(st.active, 'B');
     assert.equal(st.highlighted, null);
 
-    // 3. Long press repeat + OS autoRepeat defense + keyUp immediate stop
-    sendKey('keyDown', modKeyCode, [modName]);
-    sendKey('keyDown', 'Right', [modName]); // B -> C
+    // 1c. Real long hold via AppKit keyDown(isARepeat=YES) at fast 33ms OS rate -> fixed >=80ms cadence,
+    //     stops IMMEDIATELY when repeats stop (arrow released while Command STILL held, keyUp swallowed!)
+    injector.dispatchNSEvent(handle, 2, VK_CMD, false, CMD);
+    injector.dispatchNSEvent(handle, 0, VK_RIGHT, false, CMD); // B -> C
     await sleep(60);
-    // Inject OS autoRepeat bursts: must NOT double-trigger
-    for (let i = 0; i < 4; i++) {
-      sendKey('keyDown', 'Right', [modName, 'isAutoRepeat']);
-    }
-    await sleep(60);
+    // Early pre-delay repeat must be suppressed without stepping
+    injector.dispatchNSEvent(handle, 0, VK_RIGHT, true, CMD);
+    await sleep(40);
     st = await readState();
-    assert.equal(st.highlighted, 'C', `${label}: OS autoRepeat before delay must not over-step`);
+    assert.equal(st.highlighted, 'C', 'pre-delay repeat must not advance');
 
-    // Wait past delay (200ms) + ~2 intervals (140ms) -> should advance multiple tabs cleanly
-    await sleep(280);
-    sendKey('keyUp', 'Right', [modName]);
+    // Past startup delay (~240ms total): stream 10 fast 33ms OS repeat events (~300ms span)
+    await sleep(150);
+    for (let i = 0; i < 10; i++) {
+      injector.dispatchNSEvent(handle, 0, VK_RIGHT, true, CMD);
+      await sleep(33);
+    }
+    // Physically release ArrowRight (swallowed by AppKit!) while keeping Command held for 400ms
+    injector.dispatchNSEvent(handle, 1, VK_RIGHT, false, CMD);
     await sleep(30);
     const stoppedAt = (await readState()).highlighted;
-    assert.ok(['D', 'E', 'F', 'G'].includes(stoppedAt), `${label}: long press must advance past C, got ${stoppedAt}`);
-    // Verify immediate stop after keyUp (no further stepping)
-    await sleep(240);
+    // 10 fast 33ms repeats across ~300ms at >=80ms cadence advances ~3-4 steps (C -> F or G), NEVER 10 steps
+    assert.ok(['E', 'F', 'G'].includes(stoppedAt), `paced hold-repeat should advance to E..G, got ${stoppedAt}`);
+    await sleep(400);
     st = await readState();
-    assert.equal(st.highlighted, stoppedAt, `${label}: keyUp must stop repeat immediately with zero overshoot`);
-    assert.deepEqual(st.commits, ['B'], `${label}: still virtual-selected until modifier release`);
+    assert.equal(st.arrowKeyUpCount, 0, 'arrow keyUp still swallowed by AppKit');
+    assert.equal(st.highlighted, stoppedAt, 'releasing arrow while holding Command must stop immediately with zero overshoot');
+    assert.deepEqual(st.commits, ['B'], 'still virtual-selected while Command held');
 
-    // 4. Boundary clamping at right edge G
-    sendKey('keyDown', 'Right', [modName]);
-    await sleep(480);
+    // 1d. Clamp at right boundary G without redundant preview spam
+    injector.dispatchNSEvent(handle, 0, VK_RIGHT, false, CMD);
+    await sleep(220);
+    for (let i = 0; i < 6; i++) {
+      injector.dispatchNSEvent(handle, 0, VK_RIGHT, true, CMD);
+      await sleep(90);
+    }
     st = await readState();
-    assert.equal(st.highlighted, 'G', `${label}: long press must clamp cleanly at rightmost tab G`);
-    const countAtEdge = st.previewCount;
-    await sleep(180);
+    assert.equal(st.highlighted, 'G', 'must clamp cleanly at G');
+    const previewsAtG = st.previewCount;
+    for (let i = 0; i < 3; i++) {
+      await sleep(95);
+      injector.dispatchNSEvent(handle, 0, VK_RIGHT, true, CMD);
+    }
+    await sleep(30);
     st = await readState();
     assert.equal(st.highlighted, 'G');
-    assert.equal(st.previewCount, countAtEdge, `${label}: must stop timer at boundary without redundant previews`);
+    assert.equal(st.previewCount, previewsAtG, 'must not spam preview at boundary G');
 
-    // 5. Dual direction stability: while holding Right, press Left -> moves left without jitter; release Left -> stops immediately
-    sendKey('keyDown', 'Left', [modName]); // G -> F
-    await sleep(40);
-    sendKey('keyDown', 'Right', [modName, 'isAutoRepeat']);
-    sendKey('keyDown', 'Left', [modName, 'isAutoRepeat']);
-    await sleep(250); // past 200ms delay -> advances further left (<= E)
-    st = await readState();
-    assert.ok(['A', 'B', 'C', 'D', 'E'].includes(st.highlighted), `${label}: dual-hold switching to Left must advance left cleanly, got ${st.highlighted}`);
-    const afterDualLeft = st.highlighted;
-    sendKey('keyUp', 'Left', [modName]);
+    // 1e. Dual-direction stability under swallowed keyUp:
+    //     press Left while Right was held -> switches cleanly left, stale Right repeats ignored!
+    injector.dispatchNSEvent(handle, 0, VK_LEFT, false, CMD); // G -> F
     await sleep(220);
-    st = await readState();
-    assert.equal(st.highlighted, afterDualLeft, `${label}: releasing active Left while Right held must stop immediately without snapping back`);
-    sendKey('keyUp', 'Right', [modName]);
+    // Stale Right repeat must NOT hijack active Left
+    injector.dispatchNSEvent(handle, 0, VK_RIGHT, true, CMD);
+    await sleep(20);
+    assert.equal((await readState()).highlighted, 'F', 'stale Right repeat must not oscillate against active Left');
+    // Real Left repeats advance smoothly left: F -> E -> D
+    injector.dispatchNSEvent(handle, 0, VK_LEFT, true, CMD);
+    await sleep(95);
+    injector.dispatchNSEvent(handle, 0, VK_LEFT, true, CMD);
+    await sleep(30);
+    assert.equal((await readState()).highlighted, 'D', 'Left repeats must advance smoothly to D');
+    // Stop Left (release Left, swallowed!) while stale Right repeat arrives -> stays on D!
+    injector.dispatchNSEvent(handle, 1, VK_LEFT, false, CMD);
+    await sleep(100);
+    injector.dispatchNSEvent(handle, 0, VK_RIGHT, true, CMD);
+    await sleep(250);
+    assert.equal((await readState()).highlighted, 'D', 'stopping Left must not snap back right');
 
-    // Release modifier -> commits once
-    sendKey('keyUp', modKeyCode, []);
+    // Release Command -> commits D once
+    injector.dispatchNSEvent(handle, 2, VK_CMD, false, 0);
+    await sleep(50);
+    st = await readState();
+    assert.equal(st.active, 'D');
+    assert.equal(st.highlighted, null);
+
+    // 1f. Blur cancels preview session immediately without committing
+    const commitsBeforeBlur = st.commits.length;
+    injector.dispatchNSEvent(handle, 2, VK_CMD, false, CMD);
+    injector.dispatchNSEvent(handle, 0, VK_LEFT, false, CMD); // D -> C
+    await sleep(50);
+    assert.equal((await readState()).highlighted, 'C');
+    await win.webContents.executeJavaScript('window.__tabProbe.triggerBlur()');
+    await sleep(220);
+    injector.dispatchNSEvent(handle, 0, VK_LEFT, true, CMD);
+    await sleep(40);
+    injector.dispatchNSEvent(handle, 2, VK_CMD, false, 0);
+    await sleep(40);
+    st = await readState();
+    assert.equal(st.highlighted, null, 'blur must clear highlight');
+    assert.equal(st.active, 'D', 'blur must not commit');
+    assert.equal(st.commits.length, commitsBeforeBlur);
+
+    // 1g. Verify updated native workspace_key_monitor.node loads & attaches cleanly on darwin
+    const nativeKeys = registerNativeWorkspaceKeys({ app, getMainWindow: () => win });
+    assert.equal(nativeKeys.available, true, 'native mac-workspace-keys addon must load cleanly on darwin');
+    nativeKeys.attach(win);
+    nativeKeys.stop();
+  }
+
+  // ── Part 2: Windows default (Alt+Arrows) & custom (Control+Arrows) mappings ──
+  const sendKey = (type, keyCode, modifiers = []) => {
+    win.webContents.sendInputEvent({ type, keyCode, modifiers });
+  };
+
+  for (const profile of [
+    { label: 'Windows default Alt+Arrows', mac: false, bindings: null, modName: 'alt', modKeyCode: 'Alt' },
+    { label: 'Windows custom Control+Arrows', mac: false, bindings: { 'chat.tab.previous': 'Mod+ArrowLeft', 'chat.tab.next': 'Mod+ArrowRight' }, modName: 'control', modKeyCode: 'Control' },
+  ]) {
+    await win.webContents.executeJavaScript(
+      `window.__tabProbe.mount(${JSON.stringify({ mac: profile.mac, bindings: profile.bindings, activeKey: 'A' })})`,
+    );
+
+    // Short tap + keyUp before delay -> moves strictly 1 (A -> B), stays B, commits B on modifier release
+    sendKey('keyDown', profile.modKeyCode, [profile.modName]);
+    sendKey('keyDown', 'Right', [profile.modName]);
+    await sleep(60);
+    sendKey('keyUp', 'Right', [profile.modName]);
+    await sleep(260);
+    let st = await readState();
+    assert.equal(st.highlighted, 'B', `${profile.label}: short tap stays on B`);
+    sendKey('keyUp', profile.modKeyCode, []);
+    await sleep(40);
+    st = await readState();
+    assert.deepEqual(st.commits, ['B']);
+    assert.equal(st.active, 'B');
+
+    // Long press with 33ms autoRepeat stream -> paced stepping, stops immediately on keyUp
+    sendKey('keyDown', profile.modKeyCode, [profile.modName]);
+    sendKey('keyDown', 'Right', [profile.modName]); // B -> C
+    await sleep(220);
+    for (let i = 0; i < 7; i++) {
+      sendKey('keyDown', 'Right', [profile.modName, 'isAutoRepeat']);
+      await sleep(33);
+    }
+    sendKey('keyUp', 'Right', [profile.modName]);
+    const landed = (await readState()).highlighted;
+    assert.ok(['E', 'F'].includes(landed), `${profile.label}: paced repeat should land on E or F, got ${landed}`);
+    // Even a late repeat after keyUp must be ignored
+    await sleep(120);
+    sendKey('keyDown', 'Right', [profile.modName, 'isAutoRepeat']);
+    await sleep(40);
+    assert.equal((await readState()).highlighted, landed, `${profile.label}: keyUp must block any late repeat`);
+    sendKey('keyUp', profile.modKeyCode, []);
+    await sleep(40);
+    st = await readState();
+    assert.equal(st.active, landed);
+    assert.equal(st.highlighted, null);
+
+    // Unmount / dispose stops cleanly
+    const commitsBeforeDispose = st.commits.length;
+    sendKey('keyDown', profile.modKeyCode, [profile.modName]);
+    sendKey('keyDown', 'Left', [profile.modName]);
+    await sleep(40);
+    await win.webContents.executeJavaScript('window.__tabProbe.dispose()');
+    await sleep(200);
+    sendKey('keyDown', 'Left', [profile.modName, 'isAutoRepeat']);
+    sendKey('keyUp', 'Left', [profile.modName]);
+    sendKey('keyUp', profile.modKeyCode, []);
     await sleep(40);
     st = await readState();
     assert.equal(st.highlighted, null);
-    assert.equal(st.active, afterDualLeft);
-
-    // 6. Modifier release while arrow still held -> stops immediately and commits once
-    sendKey('keyDown', modKeyCode, [modName]);
-    sendKey('keyDown', 'Right', [modName]);
-    await sleep(240);
-    const beforeModUp = (await readState()).highlighted;
-    sendKey('keyUp', modKeyCode, []);
-    await sleep(220);
-    st = await readState();
-    assert.equal(st.highlighted, null, `${label}: modifier release clears preview`);
-    assert.equal(st.active, beforeModUp, `${label}: modifier release commits candidate once`);
-    sendKey('keyUp', 'Right', []);
-
-    // 7. Blur cancels hold-repeat immediately without committing
-    const activeBeforeBlur = (await readState()).active;
-    const commitsBeforeBlur = (await readState()).commits.length;
-    sendKey('keyDown', modKeyCode, [modName]);
-    sendKey('keyDown', 'Left', [modName]);
-    await sleep(100);
-    assert.notEqual((await readState()).highlighted, null);
-    await win.webContents.executeJavaScript('window.__tabProbe.triggerBlur()');
-    await sleep(300);
-    st = await readState();
-    assert.equal(st.highlighted, null, `${label}: blur must clear highlight and stop repeat`);
-    sendKey('keyUp', modKeyCode, []);
-    sendKey('keyUp', 'Left', []);
-    await sleep(40);
-    st = await readState();
-    assert.equal(st.active, activeBeforeBlur, `${label}: blur must not commit`);
-    assert.equal(st.commits.length, commitsBeforeBlur);
-
-    // 8. Unmount / dispose stops timers cleanly
-    sendKey('keyDown', modKeyCode, [modName]);
-    sendKey('keyDown', 'Left', [modName]);
-    await sleep(80);
-    await win.webContents.executeJavaScript('window.__tabProbe.dispose()');
-    await sleep(300);
-    st = await readState();
-    assert.equal(st.highlighted, null, `${label}: dispose must clear highlight and stop repeat`);
-    assert.equal(st.commits.length, commitsBeforeBlur, `${label}: dispose must not commit`);
-    sendKey('keyUp', modKeyCode, []);
-    sendKey('keyUp', 'Left', []);
+    assert.equal(st.commits.length, commitsBeforeDispose);
   }
 
-  await verifyPlatformProfile({
-    label: 'macOS Command+Arrows',
-    mac: true,
-    bindings: null,
-    modName: 'meta',
-    modKeyCode: 'Meta',
-  });
-  await verifyPlatformProfile({
-    label: 'Windows default Alt+Arrows',
-    mac: false,
-    bindings: null,
-    modName: 'alt',
-    modKeyCode: 'Alt',
-  });
-  await verifyPlatformProfile({
-    label: 'Windows custom Control+Arrows',
-    mac: false,
-    bindings: { 'chat.tab.previous': 'Mod+ArrowLeft', 'chat.tab.next': 'Mod+ArrowRight' },
-    modName: 'control',
-    modKeyCode: 'Control',
-  });
-
-  nativeKeys.stop();
   win.destroy();
   exitCode = 0;
-  console.log('ELECTRON_TAB_PREVIEW_HOLD_REPEAT_PASSED');
+  console.log('ELECTRON_APPKIT_TAB_PREVIEW_PASSED');
 }
 
 app.whenReady()
