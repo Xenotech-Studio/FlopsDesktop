@@ -504,14 +504,11 @@
   aux.onThemeChanged?.((data) => {
     if (data?.theme) document.documentElement.dataset.theme = data.theme;
   });
-  aux.onDragState((payload) => {
-    const draggingFromOther = Boolean(
-      payload?.active && payload.drag && payload.drag.sourceWindowId !== currentState?.auxWindowId,
-    );
-    externalDragSession = draggingFromOther ? payload.drag : null;
-    dropBannerEl.classList.toggle("is-hidden", !draggingFromOther);
-    dropOverlayEl.classList.toggle("is-hidden", !draggingFromOther);
-    syncViewportBounds();
+  // Never pop full-viewport "drop into me" overlays on other windows during webpage tab drag.
+  aux.onDragState(() => {
+    externalDragSession = null;
+    dropBannerEl.classList.add("is-hidden");
+    dropOverlayEl.classList.add("is-hidden");
   });
 
   // aux:ready pushes initial aux:state synchronously from main; no redundant second fetch.

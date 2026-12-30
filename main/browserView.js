@@ -1018,6 +1018,28 @@ function isWindowAuxEligible(rawWid) {
   }
   return { ok: true, summary: getAuxWindowSummary(wid) };
 }
+async function captureAuxPreviewSnapshot(rawWid, timeoutMs = 180) {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  if (!win || !win.view || !win.view.webContents || win.view.webContents.isDestroyed()) return null;
+  if (navigationOverlay(win.navigation?.snapshot())) return null;
+  const sequence = win.navigation?.snapshot()?.sequence;
+  const limitMs = Math.max(40, Math.min(1000, Number(timeoutMs) || 180));
+  try {
+    const img = await Promise.race([
+      win.view.webContents.capturePage(),
+      waitMs(limitMs).then(() => null),
+    ]);
+    if (!img || img.isEmpty()) return null;
+    if (navigationOverlay(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot()?.sequence) {
+      return null;
+    }
+    return "data:image/jpeg;base64," + img.toJPEG(68).toString("base64");
+  } catch (_e) {
+    return null;
+  }
+}
+
 function resolveSafeAuxNavUrl(rawInput) {
   const s = String(rawInput || "").trim();
   if (!s) return { ok: false, error: "empty_url" };
@@ -13714,6 +13736,7 @@ module.exports = {
   applyBounds,
   getAuxWindowSummary,
   isWindowAuxEligible,
+  captureAuxPreviewSnapshot,
   operateAuxWindow,
   getClaimedExternalReference: (id, conversationId) => externalRequests.getClaimedRef(id, conversationId),
   getPendingExternalReference: (id) => externalRequests.getPendingById(id),

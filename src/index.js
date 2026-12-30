@@ -45,8 +45,8 @@ import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import { TopBarWidgetsProvider, TopBarWidgets } from "./flops-chat-ui";
 import { useEscClaim } from "./lib/escClaimRegistry.js";
-import { useBrowserOcclusionClaim } from "./lib/browserOcclusionRegistry.js";
 import { getComposerReferenceTarget } from "./flops-chat-ui/useComposerReferences.js";
+import { dispatchPointerChatRefDrop } from "./lib/chatDropSurfaceRegistry.js";
 import { insertExternalReferenceIntoComposer } from "./utils/insertExternalReference.js";
 import { truncateMentionTitle } from "./utils/chatRefs.js";
 import {
@@ -2239,31 +2239,21 @@ function App() {
 
   const standaloneBrowserOpenRef = useRef(standaloneBrowserOpen);
   standaloneBrowserOpenRef.current = standaloneBrowserOpen;
-  const [auxIncomingReclaimDrag, setAuxIncomingReclaimDrag] = useState(null);
-  const [auxIncomingDropOver, setAuxIncomingDropOver] = useState(false);
-  // 辅窗拖回主窗时在 App 顶层认领原生浏览器遮挡（涵盖普通/独立/隐私浏览器），
-  // 确保无论 CoBrowser 面板是否打开或鼠标落在聊天区/文档区/项目区，整窗都能可靠接收 HTML5 drop。
-  useBrowserOcclusionClaim(Boolean(auxIncomingReclaimDrag));
 
+  // Pointer-driven webpage tab drag -> commit webpage reference strictly to the actual
+  // hovered target conversation's composer (works from both main window and aux windows,
+  // without showing any full-window "drop into me" reclaim overlay!).
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
-    if (!auxApi || typeof auxApi.onDragState !== "function") return undefined;
-    const off = auxApi.onDragState((payload) => {
-      const d = payload && typeof payload === "object"
-        ? (payload.active && payload.drag && typeof payload.drag === "object" ? payload.drag : null)
-        : null;
-      if (d && d.dragId && d.sourceWindowId && d.sourceWindowId !== "main") {
-        setAuxIncomingReclaimDrag(d);
-      } else {
-        setAuxIncomingReclaimDrag(null);
-        setAuxIncomingDropOver(false);
-      }
+    if (!auxApi || typeof auxApi.onPtrDragCommitChatRef !== "function") return undefined;
+    return auxApi.onPtrDragCommitChatRef((payload) => {
+      if (!payload || !payload.targetConversationId || !payload.refDescriptor) return;
+      dispatchPointerChatRefDrop({
+        targetConversationId: payload.targetConversationId,
+        refDescriptor: payload.refDescriptor,
+        clientPoint: payload.clientPoint || null,
+      });
     });
-    return () => {
-      off?.();
-      setAuxIncomingReclaimDrag(null);
-      setAuxIncomingDropOver(false);
-    };
   }, [coreApi]);
 
   // App-level CoBrowser webpage -> conversation APIs:
@@ -4561,58 +4551,6 @@ function App() {
         onLogout={handleLogout}
         onVisibleChange={setEncryptionReloginVisible}
       />
-      {auxIncomingReclaimDrag ? (
-        <div
-          data-testid="app-aux-reclaim-drop-overlay"
-          onDragOver={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-            if (!auxIncomingDropOver) setAuxIncomingDropOver(true);
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget)) {
-              setAuxIncomingDropOver(false);
-            }
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setAuxIncomingDropOver(false);
-            void coreApi?.auxWorkspace?.acceptReclaimDrop?.({
-              dragId: auxIncomingReclaimDrag.dragId,
-              activateInMain: true,
-            });
-          }}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 9999,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 24,
-            background: auxIncomingDropOver ? "rgba(74, 144, 226, 0.22)" : "rgba(74, 144, 226, 0.11)",
-            border: `2px dashed ${auxIncomingDropOver ? "var(--color-accent, #4a90e2)" : "rgba(74, 144, 226, 0.62)"}`,
-            backdropFilter: "blur(2px)",
-          }}
-        >
-          <div
-            style={{
-              padding: "12px 22px",
-              borderRadius: 12,
-              background: "var(--color-surface, #ffffff)",
-              color: "var(--color-text, #1f2329)",
-              boxShadow: "0 10px 28px rgba(0, 0, 0, 0.2)",
-              fontSize: 13.5,
-              fontWeight: 500,
-              pointerEvents: "none",
-            }}
-          >
-            松开以将「{auxIncomingReclaimDrag.title || "标签页"}」收回主窗口（保留原对话归属）
-          </div>
-        </div>
-      ) : null}
       {/* 档 B 对话访问授权 / 批量标题解密授权卡：已改真挂起 + 对话流内嵌（在 ChatConversationPanel
           消息流尾部渲染），不再挂 App 顶层全屏弹窗。 */}
     </div>

@@ -120,6 +120,7 @@ export function CobrowserTabItem({
   onKeyDown = null,
   onClose = null,
   onContextMenu = null,
+  onPointerDown = null,
   onDragStart = null,
   onDragOver = null,
   onDrop = null,
@@ -132,6 +133,13 @@ export function CobrowserTabItem({
   }
 
   const hasActiveClick = typeof onActiveClick === "function";
+
+  const handlePointerDown =
+    onPointerDown
+      ? (e) => {
+          onPointerDown(e, dragSuppressorRef.current);
+        }
+      : undefined;
 
   const handleDragStart =
     onDragStart || hasActiveClick
@@ -215,6 +223,7 @@ export function CobrowserTabItem({
       aria-selected={role === "tab" ? Boolean(active) : undefined}
       style={style}
       draggable={draggable}
+      onPointerDown={handlePointerDown}
       onDragStart={handleDragStart}
       onDragOver={onDragOver || undefined}
       onDrop={onDrop || undefined}

@@ -40,7 +40,19 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
   dragCancel: (dragId, opts) =>
     ipcRenderer.invoke("aux:drag-cancel", { dragId, ...(opts && typeof opts === "object" ? opts : {}) }),
+  ptrDragStart: (payload) => ipcRenderer.invoke("aux:ptr-drag-start", payload),
+  ptrDragMove: (payload) => ipcRenderer.invoke("aux:ptr-drag-move", payload),
+  ptrDragEnd: (payload) => ipcRenderer.invoke("aux:ptr-drag-end", payload),
+  ptrDragCancel: (dragId, reason = "cancelled") =>
+    ipcRenderer.invoke("aux:ptr-drag-cancel", { dragId, reason }),
+  updateDropSurfaces: (payload) => ipcRenderer.invoke("aux:update-drop-surfaces", payload || {}),
   acceptExternalDrop: (dragId) => ipcRenderer.invoke("aux:accept-external-drop", { dragId }),
+  onPtrDragFeedback: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:ptr-drag-feedback", handler);
+    return () => ipcRenderer.removeListener("aux:ptr-drag-feedback", handler);
+  },
   windowMinimize: () => ipcRenderer.invoke("app:window:minimize"),
   windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
   windowClose: () => ipcRenderer.invoke("app:window:close"),

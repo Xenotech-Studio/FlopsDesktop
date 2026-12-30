@@ -286,6 +286,8 @@ import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import SendQueueItemMeta from "./SendQueueItemMeta.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
+import { registerChatDropSurface, publishMainChatDropSurface } from "../lib/chatDropSurfaceRegistry.js";
+import { serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { truncateMentionTitle, formatMentionLineRange, describeRefChip } from "../utils/chatRefs.js";
 import {
@@ -7740,6 +7742,107 @@ function ChatConversationPanel({
     },
     [insertConversationRef, insertRefIntoComposer, insertReadyRef, insertCocoderFileRef],
   );
+
+  // Full chat-area webpage tab drop surface (not limited to composer input box):
+  // publishes active `.chat-body-main` bounds to main process so pointer-driven
+  // webpage drags collapse the floating preview anywhere over the conversation
+  // content area, show restrained ref feedback, and drop into this conversation's
+  // composer without auto-sending or mutating webpage ownership.
+  const [webTabChatRefHover, setWebTabChatRefHover] = useState(null); // { title, url, overComposer }
+  const chatSurfaceOwnerRef = useRef({});
+  const handleDropTabRefRef = useRef(handleDropTabRef);
+  handleDropTabRefRef.current = handleDropTabRef;
+
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid || showWelcomeChrome || conversationDeleted) return undefined;
+    return registerChatDropSurface(cid, {
+      isActive: () => Boolean(isActiveRef.current && composerAccessRef.current?.act),
+      commitRefDrop: (refDesc, clientPoint) => {
+        if (!composerAccessRef.current?.act) return false;
+        if (composerRef.current?.commitPointerTabDrop) {
+          return Boolean(composerRef.current.commitPointerTabDrop(refDesc, clientPoint));
+        }
+        handleDropTabRefRef.current?.(refDesc);
+        return true;
+      },
+    });
+  }, [panelId, showWelcomeChrome, conversationDeleted]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    const owner = chatSurfaceOwnerRef.current;
+    const cid = String(panelId || "").trim();
+    const eligibleSurface = Boolean(isActive && cid && !showWelcomeChrome && !conversationDeleted);
+    if (!auxApi || !eligibleSurface) {
+      publishMainChatDropSurface(auxApi, owner, null);
+      setWebTabChatRefHover(null);
+      composerRef.current?.clearPointerTabDropCaret?.();
+      return undefined;
+    }
+
+    const pushBounds = () => {
+      const rect = serializeClientRect(chatBodyMainRef.current);
+      if (!rect) {
+        publishMainChatDropSurface(auxApi, owner, null);
+        return;
+      }
+      publishMainChatDropSurface(auxApi, owner, {
+        conversationId: cid,
+        canAcceptRef: Boolean(composerAccessRef.current?.act),
+        rect,
+      });
+    };
+
+    pushBounds();
+    const rafId = requestAnimationFrame(pushBounds);
+    const el = chatBodyMainRef.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(pushBounds) : null;
+    if (ro && el) ro.observe(el);
+    window.addEventListener("resize", pushBounds);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener("resize", pushBounds);
+      publishMainChatDropSurface(auxApi, owner, null);
+    };
+  }, [coreApi, isActive, panelId, showWelcomeChrome, conversationDeleted, composerCanAct, leftPaneLayoutActive]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onPtrDragFeedback !== "function") return undefined;
+    const cid = String(panelId || "").trim();
+    return auxApi.onPtrDragFeedback((payload) => {
+      const matchesHere = Boolean(
+        isActiveRef.current &&
+        cid &&
+        !conversationDeleted &&
+        composerAccessRef.current?.act &&
+        payload &&
+        payload.active &&
+        payload.phase === "chat-ref" &&
+        payload.targetConversationId === cid,
+      );
+      if (!matchesHere) {
+        setWebTabChatRefHover((prev) => (prev ? null : prev));
+        composerRef.current?.clearPointerTabDropCaret?.();
+        return;
+      }
+      const cp = payload.clientPoint;
+      const overComposer = Boolean(
+        cp &&
+        composerRef.current?.updatePointerTabDropCaret?.(cp.x, cp.y),
+      );
+      setWebTabChatRefHover((prev) => {
+        const nextTitle = String(payload.title || payload.url || "网页标签页");
+        const nextUrl = String(payload.url || "");
+        if (prev && prev.title === nextTitle && prev.url === nextUrl && prev.overComposer === overComposer) {
+          return prev;
+        }
+        return { title: nextTitle, url: nextUrl, overComposer };
+      });
+    });
+  }, [coreApi, panelId, conversationDeleted]);
   const onComposerPasteText = useCallback(
     (text) => {
       if (pasteConversationReference(text)) return true;
@@ -13992,7 +14095,9 @@ function ChatConversationPanel({
       <div
         className={`chat-body-main${
           showCowriterChatColumnResizeHandle ? " chat-body-main--cowriter-chat-handle" : ""
-        }${isFileDragging ? " chat-body-main--file-dragging" : ""}`}
+        }${isFileDragging ? " chat-body-main--file-dragging" : ""}${
+          webTabChatRefHover ? " chat-body-main--webtab-ref-target" : ""
+        }`}
         ref={chatBodyMainRef}
         style={
           leftPaneLayoutActive
@@ -14189,6 +14294,16 @@ function ChatConversationPanel({
 
       {!conversationDeleted ? (
         <div className="chat-composer-wrap" ref={composerWrapRef}>
+          {webTabChatRefHover ? (
+            <div
+              className={`chat-webtab-ref-hint${webTabChatRefHover.overComposer ? " is-over-composer" : ""}`}
+              data-testid="chat-webtab-ref-hint"
+              role="status"
+              aria-live="polite"
+            >
+              松手将「{webTabChatRefHover.title}」作为网页引用插入当前对话
+            </div>
+          ) : null}
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">

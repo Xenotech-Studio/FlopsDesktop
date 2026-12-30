@@ -56,6 +56,7 @@ import {
   tabDragSession,
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
+import { createCobrowserPointerTabDragController, serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
 import { CobrowserAddressBar, CobrowserTabItem, isTabActivationKey, shouldToggleAddressBarOnTabClick } from "./CobrowserChromeShared.jsx";
 
 let relayTimingSequence = 0;
@@ -321,7 +322,8 @@ function OrdinaryCobrowserPane({
   const onLocalRestoreFromAuxRef = useRef(onLocalRestoreFromAux);
   onLocalRestoreFromAuxRef.current = onLocalRestoreFromAux;
   const auxDragTokenRef = useRef(0);
-  const [auxTearOffDropOver, setAuxTearOffDropOver] = useState(false);
+  const [incomingMainTabStripDrop, setIncomingMainTabStripDrop] = useState(false);
+  const cobrowserBarRef = useRef(null);
   useEffect(() => {
     setLocalMainSharedOverrideId("");
   }, [conversationId]);
@@ -365,16 +367,24 @@ function OrdinaryCobrowserPane({
         : null;
       const next = d && d.dragId ? d : null;
       setAuxActiveDrag(next);
-      if (!next) {
-        setAuxTearOffDropOver(false);
-      }
+    });
+    const offPtrFeedback = auxWorkspace.onPtrDragFeedback?.((payload) => {
+      if (!alive) return;
+      const targeted = Boolean(
+        payload &&
+        payload.active &&
+        payload.phase === "target-tab-strip" &&
+        payload.targetWindowId === "main",
+      );
+      setIncomingMainTabStripDrop(targeted);
     });
     return () => {
       alive = false;
       offGlobal?.();
       offDrag?.();
+      offPtrFeedback?.();
       setAuxActiveDrag(null);
-      setAuxTearOffDropOver(false);
+      setIncomingMainTabStripDrop(false);
     };
   }, [auxWorkspace, myGroupKey]);
   const auxPlacementForLocalId = useCallback(
@@ -1762,6 +1772,14 @@ function OrdinaryCobrowserPane({
       onBlocked: (msg) => setCmdError(msg),
     });
   }
+  const pointerTabDragRef = useRef(null);
+  if (!pointerTabDragRef.current) {
+    pointerTabDragRef.current = createCobrowserPointerTabDragController({
+      getAuxApi: () => auxWorkspaceRef.current,
+      onBlocked: (msg) => setCmdError(msg),
+    });
+  }
+  const usePointerTabDrag = Boolean(auxWorkspace && typeof auxWorkspace.ptrDragStart === "function");
   const persistOrderRef = useRef(persistOrder);
   persistOrderRef.current = persistOrder;
   const persistSharedOrderRef = useRef(persistSharedOrder);
@@ -1773,7 +1791,117 @@ function OrdinaryCobrowserPane({
       tabDragSessionIdRef.current = null;
     }
     auxDragGuardRef.current?.cancelCurrent();
+    pointerTabDragRef.current?.cancel?.("unmount");
   }, []);
+
+  // Publish main CoBrowser tab strip rect while this pane is active so auxiliary windows
+  // can merge/reclaim tabs cleanly by hovering the tab bar (no full-pane overlay!).
+  const syncMainTabStripSurface = useCallback(() => {
+    const auxApi = auxWorkspaceRef.current;
+    if (!auxApi?.updateDropSurfaces) return;
+    if (!paneActiveRef.current) return;
+    const rect = serializeClientRect(cobrowserBarRef.current || tabsTrackRef.current);
+    void auxApi.updateDropSurfaces({ tabStripRect: rect }).catch(() => {});
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!paneActive) return undefined;
+    syncMainTabStripSurface();
+    const rafId = requestAnimationFrame(() => syncMainTabStripSurface());
+    return () => cancelAnimationFrame(rafId);
+  }, [paneActive, syncMainTabStripSurface, reflowSignal, tabs.length]);
+
+  useEffect(() => {
+    if (!paneActive) return undefined;
+    const el = cobrowserBarRef.current || tabsTrackRef.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => syncMainTabStripSurface()) : null;
+    if (ro && el) ro.observe(el);
+    window.addEventListener("resize", syncMainTabStripSurface);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncMainTabStripSurface);
+      void auxWorkspaceRef.current?.updateDropSurfaces?.({ tabStripRect: null }).catch(() => {});
+    };
+  }, [paneActive, syncMainTabStripSurface]);
+
+  const computeMainTabReorderSlot = useCallback((dragId, clientX) => {
+    const track = tabsTrackRef.current;
+    if (!track || !dragId || !Number.isFinite(Number(clientX))) return null;
+    const sharedId = dragId.startsWith("shared:") ? dragId.slice(7) : "";
+    const els = Array.from(
+      track.querySelectorAll(sharedId ? ".browser-tab--shared" : ".browser-tab:not(.browser-tab--shared)"),
+    );
+    if (els.length <= 1) return null;
+    const source = sharedId ? sharedTabsRef.current : allTabsRef.current;
+    const fromIndex = source.findIndex((t) =>
+      sharedId ? t.shared_tab_id === sharedId : t.globalId === dragId,
+    );
+    return computeTabReorderSlot({
+      rects: els.map((el) => el.getBoundingClientRect()),
+      fromIndex,
+      clientX: Number(clientX),
+      trackLeft: track.getBoundingClientRect().left,
+      indicatorWidth: 3,
+    });
+  }, []);
+
+  const commitMainTabReorderSlot = useCallback((dragId, slot) => {
+    if (!dragId || !slot || typeof slot.index !== "number") return;
+    const sharedId = dragId.startsWith("shared:") ? dragId.slice(7) : "";
+    if (sharedId) {
+      const list = sharedTabsRef.current || [];
+      const fromIdx = list.findIndex((row) => row.shared_tab_id === sharedId);
+      const next = applyTabReorder(list.map((row) => row.shared_tab_id), fromIdx, slot.index);
+      if (next.length === list.length && next.some((v, idx) => v !== list[idx]?.shared_tab_id)) {
+        void persistSharedOrderRef.current(next);
+      }
+      return;
+    }
+    const list = allTabsRef.current || [];
+    const fromIdx = list.findIndex((t) => t.globalId === dragId);
+    const next = applyTabReorder(list.map((t) => t.globalId), fromIdx, slot.index);
+    if (next.length === list.length && next.some((v, idx) => v !== list[idx]?.globalId)) {
+      void persistOrderRef.current(next);
+    }
+  }, []);
+
+  const startPointerBrowserTabDrag = useCallback(
+    (e, clickSuppressor, dragId, refDescriptor, auxDragInfo = null) => {
+      const id = String(dragId || "").trim();
+      if (!id || !pointerTabDragRef.current) return;
+      pointerTabDragRef.current.begin(e, {
+        getSourceTabStripRect: () => serializeClientRect(cobrowserBarRef.current || tabsTrackRef.current),
+        getPreviewSize: () => {
+          const vp = serializeClientRect(viewportWrapRef.current);
+          return vp ? { width: Math.max(640, vp.width), height: Math.max(480, vp.height + 76) } : null;
+        },
+        buildStartPayload: () => ({
+          kind: "cobrowser",
+          itemId: auxDragInfo?.localId || "",
+          ownerConversationId: auxDragInfo?.ownerConversationId || myGroupKey,
+          title: auxDragInfo?.title || "",
+          url: auxDragInfo?.url || "",
+          canLosslessTransfer: Boolean(auxDragInfo && auxDragInfo.eligible !== false),
+          blockedReason: auxDragInfo?.blockedReason || "",
+          refDescriptor: refDescriptor || null,
+        }),
+        computeReorderSlot: (clientX) => computeMainTabReorderSlot(id, clientX),
+        onDragActiveChange: (isActiveDrag) => {
+          dragTabIdRef.current = isActiveDrag ? id : null;
+          setDragTabId(isActiveDrag ? id : null);
+        },
+        onReorderSlotChange: (slot) => {
+          setDropLeft(slot ? slot.left : null);
+        },
+        onReorderCommit: (slot) => {
+          commitMainTabReorderSlot(id, slot);
+        },
+        onSuppressClickStart: () => clickSuppressor?.markDragStart?.(),
+        onSuppressClickEnd: () => clickSuppressor?.markDragEnd?.(),
+      });
+    },
+    [myGroupKey, computeMainTabReorderSlot, commitMainTabReorderSlot],
+  );
 
   const buildBrowserTabRefDescriptor = useCallback(
     (tab, fallbackExecutorId = "") => {
@@ -1932,15 +2060,7 @@ function OrdinaryCobrowserPane({
     tabDragSession.commitReorder(sessionId);
   }, []);
 
-  const auxIncomingReclaimDrag = Boolean(
-    auxActiveDrag && auxActiveDrag.sourceWindowId && auxActiveDrag.sourceWindowId !== "main",
-  );
-  const auxMainTearOffDrag = Boolean(
-    dragTabId && auxActiveDrag && auxActiveDrag.sourceWindowId === "main" && auxActiveDrag.canLosslessTransfer !== false,
-  );
-  // 辅窗拖回主窗 / 主窗拖出拆窗时认领遮挡，让主窗原生 WebContentsView 礼让，
-  // 确保真实 HTML5 dragover/drop 落点不会被原生视图吞掉（并支持单屏最大化主窗直接拖出）。
-  useBrowserOcclusionClaim(!!paneActive && (auxIncomingReclaimDrag || auxMainTearOffDrag));
+  // Chrome 式指针拖拽期间不再隐藏/定格主窗原生 WebContentsView，也不弹出窗内投放遮罩。
 
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
   const [tabMenu, setTabMenu] = useState(null); // { tab | shared, placement: { top, left } }
@@ -5374,7 +5494,7 @@ function OrdinaryCobrowserPane({
       aria-label="浏览器工作区"
     >
       {/* 顶栏：模式切换器 + 标签条 + 最大化/收起 */}
-      <div className="cowriter-doc-floating-bar cobrowser-bar">
+      <div className="cowriter-doc-floating-bar cobrowser-bar" ref={cobrowserBarRef}>
         <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
           <div className="cobrowser-tab-rail">
             {/* Controls must never be descendants of the clipped tab viewport. */}
@@ -5396,8 +5516,16 @@ function OrdinaryCobrowserPane({
               onDragLeave={onTabsDragLeave}
               onDrop={onTabsDrop}
             >
-              {/* 放置指示线：落点在两个标签之间的那条缝上。插回原位时不画（见 onTabsDragOver）。 */}
+              {/* 放置指示线：落点在两个标签之间的那条缝上。插回原位或拖离标签栏时不画。 */}
               {dropLeft != null ? <div className="cobrowser-tab-drop-line" style={{ left: dropLeft }} aria-hidden /> : null}
+              {incomingMainTabStripDrop && dropLeft == null ? (
+                <div
+                  className="cobrowser-tab-drop-line"
+                  data-testid="cobrowser-main-tab-strip-insert-line"
+                  style={{ right: 0 }}
+                  aria-hidden
+                />
+              ) : null}
               {/* v2 shared identities are one chip regardless of how many device
                   instances exist. They intentionally do not enter the v1
                   window-id list below during the migration. */}
@@ -5460,40 +5588,74 @@ function OrdinaryCobrowserPane({
                     label={sharedLabel}
                     active={sharedSelected}
                     dragging={dragTabId === `shared:${shared.shared_tab_id}`}
-                    draggable={!shared.optimistic}
+                    draggable={!usePointerTabDrag && !shared.optimistic}
                     icon={sharedIcon}
                     dictationMuted={Boolean(localAudioTab?.special !== "newtab" && localAudioTab?.dictationMuted)}
                     audible={Boolean(localAudioTab?.special !== "newtab" && localAudioTab?.audible)}
                     title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}
                     closeTitle="删除共享标签"
                     closeAriaLabel="删除共享标签"
-                    onDragStart={(e) => {
-                      const id = `shared:${shared.shared_tab_id}`;
-                      const liveLocal = targetDeviceId === localDeviceId
-                        ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id) || null
-                        : null;
-                      const refDesc = onInsertRef && liveLocal
-                        ? buildBrowserTabRefDescriptor(
-                            {
-                              ...liveLocal,
-                              title: liveLocal.title || shared.title || shared.canonical_url,
-                              url: liveLocal.url || shared.canonical_url,
-                            },
-                            targetDeviceId || localDeviceId,
-                          )
-                        : null;
-                      startBrowserTabDrag(e, id, refDesc, {
-                        localId: liveLocal?.id || "",
-                        ownerConversationId: liveLocal?.ownerConversationId || myGroupKey,
-                        title: sharedLabel,
-                        url: liveLocal?.url || shared.canonical_url || "",
-                        eligible: Boolean(liveLocal?.id),
-                        blockedReason: liveLocal?.id
-                          ? ""
-                          : "该共享标签目前在本机尚未打开存活页面，已阻止拖出以避免新建副本。",
-                      });
-                    }}
-                    onDragEnd={clearDrag}
+                    onPointerDown={
+                      usePointerTabDrag && !shared.optimistic
+                        ? (e, clickSuppressor) => {
+                            const id = `shared:${shared.shared_tab_id}`;
+                            const liveLocal = targetDeviceId === localDeviceId
+                              ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id) || null
+                              : null;
+                            const refDesc = onInsertRef && liveLocal
+                              ? buildBrowserTabRefDescriptor(
+                                  {
+                                    ...liveLocal,
+                                    title: liveLocal.title || shared.title || shared.canonical_url,
+                                    url: liveLocal.url || shared.canonical_url,
+                                  },
+                                  targetDeviceId || localDeviceId,
+                                )
+                              : null;
+                            startPointerBrowserTabDrag(e, clickSuppressor, id, refDesc, {
+                              localId: liveLocal?.id || "",
+                              ownerConversationId: liveLocal?.ownerConversationId || myGroupKey,
+                              title: sharedLabel,
+                              url: liveLocal?.url || shared.canonical_url || "",
+                              eligible: Boolean(liveLocal?.id),
+                              blockedReason: liveLocal?.id
+                                ? ""
+                                : "该共享标签目前在本机尚未打开存活页面，已阻止拖出以避免新建副本。",
+                            });
+                          }
+                        : undefined
+                    }
+                    onDragStart={
+                      usePointerTabDrag
+                        ? undefined
+                        : (e) => {
+                            const id = `shared:${shared.shared_tab_id}`;
+                            const liveLocal = targetDeviceId === localDeviceId
+                              ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id) || null
+                              : null;
+                            const refDesc = onInsertRef && liveLocal
+                              ? buildBrowserTabRefDescriptor(
+                                  {
+                                    ...liveLocal,
+                                    title: liveLocal.title || shared.title || shared.canonical_url,
+                                    url: liveLocal.url || shared.canonical_url,
+                                  },
+                                  targetDeviceId || localDeviceId,
+                                )
+                              : null;
+                            startBrowserTabDrag(e, id, refDesc, {
+                              localId: liveLocal?.id || "",
+                              ownerConversationId: liveLocal?.ownerConversationId || myGroupKey,
+                              title: sharedLabel,
+                              url: liveLocal?.url || shared.canonical_url || "",
+                              eligible: Boolean(liveLocal?.id),
+                              blockedReason: liveLocal?.id
+                                ? ""
+                                : "该共享标签目前在本机尚未打开存活页面，已阻止拖出以避免新建副本。",
+                            });
+                          }
+                    }
+                    onDragEnd={usePointerTabDrag ? undefined : clearDrag}
                     canToggleActiveClick={!sharedNeedsRecovery}
                     onClick={() => selectSharedTab(shared)}
                     onActiveClick={() => {
@@ -5568,7 +5730,7 @@ function OrdinaryCobrowserPane({
                           ? { "--cobrowser-tab-opening-w": `${opening}px` }
                           : undefined
                     }
-                    draggable
+                    draggable={!usePointerTabDrag}
                     iconProps={{
                       local: nearby && targetDeviceId === localDeviceId,
                       newtab: t.special === "newtab",
@@ -5586,26 +5748,53 @@ function OrdinaryCobrowserPane({
                     title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
                     closeTitle="关闭标签页"
                     closeAriaLabel="关闭标签页"
-                    onDragStart={(e) => {
-                      const refDesc = onInsertRef
-                        ? buildBrowserTabRefDescriptor(t, targetDeviceId || localDeviceId)
-                        : null;
-                      startBrowserTabDrag(e, t.globalId, refDesc, {
-                        localId: nearby && t.live ? t.localId : "",
-                        ownerConversationId: t.ownerConversationId || myGroupKey,
-                        title: t.title || t.url || "",
-                        url: t.url || "",
-                        eligible: Boolean(nearby && t.live && t.localId && t.special !== "newtab"),
-                        blockedReason: t.special === "newtab"
-                          ? "空白默认新标签页没有需要保留的网页状态，请先打开目标网址后再拖出。"
-                          : !nearby
-                            ? "该标签运行在远端设备，暂不支持本机 WebContentsView 无损拖出。"
-                            : !t.live
-                              ? "该标签处于未加载/休眠态，请先点击恢复后再拖入辅助窗口。"
-                              : "",
-                      });
-                    }}
-                    onDragEnd={clearDrag}
+                    onPointerDown={
+                      usePointerTabDrag
+                        ? (e, clickSuppressor) => {
+                            const refDesc = onInsertRef
+                              ? buildBrowserTabRefDescriptor(t, targetDeviceId || localDeviceId)
+                              : null;
+                            startPointerBrowserTabDrag(e, clickSuppressor, t.globalId, refDesc, {
+                              localId: nearby && t.live ? t.localId : "",
+                              ownerConversationId: t.ownerConversationId || myGroupKey,
+                              title: t.title || t.url || "",
+                              url: t.url || "",
+                              eligible: Boolean(nearby && t.live && t.localId && t.special !== "newtab"),
+                              blockedReason: t.special === "newtab"
+                                ? "空白默认新标签页没有需要保留的网页状态，请先打开目标网址后再拖出。"
+                                : !nearby
+                                  ? "该标签运行在远端设备，暂不支持本机 WebContentsView 无损拖出。"
+                                  : !t.live
+                                    ? "该标签处于未加载/休眠态，请先点击恢复后再拖入辅助窗口。"
+                                    : "",
+                            });
+                          }
+                        : undefined
+                    }
+                    onDragStart={
+                      usePointerTabDrag
+                        ? undefined
+                        : (e) => {
+                            const refDesc = onInsertRef
+                              ? buildBrowserTabRefDescriptor(t, targetDeviceId || localDeviceId)
+                              : null;
+                            startBrowserTabDrag(e, t.globalId, refDesc, {
+                              localId: nearby && t.live ? t.localId : "",
+                              ownerConversationId: t.ownerConversationId || myGroupKey,
+                              title: t.title || t.url || "",
+                              url: t.url || "",
+                              eligible: Boolean(nearby && t.live && t.localId && t.special !== "newtab"),
+                              blockedReason: t.special === "newtab"
+                                ? "空白默认新标签页没有需要保留的网页状态，请先打开目标网址后再拖出。"
+                                : !nearby
+                                  ? "该标签运行在远端设备，暂不支持本机 WebContentsView 无损拖出。"
+                                  : !t.live
+                                    ? "该标签处于未加载/休眠态，请先点击恢复后再拖入辅助窗口。"
+                                    : "",
+                            });
+                          }
+                    }
+                    onDragEnd={usePointerTabDrag ? undefined : clearDrag}
                     canToggleActiveClick={!sleeping && !followPresenting}
                     onClick={() => onTabClick(t)}
                     onActiveClick={toggleAddressBar}
@@ -5815,63 +6004,6 @@ function OrdinaryCobrowserPane({
       {!activeInternalTab && !isCross && webauthnWaiting?.active && (!webauthnWaiting.windowId || webauthnWaiting.windowId === activeTab?.id) &&
         <div className="cobrowser-navigation-notice" role="status">{webauthnWaiting.message || `正在等待本机本人确认通行密钥（${webauthnWaiting.relyingPartyId || ''}）…`} 请在可信本机确认窗口中操作，AI 与远端无法代批。</div>}
       <div className="cobrowser-viewport-wrap" ref={viewportWrapRef}>
-        {auxMainTearOffDrag ? (
-          <div
-            data-testid="cobrowser-aux-tearoff-drop-zone"
-            onDragOver={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-              if (!auxTearOffDropOver) setAuxTearOffDropOver(true);
-            }}
-            onDragLeave={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget)) {
-                setAuxTearOffDropOver(false);
-              }
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setAuxTearOffDropOver(false);
-              // Mark accepted BEFORE cancelSession() so dragend sends `reason: "accepted-drop"`
-              // instead of an immediate cancel that could race with acceptTearOffDrop!
-              auxDragGuardRef.current?.markAcceptedByDropZone?.(auxDragTokenRef.current);
-              const sid = tabDragSessionIdRef.current;
-              if (sid != null) {
-                tabDragSession.cancelSession(sid);
-              }
-              const screenPoint =
-                Number.isFinite(e.screenX) && Number.isFinite(e.screenY) && (e.screenX !== 0 || e.screenY !== 0)
-                  ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
-                  : null;
-              void auxWorkspace?.acceptTearOffDrop?.({
-                dragId: auxActiveDrag?.dragId || "",
-                screenPoint,
-                activateWindow: true,
-              }).then((res) => {
-                if (res?.blocked && res?.userMessage) setCmdError(res.userMessage);
-              });
-            }}
-            style={{
-              position: "absolute",
-              top: 12,
-              left: "50%",
-              transform: "translateX(-50%)",
-              zIndex: 60,
-              padding: "10px 18px",
-              borderRadius: 999,
-              border: `2px dashed ${auxTearOffDropOver ? "var(--color-accent, #4a90e2)" : "rgba(74, 144, 226, 0.72)"}`,
-              background: auxTearOffDropOver ? "rgba(74, 144, 226, 0.24)" : "var(--color-surface, rgba(255,255,255,0.96))",
-              color: "var(--color-text, #1f2329)",
-              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.16)",
-              fontSize: 12.5,
-              fontWeight: 500,
-              whiteSpace: "nowrap",
-            }}
-          >
-            拖到此处拆出为独立辅助窗口（单屏/最大化窗口也适用）
-          </div>
-        ) : null}
         {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
           onStop={() => navAction('stop')} onBack={() => navAction('back')} canGoBack={activeTab?.canGoBack} />}

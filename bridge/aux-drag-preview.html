@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:;"
+  />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flops Tab Drag Preview</title>
+  <style>
+    :root {
+      --pv-bg: #ffffff;
+      --pv-bar: #f3f4f6;
+      --pv-tab: #ffffff;
+      --pv-border: rgba(15, 23, 42, 0.14);
+      --pv-text: #111827;
+      --pv-muted: #6b7280;
+      --pv-addr-bg: rgba(15, 23, 42, 0.055);
+      --pv-viewport: #f8fafc;
+      --pv-shadow: 0 18px 44px rgba(15, 23, 42, 0.24), 0 4px 12px rgba(15, 23, 42, 0.12);
+    }
+    html[data-theme="dark"] {
+      --pv-bg: #18181b;
+      --pv-bar: #222226;
+      --pv-tab: #2d2d33;
+      --pv-border: rgba(255, 255, 255, 0.14);
+      --pv-text: #f4f4f5;
+      --pv-muted: #a1a1aa;
+      --pv-addr-bg: rgba(255, 255, 255, 0.08);
+      --pv-viewport: #111114;
+      --pv-shadow: 0 20px 48px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.34);
+    }
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .pv-stage {
+      width: 100%;
+      height: 100%;
+      padding: 12px;
+      display: flex;
+    }
+    .pv-window {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--pv-bg);
+      border: 1px solid var(--pv-border);
+      box-shadow: var(--pv-shadow);
+    }
+    .pv-header {
+      height: 40px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--pv-bar);
+      border-bottom: 1px solid var(--pv-border);
+      flex: 0 0 auto;
+    }
+    .pv-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex: 0 0 auto;
+    }
+    .pv-dots.is-hidden {
+      display: none;
+    }
+    .pv-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      opacity: 0.72;
+    }
+    .pv-dot--red { background: #ff5f57; }
+    .pv-dot--yellow { background: #febc2e; }
+    .pv-dot--green { background: #28c840; }
+    .pv-tab-chip {
+      height: 28px;
+      max-width: 280px;
+      min-width: 110px;
+      padding: 0 12px;
+      border-radius: 999px;
+      background: var(--pv-tab);
+      border: 1px solid var(--pv-border);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--pv-text);
+      font-size: 12px;
+      font-weight: 500;
+      overflow: hidden;
+    }
+    .pv-tab-badge {
+      width: 14px;
+      height: 14px;
+      border-radius: 4px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #3b82f6;
+      font-size: 9px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+    }
+    .pv-tab-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pv-addr-row {
+      height: 34px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      background: var(--pv-bg);
+      border-bottom: 1px solid var(--pv-border);
+      flex: 0 0 auto;
+    }
+    .pv-addr-pill {
+      flex: 1;
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 999px;
+      background: var(--pv-addr-bg);
+      color: var(--pv-muted);
+      font-size: 11.5px;
+      line-height: 24px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pv-body {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      background: var(--pv-viewport);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .pv-snapshot {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: top left;
+      display: none;
+    }
+    .pv-snapshot.is-ready {
+      display: block;
+    }
+    .pv-skeleton {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 24px;
+      max-width: 78%;
+      text-align: center;
+      color: var(--pv-muted);
+    }
+    .pv-skeleton.is-hidden {
+      display: none;
+    }
+    .pv-skeleton-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--pv-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
+    .pv-skeleton-url {
+      font-size: 12px;
+      color: var(--pv-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div class="pv-stage">
+    <div class="pv-window">
+      <div class="pv-header">
+        <div id="pv-dots" class="pv-dots">
+          <span class="pv-dot pv-dot--red"></span>
+          <span class="pv-dot pv-dot--yellow"></span>
+          <span class="pv-dot pv-dot--green"></span>
+        </div>
+        <div class="pv-tab-chip">
+          <span id="pv-badge" class="pv-tab-badge">W</span>
+          <span id="pv-title" class="pv-tab-title">浏览器标签页</span>
+        </div>
+      </div>
+      <div class="pv-addr-row">
+        <div id="pv-addr" class="pv-addr-pill"></div>
+      </div>
+      <div class="pv-body">
+        <img id="pv-snapshot" class="pv-snapshot" alt="" draggable="false" />
+        <div id="pv-skeleton" class="pv-skeleton">
+          <div id="pv-skel-title" class="pv-skeleton-title">浏览器标签页</div>
+          <div id="pv-skel-url" class="pv-skeleton-url"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="./aux-drag-preview.js"></script>
+</body>
+</html>

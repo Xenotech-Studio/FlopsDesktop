@@ -5,6 +5,8 @@ import CobrowserDialog from "./CobrowserDialog.jsx";
 import ExternalReferenceCard from "./ExternalReferenceCard.jsx";
 import ExternalWaitCard from "./ExternalWaitCard.jsx";
 import { formatComposerDraftErrorNotice } from "../lib/cobrowserShowDocBridge.js";
+import { computeTabReorderSlot } from "../flops-chat-ui/tabDragSession.js";
+import { createCobrowserPointerTabDragController, serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
 import "./AuxWorkspaceWindowRoot.css";
 
 function getInitialQueryParams() {
@@ -50,8 +52,8 @@ export default function AuxWorkspaceWindowRoot() {
   const isWin32 = platform === "win32";
 
   const [auxState, setAuxState] = useState(null);
-  const [externalDrag, setExternalDrag] = useState(null);
-  const [dropOver, setDropOver] = useState(false);
+  const [incomingTabStripDrop, setIncomingTabStripDrop] = useState(false);
+  const [reorderDropLeft, setReorderDropLeft] = useState(null);
   const [maximized, setMaximized] = useState(false);
   const [navNotice, setNavNotice] = useState("");
   const [addressDraft, setAddressDraft] = useState("");
@@ -75,12 +77,13 @@ export default function AuxWorkspaceWindowRoot() {
   }, [aux]);
 
   const viewportRef = useRef(null);
+  const tabBarRef = useRef(null);
+  const innerTabsTrackRef = useRef(null);
   const noticeTimerRef = useRef(null);
   const reloadTimerRef = useRef(null);
   const auxStateRef = useRef(null);
   auxStateRef.current = auxState;
-  const externalDragRef = useRef(null);
-  externalDragRef.current = externalDrag;
+  const pointerDragRef = useRef(null);
 
   // Source-window drag tracking for aux -> main / aux -> aux2 / same-window reorder
   const activeDragTokenRef = useRef(0);
@@ -128,16 +131,17 @@ export default function AuxWorkspaceWindowRoot() {
     const offState = aux.onState?.((nextState) => {
       if (alive) setAuxState(nextState);
     });
-    const offDrag = aux.onDragState?.((payload) => {
+    const offPtrFeedback = aux.onPtrDragFeedback?.((payload) => {
       if (!alive) return;
-      const d = payload?.active && payload?.drag ? payload.drag : null;
       const curAuxId = auxStateRef.current?.auxWindowId || "";
-      if (d && d.sourceWindowId !== curAuxId) {
-        setExternalDrag(d);
-      } else {
-        setExternalDrag(null);
-        setDropOver(false);
-      }
+      const isTargetedStrip = Boolean(
+        payload &&
+        payload.active &&
+        payload.phase === "target-tab-strip" &&
+        curAuxId &&
+        payload.targetWindowId === curAuxId,
+      );
+      setIncomingTabStripDrop(isTargetedStrip);
     });
     void aux.ready?.().then((res) => {
       if (alive && res?.ok && res.state) {
@@ -147,61 +151,60 @@ export default function AuxWorkspaceWindowRoot() {
     return () => {
       alive = false;
       offState?.();
-      offDrag?.();
+      offPtrFeedback?.();
     };
   }, [aux]);
 
-  // Escape cancels an in-flight drag initiated from this aux window
-  useEffect(() => {
-    if (!aux) return undefined;
-    const onKeyDown = (e) => {
-      if (e.key === "Escape" && (activeDragItemKeyRef.current || activeDragIdRef.current)) {
-        dragCancelledInSelfRef.current = true;
-        const p = activeDragStartPromiseRef.current;
-        const knownId = activeDragIdRef.current;
-        void Promise.resolve(p)
-          .then((res) => aux.dragCancel(res?.dragSession?.dragId || knownId || "", { reason: "immediate" }))
-          .catch(() => {});
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+  const usePointerTabDrag = Boolean(aux && typeof aux.ptrDragStart === "function");
+  if (!pointerDragRef.current) {
+    pointerDragRef.current = createCobrowserPointerTabDragController({
+      getAuxApi: () => aux,
+      onBlocked: (msg) => showNavNotice(msg),
+    });
+  }
+  useEffect(() => () => {
+    pointerDragRef.current?.cancel?.("unmount");
+  }, []);
+
+  // Report aux tab strip client rect so main process can detect Chrome-style tab-strip merge
+  // WITHOUT showing any full-viewport "drop into me" overlay on other windows.
+  const syncDropSurface = useCallback(() => {
+    if (!aux?.updateDropSurfaces) return;
+    const rect = serializeClientRect(tabBarRef.current || innerTabsTrackRef.current);
+    void aux.updateDropSurfaces({ tabStripRect: rect }).catch(() => {});
   }, [aux]);
 
-  // Document-level HTML5 drop acceptance for external drags (keeps compatibility with document drop dispatch)
+  useLayoutEffect(() => {
+    syncDropSurface();
+    const rafId = requestAnimationFrame(() => syncDropSurface());
+    return () => cancelAnimationFrame(rafId);
+  }, [syncDropSurface, auxState?.showConversationBar, auxState?.items?.length]);
+
   useEffect(() => {
-    if (!aux) return undefined;
-    const onDocDragOver = (e) => {
-      e.preventDefault();
-      if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = externalDragRef.current ? "move" : "none";
-      }
-      if (externalDragRef.current) setDropOver(true);
-    };
-    const onDocDragLeave = (e) => {
-      if (!e.relatedTarget || e.relatedTarget === document.documentElement) {
-        setDropOver(false);
-      }
-    };
-    const onDocDrop = (e) => {
-      const ext = externalDragRef.current;
-      if (!ext) return;
-      e.preventDefault();
-      setExternalDrag(null);
-      setDropOver(false);
-      void aux.acceptExternalDrop?.(ext.dragId).then((res) => {
-        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-      });
-    };
-    document.addEventListener("dragover", onDocDragOver);
-    document.addEventListener("dragleave", onDocDragLeave);
-    document.addEventListener("drop", onDocDrop);
+    const el = tabBarRef.current;
+    if (!el) return undefined;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => syncDropSurface()) : null;
+    if (ro) ro.observe(el);
+    window.addEventListener("resize", syncDropSurface);
     return () => {
-      document.removeEventListener("dragover", onDocDragOver);
-      document.removeEventListener("dragleave", onDocDragLeave);
-      document.removeEventListener("drop", onDocDrop);
+      ro?.disconnect();
+      window.removeEventListener("resize", syncDropSurface);
+      void aux?.updateDropSurfaces?.({ tabStripRect: null }).catch(() => {});
     };
-  }, [aux, showNavNotice]);
+  }, [aux, syncDropSurface]);
+
+  // Prevent unintended browser drop navigation in aux shell document without popping overlays.
+  useEffect(() => {
+    const preventNav = (e) => {
+      e.preventDefault();
+    };
+    document.addEventListener("dragover", preventNav);
+    document.addEventListener("drop", preventNav);
+    return () => {
+      document.removeEventListener("dragover", preventNav);
+      document.removeEventListener("drop", preventNav);
+    };
+  }, []);
 
   useEffect(() => () => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -350,12 +353,11 @@ export default function AuxWorkspaceWindowRoot() {
     }
   }, [auxState, activeItem]);
 
-  // Sync native WebContentsView bounds — yields automatically during drop overlay, dialog,
-  // external web API confirmation cards, error, or empty state!
+  // Sync native WebContentsView bounds — live pages in aux windows stay visible during
+  // other windows' tab drags (never hidden by a full-viewport "drop into me" overlay).
   const syncViewportBounds = useCallback(() => {
     if (!aux || !auxState) return;
     const hasNativePage = Boolean(
-      !externalDrag &&
       activeItem &&
       activeItem.kind === "cobrowser" &&
       auxState.displayMode === "active" &&
@@ -382,7 +384,7 @@ export default function AuxWorkspaceWindowRoot() {
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     });
-  }, [aux, auxState, externalDrag, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, addressBarHidden]);
+  }, [aux, auxState, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, addressBarHidden]);
 
   useLayoutEffect(() => {
     syncViewportBounds();
@@ -570,7 +572,7 @@ export default function AuxWorkspaceWindowRoot() {
         aria-label="辅助浏览器工作区"
       >
         {/* Layer 2: REAL shared .cowriter-doc-floating-bar.cobrowser-bar + <CobrowserTabItem> */}
-        <div className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar">
+        <div ref={tabBarRef} className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar">
           <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
             <div className="cobrowser-tab-rail">
               {singleConvLabel && singleConv ? (
@@ -592,7 +594,14 @@ export default function AuxWorkspaceWindowRoot() {
                 </div>
               ) : null}
               <div className="cowriter-doc-tabs-scroll">
-                <div id="inner-tabs" className="cowriter-doc-tabs-track cobrowser-tabs-track">
+                <div
+                  id="inner-tabs"
+                  ref={innerTabsTrackRef}
+                  className="cowriter-doc-tabs-track cobrowser-tabs-track aux-inner-tabs-track"
+                >
+                  {reorderDropLeft != null ? (
+                    <div className="cobrowser-tab-drop-line" style={{ left: reorderDropLeft }} aria-hidden="true" />
+                  ) : null}
                   {items.map((item, idx) => {
                     const isActive = Boolean(activeItem && item.itemKey === activeItem.itemKey);
                     const isDragging = draggingItemKey === item.itemKey;
@@ -603,6 +612,7 @@ export default function AuxWorkspaceWindowRoot() {
                         label={item.title || item.url || "Untitled"}
                         active={isActive}
                         dragging={isDragging}
+                        draggable={!usePointerTabDrag}
                         title={`${item.title || item.url || ""}\n所属对话：${item.ownerConversationId}`}
                         dataAttributes={{ "data-item-key": item.itemKey }}
                         iconProps={{
@@ -626,89 +636,159 @@ export default function AuxWorkspaceWindowRoot() {
                             if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
                           })
                         }
-                        onDragStart={(e) => {
-                          dropSettledInSelfRef.current = false;
-                          dragCancelledInSelfRef.current = false;
-                          activeDragItemKeyRef.current = item.itemKey;
-                          activeDragIdRef.current = "";
-                          const token = ++activeDragTokenRef.current;
-                          setDraggingItemKey(item.itemKey);
-                          try {
-                            e.dataTransfer.setData("application/x-flops-aux-tab", item.itemKey);
-                            e.dataTransfer.effectAllowed = "move";
-                          } catch (_err) {}
-                          activeDragStartPromiseRef.current = aux
-                            ?.dragStart?.({
-                              kind: item.kind,
-                              itemId: item.itemId,
-                              ownerConversationId: item.ownerConversationId,
-                              title: item.title,
-                              url: item.url,
-                            })
-                            .then((res) => {
-                              if (token === activeDragTokenRef.current && res?.ok && res.dragSession) {
-                                activeDragIdRef.current = res.dragSession.dragId;
+                        onPointerDown={
+                          usePointerTabDrag
+                            ? (e, clickSuppressor) => {
+                                pointerDragRef.current?.begin(e, {
+                                  getSourceTabStripRect: () => serializeClientRect(tabBarRef.current || innerTabsTrackRef.current),
+                                  getPreviewSize: () => ({
+                                    width: Math.round(window.innerWidth || 920),
+                                    height: Math.round(window.innerHeight || 660),
+                                  }),
+                                  buildStartPayload: () => ({
+                                    kind: item.kind,
+                                    itemId: item.itemId,
+                                    ownerConversationId: item.ownerConversationId,
+                                    title: item.title,
+                                    url: item.url,
+                                    canLosslessTransfer: true,
+                                  }),
+                                  computeReorderSlot: (clientX) => {
+                                    const track = innerTabsTrackRef.current;
+                                    if (!track) return null;
+                                    const els = Array.from(track.querySelectorAll(".browser-tab"));
+                                    if (els.length <= 1) return null;
+                                    const fromIndex = els.findIndex((el) => el.dataset.itemKey === item.itemKey);
+                                    return computeTabReorderSlot({
+                                      rects: els.map((el) => el.getBoundingClientRect()),
+                                      fromIndex,
+                                      clientX,
+                                      trackLeft: track.getBoundingClientRect().left,
+                                      indicatorWidth: 3,
+                                    });
+                                  },
+                                  onDragActiveChange: (isActiveDrag) => {
+                                    setDraggingItemKey(isActiveDrag ? item.itemKey : "");
+                                  },
+                                  onReorderSlotChange: (slot) => {
+                                    setReorderDropLeft(slot ? slot.left : null);
+                                  },
+                                  onReorderCommit: (slot) => {
+                                    if (!slot || typeof slot.toIndexAfterRemoval !== "number") return;
+                                    void aux?.reorderInnerTab?.(item.ownerConversationId, item.itemKey, slot.toIndexAfterRemoval);
+                                  },
+                                  onSuppressClickStart: () => clickSuppressor?.markDragStart?.(),
+                                  onSuppressClickEnd: () => clickSuppressor?.markDragEnd?.(),
+                                });
                               }
-                              return res;
-                            })
-                            .catch(() => null);
-                        }}
-                        onDragOver={(e) => {
-                          if (!activeDragItemKeyRef.current || activeDragItemKeyRef.current === item.itemKey) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-                        }}
-                        onDrop={(e) => {
-                          if (!activeDragItemKeyRef.current || activeDragItemKeyRef.current === item.itemKey) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          dropSettledInSelfRef.current = true;
-                          void aux?.reorderInnerTab?.(item.ownerConversationId, activeDragItemKeyRef.current, idx);
-                        }}
-                        onDragEnd={(e) => {
-                          setDraggingItemKey("");
-                          const startPromise = activeDragStartPromiseRef.current;
-                          const knownId = activeDragIdRef.current;
-                          const settled = dropSettledInSelfRef.current;
-                          const cancelled = dragCancelledInSelfRef.current;
-                          const dropEffect = String(e?.dataTransfer?.dropEffect || "none").toLowerCase();
-                          const screenPoint =
-                            e &&
-                            Number.isFinite(e.screenX) &&
-                            Number.isFinite(e.screenY) &&
-                            (e.screenX !== 0 || e.screenY !== 0)
-                              ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
-                              : null;
+                            : undefined
+                        }
+                        onDragStart={
+                          usePointerTabDrag
+                            ? undefined
+                            : (e) => {
+                                dropSettledInSelfRef.current = false;
+                                dragCancelledInSelfRef.current = false;
+                                activeDragItemKeyRef.current = item.itemKey;
+                                activeDragIdRef.current = "";
+                                const token = ++activeDragTokenRef.current;
+                                setDraggingItemKey(item.itemKey);
+                                try {
+                                  e.dataTransfer.setData("application/x-flops-aux-tab", item.itemKey);
+                                  e.dataTransfer.effectAllowed = "move";
+                                } catch (_err) {}
+                                activeDragStartPromiseRef.current = aux
+                                  ?.dragStart?.({
+                                    kind: item.kind,
+                                    itemId: item.itemId,
+                                    ownerConversationId: item.ownerConversationId,
+                                    title: item.title,
+                                    url: item.url,
+                                  })
+                                  .then((res) => {
+                                    if (token === activeDragTokenRef.current && res?.ok && res.dragSession) {
+                                      activeDragIdRef.current = res.dragSession.dragId;
+                                    }
+                                    return res;
+                                  })
+                                  .catch(() => null);
+                              }
+                        }
+                        onDragOver={
+                          usePointerTabDrag
+                            ? undefined
+                            : (e) => {
+                                if (!activeDragItemKeyRef.current || activeDragItemKeyRef.current === item.itemKey) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                              }
+                        }
+                        onDrop={
+                          usePointerTabDrag
+                            ? undefined
+                            : (e) => {
+                                if (!activeDragItemKeyRef.current || activeDragItemKeyRef.current === item.itemKey) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                dropSettledInSelfRef.current = true;
+                                void aux?.reorderInnerTab?.(item.ownerConversationId, activeDragItemKeyRef.current, idx);
+                              }
+                        }
+                        onDragEnd={
+                          usePointerTabDrag
+                            ? undefined
+                            : (e) => {
+                                setDraggingItemKey("");
+                                const startPromise = activeDragStartPromiseRef.current;
+                                const knownId = activeDragIdRef.current;
+                                const settled = dropSettledInSelfRef.current;
+                                const cancelled = dragCancelledInSelfRef.current;
+                                const dropEffect = String(e?.dataTransfer?.dropEffect || "none").toLowerCase();
+                                const screenPoint =
+                                  e &&
+                                  Number.isFinite(e.screenX) &&
+                                  Number.isFinite(e.screenY) &&
+                                  (e.screenX !== 0 || e.screenY !== 0)
+                                    ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
+                                    : null;
 
-                          activeDragStartPromiseRef.current = null;
-                          activeDragIdRef.current = "";
-                          activeDragItemKeyRef.current = "";
-                          dropSettledInSelfRef.current = false;
-                          dragCancelledInSelfRef.current = false;
+                                activeDragStartPromiseRef.current = null;
+                                activeDragIdRef.current = "";
+                                activeDragItemKeyRef.current = "";
+                                dropSettledInSelfRef.current = false;
+                                dragCancelledInSelfRef.current = false;
 
-                          void Promise.resolve(startPromise).then((res) => {
-                            const dragId = res?.dragSession?.dragId || knownId || "";
-                            if (!dragId) return;
-                            if (cancelled || settled) {
-                              void aux?.dragCancel?.(dragId, { reason: "immediate" });
-                              return;
-                            }
-                            if (dropEffect !== "none") {
-                              void aux?.dragCancel?.(dragId, { reason: "accepted-drop" });
-                              return;
-                            }
-                            void aux?.dragComplete?.({
-                              dragId,
-                              screenPoint,
-                              settledInSource: false,
-                              cancelled: false,
-                            });
-                          });
-                        }}
+                                void Promise.resolve(startPromise).then((res) => {
+                                  const dragId = res?.dragSession?.dragId || knownId || "";
+                                  if (!dragId) return;
+                                  if (cancelled || settled) {
+                                    void aux?.dragCancel?.(dragId, { reason: "immediate" });
+                                    return;
+                                  }
+                                  if (dropEffect !== "none") {
+                                    void aux?.dragCancel?.(dragId, { reason: "accepted-drop" });
+                                    return;
+                                  }
+                                  void aux?.dragComplete?.({
+                                    dragId,
+                                    screenPoint,
+                                    settledInSource: false,
+                                    cancelled: false,
+                                  });
+                                });
+                              }
+                        }
                       />
                     );
                   })}
+                  {incomingTabStripDrop ? (
+                    <div
+                      className="aux-tab-incoming-line"
+                      data-testid="aux-tab-strip-insert-line"
+                      aria-hidden="true"
+                    />
+                  ) : null}
                 </div>
               </div>
             </div>
@@ -786,22 +866,6 @@ export default function AuxWorkspaceWindowRoot() {
         {/* Native WebContentsView viewport host + overlays */}
         <div id="viewport" className="cobrowser-viewport-wrap aux-viewport" ref={viewportRef}>
           <section
-            id="drop-overlay"
-            className={`aux-drop-overlay${externalDrag ? "" : " is-hidden"}${dropOver ? " is-over" : ""}`}
-            role="region"
-            aria-label="拖放接收区域"
-          >
-            <div className="aux-drop-overlay-card">
-              <div className="aux-drop-overlay-title">
-                松手将「{externalDrag?.title || "标签页"}」放入此辅助窗口
-              </div>
-              <p className="aux-drop-overlay-desc">
-                原页面会话与所属对话将完整保留，不会重新加载或更改归属。
-              </p>
-            </div>
-          </section>
-
-          <section
             id="empty-state"
             className={`aux-empty-state${isEmptyAux ? "" : " is-hidden"}`}
             role="status"
@@ -857,7 +921,7 @@ export default function AuxWorkspaceWindowRoot() {
                 conversationId={activeItem?.ownerConversationId || ""}
                 windowId={activeItem?.itemId || ""}
                 active={Boolean(activeItem && auxState?.displayMode === "active")}
-                blocked={Boolean(externalDrag || activeDialog || showDocCard)}
+                blocked={Boolean(activeDialog || showDocCard)}
                 targetConversationTitle={activeConversationTitle}
                 matchesMainConversation={matchesMainConversation}
                 onInsert={handleAuxExternalRefInsert}
@@ -868,7 +932,7 @@ export default function AuxWorkspaceWindowRoot() {
                 conversationId={activeItem?.ownerConversationId || ""}
                 windowId={activeItem?.itemId || ""}
                 active={Boolean(activeItem && auxState?.displayMode === "active")}
-                blocked={Boolean(externalDrag || activeDialog || showDocCard || externalRefBusy)}
+                blocked={Boolean(activeDialog || showDocCard || externalRefBusy)}
                 targetConversationTitle={activeConversationTitle}
                 matchesMainConversation={matchesMainConversation}
                 onBusy={setExternalWaitBusy}

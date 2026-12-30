@@ -1250,6 +1250,97 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     [canAcceptTabDrop, editor, clearDropCaret, onDropTabRef, isKnownTabDragEvent],
   );
 
+  const updatePointerTabDropCaret = useCallback(
+    (clientX, clientY) => {
+      if (!canAcceptTabDrop) {
+        clearDropCaret();
+        return false;
+      }
+      const fieldEl = editableContainerRef.current;
+      const host = resolveDropHost(fieldEl);
+      if (!host || !fieldEl || !Number.isFinite(Number(clientX)) || !Number.isFinite(Number(clientY))) {
+        clearDropCaret();
+        return false;
+      }
+      const rect = host.getBoundingClientRect();
+      const insideComposer =
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom;
+      if (!insideComposer) {
+        clearDropCaret();
+        return false;
+      }
+      let editableEl = null;
+      try {
+        editableEl = ReactEditor.toDOMNode(editor, editor);
+      } catch {
+        editableEl = fieldEl;
+      }
+      if (!editableEl) {
+        clearDropCaret();
+        return true;
+      }
+      const point = resolveComposerDropPoint(editor, ReactEditor, editableEl, clientX, clientY);
+      if (!point) return true;
+      dropPointRef.current = point;
+      const caretRect = measureComposerDropCaret(editor, ReactEditor, editableEl, fieldEl, point);
+      setDropCaretRect((prev) =>
+        prev && caretRect && prev.left === caretRect.left && prev.top === caretRect.top && prev.height === caretRect.height
+          ? prev
+          : caretRect,
+      );
+      return true;
+    },
+    [canAcceptTabDrop, editor, clearDropCaret, resolveDropHost],
+  );
+
+  const commitPointerTabDrop = useCallback(
+    (refDescriptor, clientPoint = null) => {
+      if (!canAcceptTabDrop || !refDescriptor) {
+        clearDropCaret();
+        return false;
+      }
+      let point = dropPointRef.current;
+      if (!point && clientPoint && Number.isFinite(Number(clientPoint.x)) && Number.isFinite(Number(clientPoint.y))) {
+        const fieldEl = editableContainerRef.current;
+        const host = resolveDropHost(fieldEl);
+        if (host && fieldEl) {
+          const rect = host.getBoundingClientRect();
+          if (
+            clientPoint.x >= rect.left &&
+            clientPoint.x <= rect.right &&
+            clientPoint.y >= rect.top &&
+            clientPoint.y <= rect.bottom
+          ) {
+            let editableEl = null;
+            try {
+              editableEl = ReactEditor.toDOMNode(editor, editor);
+            } catch {
+              editableEl = fieldEl;
+            }
+            if (editableEl) {
+              point = resolveComposerDropPoint(editor, ReactEditor, editableEl, clientPoint.x, clientPoint.y);
+            }
+          }
+        }
+      }
+      clearDropCaret();
+      if (point) {
+        try {
+          Transforms.select(editor, point);
+        } catch {
+          /* fallback to current selection / end inside insertRefPillAtSelection */
+        }
+      }
+      onDropTabRef(refDescriptor);
+      requestAnimationFrame(() => safeFocus(editor));
+      return true;
+    },
+    [canAcceptTabDrop, editor, clearDropCaret, resolveDropHost, onDropTabRef],
+  );
+
   /**
    * isMultiline 由 ResizeObserver 缓存，reportChange（每键都调）只读这个 ref，不再每键做
    * getComputedStyle+scrollHeight 的强制同步布局读取——那是原先在打字机时最可疑的每键 layout
@@ -1656,8 +1747,11 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       handleTabDragOver,
       handleTabDragLeave,
       handleTabDrop,
+      updatePointerTabDropCaret,
+      clearPointerTabDropCaret: clearDropCaret,
+      commitPointerTabDrop,
     }),
-    [editor, reportChange, replaceDocumentAndReport, syncMultilineFromDom, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop],
+    [editor, reportChange, replaceDocumentAndReport, syncMultilineFromDom, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop, updatePointerTabDropCaret, clearDropCaret, commitPointerTabDrop],
   );
 
   const onSlateChange = useCallback(() => {
