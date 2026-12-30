@@ -18,7 +18,9 @@ import {
   WORKSPACE_EXPAND_RATIO_THRESHOLD,
   WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX,
   WORKSPACE_EXPAND_TREE_WEIGHT,
-  WORKSPACE_EXPAND_MAIN_WEIGHT,
+  WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM,
+  WORKSPACE_EXPAND_PANE_WEIGHT,
+  WORKSPACE_EXPAND_CHAT_WEIGHT,
   computeWorkspaceProportionalExpand,
 } from "./cowriterThreeColFit.js";
 import {
@@ -98,9 +100,10 @@ test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 
   }
 });
 
-test("computeNormalThreeColFit allocates fixed 1:2.5:2.5 widths independent of prior tree/pane/chat widths", () => {
+test("computeNormalThreeColFit allocates 1/6 tree and 5:4 pane:chat independent of prior widths", () => {
   // On 1100px (assignable content budget B = 1100 - 58 = 1042):
-  // tree = round(1042 / 6) = 174, pair = 868 -> pane = 434, chat = 434 regardless of prior tree (120/180/270/500)
+  // tree = round(1042 / 6) = 174, pair = 868 -> pane = round(868 * 5 / 9) = 482, chat = 386
+  // regardless of prior tree/pane/chat widths (120/180/270/500)
   for (const [tree, pane, chat] of [
     [120, 600, 450],
     [180, 530, 450],
@@ -115,13 +118,13 @@ test("computeNormalThreeColFit allocates fixed 1:2.5:2.5 widths independent of p
     });
     assert.equal(res.canFit, true);
     assert.equal(res.treeWidth, 174);
-    assert.equal(res.paneWidth, 434);
-    assert.equal(res.chatContentMaxPx, 434);
+    assert.equal(res.paneWidth, 482);
+    assert.equal(res.chatContentMaxPx, 386);
     assert.equal(wideTreeTotalNeeded(res), 1100);
-    assert.ok(Math.abs(res.treeWidth / res.paneWidth - 0.4) < 0.005);
+    assert.ok(Math.abs(res.paneWidth / res.chatContentMaxPx - 1.25) < 0.01);
   }
 
-  // On 1200px (B = 1142 -> tree = 190, pane = 476, chat = 476)
+  // On 1200px (B = 1142 -> tree = 190, pair = 952 -> pane = 529, chat = 423, ratio = 1.2506)
   const r1200 = computeNormalThreeColFit({
     rowWidthPx: 1200,
     currentTreePx: 500,
@@ -129,9 +132,23 @@ test("computeNormalThreeColFit allocates fixed 1:2.5:2.5 widths independent of p
     currentChatContentPx: 360,
   });
   assert.equal(r1200.treeWidth, 190);
-  assert.equal(r1200.paneWidth, 476);
-  assert.equal(r1200.chatContentMaxPx, 476);
+  assert.equal(r1200.paneWidth, 529);
+  assert.equal(r1200.chatContentMaxPx, 423);
   assert.equal(wideTreeTotalNeeded(r1200), 1200);
+  assert.ok(Math.abs(r1200.paneWidth / r1200.chatContentMaxPx - 1.25) < 0.01);
+
+  // Near floor 1000px (B = 942 -> tree = 157, pair = 785 -> ideal chat 349 < 360 -> chat floors at 360, pane = 425)
+  const r1000 = computeNormalThreeColFit({
+    rowWidthPx: 1000,
+    currentTreePx: 500,
+    currentPanePx: 700,
+    currentChatContentPx: 360,
+  });
+  assert.equal(r1000.canFit, true);
+  assert.equal(r1000.treeWidth, 157);
+  assert.equal(r1000.paneWidth, 425);
+  assert.equal(r1000.chatContentMaxPx, 360);
+  assert.equal(wideTreeTotalNeeded(r1000), 1000);
 
   // Near floor 900px (B = 842 -> tree = 140, pair = 702 -> chat floors at 360, pane = 342)
   const r900 = computeNormalThreeColFit({
@@ -145,6 +162,17 @@ test("computeNormalThreeColFit allocates fixed 1:2.5:2.5 widths independent of p
   assert.equal(r900.paneWidth, 342);
   assert.equal(r900.chatContentMaxPx, 360);
   assert.equal(wideTreeTotalNeeded(r900), 900);
+
+  // Pane hard cap constraint on wide Pin (maxPanePx = 450 at 1200px -> pane caps at 450, chat absorbs remaining 502)
+  const rCapped = computeNormalThreeColFit({
+    rowWidthPx: 1200,
+    maxPanePx: 450,
+  });
+  assert.equal(rCapped.canFit, true);
+  assert.equal(rCapped.treeWidth, 190);
+  assert.equal(rCapped.paneWidth, 450);
+  assert.equal(rCapped.chatContentMaxPx, 502);
+  assert.equal(wideTreeTotalNeeded(rCapped), 1200);
 });
 
 test("resolveExternalTreeWidthPx uses 270px default for Cocoder only when no saved width exists", () => {
@@ -300,19 +328,23 @@ test("computeWorkspaceProportionalExpand enforces strict < 60% threshold (59% / 
   assert.equal(at61.canExpand, false);
 });
 
-test("computeWorkspaceProportionalExpand equalizes doc pane and chat widths up to 1800px cap and hides on re-eval even if still < 60%", () => {
+test("computeWorkspaceProportionalExpand allocates 5:4 doc:chat up to 1800px cap and hides on re-eval even if still < 60%", () => {
+  // Unconstrained maxPanePx (880/960): 1777 -> tree=296, pair=1481 -> pane=823, chat=658 (ratio 1.2508 = 5:4)
   const first = computeWorkspaceProportionalExpand({
     layoutRowWidthPx: 3400, // 4K wide window
     wideTreeActive: true,
     currentTreePx: 270,
     currentPanePx: 530,
     currentChatContentPx: 450,
-    maxPanePx: 820,
+    maxPanePx: 880,
   });
   assert.equal(first.canExpand, true);
   assert.equal(first.stopReason, "total-cap");
   assert.equal(first.targetSpanPx, 1800);
-  assert.ok(Math.abs(first.paneWidth - first.chatContentMaxPx) <= 1);
+  assert.equal(first.treeWidth, 296);
+  assert.equal(first.paneWidth, 823);
+  assert.equal(first.chatContentMaxPx, 658);
+  assert.ok(Math.abs(first.paneWidth / first.chatContentMaxPx - 1.25) < 0.01);
 
   // Immediately re-evaluating on the same 3400px window (still 52.9% < 60%) MUST return canExpand: false!
   const second = computeWorkspaceProportionalExpand({
@@ -321,15 +353,15 @@ test("computeWorkspaceProportionalExpand equalizes doc pane and chat widths up t
     currentTreePx: first.treeWidth,
     currentPanePx: first.paneWidth,
     currentChatContentPx: first.chatContentMaxPx,
-    maxPanePx: 820,
+    maxPanePx: 880,
   });
   assert.ok(second.occupancyRatio < 0.6);
   assert.equal(second.canExpand, false);
 });
 
-test("computeWorkspaceProportionalExpand rebalances extreme imbalance (wide doc at cap + narrow chat) into equal visible widths", () => {
-  // Even when pane is already at hard cap (820px) and chat is very narrow (360px),
-  // clicking expand MUST NOT be blocked — it expands total to 1800px and equalizes pane & chat!
+test("computeWorkspaceProportionalExpand rebalances extreme imbalance and respects pane hard cap (820px)", () => {
+  // When pane hard cap is 820px (small preset) on 2560px: ideal pane = 823 > 820,
+  // so pane caps cleanly at 820 and chat takes remaining 661 (ratio 1.2405, closest feasible to 5:4).
   const res = computeWorkspaceProportionalExpand({
     layoutRowWidthPx: 2560,
     wideTreeActive: true,
@@ -339,9 +371,11 @@ test("computeWorkspaceProportionalExpand rebalances extreme imbalance (wide doc 
     maxPanePx: 820,
   });
   assert.equal(res.canExpand, true);
+  assert.equal(res.stopReason, "pane-cap");
   assert.equal(res.targetSpanPx, 1800);
-  assert.ok(Math.abs(res.paneWidth - res.chatContentMaxPx) <= 1);
-  assert.ok(res.paneWidth <= 820 && res.chatContentMaxPx > 700);
+  assert.equal(res.treeWidth, 296);
+  assert.equal(res.paneWidth, 820);
+  assert.equal(res.chatContentMaxPx, 661);
 
   // Re-evaluating after click must return canExpand: false
   const after = computeWorkspaceProportionalExpand({
@@ -355,10 +389,10 @@ test("computeWorkspaceProportionalExpand rebalances extreme imbalance (wide doc 
   assert.equal(after.canExpand, false);
 });
 
-test("computeWorkspaceProportionalExpand handles 2-col pane hard cap gracefully without exceeding cap", () => {
-  // 2-col normal doc with small preset cap (820px) on 2560px: pairBudget = 1778 -> half 889 > 820,
-  // so pane caps cleanly at 820 and chat takes remaining 958 (closest feasible to equal within 1800px).
-  const res = computeWorkspaceProportionalExpand({
+test("computeWorkspaceProportionalExpand handles 2-col pane hard cap and unconstrained 5:4 cleanly", () => {
+  // 2-col normal doc with small preset cap (820px) on 2560px: pairBudget = 1778 -> ideal 988 > 820,
+  // so pane caps cleanly at 820 and chat takes remaining 958 without exceeding cap.
+  const capped = computeWorkspaceProportionalExpand({
     layoutRowWidthPx: 2560,
     wideTreeActive: false,
     currentTreePx: 0,
@@ -366,18 +400,36 @@ test("computeWorkspaceProportionalExpand handles 2-col pane hard cap gracefully 
     currentChatContentPx: 360,
     maxPanePx: 820,
   });
-  assert.equal(res.canExpand, true);
-  assert.equal(res.stopReason, "pane-cap");
-  assert.equal(res.paneWidth, 820);
-  assert.equal(res.chatContentMaxPx, 958);
-  assert.equal(res.targetSpanPx, 1800);
+  assert.equal(capped.canExpand, true);
+  assert.equal(capped.stopReason, "pane-cap");
+  assert.equal(capped.paneWidth, 820);
+  assert.equal(capped.chatContentMaxPx, 958);
+  assert.equal(capped.targetSpanPx, 1800);
+
+  // 2-col CoBrowser / xwide on 2560px (maxPanePx = 2172): pairBudget = 1778 -> pane = 988, chat = 790 (5:4)
+  const xwide = computeWorkspaceProportionalExpand({
+    layoutRowWidthPx: 2560,
+    wideTreeActive: false,
+    currentTreePx: 0,
+    currentPanePx: 950,
+    currentChatContentPx: 360,
+    maxPanePx: 2172,
+  });
+  assert.equal(xwide.canExpand, true);
+  assert.equal(xwide.stopReason, "total-cap");
+  assert.equal(xwide.paneWidth, 988);
+  assert.equal(xwide.chatContentMaxPx, 790);
+  assert.equal(xwide.targetSpanPx, 1800);
+  assert.ok(Math.abs(xwide.paneWidth / xwide.chatContentMaxPx - 1.25) < 0.01);
 });
 
-test("computeWorkspaceProportionalExpand converges any initial tree width (120/270/500) to fixed 1:2.5:2.5 ratio without accumulation", () => {
+test("computeWorkspaceProportionalExpand converges any initial tree width (120/270/500) to 1/6 tree + 5:4 pane:chat without accumulation", () => {
   assert.equal(WORKSPACE_EXPAND_TREE_WEIGHT, 1);
-  assert.equal(WORKSPACE_EXPAND_MAIN_WEIGHT, 2.5);
+  assert.equal(WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM, 6);
+  assert.equal(WORKSPACE_EXPAND_PANE_WEIGHT, 5);
+  assert.equal(WORKSPACE_EXPAND_CHAT_WEIGHT, 4);
 
-  const expected = { treeWidth: 296, paneWidth: 741, chatContentMaxPx: 740, targetSpanPx: 1800 };
+  const expected = { treeWidth: 296, paneWidth: 823, chatContentMaxPx: 658, targetSpanPx: 1800 };
   for (const [tree, pane, chat] of [
     [120, 530, 450],
     [270, 530, 450],
@@ -389,32 +441,31 @@ test("computeWorkspaceProportionalExpand converges any initial tree width (120/2
       currentTreePx: tree,
       currentPanePx: pane,
       currentChatContentPx: chat,
-      maxPanePx: 820,
+      maxPanePx: 880,
     });
     assert.equal(res.canExpand, true);
     assert.equal(res.treeWidth, expected.treeWidth);
     assert.equal(res.paneWidth, expected.paneWidth);
     assert.equal(res.chatContentMaxPx, expected.chatContentMaxPx);
     assert.equal(res.targetSpanPx, expected.targetSpanPx);
-    assert.ok(Math.abs(res.treeWidth / res.paneWidth - 0.4) < 0.005);
-    assert.ok(Math.abs(res.paneWidth - res.chatContentMaxPx) <= 1);
+    assert.ok(Math.abs(res.paneWidth / res.chatContentMaxPx - 1.25) < 0.01);
   }
 
-  // Repeated cycle: shrink pane & chat manually after expanding, then expand again -> MUST stay 296/741/740 (no drift!)
+  // Repeated cycle: shrink pane & chat manually after expanding, then expand again -> MUST stay 296/823/658 (no drift!)
   const repeat = computeWorkspaceProportionalExpand({
     layoutRowWidthPx: 2560,
     wideTreeActive: true,
     currentTreePx: expected.treeWidth,
     currentPanePx: 420,
     currentChatContentPx: 360,
-    maxPanePx: 820,
+    maxPanePx: 880,
   });
   assert.equal(repeat.canExpand, true);
   assert.equal(repeat.treeWidth, expected.treeWidth);
   assert.equal(repeat.paneWidth, expected.paneWidth);
   assert.equal(repeat.chatContentMaxPx, expected.chatContentMaxPx);
 
-  // Window < 1800px (1600px, 55.2% occupancy) also uses fixed 1:2.5:2.5 up to window physical margins
+  // Window < 1800px (1600px, 55.2% occupancy): 1542 -> tree=257, pair=1285 -> pane=714, chat=571 (ratio 1.2504 = 5:4)
   const winBound = computeWorkspaceProportionalExpand({
     layoutRowWidthPx: 1600,
     wideTreeActive: true,
@@ -427,13 +478,13 @@ test("computeWorkspaceProportionalExpand converges any initial tree width (120/2
   assert.equal(winBound.stopReason, "window");
   assert.equal(winBound.targetSpanPx, 1600 - 35);
   assert.equal(winBound.treeWidth, 257);
-  assert.equal(winBound.paneWidth, 643);
-  assert.equal(winBound.chatContentMaxPx, 642);
-  assert.ok(Math.abs(winBound.treeWidth / winBound.paneWidth - 0.4) < 0.005);
+  assert.equal(winBound.paneWidth, 714);
+  assert.equal(winBound.chatContentMaxPx, 571);
+  assert.ok(Math.abs(winBound.paneWidth / winBound.chatContentMaxPx - 1.25) < 0.01);
 });
 
-test("computeWorkspaceProportionalExpand equalizes 2-col (CoBrowser/narrowed) and stops at window physical margins when window < 1800px", () => {
-  // 2-col imbalanced CoBrowser on 1600px window: 650 + 360 + 22 = 1032 (64.5% -> test at 1760px: 58.6% < 60%)
+test("computeWorkspaceProportionalExpand splits 2-col (CoBrowser/narrowed) 5:4 and stops at window physical margins when window < 1800px", () => {
+  // 2-col imbalanced CoBrowser on 1760px window: maxSpan=1725, pairBudget=1703 -> pane=946, chat=757 (ratio 1.2497)
   const res = computeWorkspaceProportionalExpand({
     layoutRowWidthPx: 1760,
     wideTreeActive: false,
@@ -445,6 +496,8 @@ test("computeWorkspaceProportionalExpand equalizes 2-col (CoBrowser/narrowed) an
   assert.equal(res.canExpand, true);
   assert.equal(res.stopReason, "window");
   assert.equal(res.treeWidth, 0);
+  assert.equal(res.paneWidth, 946);
+  assert.equal(res.chatContentMaxPx, 757);
   assert.equal(res.targetSpanPx, 1760 - 35);
-  assert.ok(Math.abs(res.paneWidth - res.chatContentMaxPx) <= 1);
+  assert.ok(Math.abs(res.paneWidth / res.chatContentMaxPx - 1.25) < 0.01);
 });

@@ -30,10 +30,11 @@ export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) 
 /**
  * Workspace auto-expand defaults:
  *   - Show hanging expand capsule when visible content span is strictly < 60% of visible window row width.
- *   - In 3-column mode, allocate visible widths to the absolute target ratio `1 : 2.5 : 2.5`
- *     (tree : doc/code pane : chat content, i.e., tree = 1/6 = 40% of each main column, pane === chat within 1px)
- *     independent of prior sidebar width so repeated expand/shrink cycles never accumulate tree bloat.
- *   - In 2-column mode (no external tree, e.g., CoBrowser / narrow panes), split equally between pane and chat.
+ *   - In 3-column mode, allocate directory tree to 1/6 of the assignable content budget (clamped to [120, 600],
+ *     preserving doc/chat floors) and split the remaining visible width 5 : 4 between doc/code pane and chat
+ *     content — independent of prior sidebar width so repeated expand/shrink cycles never accumulate tree bloat.
+ *   - In 2-column mode (no external tree, e.g., CoBrowser / narrow panes), split visible width 5 : 4 between
+ *     pane and chat content.
  *   - Stops at:
  *       1) available window inner span (`layoutRowWidthPx - 16 - 19`), OR
  *       2) reasonable total visible width ceiling (`1800px`), OR
@@ -45,9 +46,9 @@ export const WORKSPACE_EXPAND_MIN_GAIN_PX = 4;
 export const WORKSPACE_EXPAND_HANGING_GAP_PX = 22;
 export const WORKSPACE_EXPAND_MIN_HANGING_SLOT_PX = 64;
 export const WORKSPACE_EXPAND_TREE_WEIGHT = 1;
-export const WORKSPACE_EXPAND_MAIN_WEIGHT = 2.5;
-export const WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM =
-  WORKSPACE_EXPAND_TREE_WEIGHT + 2 * WORKSPACE_EXPAND_MAIN_WEIGHT; // 6 (1 : 2.5 : 2.5)
+export const WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM = 6; // directory = 1/6 of assignable 3-col content budget
+export const WORKSPACE_EXPAND_PANE_WEIGHT = 5;
+export const WORKSPACE_EXPAND_CHAT_WEIGHT = 4; // doc/code/browser pane : chat visible content = 5 : 4
 
 /**
  * Parse a persisted external tree width value from localSettings.
@@ -97,14 +98,22 @@ function sanitizePositive(value, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function splitEqualPairWithBounds(budget, minA, maxA, minB, maxB) {
+function splitWeightedPairWithBounds(
+  budget,
+  minA,
+  maxA,
+  minB,
+  maxB,
+  weightA = WORKSPACE_EXPAND_PANE_WEIGHT,
+  weightB = WORKSPACE_EXPAND_CHAT_WEIGHT,
+) {
   const safeMaxA = Math.max(minA, maxA);
   const safeMaxB = Math.max(minB, maxB);
   const clampedBudget = Math.max(minA + minB, Math.min(safeMaxA + safeMaxB, Math.floor(budget)));
-  const half = Math.floor(clampedBudget / 2);
-  const rem = clampedBudget - 2 * half;
+  const totalWeight = weightA + weightB;
+  const idealA = Math.round((clampedBudget * weightA) / totalWeight);
 
-  let a = Math.max(minA, Math.min(safeMaxA, half + rem));
+  let a = Math.max(minA, Math.min(safeMaxA, idealA));
   let b = Math.max(minB, Math.min(safeMaxB, clampedBudget - a));
   a = Math.max(minA, Math.min(safeMaxA, clampedBudget - b));
   return [a, b];
@@ -114,10 +123,11 @@ function splitEqualPairWithBounds(budget, minA, maxA, minB, maxB) {
  * Compute one-shot normal-width three-column fit (`treeWidth`, `paneWidth`, `chatContentMaxPx`)
  * that satisfies `cowriterWideTreeActive` within existing drag bounds:
  *   - Directory tree ignores prior saved width and targets a fixed 1/6 share of the assignable
- *     3-column content budget `B` (matching the 1 : 2.5 : 2.5 auto-expand ratio), clamped to
- *     `[120, 600]` while always reserving at least `minPane + minChat` (320 + 360) for the two main columns.
- *   - Remaining content width (`B - treeWidth`) is split EQUALLY (1 : 1) between visible doc/code
- *     pane width and visible chat content width (`paneWidth ≈ chatContentMaxPx`, within physical floors/caps).
+ *     3-column content budget `B`, clamped to `[120, 600]` while always reserving at least
+ *     `minPane + minChat` (320 + 360) for the two main columns.
+ *   - Remaining content width (`B - treeWidth`) is split 5 : 4 between visible doc/code pane width
+ *     and visible chat content width (`paneWidth : chatContentMaxPx ≈ 5 : 4`, clamped cleanly by
+ *     physical floors/caps without overflowing).
  */
 export function computeNormalThreeColFit({
   rowWidthPx,
@@ -165,7 +175,7 @@ export function computeNormalThreeColFit({
   const treeWidth = Math.max(minTree, Math.min(maxTreeAllowed, targetTree));
 
   const pairBudget = contentBudget - treeWidth;
-  const [paneWidth, chatContentMaxPx] = splitEqualPairWithBounds(
+  const [paneWidth, chatContentMaxPx] = splitWeightedPairWithBounds(
     pairBudget,
     minPane,
     paneCap,
@@ -377,8 +387,8 @@ export function computeWorkspaceProportionalExpand({
   let nextTree = 0;
   if (wideTreeActive) {
     const maxTreeForPair = Math.max(minTree, maxContentBudget - (minPane + minChat));
-    // Absolute 1 : 2.5 : 2.5 target ratio (tree = 1/6 of content budget, 40% of each main column):
-    // converges any over-wide or over-narrow sidebar to the same fixed ratio with zero drift on repeats.
+    // Directory tree = fixed 1/6 of assignable 3-col content budget (independent of prior width),
+    // so any over-wide or over-narrow sidebar converges cleanly with zero drift on repeats.
     const targetTree = Math.round(
       (maxContentBudget * WORKSPACE_EXPAND_TREE_WEIGHT) / WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM,
     );
@@ -386,7 +396,12 @@ export function computeWorkspaceProportionalExpand({
   }
 
   const pairBudget = maxContentBudget - nextTree;
-  const [nextPane, nextChat] = splitEqualPairWithBounds(
+  const idealPane = Math.round(
+    (pairBudget * WORKSPACE_EXPAND_PANE_WEIGHT) /
+      (WORKSPACE_EXPAND_PANE_WEIGHT + WORKSPACE_EXPAND_CHAT_WEIGHT),
+  );
+  const idealChat = pairBudget - idealPane;
+  const [nextPane, nextChat] = splitWeightedPairWithBounds(
     pairBudget,
     minPane,
     paneCap,
@@ -396,12 +411,14 @@ export function computeWorkspaceProportionalExpand({
 
   const targetSpanPx = nextTree + nextPane + nextChat + internalGaps;
   const gainPx = targetSpanPx - currentSpanPx;
+  const paneHitCap = nextPane >= paneCap && idealPane > paneCap;
+  const chatHitCap = nextChat >= chatCap && idealChat > chatCap;
   const stopReason =
     nextPane >= paneCap && nextChat >= chatCap && (!wideTreeActive || nextTree >= treeCap)
       ? "hard-cap"
-      : nextPane >= paneCap && nextChat > nextPane
+      : paneHitCap
         ? "pane-cap"
-        : nextChat >= chatCap && nextPane > nextChat
+        : chatHitCap
           ? "chat-cap"
           : windowMaxSpan <= totalCap
             ? "window"
