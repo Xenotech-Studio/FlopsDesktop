@@ -14,6 +14,9 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.invoke("aux:reorder-inner-tab", { conversationId, itemKey, toIndex }),
   reclaimItem: (itemKey, activateInMain = true) =>
     ipcRenderer.invoke("aux:reclaim-item", { itemKey, activateInMain }),
+  reclaimConversation: (conversationId, activateInMain = true) =>
+    ipcRenderer.invoke("aux:reclaim-conversation", { conversationId, activateInMain }),
+  iconAsset: (payload) => ipcRenderer.invoke("browser:iconAsset", payload),
   browserAction: (itemId, action, args = {}) =>
     ipcRenderer.invoke("aux:browser-action", { itemId, action, args }),
   dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),

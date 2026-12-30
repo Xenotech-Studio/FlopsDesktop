@@ -1,8 +1,12 @@
 "use strict";
 
+const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { createAuxWorkspaceState, MAIN_HOST_ID } = require("./auxWorkspaceState");
+
+const AUX_ROUTE_HASH = "aux-workspace";
+const DEFAULT_DEV_SERVER_ORIGIN = "http://localhost:4000";
 
 const DEFAULT_AUX_WIDTH = 980;
 const DEFAULT_AUX_HEIGHT = 720;
@@ -67,7 +71,7 @@ function createAuxWorkspaceManager() {
   let dragTimeoutHandle = null;
   let acceptedDropGraceHandle = null;
 
-  function expectedAuxShellPathname() {
+  function expectedStaticAuxShellPathname() {
     if (!deps?.appRoot) return "";
     try {
       return new URL(pathToFileURL(path.join(deps.appRoot, "bridge", "aux-workspace-window.html")).href).pathname;
@@ -76,12 +80,40 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  function expectedPackagedIndexPathname() {
+    if (!deps?.appRoot) return "";
+    try {
+      return new URL(pathToFileURL(path.join(deps.appRoot, "dist", "index.html")).href).pathname;
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function isAuxRouteHash(rawHash) {
+    const clean = String(rawHash || "").replace(/^#\/?/, "");
+    return clean === AUX_ROUTE_HASH;
+  }
+
   function isAuxShellUrl(rawUrl) {
-    const expected = expectedAuxShellPathname();
-    if (!expected) return false;
     try {
       const parsed = new URL(String(rawUrl || ""));
-      return parsed.protocol === "file:" && parsed.pathname === expected;
+      // 1. Packaged / built React app entry (`dist/index.html#/aux-workspace`)
+      const distPath = expectedPackagedIndexPathname();
+      if (distPath && parsed.protocol === "file:" && parsed.pathname === distPath && isAuxRouteHash(parsed.hash)) {
+        return true;
+      }
+      // 2. Development webpack-dev-server React entry (`http://localhost:4000/...#/aux-workspace`)
+      const isPackaged = Boolean(deps?.app?.isPackaged);
+      const devOrigin = String(deps?.devServerOrigin || DEFAULT_DEV_SERVER_ORIGIN);
+      if (!isPackaged && parsed.origin === devOrigin && parsed.pathname === "/" && isAuxRouteHash(parsed.hash)) {
+        return true;
+      }
+      // 3. Static HTML fallback (`bridge/aux-workspace-window.html`, used when offline/headless without dev server)
+      const staticPath = expectedStaticAuxShellPathname();
+      if (staticPath && parsed.protocol === "file:" && parsed.pathname === staticPath) {
+        return true;
+      }
+      return false;
     } catch (_e) {
       return false;
     }
@@ -534,9 +566,33 @@ function createAuxWorkspaceManager() {
       deps?.browserView?.applyBounds?.();
     });
 
-    void bw.loadFile(path.join(appRoot, "bridge", "aux-workspace-window.html"), {
-      query: { auxId, platform: process.platform, theme: isDark ? "dark" : "light" },
-    });
+    const themeName = isDark ? "dark" : "light";
+    const queryObj = { auxId, platform: process.platform, theme: themeName };
+    const distIndexPath = path.join(appRoot, "dist", "index.html");
+    const staticHtmlPath = path.join(appRoot, "bridge", "aux-workspace-window.html");
+
+    if (deps?.useStaticAuxShell === true) {
+      void bw.loadFile(staticHtmlPath, { query: queryObj });
+    } else if (deps?.app?.isPackaged) {
+      void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
+    } else {
+      const devOrigin = String(deps?.devServerOrigin || DEFAULT_DEV_SERVER_ORIGIN);
+      const qs = new URLSearchParams(queryObj).toString();
+      const devUrl = `${devOrigin}/?${qs}#/${AUX_ROUTE_HASH}`;
+      let fellBack = false;
+      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, validatedUrl, isMainFrame) => {
+        if (!isMainFrame || fellBack || bw.isDestroyed()) return;
+        if (String(validatedUrl || "").startsWith(devOrigin) && errorCode !== -3) {
+          fellBack = true;
+          if (fs.existsSync(distIndexPath)) {
+            void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
+          } else {
+            void bw.loadFile(staticHtmlPath, { query: queryObj });
+          }
+        }
+      });
+      void bw.loadURL(devUrl);
+    }
 
     return rec;
   }
@@ -689,11 +745,30 @@ function createAuxWorkspaceManager() {
     };
   }
 
+  function validateReclaim(rec) {
+    if (!rec) {
+      return { ok: false, blocked: true, reason: "item_not_in_aux", userMessage: "未找到待收回的标签页。" };
+    }
+    if (rec.kind === "cobrowser") {
+      return { ok: true };
+    }
+    // Future / unimplemented collaborative editor kinds must fail closed instead of destroying unsaved state.
+    return {
+      ok: false,
+      blocked: true,
+      reason: "lossless_reclaim_unavailable",
+      userMessage: `暂不支持将 ${rec.kind} 类型标签无损收回，已安全保留以防丢失未保存内容。`,
+    };
+  }
+
   function reclaimItemToMain({ kind, itemId, itemKey, activateInMain = true } = {}) {
     const existing = itemKey
       ? Object.values(state.getGlobalSnapshot().placements).find((p) => p.itemKey === itemKey)
       : state.getItemPlacement(kind, itemId);
     if (!existing) return { ok: false, reason: "item_not_in_aux" };
+
+    const reclaimCheck = validateReclaim(existing);
+    if (!reclaimCheck.ok) return reclaimCheck;
 
     // Ensure main window exists so reclaimed page never becomes a headless orphan!
     if (!getMainWindow()) {
@@ -733,6 +808,60 @@ function createAuxWorkspaceManager() {
     });
 
     return { ok: true, ...res };
+  }
+
+  function reclaimConversationToMain({ auxWindowId, conversationId, activateInMain = true } = {}) {
+    const auxId = String(auxWindowId || "").trim();
+    const convId = String(conversationId || "").trim();
+    if (!auxId || !convId) {
+      return { ok: false, reason: "invalid_args", reclaimed: [], blockedItems: [] };
+    }
+    const auxSnapBefore = state.getAuxWindowSnapshot(auxId);
+    if (!auxSnapBefore || !auxSnapBefore.conversations.some((c) => c.conversationId === convId)) {
+      return { ok: false, reason: "conversation_not_in_aux", reclaimed: [], blockedItems: [] };
+    }
+
+    if (!getMainWindow()) {
+      ensureMainWindowAvailable();
+    }
+
+    const res = state.reclaimConversationInAux(auxId, convId, {
+      canReclaimItem: validateReclaim,
+    });
+    if (!res.reclaimed?.length && res.blocked) {
+      return res;
+    }
+
+    for (const emptyId of res.emptiedAuxWindowIds || []) {
+      destroyAuxBrowserWindow(emptyId);
+    }
+
+    const reclaimed = res.reclaimed || [];
+    if (reclaimed.length > 0) {
+      if (activateInMain && deps?.browserView?.execCommand) {
+        const preferred =
+          reclaimed.find((r) => r.itemKey === res.previousActiveItemKey && r.kind === "cobrowser") ||
+          reclaimed.find((r) => r.kind === "cobrowser");
+        if (preferred) {
+          void deps.browserView
+            .execCommand(
+              "tab.activate",
+              { id: preferred.itemId },
+              { origin: "user", conversationId: preferred.ownerConversationId },
+            )
+            .catch(() => {});
+        }
+      }
+      deps?.browserView?.applyBounds?.();
+      broadcastAllAuxSnapshots();
+      broadcastGlobalStateToMain({
+        reclaimedItems: reclaimed,
+        activateInMain: Boolean(activateInMain),
+        reclaimReason: "user-reclaim-conversation",
+      });
+    }
+
+    return res;
   }
 
   function syncActiveConversation({ conversationId, sourceWindowId = MAIN_HOST_ID, userInitiated = true } = {}) {
@@ -1323,6 +1452,31 @@ function createAuxWorkspaceManager() {
       });
     });
 
+    // Aux window can reclaim ALL items of a held conversation in THIS aux window back to main.
+    ipcMain.handle("aux:reclaim-conversation", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      const cid = String(payload?.conversationId || "").trim();
+      if (!cid) return { ok: false, error: "invalid_conversation_id" };
+      if (auxId) {
+        const snap = state.getAuxWindowSnapshot(auxId);
+        const holdsConv = Boolean(snap?.conversations?.some((c) => c.conversationId === cid));
+        if (!holdsConv) return { ok: false, error: "forbidden_conversation_not_in_aux" };
+        return reclaimConversationToMain({
+          auxWindowId: auxId,
+          conversationId: cid,
+          activateInMain: payload?.activateInMain !== false,
+        });
+      }
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      const targetAuxId = String(payload?.auxWindowId || "").trim();
+      if (!targetAuxId) return { ok: false, error: "invalid_aux_window_id" };
+      return reclaimConversationToMain({
+        auxWindowId: targetAuxId,
+        conversationId: cid,
+        activateInMain: payload?.activateInMain !== false,
+      });
+    });
+
     // Main-window ONLY (or aux focusing itself).
     ipcMain.handle("aux:focus-window", (event, payload) => {
       const reqId = String(payload?.auxWindowId || "").trim();
@@ -1534,6 +1688,7 @@ function createAuxWorkspaceManager() {
     registerIpcHandlers,
     detachOrMoveItem,
     reclaimItemToMain,
+    reclaimConversationToMain,
     syncActiveConversation,
     acceptExternalDropOnAux,
     acceptReclaimDropOnMain,

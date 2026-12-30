@@ -311,3 +311,165 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser-tab/.cobrowser-addressbar classes and downward-arrow reclaim actions", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const lucide = require("lucide-react");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://localhost:4000/?auxId=aux-1&platform=darwin&theme=light#/aux-workspace",
+  });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  const calls = { reclaimItem: [], reclaimConv: [], syncConv: [], browserAction: [] };
+  dom.window.flopsAuxWindow = {
+    platform: "darwin",
+    ready: () =>
+      Promise.resolve({
+        ok: true,
+        state: {
+          auxWindowId: "aux-1",
+          activeConversationId: "conv-A",
+          displayedConversationId: "conv-A",
+          displayMode: "active",
+          showConversationBar: true,
+          conversations: [
+            { conversationId: "conv-A", title: "对话 A", itemCount: 2, active: true },
+            { conversationId: "conv-B", title: "对话 B", itemCount: 1, active: false },
+          ],
+          items: [
+            {
+              itemKey: "cobrowser:win-a1",
+              kind: "cobrowser",
+              itemId: "win-a1",
+              ownerConversationId: "conv-A",
+              title: "Page A1",
+              url: "https://a1.example",
+              meta: { canGoBack: true, canGoForward: false, loading: false, devtoolsOpen: false },
+            },
+          ],
+          activeItemKey: "cobrowser:win-a1",
+          presentedItemKey: "cobrowser:win-a1",
+        },
+      }),
+    onState: () => () => {},
+    onDragState: () => () => {},
+    onThemeChanged: () => () => {},
+    onMaximizedState: () => () => {},
+    setViewportBounds: () => Promise.resolve({ ok: true }),
+    syncConversation: (cid) => { calls.syncConv.push(cid); return Promise.resolve({ ok: true }); },
+    selectInnerTab: () => Promise.resolve({ ok: true }),
+    reclaimItem: (key, activate) => { calls.reclaimItem.push({ key, activate }); return Promise.resolve({ ok: true }); },
+    reclaimConversation: (cid, activate) => { calls.reclaimConv.push({ cid, activate }); return Promise.resolve({ ok: true }); },
+    browserAction: (id, action, args) => { calls.browserAction.push({ id, action, args }); return Promise.resolve({ ok: true }); },
+  };
+
+  function compileCjs(relPath) {
+    const abs = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", relPath);
+    return babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: [["@babel/preset-react", { runtime: "classic" }]],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+  }
+
+  const sharedMod = { exports: {} };
+  new Function("require", "module", "exports", compileCjs("src/components/CobrowserChromeShared.jsx"))(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "lucide-react") return lucide;
+      if (id.endsWith("CobrowserTabIcon.jsx")) return { __esModule: true, default: () => React.createElement("span", { className: "cobrowser-tab-site-icon" }) };
+      return require(id);
+    },
+    sharedMod,
+    sharedMod.exports,
+  );
+
+  const auxRootMod = { exports: {} };
+  new Function("require", "module", "exports", compileCjs("src/components/AuxWorkspaceWindowRoot.jsx"))(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "lucide-react") return lucide;
+      if (id.endsWith("CobrowserChromeShared.jsx")) return sharedMod.exports;
+      if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
+      if (id.endsWith(".css")) return {};
+      return require(id);
+    },
+    auxRootMod,
+    auxRootMod.exports,
+  );
+
+  const AuxWorkspaceWindowRoot = auxRootMod.exports.default;
+  const { CobrowserTabItem } = sharedMod.exports;
+  const root = createRoot(dom.window.document.getElementById("root"));
+
+  try {
+    // 1. Verify main-window default CobrowserTabItem still renders <X> close button (not downward arrow)
+    await act(async () => {
+      root.render(React.createElement(CobrowserTabItem, { label: "Main Tab", active: true, onClose: () => {} }));
+    });
+    const mainTabCloseSvg = dom.window.document.querySelector(".browser-tab-close svg");
+    assert.ok(mainTabCloseSvg && mainTabCloseSvg.classList.contains("lucide-x"), "main window CobrowserTabItem keeps X close icon");
+
+    // 2. Verify AuxWorkspaceWindowRoot uses exact shared classes & downward-arrow reclaim icons on BOTH Layer 1 & Layer 2!
+    await act(async () => {
+      root.render(React.createElement(AuxWorkspaceWindowRoot));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(dom.window.document.querySelector(".cowriter-doc-pane.left-pane-placeholder--cobrowser"), "uses exact main CoBrowser pane wrapper");
+    assert.ok(dom.window.document.querySelector(".cobrowser-bar .browser-tab.is-active"), "uses exact shared .cobrowser-bar .browser-tab");
+    assert.ok(dom.window.document.querySelector(".browser-addressbar.cobrowser-addressbar .browser-address-input"), "uses exact shared .cobrowser-addressbar");
+
+    const innerReclaimBtn = dom.window.document.querySelector("#inner-tabs .browser-tab-close");
+    const innerIcon = innerReclaimBtn?.querySelector("svg");
+    assert.ok(innerIcon && innerIcon.classList.contains("lucide-arrow-down-to-line"), "Layer-2 aux tab uses downward arrow reclaim icon (NOT Enter)");
+    await act(async () => {
+      innerReclaimBtn.click();
+    });
+    assert.deepEqual(calls.reclaimItem, [{ key: "cobrowser:win-a1", activate: true }]);
+
+    const convReclaimBtn = dom.window.document.querySelector('[data-reclaim-conversation-id="conv-A"]');
+    const convIcon = convReclaimBtn?.querySelector("svg");
+    assert.ok(convIcon && convIcon.classList.contains("lucide-arrow-down-to-line"), "Layer-1 conversation tab uses downward arrow reclaim icon");
+    await act(async () => {
+      convReclaimBtn.click();
+    });
+    assert.deepEqual(calls.reclaimConv, [{ cid: "conv-A", activate: true }]);
+    assert.equal(calls.syncConv.length, 0, "clicking reclaim button on conv tab must stopPropagation and NOT trigger syncConv");
+
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+  }
+});

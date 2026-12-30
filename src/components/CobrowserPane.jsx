@@ -55,6 +55,7 @@ import {
   tabDragSession,
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
+import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
 
 let relayTimingSequence = 0;
 
@@ -5167,59 +5168,64 @@ function OrdinaryCobrowserPane({
                 // Mac, not of the shared cloud identity. A peer may own and
                 // play the same identity without making this machine audible.
                 const localAudioTab = localTab;
-                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
-                  data-cobrowser-tab={shared.shared_tab_id}
-                  draggable={!shared.optimistic}
-                  onDragStart={(e) => {
-                    const id = `shared:${shared.shared_tab_id}`;
-                    const liveLocal = targetDeviceId === localDeviceId
-                      ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id) || null
-                      : null;
-                    const refDesc = onInsertRef && liveLocal
-                      ? buildBrowserTabRefDescriptor(
-                          {
-                            ...liveLocal,
-                            title: liveLocal.title || shared.title || shared.canonical_url,
-                            url: liveLocal.url || shared.canonical_url,
-                          },
-                          targetDeviceId || localDeviceId,
-                        )
-                      : null;
-                    startBrowserTabDrag(e, id, refDesc, {
-                      localId: liveLocal?.id || "",
-                      ownerConversationId: liveLocal?.ownerConversationId || myGroupKey,
-                      title: sharedLabel,
-                      url: liveLocal?.url || shared.canonical_url || "",
-                      eligible: Boolean(liveLocal?.id),
-                      blockedReason: liveLocal?.id
-                        ? ""
-                        : "该共享标签目前在本机尚未打开存活页面，已阻止拖出以避免新建副本。",
-                    });
-                  }}
-                  onDragEnd={clearDrag}
-                  onClick={() => selectSharedTab(shared)}
-                  onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
-                  title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
-                  {localTab ? <CobrowserTabIcon local newtab={localTab.special === "newtab"} loading={localTab.loading}
+                const sharedSelected = !activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, sharedTabId: shared.shared_tab_id });
+                const sharedIcon = localTab ? (
+                  <CobrowserTabIcon local newtab={localTab.special === "newtab"} loading={localTab.loading}
                     urls={localTab.faviconUrls || []} pageUrl={localTab.url || shared.canonical_url}
                     scopeEpoch={localTab.iconScopeEpoch} windowId={localTab.id} docSeq={localTab.iconDocSeq} />
-                    : targetDeviceId === localDeviceId && (local || !(shared.instances || []).length)
-                      ? <CobrowserTabIcon local newtab={shared.canonical_url === "flops://newtab"} loading={false}
-                        urls={[]} pageUrl={shared.canonical_url || ""} cacheOnly />
-                      : <Globe size={14} aria-hidden />}
-                  <span className="browser-tab-label">{sharedLabel}</span>
-                  {localAudioTab?.special !== "newtab" && localAudioTab?.dictationMuted ? (
-                    <span className="browser-tab-audible" role="img" aria-label="听写期间暂时静音" title="听写期间暂时静音，结束后恢复声音">
-                      <VolumeX size={16} strokeWidth={2} aria-hidden="true" />
-                    </span>
-                  ) : localAudioTab?.special !== "newtab" && localAudioTab?.audible ? (
-                    <span className="browser-tab-audible" role="img" aria-label="正在播放声音" title="正在播放声音">
-                      <Volume2 size={16} strokeWidth={2} aria-hidden="true" />
-                    </span>
-                  ) : null}
-                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTabs([shared], { presentProgress: false }); }}
-                    title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
-                </div>;
+                ) : targetDeviceId === localDeviceId && (local || !(shared.instances || []).length) ? (
+                  <CobrowserTabIcon local newtab={shared.canonical_url === "flops://newtab"} loading={false}
+                    urls={[]} pageUrl={shared.canonical_url || ""} cacheOnly />
+                ) : (
+                  <Globe size={14} aria-hidden />
+                );
+                return (
+                  <CobrowserTabItem
+                    key={shared.presentationKey || shared.shared_tab_id}
+                    tabId={shared.shared_tab_id}
+                    className="browser-tab--shared"
+                    label={sharedLabel}
+                    active={sharedSelected}
+                    dragging={dragTabId === `shared:${shared.shared_tab_id}`}
+                    draggable={!shared.optimistic}
+                    icon={sharedIcon}
+                    dictationMuted={Boolean(localAudioTab?.special !== "newtab" && localAudioTab?.dictationMuted)}
+                    audible={Boolean(localAudioTab?.special !== "newtab" && localAudioTab?.audible)}
+                    title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}
+                    closeTitle="删除共享标签"
+                    closeAriaLabel="删除共享标签"
+                    onDragStart={(e) => {
+                      const id = `shared:${shared.shared_tab_id}`;
+                      const liveLocal = targetDeviceId === localDeviceId
+                        ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id) || null
+                        : null;
+                      const refDesc = onInsertRef && liveLocal
+                        ? buildBrowserTabRefDescriptor(
+                            {
+                              ...liveLocal,
+                              title: liveLocal.title || shared.title || shared.canonical_url,
+                              url: liveLocal.url || shared.canonical_url,
+                            },
+                            targetDeviceId || localDeviceId,
+                          )
+                        : null;
+                      startBrowserTabDrag(e, id, refDesc, {
+                        localId: liveLocal?.id || "",
+                        ownerConversationId: liveLocal?.ownerConversationId || myGroupKey,
+                        title: sharedLabel,
+                        url: liveLocal?.url || shared.canonical_url || "",
+                        eligible: Boolean(liveLocal?.id),
+                        blockedReason: liveLocal?.id
+                          ? ""
+                          : "该共享标签目前在本机尚未打开存活页面，已阻止拖出以避免新建副本。",
+                      });
+                    }}
+                    onDragEnd={clearDrag}
+                    onClick={() => selectSharedTab(shared)}
+                    onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
+                    onClose={() => void deleteSharedTabs([shared], { presentProgress: false })}
+                  />
+                );
               }),
               /* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。
                   没有「本地浏览器的标签」和「远程浏览器的标签」两个物种之分 —— 系统本身也不区分
@@ -5255,12 +5261,9 @@ function OrdinaryCobrowserPane({
                 // 刚由本人点＋建出来的那一格：从收拢态展开（见 openingTabs；值 = 目标宽度）。
                 // 关闭优先于打开——同一格不可能同时开合，真撞上了以"正在离开"为准。
                 const opening = closing ? 0 : openingTabs.get(t.globalId) || 0;
-                const cls = [
-                  "browser-tab",
-                  selected ? "is-active" : "",
+                const extraCls = [
                   sleeping ? "browser-tab--sleeping" : "",
                   agentHere ? "browser-tab--agent-active" : "",
-                  dragTabId === t.globalId ? "browser-tab--dragging" : "",
                   closing ? "browser-tab--closing" : "",
                   opening ? "browser-tab--opening" : "",
                 ]
@@ -5270,10 +5273,13 @@ function OrdinaryCobrowserPane({
                 const auxPlaced = t.localId ? auxPlacementForLocalId(t.localId) : null;
                 const state = auxPlaced ? "已在独立辅助窗口打开（点击聚焦，右键可收回主窗口）" : t.special === "newtab" && !localCanHostBrowser ? "本机浏览器执行端不可用" : sleeping ? "未加载，点击加载" : agentHere ? "Agent 正在用这个标签页，点一下过去看" : "";
                 return (
-                  <div
+                  <CobrowserTabItem
                     key={t.key}
-                    className={cls}
-                    data-cobrowser-tab={t.globalId}
+                    tabId={t.globalId}
+                    className={extraCls}
+                    label={t.title || UNTITLED_LABEL}
+                    active={selected}
+                    dragging={dragTabId === t.globalId}
                     // 开合动画的宽度端点（都由 JS 现量：CSS 插值不了 auto，也算不出 flex 的分配结果）。
                     // 关：起点 = 点叉那刻的实际宽度，收到 0；开：终点 = 现存标签的宽度，从 0 长过去。
                     style={
@@ -5284,6 +5290,23 @@ function OrdinaryCobrowserPane({
                           : undefined
                     }
                     draggable
+                    iconProps={{
+                      local: nearby && targetDeviceId === localDeviceId,
+                      newtab: t.special === "newtab",
+                      loading: nearby && targetDeviceId === localDeviceId ? t.loading : false,
+                      urls: nearby && targetDeviceId === localDeviceId && t.live ? t.faviconUrls : [],
+                      pageUrl: t.url,
+                      cacheOnly: nearby && targetDeviceId === localDeviceId && !t.live,
+                      scopeEpoch: t.iconScopeEpoch,
+                      windowId: nearby && targetDeviceId === localDeviceId && t.live ? t.localId : "",
+                      docSeq: t.iconDocSeq,
+                    }}
+                    agentHere={agentHere}
+                    dictationMuted={Boolean(nearby && t.special !== "newtab" && t.dictationMuted)}
+                    audible={Boolean(nearby && t.special !== "newtab" && t.audible)}
+                    title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
+                    closeTitle="关闭标签页"
+                    closeAriaLabel="关闭标签页"
                     onDragStart={(e) => {
                       const refDesc = onInsertRef
                         ? buildBrowserTabRefDescriptor(t, targetDeviceId || localDeviceId)
@@ -5311,46 +5334,8 @@ function OrdinaryCobrowserPane({
                       const r = e.currentTarget.getBoundingClientRect();
                       setTabMenu({ tab: t, placement: { top: r.bottom + 2, left: r.left } });
                     }}
-                    title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
-                  >
-                    <CobrowserTabIcon
-                      local={nearby && targetDeviceId === localDeviceId}
-                      newtab={t.special === 'newtab'}
-                      loading={nearby && targetDeviceId === localDeviceId ? t.loading : false}
-                      urls={nearby && targetDeviceId === localDeviceId && t.live ? t.faviconUrls : []}
-                      pageUrl={t.url}
-                      cacheOnly={nearby && targetDeviceId === localDeviceId && !t.live}
-                      scopeEpoch={t.iconScopeEpoch}
-                      windowId={nearby && targetDeviceId === localDeviceId && t.live ? t.localId : ''}
-                      docSeq={t.iconDocSeq}
-                    />
-                    {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
-                    {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
-                        是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}
-                    <span className="browser-tab-label">{t.title || UNTITLED_LABEL}</span>
-                    {nearby && t.special !== 'newtab' && t.dictationMuted ? (
-                      <span className="browser-tab-audible" role="img" aria-label="听写期间暂时静音" title="听写期间暂时静音，结束后恢复声音">
-                        <VolumeX size={16} strokeWidth={2} aria-hidden="true" />
-                      </span>
-                    ) : nearby && t.special !== 'newtab' && t.audible ? (
-                      <span className="browser-tab-audible" role="img" aria-label="正在播放声音" title="正在播放声音">
-                        <Volume2 size={16} strokeWidth={2} aria-hidden="true" />
-                      </span>
-                    ) : null}
-
-                    <button
-                      type="button"
-                      className="browser-tab-close"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onTabClose(t);
-                      }}
-                      title="关闭标签页"
-                      aria-label="关闭标签页"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
+                    onClose={() => void onTabClose(t)}
+                  />
                 );
               })].sort((a, b) => (railOrder.get(String(a.key)) ?? Number.MAX_SAFE_INTEGER) - (railOrder.get(String(b.key)) ?? Number.MAX_SAFE_INTEGER))}
               {internalTabs.map((item) => {
@@ -5415,61 +5400,27 @@ function OrdinaryCobrowserPane({
         </div>
       </div>
 
-      {/* 地址栏 + 接管状态 */}
-      <div className="browser-addressbar cobrowser-addressbar">
-        <button
-          type="button"
-          className="browser-nav-btn"
-          disabled={!navState.canGoBack}
-          onClick={() => navAction("back")}
-          title="后退"
-          aria-label="后退"
-        >
-          <ArrowLeft size={16} />
-        </button>
-        <button
-          type="button"
-          className="browser-nav-btn"
-          disabled={!navState.canGoForward}
-          onClick={() => navAction("forward")}
-          title="前进"
-          aria-label="前进"
-        >
-          <ArrowRight size={16} />
-        </button>
-        {/* ⇧点击 = 强制刷新（忽略缓存），对齐 ⇧⌘R；停止加载是独立常规按钮，不依赖加载时长。
-            键盘 ⌘R / ⇧⌘R 由主进程 before-input-event 直接落在网页 view 上，不经这里。 */}
-        <button
-          type="button"
-          className={`browser-nav-btn cobrowser-reload-btn${reloadPressed ? " is-pressed" : ""}`}
-          onClick={(e) => pressReload(e.shiftKey)}
-          title={RELOAD_HINT}
-          aria-label="刷新"
-          aria-pressed={reloadPressed ? "true" : "false"}
-        >
-          <RotateCw size={16} />
-        </button>
-        <button type="button" className="browser-nav-btn" title="停止加载" aria-label="停止加载"
-          disabled={!!activeInternalTab || (!activeTab?.navigation?.loading && !activeTab?.loading)} onClick={() => navAction('stop')}><X size={16} /></button>
-        <form
-          className="browser-address-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            go(addressInput.submit());
-          }}
-        >
-          <input
-            className="browser-address-input"
-            value={address}
-            placeholder="输入网址或搜索内容"
-            onChange={(e) => addressInput.edit(e.target.value)}
-            onFocus={(e) => {
-              addressInput.edit(address);
-              e.target.select();
-            }}
-            onBlur={addressInput.blur}
-            spellCheck={false}
-          />
+      {/* 地址栏 + 接管状态（与独立辅助窗口共用 CobrowserAddressBar 单源组件） */}
+      <CobrowserAddressBar
+        canGoBack={Boolean(navState.canGoBack)}
+        canGoForward={Boolean(navState.canGoForward)}
+        canStop={Boolean(!activeInternalTab && (activeTab?.navigation?.loading || activeTab?.loading))}
+        reloadPressed={reloadPressed}
+        reloadTitle={RELOAD_HINT}
+        onBack={() => navAction("back")}
+        onForward={() => navAction("forward")}
+        onReload={(hard) => pressReload(hard)}
+        onStop={() => navAction("stop")}
+        address={address}
+        placeholder="输入网址或搜索内容"
+        onAddressChange={(val) => addressInput.edit(val)}
+        onAddressFocus={(e) => {
+          addressInput.edit(address);
+          e.target.select();
+        }}
+        onAddressBlur={addressInput.blur}
+        onAddressSubmit={() => go(addressInput.submit())}
+        addressSuffix={
           <button ref={bookmarkBtnRef} type="button"
             className={`browser-nav-btn browser-address-star${bookmarked ? " is-bookmarked" : ""}`}
             aria-label={bookmarked ? "编辑收藏" : "添加收藏"} aria-pressed={bookmarked} aria-haspopup="dialog"
@@ -5478,87 +5429,82 @@ function OrdinaryCobrowserPane({
             disabled={!!activeInternalTab || !activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
             <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
           </button>
-        </form>
-        {forwardedDevPage ? <button type="button" className="cobrowser-control-btn" disabled={forwardOpenBusy}
-          onClick={() => void openThroughForward()} title="仅在点击后按源设备与已授权导出匹配并建立连接">
-          <Cable size={13}/><span>{forwardOpenBusy ? '正在连接…' : '通过转发打开'}</span>
-        </button> : null}
-        {/* 「视图跟随 Agent」开关（原来这个位置是「接管 / 交还」）。**它只管视图，不拦 agent**：
-            开 = agent 读/查/跳转/开新标签，这一列都跟着切过去；
-            关 = 你浏览你的，agent 在后台标签里做它的（新标签在未选中状态打开）。
-            per-对话，默认开；主进程权威 + 本机落盘（cobrowser-follow.json）。
-
-            **文案写的是"当前是什么状态"，不是"点了会怎样"** —— 这是刻意的。此前写作
-            「跟随 Agent」/「不跟随」，读起来像个动作标签（"点我去跟随"），于是光看按钮
-            分不清此刻究竟跟没跟；两个状态还得靠图标细节去认。现在两句都是进行时的状态
-            陈述（"正在…中"），一眼就是答案，要不要点则交给 tooltip 说明。 */}
-        <button
-          type="button"
-          className={`cobrowser-control-btn ${followAgent ? "cobrowser-control-btn--follow-on" : "cobrowser-control-btn--follow-off"}`}
-          onClick={onToggleFollow}
-          aria-pressed={followAgent}
-          title={
-            followAgent
-              ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这一列就跟着切过去。\n点一下改为静默浏览：你看你的，它在后台标签页里做它的。"
-              : "静默浏览中：你浏览自己的页面，Agent 在后台标签页里做它的事（它新开的标签不会打断你，只在标签条上点一个小点）。\n点一下改为跟随它。"
-          }
-        >
-          {followAgent ? (
-            <LocateFixed size={13} strokeWidth={2} aria-hidden />
-          ) : (
-            <LocateOff size={13} strokeWidth={2} aria-hidden />
-          )}
-          <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
-        </button>
-        <CocoderPortIndicator visible={paneActive} className="cobrowser-port-forward-indicator" showAllDevices />
-        {!isCross && proxyState.buttonEnabled ? (
-          <button
-            ref={proxyBtnRef}
-            type="button"
-            className="browser-nav-btn"
-            aria-label="代理"
-            aria-haspopup="menu"
-            title={`代理：${proxyModeLabel}`}
-            onClick={() => void onProxyClick()}
-            style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
-          >
-            <Network size={16} />
-            {proxyOn ? (
-              <span
-                aria-hidden
-                style={{
-                  position: "absolute",
-                  right: 4,
-                  bottom: 4,
-                  width: 6,
-                  height: 6,
-                  borderRadius: 999,
-                  background: "#1a73e8",
-                }}
-              />
+        }
+        trailingControls={
+          <>
+            {forwardedDevPage ? <button type="button" className="cobrowser-control-btn" disabled={forwardOpenBusy}
+              onClick={() => void openThroughForward()} title="仅在点击后按源设备与已授权导出匹配并建立连接">
+              <Cable size={13}/><span>{forwardOpenBusy ? '正在连接…' : '通过转发打开'}</span>
+            </button> : null}
+            <button
+              type="button"
+              className={`cobrowser-control-btn ${followAgent ? "cobrowser-control-btn--follow-on" : "cobrowser-control-btn--follow-off"}`}
+              onClick={onToggleFollow}
+              aria-pressed={followAgent}
+              title={
+                followAgent
+                  ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这一列就跟着切过去。\n点一下改为静默浏览：你看你的，它在后台标签页里做它的。"
+                  : "静默浏览中：你浏览自己的页面，Agent 在后台标签页里做它的事（它新开的标签不会打断你，只在标签条上点一个小点）。\n点一下改为跟随它。"
+              }
+            >
+              {followAgent ? (
+                <LocateFixed size={13} strokeWidth={2} aria-hidden />
+              ) : (
+                <LocateOff size={13} strokeWidth={2} aria-hidden />
+              )}
+              <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
+            </button>
+            <CocoderPortIndicator visible={paneActive} className="cobrowser-port-forward-indicator" showAllDevices />
+            {!isCross && proxyState.buttonEnabled ? (
+              <button
+                ref={proxyBtnRef}
+                type="button"
+                className="browser-nav-btn"
+                aria-label="代理"
+                aria-haspopup="menu"
+                title={`代理：${proxyModeLabel}`}
+                onClick={() => void onProxyClick()}
+                style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
+              >
+                <Network size={16} />
+                {proxyOn ? (
+                  <span
+                    aria-hidden
+                    style={{
+                      position: "absolute",
+                      right: 4,
+                      bottom: 4,
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      background: "#1a73e8",
+                    }}
+                  />
+                ) : null}
+              </button>
             ) : null}
-          </button>
-        ) : null}
-        <button type="button" className="browser-nav-btn" aria-label="密码与通行密钥管理"
-          aria-pressed={activeInternalTab?.kind === "passwords"}
-          title={isCross && !activeInternalTab ? "请在页面所在设备打开密码与通行密钥库" : "密码与通行密钥管理"}
-          disabled={(isCross && !activeInternalTab) || !managementBridge}
-          onClick={() => openInternalTab({ kind: "passwords", ...(!activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}) })}><KeyRound size={16} /></button>
-        <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
-          onClick={() => void onBookmarkListClick()}><LibraryBig size={16} /></button>
-        <button
-          ref={moreBtnRef}
-          type="button"
-          className="browser-nav-btn cobrowser-more-btn"
-          aria-label="更多"
-          aria-haspopup="menu"
-          aria-expanded={!!moreMenu}
-          title="更多"
-          onClick={() => void onMoreClick()}
-        >
-          <MoreVertical size={16} />
-        </button>
-      </div>
+            <button type="button" className="browser-nav-btn" aria-label="密码与通行密钥管理"
+              aria-pressed={activeInternalTab?.kind === "passwords"}
+              title={isCross && !activeInternalTab ? "请在页面所在设备打开密码与通行密钥库" : "密码与通行密钥管理"}
+              disabled={(isCross && !activeInternalTab) || !managementBridge}
+              onClick={() => openInternalTab({ kind: "passwords", ...(!activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}) })}><KeyRound size={16} /></button>
+            <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
+              onClick={() => void onBookmarkListClick()}><LibraryBig size={16} /></button>
+            <button
+              ref={moreBtnRef}
+              type="button"
+              className="browser-nav-btn cobrowser-more-btn"
+              aria-label="更多"
+              aria-haspopup="menu"
+              aria-expanded={!!moreMenu}
+              title="更多"
+              onClick={() => void onMoreClick()}
+            >
+              <MoreVertical size={16} />
+            </button>
+          </>
+        }
+      />
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}

@@ -1,0 +1,700 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDownToLine, Code2 } from "lucide-react";
+import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
+import CobrowserDialog from "./CobrowserDialog.jsx";
+import "./AuxWorkspaceWindowRoot.css";
+
+function getInitialQueryParams() {
+  try {
+    const params = new URLSearchParams(window.location.search || "");
+    return {
+      platform: params.get("platform") || window.flopsAuxWindow?.platform || "",
+      theme: params.get("theme") === "dark" ? "dark" : "light",
+    };
+  } catch (_e) {
+    return {
+      platform: window.flopsAuxWindow?.platform || "",
+      theme: "light",
+    };
+  }
+}
+
+function getActiveItem(state) {
+  if (!state || state.displayMode !== "active") return null;
+  const items = Array.isArray(state.items) ? state.items : [];
+  return items.find((i) => i.itemKey === state.activeItemKey) || items[0] || null;
+}
+
+function formatAddressUrl(raw) {
+  const s = String(raw || "");
+  if (!s || s === "about:blank" || s === "flops://newtab") return "";
+  return s;
+}
+
+/**
+ * Real React root for Auxiliary Workspace Windows (`#/aux-workspace`).
+ *
+ * Shares the EXACT `.cowriter-doc-pane.left-pane-placeholder--cobrowser`,
+ * `.cobrowser-bar`, `CobrowserTabItem`, `CobrowserAddressBar`, and `CobrowserDialog`
+ * components and stylesheets (`src/app.css`, `src/cowriter-desktop.css`, `src/theme-desktop.css`)
+ * with main window's `CobrowserPane` so visual styling stays 100% single-source.
+ */
+export default function AuxWorkspaceWindowRoot() {
+  const aux = typeof window !== "undefined" ? window.flopsAuxWindow : null;
+  const initMeta = useMemo(() => getInitialQueryParams(), []);
+  const platform = initMeta.platform;
+  const isDarwin = platform === "darwin";
+  const isWin32 = platform === "win32";
+
+  const [auxState, setAuxState] = useState(null);
+  const [externalDrag, setExternalDrag] = useState(null);
+  const [dropOver, setDropOver] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const [navNotice, setNavNotice] = useState("");
+  const [addressDraft, setAddressDraft] = useState("");
+  const [editingAddress, setEditingAddress] = useState(false);
+  const [reloadPressed, setReloadPressed] = useState(false);
+  const [draggingItemKey, setDraggingItemKey] = useState("");
+
+  const viewportRef = useRef(null);
+  const noticeTimerRef = useRef(null);
+  const reloadTimerRef = useRef(null);
+  const auxStateRef = useRef(null);
+  auxStateRef.current = auxState;
+  const externalDragRef = useRef(null);
+  externalDragRef.current = externalDrag;
+
+  // Source-window drag tracking for aux -> main / aux -> aux2 / same-window reorder
+  const activeDragTokenRef = useRef(0);
+  const activeDragIdRef = useRef("");
+  const activeDragItemKeyRef = useRef("");
+  const activeDragStartPromiseRef = useRef(null);
+  const dropSettledInSelfRef = useRef(false);
+  const dragCancelledInSelfRef = useRef(false);
+
+  const showNavNotice = useCallback((msg) => {
+    const text = String(msg || "").trim();
+    if (!text) return;
+    setNavNotice(text);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNavNotice("");
+    }, 3600);
+  }, []);
+
+  // Theme sync with main window (drives html[data-theme="dark"] rules in app.css/theme-desktop.css)
+  useEffect(() => {
+    document.documentElement.dataset.theme = initMeta.theme;
+    if (!aux?.onThemeChanged) return undefined;
+    return aux.onThemeChanged((payload) => {
+      document.documentElement.dataset.theme = payload?.theme === "dark" ? "dark" : "light";
+    });
+  }, [aux, initMeta.theme]);
+
+  // Windows maximize state sync
+  useEffect(() => {
+    if (!isWin32 || !aux) return undefined;
+    void aux.windowGetMaximized?.().then((res) => {
+      setMaximized(Boolean(res?.isMaximized));
+    }).catch(() => {});
+    return aux.onMaximizedState?.((payload) => {
+      setMaximized(Boolean(payload?.isMaximized));
+    });
+  }, [aux, isWin32]);
+
+  // Subscribe to main-process aux state + cross-window drag state
+  useEffect(() => {
+    if (!aux) return undefined;
+    let alive = true;
+    const offState = aux.onState?.((nextState) => {
+      if (alive) setAuxState(nextState);
+    });
+    const offDrag = aux.onDragState?.((payload) => {
+      if (!alive) return;
+      const d = payload?.active && payload?.drag ? payload.drag : null;
+      const curAuxId = auxStateRef.current?.auxWindowId || "";
+      if (d && d.sourceWindowId !== curAuxId) {
+        setExternalDrag(d);
+      } else {
+        setExternalDrag(null);
+        setDropOver(false);
+      }
+    });
+    void aux.ready?.().then((res) => {
+      if (alive && res?.ok && res.state) {
+        setAuxState(res.state);
+      }
+    }).catch(() => {});
+    return () => {
+      alive = false;
+      offState?.();
+      offDrag?.();
+    };
+  }, [aux]);
+
+  // Escape cancels an in-flight drag initiated from this aux window
+  useEffect(() => {
+    if (!aux) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && (activeDragItemKeyRef.current || activeDragIdRef.current)) {
+        dragCancelledInSelfRef.current = true;
+        const p = activeDragStartPromiseRef.current;
+        const knownId = activeDragIdRef.current;
+        void Promise.resolve(p)
+          .then((res) => aux.dragCancel(res?.dragSession?.dragId || knownId || "", { reason: "immediate" }))
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [aux]);
+
+  // Document-level HTML5 drop acceptance for external drags (keeps compatibility with document drop dispatch)
+  useEffect(() => {
+    if (!aux) return undefined;
+    const onDocDragOver = (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = externalDragRef.current ? "move" : "none";
+      }
+      if (externalDragRef.current) setDropOver(true);
+    };
+    const onDocDragLeave = (e) => {
+      if (!e.relatedTarget || e.relatedTarget === document.documentElement) {
+        setDropOver(false);
+      }
+    };
+    const onDocDrop = (e) => {
+      const ext = externalDragRef.current;
+      if (!ext) return;
+      e.preventDefault();
+      setExternalDrag(null);
+      setDropOver(false);
+      void aux.acceptExternalDrop?.(ext.dragId).then((res) => {
+        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+      });
+    };
+    document.addEventListener("dragover", onDocDragOver);
+    document.addEventListener("dragleave", onDocDragLeave);
+    document.addEventListener("drop", onDocDrop);
+    return () => {
+      document.removeEventListener("dragover", onDocDragOver);
+      document.removeEventListener("dragleave", onDocDragLeave);
+      document.removeEventListener("drop", onDocDrop);
+    };
+  }, [aux, showNavNotice]);
+
+  useEffect(() => () => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+  }, []);
+
+  const activeItem = useMemo(() => getActiveItem(auxState), [auxState]);
+  const activeNavError = activeItem?.meta?.navigationError || null;
+  const activeDialog = activeItem?.meta?.pendingDialog || null;
+
+  // Keep address bar synchronized when user is not editing
+  useEffect(() => {
+    if (!editingAddress) {
+      setAddressDraft(formatAddressUrl(activeItem?.url));
+    }
+  }, [activeItem?.itemKey, activeItem?.url, editingAddress]);
+
+  // Keep document title synchronized
+  useEffect(() => {
+    if (!auxState) return;
+    const convLabel = auxState.displayedConversationTitle || auxState.displayedConversationId || "当前对话";
+    if (activeItem) {
+      document.title = `${activeItem.title || activeItem.url || "CoBrowser"} · Flops 辅助窗口`;
+    } else {
+      document.title = `Flops 辅助窗口 · ${convLabel}`;
+    }
+  }, [auxState, activeItem]);
+
+  // Sync native WebContentsView bounds — yields automatically during drop overlay, dialog, error, or empty state!
+  const syncViewportBounds = useCallback(() => {
+    if (!aux || !auxState) return;
+    const hasNativePage = Boolean(
+      !externalDrag &&
+      activeItem &&
+      activeItem.kind === "cobrowser" &&
+      auxState.displayMode === "active" &&
+      !activeDialog &&
+      !activeNavError,
+    );
+    if (!hasNativePage) {
+      void aux.setViewportBounds?.(null);
+      return;
+    }
+    const el = viewportRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      void aux.setViewportBounds?.(null);
+      return;
+    }
+    void aux.setViewportBounds?.({
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    });
+  }, [aux, auxState, externalDrag, activeItem, activeDialog, activeNavError]);
+
+  useLayoutEffect(() => {
+    syncViewportBounds();
+    const rafId = requestAnimationFrame(() => syncViewportBounds());
+    return () => cancelAnimationFrame(rafId);
+  }, [syncViewportBounds]);
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return undefined;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => syncViewportBounds()) : null;
+    if (ro) ro.observe(el);
+    window.addEventListener("resize", syncViewportBounds);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncViewportBounds);
+    };
+  }, [syncViewportBounds]);
+
+  const handleBrowserAction = useCallback(
+    async (action, args = {}) => {
+      if (!aux || !activeItem) return null;
+      const res = await aux.browserAction(activeItem.itemId, action, args);
+      if (res && !res.ok && res.error) {
+        const msg =
+          res.error === "disallowed_protocol" || res.error === "internal_management_url_disallowed"
+            ? "出于安全限制，辅助窗口地址栏仅允许访问 http/https 网页或搜索词。"
+            : `操作失败：${res.error}`;
+        showNavNotice(msg);
+      }
+      return res;
+    },
+    [aux, activeItem, showNavNotice],
+  );
+
+  const handleReload = useCallback(
+    (hard) => {
+      setReloadPressed(true);
+      if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = setTimeout(() => {
+        reloadTimerRef.current = null;
+        setReloadPressed(false);
+      }, 360);
+      void handleBrowserAction("reload", { hard: Boolean(hard) });
+    },
+    [handleBrowserAction],
+  );
+
+  const handleAddressSubmit = useCallback(
+    (val) => {
+      const target = String(val || "").trim();
+      setEditingAddress(false);
+      if (!target) return;
+      void handleBrowserAction("navigate", { url: target });
+    },
+    [handleBrowserAction],
+  );
+
+  const handleDialogAnswer = useCallback(
+    async (accept, promptText, requestId) => {
+      if (!aux || !activeItem) return { ok: false };
+      return aux.browserAction(activeItem.itemId, "dialogAnswer", {
+        requestId: requestId || activeDialog?.requestId,
+        accept: Boolean(accept),
+        ...(promptText !== undefined ? { promptText } : {}),
+      });
+    },
+    [aux, activeItem, activeDialog],
+  );
+
+  const renderWinControls = () => {
+    if (!isWin32 || !aux) return null;
+    return (
+      <div className="aux-win-controls">
+        <button
+          type="button"
+          className="aux-win-btn"
+          title="最小化"
+          aria-label="最小化"
+          onClick={() => void aux.windowMinimize?.()}
+        >
+          —
+        </button>
+        <button
+          type="button"
+          className="aux-win-btn"
+          title={maximized ? "还原" : "最大化"}
+          aria-label={maximized ? "还原" : "最大化"}
+          onClick={() => void aux.windowToggleMaximize?.()}
+        >
+          {maximized ? "❐" : "□"}
+        </button>
+        <button
+          type="button"
+          className="aux-win-btn aux-win-btn--close"
+          title="关闭窗口（收回页面到主窗口）"
+          aria-label="关闭窗口"
+          onClick={() => void aux.windowClose?.()}
+        >
+          ×
+        </button>
+      </div>
+    );
+  };
+
+  const showConvBar = Boolean(auxState?.showConversationBar);
+  const conversations = Array.isArray(auxState?.conversations) ? auxState.conversations : [];
+  const items = Array.isArray(auxState?.items) ? auxState.items : [];
+  const isEmptyAux = auxState?.displayMode === "empty" && items.length === 0;
+  const showToolbar = Boolean(!isEmptyAux && activeItem && activeItem.kind === "cobrowser");
+  const singleConvLabel =
+    !showConvBar && conversations.length === 1
+      ? conversations[0].title || conversations[0].conversationId || ""
+      : "";
+
+  return (
+    <div
+      id="app"
+      className={[
+        "aux-workspace-shell",
+        isDarwin ? "aux-workspace-shell--darwin" : "",
+        isWin32 ? "aux-workspace-shell--win32" : "",
+        showConvBar ? "aux-workspace-shell--multi-conv" : "aux-workspace-shell--single-conv",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      {/* Layer 1: Conversation tabs (shown ONLY when this aux window holds >= 2 conversations) */}
+      <div
+        id="conv-bar"
+        className={`aux-conv-bar${showConvBar ? "" : " is-hidden"}`}
+        role="tablist"
+        aria-label="对话切换"
+      >
+        <div id="conv-tabs" className="aux-conv-tabs">
+          {showConvBar
+            ? conversations.map((conv) => (
+                <div
+                  key={conv.conversationId}
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={Boolean(conv.active)}
+                  data-conversation-id={conv.conversationId}
+                  className={`aux-conv-tab${conv.active ? " is-active" : ""}`}
+                  onClick={() => void aux?.syncConversation?.(conv.conversationId)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void aux?.syncConversation?.(conv.conversationId);
+                    }
+                  }}
+                >
+                  <span className="aux-conv-label">{conv.title || conv.conversationId}</span>
+                  <span className="aux-conv-count">{conv.itemCount}</span>
+                  <button
+                    type="button"
+                    className="aux-conv-reclaim-btn"
+                    data-reclaim-conversation-id={conv.conversationId}
+                    title={`将「${conv.title || conv.conversationId}」在此辅助窗口中的全部页面收回主窗口（不关闭对话、不关闭网页）`}
+                    aria-label={`收回「${conv.title || conv.conversationId}」全部页面到主窗口`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void aux?.reclaimConversation?.(conv.conversationId, true).then((res) => {
+                        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+                      });
+                    }}
+                  >
+                    <ArrowDownToLine size={12} strokeWidth={2.2} aria-hidden />
+                  </button>
+                </div>
+              ))
+            : null}
+        </div>
+        {showConvBar ? renderWinControls() : null}
+      </div>
+
+      {/* Main CoBrowser workspace shell — reuses EXACT FlopsDesktop classes & shared components! */}
+      <aside
+        className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser aux-workspace-pane"
+        aria-label="辅助浏览器工作区"
+      >
+        {/* Layer 2: REAL shared .cowriter-doc-floating-bar.cobrowser-bar + <CobrowserTabItem> */}
+        <div className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar">
+          <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
+            <div className="cobrowser-tab-rail">
+              {singleConvLabel ? (
+                <div className="cobrowser-lead-controls">
+                  <span
+                    id="single-conv-badge"
+                    className="aux-single-conv-badge"
+                    title={`页面所属对话：${singleConvLabel}`}
+                  >
+                    {singleConvLabel}
+                  </span>
+                </div>
+              ) : null}
+              <div className="cowriter-doc-tabs-scroll">
+                <div id="inner-tabs" className="cowriter-doc-tabs-track cobrowser-tabs-track">
+                  {items.map((item, idx) => {
+                    const isActive = item.itemKey === auxState?.activeItemKey;
+                    const isDragging = draggingItemKey === item.itemKey;
+                    return (
+                      <CobrowserTabItem
+                        key={item.itemKey}
+                        tabId={item.itemKey}
+                        label={item.title || item.url || "Untitled"}
+                        active={isActive}
+                        dragging={isDragging}
+                        title={`${item.title || item.url || ""}\n所属对话：${item.ownerConversationId}`}
+                        dataAttributes={{ "data-item-key": item.itemKey }}
+                        iconProps={{
+                          local: true,
+                          newtab: item.url === "flops://newtab",
+                          loading: Boolean(item.meta?.loading),
+                          urls: Array.isArray(item.meta?.faviconUrls) ? item.meta.faviconUrls : [],
+                          pageUrl: item.url || "",
+                          scopeEpoch: item.meta?.iconScopeEpoch ?? null,
+                          windowId: item.itemId || "",
+                          docSeq: item.meta?.iconDocSeq ?? null,
+                        }}
+                        closeIcon={<ArrowDownToLine size={12} strokeWidth={2.2} aria-hidden />}
+                        closeTitle="收回原主窗口（不关闭原页面）"
+                        closeAriaLabel="收回原主窗口"
+                        onClick={() => void aux?.selectInnerTab?.(item.itemKey)}
+                        onClose={() =>
+                          void aux?.reclaimItem?.(item.itemKey, true).then((res) => {
+                            if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+                          })
+                        }
+                        onDragStart={(e) => {
+                          dropSettledInSelfRef.current = false;
+                          dragCancelledInSelfRef.current = false;
+                          activeDragItemKeyRef.current = item.itemKey;
+                          activeDragIdRef.current = "";
+                          const token = ++activeDragTokenRef.current;
+                          setDraggingItemKey(item.itemKey);
+                          try {
+                            e.dataTransfer.setData("application/x-flops-aux-tab", item.itemKey);
+                            e.dataTransfer.effectAllowed = "move";
+                          } catch (_err) {}
+                          activeDragStartPromiseRef.current = aux
+                            ?.dragStart?.({
+                              kind: item.kind,
+                              itemId: item.itemId,
+                              ownerConversationId: item.ownerConversationId,
+                              title: item.title,
+                              url: item.url,
+                            })
+                            .then((res) => {
+                              if (token === activeDragTokenRef.current && res?.ok && res.dragSession) {
+                                activeDragIdRef.current = res.dragSession.dragId;
+                              }
+                              return res;
+                            })
+                            .catch(() => null);
+                        }}
+                        onDragOver={(e) => {
+                          if (!activeDragItemKeyRef.current || activeDragItemKeyRef.current === item.itemKey) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                        }}
+                        onDrop={(e) => {
+                          if (!activeDragItemKeyRef.current || activeDragItemKeyRef.current === item.itemKey) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          dropSettledInSelfRef.current = true;
+                          void aux?.reorderInnerTab?.(item.ownerConversationId, activeDragItemKeyRef.current, idx);
+                        }}
+                        onDragEnd={(e) => {
+                          setDraggingItemKey("");
+                          const startPromise = activeDragStartPromiseRef.current;
+                          const knownId = activeDragIdRef.current;
+                          const settled = dropSettledInSelfRef.current;
+                          const cancelled = dragCancelledInSelfRef.current;
+                          const dropEffect = String(e?.dataTransfer?.dropEffect || "none").toLowerCase();
+                          const screenPoint =
+                            e &&
+                            Number.isFinite(e.screenX) &&
+                            Number.isFinite(e.screenY) &&
+                            (e.screenX !== 0 || e.screenY !== 0)
+                              ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
+                              : null;
+
+                          activeDragStartPromiseRef.current = null;
+                          activeDragIdRef.current = "";
+                          activeDragItemKeyRef.current = "";
+                          dropSettledInSelfRef.current = false;
+                          dragCancelledInSelfRef.current = false;
+
+                          void Promise.resolve(startPromise).then((res) => {
+                            const dragId = res?.dragSession?.dragId || knownId || "";
+                            if (!dragId) return;
+                            if (cancelled || settled) {
+                              void aux?.dragCancel?.(dragId, { reason: "immediate" });
+                              return;
+                            }
+                            if (dropEffect !== "none") {
+                              void aux?.dragCancel?.(dragId, { reason: "accepted-drop" });
+                              return;
+                            }
+                            void aux?.dragComplete?.({
+                              dragId,
+                              screenPoint,
+                              settledInSource: false,
+                              cancelled: false,
+                            });
+                          });
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+          <div className="cowriter-doc-close-slot cobrowser-actions aux-bar-actions">
+            {activeItem ? (
+              <button
+                id="btn-reclaim-active"
+                type="button"
+                className="cobrowser-control-btn aux-reclaim-btn"
+                title="将当前页面无损收回主窗口（不关闭页面、不改变对话归属）"
+                onClick={() =>
+                  void aux?.reclaimItem?.(activeItem.itemKey, true).then((res) => {
+                    if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+                  })
+                }
+              >
+                <ArrowDownToLine size={13} strokeWidth={2.2} aria-hidden />
+                <span>收回主窗</span>
+              </button>
+            ) : null}
+            {!showConvBar ? renderWinControls() : null}
+          </div>
+        </div>
+
+        {/* REAL shared <CobrowserAddressBar> (.browser-addressbar.cobrowser-addressbar) */}
+        {showToolbar ? (
+          <CobrowserAddressBar
+            id="browser-toolbar"
+            canGoBack={Boolean(activeItem?.meta?.canGoBack)}
+            canGoForward={Boolean(activeItem?.meta?.canGoForward)}
+            canStop={Boolean(activeItem?.meta?.loading)}
+            reloadPressed={reloadPressed}
+            onBack={() => void handleBrowserAction("back")}
+            onForward={() => void handleBrowserAction("forward")}
+            onReload={handleReload}
+            onStop={() => void handleBrowserAction("stop")}
+            address={addressDraft}
+            placeholder="输入网址或搜索内容"
+            onAddressChange={(val) => {
+              setEditingAddress(true);
+              setAddressDraft(val);
+            }}
+            onAddressFocus={(e) => {
+              setEditingAddress(true);
+              e.target.select();
+            }}
+            onAddressBlur={() => {
+              setEditingAddress(false);
+              setAddressDraft(formatAddressUrl(activeItem?.url));
+            }}
+            onAddressSubmit={handleAddressSubmit}
+            trailingControls={
+              <button
+                id="btn-devtools"
+                type="button"
+                className="browser-nav-btn"
+                aria-label="开发者工具"
+                aria-pressed={activeItem?.meta?.devtoolsOpen ? "true" : "false"}
+                title="开发者工具"
+                onClick={() => void handleBrowserAction("devtools")}
+              >
+                <Code2 size={16} />
+              </button>
+            }
+          />
+        ) : null}
+
+        {navNotice ? (
+          <div id="nav-notice" className="aux-nav-notice" role="alert">
+            {navNotice}
+          </div>
+        ) : null}
+
+        {/* Native WebContentsView viewport host + overlays */}
+        <div id="viewport" className="cobrowser-viewport-wrap aux-viewport" ref={viewportRef}>
+          <section
+            id="drop-overlay"
+            className={`aux-drop-overlay${externalDrag ? "" : " is-hidden"}${dropOver ? " is-over" : ""}`}
+            role="region"
+            aria-label="拖放接收区域"
+          >
+            <div className="aux-drop-overlay-card">
+              <div className="aux-drop-overlay-title">
+                松手将「{externalDrag?.title || "标签页"}」放入此辅助窗口
+              </div>
+              <p className="aux-drop-overlay-desc">
+                原页面会话与所属对话将完整保留，不会重新加载或更改归属。
+              </p>
+            </div>
+          </section>
+
+          <section
+            id="empty-state"
+            className={`aux-empty-state${isEmptyAux ? "" : " is-hidden"}`}
+            role="status"
+          >
+            <div className="aux-empty-card">
+              <div id="empty-title" className="aux-empty-title">
+                此辅助窗口暂无页面
+              </div>
+              <p id="empty-desc" className="aux-empty-desc">
+                可将主窗口的浏览器标签页拖入此处，或关闭此窗口。
+              </p>
+            </div>
+          </section>
+
+          <section
+            id="error-state"
+            className={`aux-empty-state${!isEmptyAux && activeNavError ? "" : " is-hidden"}`}
+            role="alert"
+          >
+            <div className="aux-empty-card">
+              <div id="error-title" className="aux-empty-title">
+                {activeNavError?.crashed ? "网页渲染进程已崩溃" : "页面加载失败"}
+              </div>
+              <p id="error-desc" className="aux-empty-desc">
+                {activeNavError?.errorDescription || "无法加载目标网页，可点击下方重试。"}
+              </p>
+              <div className="aux-empty-links">
+                <button
+                  id="error-retry-btn"
+                  type="button"
+                  className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary"
+                  onClick={() => void handleBrowserAction("reload", { hard: true })}
+                >
+                  重新加载
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {activeDialog ? (
+            <CobrowserDialog
+              key={activeDialog.requestId}
+              dialog={activeDialog}
+              onAnswer={handleDialogAnswer}
+              active
+            />
+          ) : null}
+        </div>
+      </aside>
+    </div>
+  );
+}

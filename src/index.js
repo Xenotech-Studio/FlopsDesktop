@@ -33,6 +33,7 @@ import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
 import CobrowserDeviceBar from "./components/CobrowserDeviceBar.jsx";
+import AuxWorkspaceWindowRoot from "./components/AuxWorkspaceWindowRoot.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import { OPEN_SKILL_MANAGE_EVENT } from "./lib/skillManageTarget.js";
@@ -4438,6 +4439,7 @@ const floatBallRoute = (() => {
     if (raw === "float-ball-quick" || raw === "/float-ball-quick") return "quick";
     if (raw === "cobrowser-chrome" || raw === "/cobrowser-chrome") return "cobrowser-chrome";
     if (raw === "cobrowser-device" || raw === "/cobrowser-device") return "cobrowser-device";
+    if (raw === "aux-workspace" || raw === "/aux-workspace") return "aux-workspace";
     return null;
   } catch (_e) {
     return null;
@@ -4457,6 +4459,10 @@ if (floatBallRoute === "ball") {
   // 内建浏览器「chrome view」：独立 WebContentsView，只挂浏览器自有 UI（⋮ 菜单 / 设置弹窗），
   // 不加载整个 <App/>。见 components/CobrowserChromeRoot.jsx 与 main/browserView.js 的 chromeView。
   root.render(<CobrowserChromeRoot />);
+} else if (floatBallRoute === "aux-workspace") {
+  // 独立辅助窗口（VS Code 式）：与主窗共用同一套 app.css / cowriter-desktop.css / CobrowserChromeShared
+  // 组件，使用最小权限 auxWorkspacePreload，不挂载 <App/> 或主窗业务网络。
+  root.render(<AuxWorkspaceWindowRoot />);
 } else {
   // Desktop 安全网：把残余的 `<a download>` 下载改走主进程（原生保存 + 关窗不中断）。
   installDownloadInterceptor();

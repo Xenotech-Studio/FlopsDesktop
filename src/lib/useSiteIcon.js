@@ -122,7 +122,7 @@ export default function useSiteIcon(urls, pageUrl, purpose = 'bookmark', refresh
             '',
             pageUrl,
             theme,
-            window.flopsCore?.browser?.iconAsset,
+            window.flopsCore?.browser?.iconAsset || window.flopsAuxWindow?.iconAsset,
             purpose,
             { cacheOnly: true, signal: controller?.signal },
           );
@@ -139,7 +139,7 @@ export default function useSiteIcon(urls, pageUrl, purpose = 'bookmark', refresh
             url,
             pageUrl,
             theme,
-            window.flopsCore?.browser?.iconAsset,
+            window.flopsCore?.browser?.iconAsset || window.flopsAuxWindow?.iconAsset,
             purpose,
             { signal: controller?.signal, scopeEpoch: propScopeEpoch, windowId, docSeq },
           );

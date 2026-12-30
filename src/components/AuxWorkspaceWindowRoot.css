@@ -1,0 +1,310 @@
+/*
+ * Framing-only stylesheet for the auxiliary workspace window (`#/aux-workspace`).
+ *
+ * All CoBrowser tab (`.cobrowser-bar .browser-tab*`) and address/toolbar
+ * (`.cobrowser-addressbar`, `.browser-nav-btn`, `.browser-address-input`,
+ * `.cobrowser-control-btn`, `.cobrowser-jsdialog*`) styles come DIRECTLY from
+ * `src/app.css`, `src/cowriter-desktop.css`, and `src/theme-desktop.css`
+ * — never copied here.
+ */
+
+.aux-workspace-shell {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+}
+
+/* Layer 1: Multi-conversation strip (hidden when window holds <= 1 conversation) */
+.aux-conv-bar {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 4px 10px 0 10px;
+  gap: 6px;
+  background: var(--color-bg-muted, #f3f4f6);
+  border-bottom: 1px solid var(--color-border, #e5e5e5);
+  -webkit-app-region: drag;
+  flex: 0 0 auto;
+}
+
+html[data-theme="dark"] .aux-conv-bar {
+  background: color-mix(in srgb, var(--color-bg) 82%, var(--color-border));
+}
+
+.aux-workspace-shell--darwin .aux-conv-bar {
+  padding-left: 78px;
+}
+
+.aux-conv-bar.is-hidden {
+  display: none;
+}
+
+.aux-conv-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.aux-conv-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.aux-conv-tab {
+  -webkit-app-region: no-drag;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-muted, #666666);
+  border-radius: 999px;
+  padding: 3px 6px 3px 10px;
+  font-size: 12px;
+  line-height: 1.25;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.aux-conv-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aux-conv-tab:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 6%, transparent);
+  color: var(--color-text, #111111);
+}
+
+.aux-conv-tab.is-active {
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+  border-color: var(--color-border, #e5e5e5);
+  font-weight: 500;
+}
+
+.aux-conv-count {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.aux-conv-reclaim-btn {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.aux-conv-reclaim-btn:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--color-text, #111111) 12%, transparent);
+}
+
+html[data-theme="dark"] .aux-conv-reclaim-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* Full-window pane override: removes main-window card border-radius & drop shadow only */
+.cowriter-doc-pane.left-pane-placeholder--cobrowser.aux-workspace-pane {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border-radius: 0;
+  box-shadow: none;
+  --cowriter-doc-bar-inset: 10px;
+}
+
+/* Window drag region on empty space of the floating tab bar */
+.aux-workspace-pane .aux-floating-bar {
+  pointer-events: auto;
+  -webkit-app-region: drag;
+  gap: 8px;
+}
+
+.aux-workspace-shell--darwin.aux-workspace-shell--single-conv .aux-workspace-pane .aux-floating-bar {
+  left: 78px;
+}
+
+.aux-workspace-pane .browser-tab,
+.aux-workspace-pane .browser-tab *,
+.aux-workspace-pane button,
+.aux-workspace-pane input,
+.aux-workspace-pane .aux-bar-actions {
+  -webkit-app-region: no-drag;
+}
+
+.aux-single-conv-badge {
+  display: inline-flex;
+  align-items: center;
+  height: var(--cowriter-doc-tab-capsule-height, 30.5px);
+  max-width: 150px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--color-text-muted, #666666);
+  background: var(--cobrowser-tabs-track-bg, var(--color-bg-muted, #f3f4f6));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-app-region: drag;
+}
+
+.aux-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.aux-reclaim-btn {
+  border-radius: 999px;
+}
+
+.aux-win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  -webkit-app-region: no-drag;
+  flex: 0 0 auto;
+}
+
+.aux-win-btn {
+  width: 30px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted, #666666);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.aux-win-btn:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+  color: var(--color-text, #111111);
+}
+
+.aux-win-btn--close:hover {
+  background: #e11d48;
+  color: #ffffff;
+}
+
+.aux-nav-notice {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: #b45309;
+  background: color-mix(in srgb, #f59e0b 12%, var(--color-bg, #ffffff));
+  border-bottom: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
+}
+
+html[data-theme="dark"] .aux-nav-notice {
+  color: #fcd34d;
+}
+
+.aux-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--color-bg, #ffffff);
+}
+
+.aux-drop-overlay,
+.aux-empty-state {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--color-bg, #ffffff);
+  z-index: 30;
+}
+
+.aux-drop-overlay {
+  z-index: 50;
+  background: color-mix(in srgb, #3b82f6 12%, var(--color-bg, #ffffff));
+  border: 2px dashed color-mix(in srgb, #3b82f6 60%, transparent);
+}
+
+.aux-drop-overlay.is-over {
+  background: color-mix(in srgb, #3b82f6 20%, var(--color-bg, #ffffff));
+  border-color: #3b82f6;
+}
+
+.aux-drop-overlay.is-hidden,
+.aux-empty-state.is-hidden {
+  display: none;
+}
+
+.aux-drop-overlay-card,
+.aux-empty-card {
+  max-width: 420px;
+  padding: 20px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #ffffff);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+  text-align: center;
+}
+
+.aux-drop-overlay-title,
+.aux-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text, #111111);
+  margin-bottom: 8px;
+}
+
+.aux-drop-overlay-desc,
+.aux-empty-desc {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #666666);
+  margin: 0;
+}
+
+.aux-empty-links {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.aux-empty-link-btn {
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #111111);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.aux-empty-link-btn:hover {
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}

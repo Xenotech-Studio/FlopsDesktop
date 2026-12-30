@@ -111,6 +111,7 @@ function startFixtureServer() {
         return;
       }
       if (u.pathname === "/page") {
+        const withSse = u.searchParams.get("sse") === "1";
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(`<!doctype html>
 <html>
@@ -124,8 +125,10 @@ function startFixtureServer() {
     window.__ticks = 0;
     window.__sse = [];
     setInterval(() => { window.__ticks += 1; }, 40);
-    const es = new EventSource("/events?tag=" + encodeURIComponent(window.__tag));
-    es.onmessage = (e) => { window.__sse.push(e.data); };
+    if (${withSse ? "true" : "false"}) {
+      const es = new EventSource("/events?tag=" + encodeURIComponent(window.__tag));
+      es.onmessage = (e) => { window.__sse.push(e.data); };
+    }
   </script>
 </body>
 </html>`);
@@ -309,7 +312,7 @@ app.whenReady().then(async () => {
   assert.equal(unrelatedWin.isDestroyed(), false);
   assert.equal(mainWin.isDestroyed(), false);
 
-  async function createLiveTab(convId, tag) {
+  async function createLiveTab(convId, tag, { sse = false } = {}) {
     const ctx = { origin: "user", conversationId: convId };
     await browserView.execCommand("view.setBounds", { x: 20, y: 80, width: 680, height: 480, radius: 0 }, ctx);
     await browserView.execCommand("view.setVisible", { visible: convId === "conv-A", owner: "e2e" }, ctx);
@@ -317,13 +320,15 @@ app.whenReady().then(async () => {
     const win = bvProbe.windows.get(created.id);
     await win._bootstrap;
     await until(() => win.view.webContents.getURL().includes("/step1") && !win.view.webContents.isLoading(), 8000, `step1 ${tag}`);
-    await browserView.execCommand("navigate", { url: `${baseUrl}/page?tag=${tag}`, window_id: win.id }, ctx);
+    await browserView.execCommand("navigate", { url: `${baseUrl}/page?tag=${tag}${sse ? "&sse=1" : ""}`, window_id: win.id }, ctx);
     await until(() => win.view.webContents.getURL().includes("/page") && !win.view.webContents.isLoading(), 8000, `page ${tag}`);
-    await until(
-      () => win.view.webContents.executeJavaScript(`window.__sse && window.__sse.includes(${JSON.stringify(`init-${tag}`)})`),
-      8000,
-      `sse init ${tag}`,
-    );
+    if (sse) {
+      await until(
+        () => win.view.webContents.executeJavaScript(`window.__sse && window.__sse.includes(${JSON.stringify(`init-${tag}`)})`),
+        8000,
+        `sse init ${tag}`,
+      );
+    }
     const heap = await win.view.webContents.executeJavaScript(`(() => {
       document.getElementById("inp").value = "draft-" + window.__tag;
       document.getElementById("area").value = "multiline-" + window.__tag;
@@ -332,7 +337,7 @@ app.whenReady().then(async () => {
     return { win, wcId: win.view.webContents.id, heap, tag };
   }
 
-  const tabA1 = await createLiveTab("conv-A", "a1");
+  const tabA1 = await createLiveTab("conv-A", "a1", { sse: true });
   const tabA2 = await createLiveTab("conv-A", "a2");
   const tabB1 = await createLiveTab("conv-B", "b1");
 
@@ -351,11 +356,38 @@ app.whenReady().then(async () => {
   await until(() => aux1Bw.contentView.children.includes(tabA1.win.view), 8000, "tabA1 mounted in aux1");
   assert.equal(tabA1.win.view.webContents.id, tabA1.wcId);
 
-  // Verify single-conv hides #conv-bar
-  const singleHidden = await aux1Bw.webContents.executeJavaScript(
-    `document.getElementById("conv-bar").classList.contains("is-hidden")`,
+  // Verify REAL React #/aux-workspace shell loaded with shared main-window CSS tokens & downward-arrow reclaim icon
+  const aux1ShellInfo = await until(
+    () =>
+      aux1Bw.webContents.executeJavaScript(`(() => {
+        const tab = document.querySelector(".cobrowser-bar .browser-tab.is-active");
+        const navBtn = document.querySelector(".cobrowser-addressbar .browser-nav-btn");
+        const addrInput = document.querySelector(".cobrowser-addressbar .browser-address-input");
+        const convBar = document.getElementById("conv-bar");
+        if (!tab || !navBtn || !addrInput || !convBar) return null;
+        const tabCs = getComputedStyle(tab);
+        const navCs = getComputedStyle(navBtn);
+        const closeSvg = tab.querySelector(".browser-tab-close svg");
+        return {
+          url: window.location.href,
+          convBarHidden: convBar.classList.contains("is-hidden"),
+          tabHeight: parseFloat(tabCs.height),
+          tabRadius: parseFloat(tabCs.borderRadius),
+          navWidth: parseFloat(navCs.width),
+          navHeight: parseFloat(navCs.height),
+          navRadius: parseFloat(navCs.borderRadius),
+          hasDownArrowIcon: Boolean(closeSvg && closeSvg.classList.contains("lucide-arrow-down-to-line")),
+        };
+      })()`),
+    10000,
+    "aux1 React shell rendered shared CobrowserChromeShared components",
   );
-  assert.equal(singleHidden, true);
+  assert.equal(aux1ShellInfo.convBarHidden, true, "single-conv aux hides #conv-bar");
+  assert.equal(aux1ShellInfo.url.includes("#/aux-workspace"), true, `expected React #/aux-workspace route, got ${aux1ShellInfo.url}`);
+  assert.ok(Math.abs(aux1ShellInfo.tabHeight - 30.5) <= 1, `shared .browser-tab height must match main 30.5px token, got ${aux1ShellInfo.tabHeight}`);
+  assert.ok(aux1ShellInfo.tabRadius >= 14, `shared .browser-tab pill radius expected, got ${aux1ShellInfo.tabRadius}`);
+  assert.ok(Math.abs(aux1ShellInfo.navHeight - 30.5) <= 1 && Math.abs(aux1ShellInfo.navWidth - 30.5) <= 1, `shared .browser-nav-btn must match 30.5x30.5 token, got ${aux1ShellInfo.navWidth}x${aux1ShellInfo.navHeight}`);
+  assert.equal(aux1ShellInfo.hasDownArrowIcon, true, "Layer-2 aux tab must use downward-arrow reclaim icon");
 
   // ── 2. B2 Security: aux1 will-navigate blocks external & file:// URLs ───────
   const originalAuxUrl = aux1Bw.webContents.getURL();
@@ -645,6 +677,91 @@ app.whenReady().then(async () => {
   assert.equal(mainFocusCalls, 0);
   assert.equal(unrelatedFocusCalls, 0);
 
+  // ── 6b. Updated sync rule (retain-current-when-absent) + independent multi-aux + Layer-2/Layer-1 downward-arrow reclaim ─
+  const tabC1 = await createLiveTab("conv-C", "c1");
+  const detC = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.detachItem({ kind: "cobrowser", itemId: ${JSON.stringify(tabC1.win.id)}, ownerConversationId: "conv-C", activateWindow: false })`,
+  );
+  assert.equal(detC.ok, true);
+  const auxCId = detC.auxWindowId;
+  const auxCBw = auxMgr.getHostBrowserWindow(auxCId);
+  await until(() => auxCBw.contentView.children.includes(tabC1.win.view) && tabC1.win.view.getVisible(), 8000, "tabC1 visible in auxC");
+
+  // Main switches to conv-C:
+  //   - aux1 has NO conv-C -> MUST retain conv-B (tabB1 stays visible, NO empty screen!)
+  //   - auxC HAS conv-C -> displays conv-C (tabC1 visible)
+  await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-C")`);
+  await wait(120);
+  assert.equal(auxMgr.getAuxWindowSnapshot(aux1Id).displayedConversationId, "conv-B", "aux1 must retain conv-B when main switches to absent conv-C");
+  assert.equal(tabB1.win.view.getVisible(), true, "aux1 live page tabB1 must remain visible (no empty screen)");
+  const aux1EmptyHiddenOnAbsent = await aux1Bw.webContents.executeJavaScript(
+    `document.getElementById("empty-state").classList.contains("is-hidden")`,
+  );
+  assert.equal(aux1EmptyHiddenOnAbsent, true, "aux1 must NOT display #empty-state when main switches to absent conv-C");
+  assert.equal(tabC1.win.view.getVisible(), true);
+
+  // Main switches to conv-A:
+  //   - aux1 HAS conv-A -> follows to conv-A!
+  //   - auxC has NO conv-A -> MUST retain conv-C (tabC1 stays visible)!
+  await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-A")`);
+  await until(() => auxMgr.getAuxWindowSnapshot(aux1Id).displayedConversationId === "conv-A", 5000, "aux1 followed to conv-A");
+  await wait(80);
+  assert.equal(auxMgr.getAuxWindowSnapshot(auxCId).displayedConversationId, "conv-C", "auxC must retain conv-C when main switches to absent conv-A");
+  assert.equal(tabC1.win.view.getVisible(), true);
+
+  // Click real DOM conv-B tab in aux1 -> main follows passively to conv-B; auxC STILL retains conv-C!
+  const syncCountBeforeBackB = await mainWin.webContents.executeJavaScript(`window.__syncEvents.length`);
+  await aux1Bw.webContents.executeJavaScript(
+    `document.querySelector('#conv-tabs .aux-conv-tab[data-conversation-id="conv-B"]').click()`,
+  );
+  await until(
+    () => mainWin.webContents.executeJavaScript(`window.__syncEvents.length > ${syncCountBeforeBackB}`),
+    5000,
+    "mainWin followed aux1 conv-B click",
+  );
+  const lastSyncB = await mainWin.webContents.executeJavaScript(`window.__syncEvents[window.__syncEvents.length - 1]`);
+  assert.equal(lastSyncB.conversationId, "conv-B");
+  assert.equal(lastSyncB.stealFocus, false);
+  assert.equal(lastSyncB.clearUnread, false);
+  assert.equal(mainFocusCalls, 0);
+  assert.equal(auxMgr.getAuxWindowSnapshot(auxCId).displayedConversationId, "conv-C");
+
+  // Layer-2 downward-arrow reclaim button click inside auxC -> reclaims tabC1 & closes empty auxC
+  await until(
+    () => auxCBw.webContents.executeJavaScript(`Boolean(document.querySelector("#inner-tabs .browser-tab-close svg.lucide-arrow-down-to-line"))`),
+    5000,
+    "auxC Layer-2 downward-arrow reclaim button ready",
+  );
+  await auxCBw.webContents.executeJavaScript(`document.querySelector("#inner-tabs .browser-tab-close").click()`);
+  await until(() => auxCBw.isDestroyed(), 5000, "empty auxC closed after Layer-2 reclaim click");
+  assert.equal(tabC1.win.view.webContents.id, tabC1.wcId);
+  assert.equal(tabC1.win.ownerConversationId, "conv-C");
+
+  // Layer-1 conversation reclaim button click inside aux1 (2 tabs in conv-D -> reclaims BOTH without touching conv-A/conv-B!)
+  const tabD1 = await createLiveTab("conv-D", "d1");
+  const tabD2 = await createLiveTab("conv-D", "d2");
+  auxMgr.detachOrMoveItem({ kind: "cobrowser", itemId: tabD1.win.id, ownerConversationId: "conv-D", targetAuxWindowId: aux1Id, activateWindow: false, activateInAux: false });
+  auxMgr.detachOrMoveItem({ kind: "cobrowser", itemId: tabD2.win.id, ownerConversationId: "conv-D", targetAuxWindowId: aux1Id, activateWindow: false, activateInAux: false });
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-reclaim-conversation-id="conv-D"] svg.lucide-arrow-down-to-line'))`),
+    5000,
+    "Layer-1 conv-D downward-arrow reclaim button rendered in aux1",
+  );
+  await aux1Bw.webContents.executeJavaScript(`document.querySelector('[data-reclaim-conversation-id="conv-D"]').click()`);
+  await until(
+    () => !auxMgr.getAuxWindowSnapshot(aux1Id)?.conversations?.some((c) => c.conversationId === "conv-D"),
+    5000,
+    "Layer-1 reclaim removed all conv-D items from aux1",
+  );
+  assert.equal(tabD1.win.view.webContents.id, tabD1.wcId);
+  assert.equal(tabD2.win.view.webContents.id, tabD2.wcId);
+  assert.equal(tabD1.win.ownerConversationId, "conv-D");
+  assert.equal(tabD2.win.ownerConversationId, "conv-D");
+  // Verify conv-A and conv-B in aux1 were completely untouched!
+  assert.equal(auxMgr.getAuxWindowSnapshot(aux1Id).conversations.some((c) => c.conversationId === "conv-A"), true);
+  assert.equal(auxMgr.getAuxWindowSnapshot(aux1Id).conversations.some((c) => c.conversationId === "conv-B"), true);
+  assert.equal(tabB1.win.view.getVisible(), true);
+
   // ── 7. B1-2 Overlapping window Z-order protection (no stealing by background window!) ─
   mainWin.showInactive();
   await wait(80);
@@ -812,6 +929,11 @@ app.whenReady().then(async () => {
       r1MainNavKeyResumesAfterReclaim: true,
       r2TearOffDropZoneIpcDetached: true,
       r2AuxToMainReclaimDropIpcSucceeded: true,
+      sharedReactAuxShellLoadedWithMainCssTokens: true,
+      downwardArrowReclaimIconOnLayer1AndLayer2: true,
+      layer1ConversationReclaimPreservesOtherConvsAndLiveState: true,
+      layer2SingleTabReclaimClosesEmptyAux: true,
+      updatedSyncRuleRetainCurrentWhenAbsentPerAux: true,
       crossProcessRaceSourceDragendBeforeTargetAcceptMainToAux: true,
       crossProcessRaceSourceDragendBeforeTargetAcceptAuxToMain: true,
       crossProcessRaceTargetAcceptBeforeSourceDragend: true,

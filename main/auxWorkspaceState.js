@@ -19,24 +19,27 @@
  *    tab row (`showConversationBar === false`). Multi-conversation auxiliary
  *    windows show only the conversations that hold items in that window.
  *
- * Temporary safe defaults (explicitly flagged in snapshots as changeable
- * defaults, NOT finalized user decisions):
- * - When global `activeConversationId` has no items in an aux window: show an
- *   explicit empty state (`displayMode: 'empty-for-active-conversation'`) while
- *   preserving all existing conversation groups intact. Never pretend old
- *   pages belong to the newly active conversation.
+ * User-decided & safe default behaviors:
+ * - Conversation sync when global `activeConversationId` has no items in an aux
+ *   window (USER DECIDED): each aux window independently checks whether it holds
+ *   items for the target conversation; if NOT, it retains its currently displayed
+ *   conversation and live page (NEVER shows an empty state, NEVER mutates page
+ *   ownership). Only aux windows that hold pages for the target conversation
+ *   follow main's switch; clicking any held conversation tab in an aux window
+ *   still drives main (and matching aux windows) to that conversation.
  * - Closing an aux window reclaims all its live items back to `main` under
  *   their original `ownerConversationId` instead of destroying them.
- * - Items that cannot be losslessly transferred (e.g. non-live/remote/private
- *   or unsaved/live-terminal items without a verified lossless path) are
- *   explicitly blocked with a structured reason and never silently recreated.
+ * - Items that cannot be losslessly transferred or reclaimed (e.g. non-live/
+ *   remote/private or unsaved/live-terminal/future items without a verified
+ *   lossless path) are explicitly blocked with a structured reason and never
+ *   silently recreated or destroyed.
  */
 
 const MAIN_HOST_ID = "main";
 const VALID_KINDS = new Set(["cobrowser", "cowriter", "cocoder", "coplanner"]);
 
 const TEMPORARY_DEFAULTS = Object.freeze({
-  emptyConversationBehavior: "show-empty-preserve-groups",
+  emptyConversationBehavior: "retain-current-when-absent",
   closeAuxWindowBehavior: "reclaim-to-main",
   passiveSyncUnreadBehavior: "preserve-unread-when-unfocused",
 });
@@ -110,7 +113,9 @@ function createAuxWorkspaceState() {
     if (!cid) {
       return { ok: false, changed: false, reason: "invalid_conversation_id" };
     }
-    if (cid === activeConversationId) {
+    const srcAux = src !== MAIN_HOST_ID ? auxWindows.get(src) : null;
+    const srcLocalChanged = Boolean(srcAux && srcAux.itemsByConv.has(cid) && srcAux.lastVisibleConvId !== cid);
+    if (cid === activeConversationId && !srcLocalChanged) {
       return {
         ok: true,
         changed: false,
@@ -120,25 +125,36 @@ function createAuxWorkspaceState() {
         targets: [],
       };
     }
-    activeConversationId = cid;
-    activeConversationSeq += 1;
-    lastSyncSourceWindowId = src;
 
+    const globalChanged = cid !== activeConversationId;
+    if (globalChanged) {
+      activeConversationId = cid;
+      activeConversationSeq += 1;
+      lastSyncSourceWindowId = src;
+    }
+
+    // Per-aux independent follow: ONLY aux windows holding items for `cid`
+    // switch their displayed conversation to `cid`. Aux windows without `cid`
+    // retain their current `lastVisibleConvId` and live page untouched!
     const targets = [];
-    if (src !== MAIN_HOST_ID) {
+    if (globalChanged && src !== MAIN_HOST_ID) {
       targets.push({
         windowId: MAIN_HOST_ID,
         stealFocus: false,
         clearUnread: false,
       });
     }
-    for (const auxId of auxWindows.keys()) {
-      if (auxId === src) continue;
-      targets.push({
-        windowId: auxId,
-        stealFocus: false,
-        clearUnread: false,
-      });
+    for (const [auxId, aux] of auxWindows.entries()) {
+      if (!aux.itemsByConv.has(cid)) continue;
+      const followed = aux.lastVisibleConvId !== cid;
+      aux.lastVisibleConvId = cid;
+      if (auxId !== src && (globalChanged || followed)) {
+        targets.push({
+          windowId: auxId,
+          stealFocus: false,
+          clearUnread: false,
+        });
+      }
     }
     return {
       ok: true,
@@ -343,6 +359,8 @@ function createAuxWorkspaceState() {
     }
     if (activateInAux || !targetAux.activeItemByConv.has(ownerConv)) {
       targetAux.activeItemByConv.set(ownerConv, itemKey);
+    }
+    if (activateInAux || !targetAux.lastVisibleConvId || !targetAux.itemsByConv.has(targetAux.lastVisibleConvId)) {
       targetAux.lastVisibleConvId = ownerConv;
     }
 
@@ -390,6 +408,85 @@ function createAuxWorkspaceState() {
       ownerConversationId: rec.ownerConversationId,
       previousHostId: prevHostId,
       emptiedAuxWindowIds,
+    };
+  }
+
+  /**
+   * Reclaim all eligible items belonging to a specific conversation inside ONE
+   * auxiliary window back to main without closing the conversation or affecting
+   * other conversations in this or sibling aux windows.
+   * Any item rejected by `canReclaimItem` (e.g. future/non-lossless kind) is
+   * safely preserved in place and reported in `blockedItems` — never destroyed.
+   */
+  function reclaimConversationInAux(auxWindowId, conversationId, { canReclaimItem = null } = {}) {
+    const auxId = cleanId(auxWindowId);
+    const convId = cleanId(conversationId);
+    const aux = auxWindows.get(auxId);
+    if (!aux || !convId) {
+      return {
+        ok: false,
+        reason: "conversation_not_in_aux",
+        reclaimed: [],
+        blockedItems: [],
+        emptiedAuxWindowIds: [],
+      };
+    }
+    const bucket = (aux.itemsByConv.get(convId) || []).slice();
+    if (bucket.length === 0) {
+      return {
+        ok: false,
+        reason: "conversation_not_in_aux",
+        reclaimed: [],
+        blockedItems: [],
+        emptiedAuxWindowIds: [],
+      };
+    }
+    const prevActiveKey = aux.activeItemByConv.get(convId) || "";
+    const reclaimed = [];
+    const blockedItems = [];
+    for (const itemKey of bucket) {
+      const rec = items.get(itemKey);
+      if (!rec) continue;
+      if (typeof canReclaimItem === "function") {
+        const check = canReclaimItem({ ...rec });
+        if (check && check.ok === false) {
+          blockedItems.push({
+            itemKey: rec.itemKey,
+            kind: rec.kind,
+            itemId: rec.itemId,
+            ownerConversationId: rec.ownerConversationId,
+            reason: check.reason || "lossless_reclaim_unavailable",
+            userMessage:
+              check.userMessage ||
+              "该标签页暂不支持无损收回，已安全保留以防丢失状态。",
+          });
+          continue;
+        }
+      }
+      removeItemFromAuxRecord(aux, itemKey, rec.ownerConversationId);
+      items.delete(itemKey);
+      reclaimed.push({
+        itemKey: rec.itemKey,
+        kind: rec.kind,
+        itemId: rec.itemId,
+        ownerConversationId: rec.ownerConversationId,
+      });
+    }
+    const emptiedAuxWindowIds = pruneEmptyAuxWindows();
+    const blocked = blockedItems.length > 0;
+    return {
+      ok: !blocked,
+      blocked,
+      partial: reclaimed.length > 0 && blocked,
+      auxWindowId: auxId,
+      conversationId: convId,
+      previousActiveItemKey: prevActiveKey,
+      reclaimed,
+      blockedItems,
+      emptiedAuxWindowIds,
+      userMessage: blocked
+        ? blockedItems[0]?.userMessage || "部分标签页暂不支持无损收回，已安全保留在辅助窗口中。"
+        : "",
     };
   }
 
@@ -511,22 +608,35 @@ function createAuxWorkspaceState() {
     const aux = auxWindows.get(cleanId(auxWindowId));
     if (!aux) return null;
 
+    // Each aux window independently retains its displayed conversation when
+    // global `activeConversationId` has no items in this aux window.
+    let displayedConversationId = "";
+    if (aux.lastVisibleConvId && aux.itemsByConv.has(aux.lastVisibleConvId)) {
+      displayedConversationId = aux.lastVisibleConvId;
+    } else if (activeConversationId && aux.itemsByConv.has(activeConversationId)) {
+      displayedConversationId = activeConversationId;
+    } else {
+      displayedConversationId = aux.convOrder[0] || "";
+    }
+    aux.lastVisibleConvId = displayedConversationId;
+
     const conversations = aux.convOrder.map((cid) => {
       const keys = aux.itemsByConv.get(cid) || [];
       return {
         conversationId: cid,
         title: conversationTitleOf(cid),
         itemCount: keys.length,
+        active: cid === displayedConversationId,
+        matchesMainConversation: cid === activeConversationId,
         activeItemKey: aux.activeItemByConv.get(cid) || keys[0] || "",
       };
     });
 
-    const hasActiveConv = Boolean(activeConversationId) && aux.itemsByConv.has(activeConversationId);
-    const displayedConversationId = hasActiveConv ? activeConversationId : "";
-    const displayMode = hasActiveConv ? "active" : "empty-for-active-conversation";
-    const visibleKeys = hasActiveConv ? aux.itemsByConv.get(activeConversationId) || [] : [];
-    const activeItemKey = hasActiveConv
-      ? aux.activeItemByConv.get(activeConversationId) || visibleKeys[0] || ""
+    const hasDisplayedConv = Boolean(displayedConversationId) && aux.itemsByConv.has(displayedConversationId);
+    const displayMode = hasDisplayedConv ? "active" : "empty";
+    const visibleKeys = hasDisplayedConv ? aux.itemsByConv.get(displayedConversationId) || [] : [];
+    const activeItemKey = hasDisplayedConv
+      ? aux.activeItemByConv.get(displayedConversationId) || visibleKeys[0] || ""
       : "";
 
     const visibleItems = visibleKeys
@@ -542,11 +652,7 @@ function createAuxWorkspaceState() {
         meta: { ...r.meta },
       }));
 
-    // Single conversation MUST NOT force an extra empty conversation tab bar!
-    // Show Layer-1 conversation bar when:
-    // - aux holds items from >= 2 conversations, OR
-    // - main switched to a conversation absent here (so user sees their existing
-    //   conversation group(s) clearly and can click back without confusion).
+    // Single conversation MUST NOT force an extra empty Layer-1 conversation bar.
     const showConversationBar = aux.convOrder.length > 1;
 
     return {
@@ -555,6 +661,8 @@ function createAuxWorkspaceState() {
       activeConversationTitle: conversationTitleOf(activeConversationId),
       activeConversationSeq,
       displayedConversationId,
+      displayedConversationTitle: conversationTitleOf(displayedConversationId),
+      matchesMainConversation: Boolean(displayedConversationId && displayedConversationId === activeConversationId),
       displayMode,
       showConversationBar,
       conversations,
@@ -647,6 +755,7 @@ function createAuxWorkspaceState() {
     setActiveConversation,
     placeItemInAux,
     reclaimItemToMain,
+    reclaimConversationInAux,
     reclaimAuxWindow,
     removeDestroyedItem,
     selectInnerTabInAux,
