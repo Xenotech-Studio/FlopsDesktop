@@ -405,6 +405,14 @@ html[data-theme="dark"] .cowriter-workspace-expand-capsule {
   /* 右内边距清 0（精简 wide-tree 水平空间）；保留左 12 作标题/切换器左缩进 */
   padding: 14px 0 8px 0;
 }
+/* 会话分栏内的外置目录侧边栏（不含 DocsWorkspace 独立文档页、窄屏内联抽屉及居中模态框）：
+   将顶部模式 Tab 行（.sidebar-mode-switcher，实测高 ~29.5px）的视觉垂直中心对齐到
+   对话区顶部 subagent / 后台任务状态气泡行（top: 22px, height: 32.6px → 中心 38.3px）：
+   15px(margin-top) + 8.5px(padding-top) + 14.75px(半高) = 38.25px（偏差 ≤ 0.1px）。
+   静态定位于此高度，无气泡时保持稳定不跳动，也不改动对话气泡或目录下方滚动内容间距。 */
+.chat-body--cowriter .cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {
+  padding-top: 8.5px;
+}
 /* 目录行右内边距清 0：与树壳右缘的唯一 gap 由 .cowriter-external-tree-wrap margin-right 提供 */
 .cowriter-external-tree-wrap .cowriter-flowdoc-tree-row {
   padding-right: 0;

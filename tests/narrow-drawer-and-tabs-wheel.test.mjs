@@ -422,3 +422,28 @@ test('drawer-only visual polish CSS is strictly scoped to .cowriter-doc-pane > a
     'drawer resize handle CSS must be scoped to .cowriter-doc-pane >',
   );
 });
+
+test('external tree top mode-tab vertical alignment with chat status capsules is strictly scoped to .chat-body--cowriter', () => {
+  const css = readFileSync(
+    new URL('../src/cowriter-desktop.css', import.meta.url),
+    'utf8',
+  ).replace(/\r\n/g, '\n');
+
+  assert(
+    css.includes('.chat-body--cowriter .cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {\n  padding-top: 8.5px;\n}'),
+    'split-view external tree header must align its mode tabs vertically with chat status capsules via padding-top: 8.5px',
+  );
+  // Standalone DocsWorkspace (.cowriter-external-tree-wrap outside .chat-body--cowriter), narrow drawer, and dialog remain at 14px
+  assert(
+    css.includes('.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {\n  border-bottom: none;\n  /* 右内边距清 0（精简 wide-tree 水平空间）；保留左 12 作标题/切换器左缩进 */\n  padding: 14px 0 8px 0;\n}'),
+    'base .cowriter-external-tree-wrap header must preserve 14px top padding for non-split hosts like DocsWorkspace',
+  );
+  assert(
+    css.includes('.cowriter-doc-pane\n  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)\n  .cowriter-flowdoc-tree-panel-header {\n  padding: 14px 12px 10px 16px;'),
+    'narrow inline drawer header must keep 14px top padding untouched',
+  );
+  assert(
+    css.includes('.cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-tree-panel-header {\n  padding: 14px 12px 10px 20px;'),
+    'centered dialog header must keep 14px top padding untouched',
+  );
+});
