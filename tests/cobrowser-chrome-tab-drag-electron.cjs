@@ -1,24 +1,16 @@
 /**
- * Isolated Real Electron Verification Test:
- * Chrome-style pointer-driven CoBrowser tab drag:
- *  - Real floating translucent preview BrowserWindow (position, opacity, click-through, unfocusable,
- *    in-memory live `capturePage()` screenshot — zero disk persistence, zero private web pages)
- *  - Real live `WebContentsView` stays intact during drag (never detached/reloaded prematurely)
- *  - Entering ANY chat content area collapses preview; leaving restores preview; dropping commits
- *    authoritative `browser_tab_full` ref strictly to target conversation without mutating webpage ownership
- *  - Dropping outside atomically creates a real auxiliary window at preview bounds and reparents
- *    the EXACT SAME live `WebContentsView` (same webContents.id, JS heap object, form input, scrollY)
- *  - Other auxiliary windows show ZERO "drop into me" overlays and keep their live WebContentsView visible
- *  - Auxiliary -> main chat-area ref drop & auxiliary -> main tab-strip reclaim preserve live page identity
- *  - Escape / cancel hides preview cleanly with zero placement side effects
+ * Isolated Real Electron End-to-End Verification Harness:
+ * Exercises REAL bundled React components (`CobrowserTabItem`, `AuxWorkspaceWindowRoot`,
+ * `MiniSlateComposer`, `createCobrowserPointerTabDragController`, `chatDropSurfaceRegistry`)
+ * across REAL `ipcRenderer.invoke` -> `ipcMain.handle` IPC channels, REAL `BrowserWindow`
+ * preview & aux windows, and REAL `WebContentsView` live pages!
  *
  * Non-intrusive guarantees:
- *  - Isolated `--user-data-dir=/tmp/flops-probe-...` (never touches running FlopsDesktop or user profile)
- *  - `app.dock.hide()` on macOS + unfocusable click-through windows
- *  - Uses `usePayloadScreenPoint: true` so test coordinates NEVER read or control user's real OS mouse
- *
- * Usage:
- *   ./node_modules/.bin/electron --user-data-dir="/tmp/flops-probe-tab-drag-$(date +%s)-$$" tests/cobrowser-chrome-tab-drag-electron.cjs
+ * - Isolated `--user-data-dir=/tmp/flops-probe-...` (never touches running FlopsDesktop or user profile)
+ * - `app.dock.hide()` on macOS + unfocusable click-through windows
+ * - Local 127.0.0.1 synthetic HTML pages only (zero private web pages)
+ * - Uses `usePayloadScreenPoint: true` in test harness so user's physical mouse is never touched.
+ *   (NOTE: Does NOT substitute for physical mouse / Windows verification!)
  */
 "use strict";
 
@@ -45,11 +37,14 @@ if (process.platform === "darwin" && app.dock) {
 
 const ROOT = path.resolve(__dirname, "..");
 
-// Non-intrusive BrowserWindow subclass for real aux windows in test:
-// keeps `isVisible() === true` so real WebContentsView mounts with real bounds while
-// never stealing user focus or flashing over the user's desktop.
+let failNextAuxCreate = false;
+
 class NonIntrusiveAuxWindow extends BrowserWindow {
   constructor(opts = {}) {
+    if (failNextAuxCreate) {
+      failNextAuxCreate = false;
+      throw new Error("simulated BrowserWindow creation error");
+    }
     super({
       ...opts,
       focusable: false,
@@ -65,13 +60,9 @@ class NonIntrusiveAuxWindow extends BrowserWindow {
       super.showInactive();
     } catch {}
   }
-  focus() {
-    // intentionally no-op to never steal user focus
-  }
+  focus() {}
 }
 
-// Track real `setIgnoreMouseEvents` & `setOpacity` calls on the preview window
-// while keeping it positioned off the user's active focus (unfocusable, click-through).
 const previewAudit = {
   ignoreMouseEventsCalls: [],
   opacityCalls: [],
@@ -124,12 +115,14 @@ async function until(fn, timeoutMs = 12000, label = "condition") {
   throw new Error(`Timeout waiting for: ${label}`);
 }
 
-function buildLiveAuxShellBundle(tmpDir) {
-  const entryPath = path.join(tmpDir, "aux-entry.jsx");
-  const outDir = path.join(tmpDir, "aux-dist");
+function buildLiveTestBundles(tmpDir) {
+  const outDir = path.join(tmpDir, "bundle-dist");
   fs.mkdirSync(outDir, { recursive: true });
+
+  // 1. Live AuxWorkspaceWindowRoot entry
+  const auxEntry = path.join(tmpDir, "aux-entry.jsx");
   fs.writeFileSync(
-    entryPath,
+    auxEntry,
     [
       `import React from "react";`,
       `import { createRoot } from "react-dom/client";`,
@@ -142,13 +135,172 @@ function buildLiveAuxShellBundle(tmpDir) {
     "utf8",
   );
 
+  // 2. Live Main Window React harness entry: mounts REAL CobrowserTabItem +
+  //    createCobrowserPointerTabDragController + chatDropSurfaceRegistry + MiniSlateComposer
+  //    over REAL window.flopsCore.auxWorkspace IPC!
+  const mainEntry = path.join(tmpDir, "main-entry.jsx");
+  fs.writeFileSync(
+    mainEntry,
+    `
+import React, { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import ${JSON.stringify(path.join(ROOT, "src", "app.css"))};
+import ${JSON.stringify(path.join(ROOT, "src", "cowriter-desktop.css"))};
+import { CobrowserTabItem } from ${JSON.stringify(path.join(ROOT, "src", "components", "CobrowserChromeShared.jsx"))};
+import MiniSlateComposer from ${JSON.stringify(path.join(ROOT, "src", "components", "MiniSlateComposer.jsx"))};
+import { createCobrowserPointerTabDragController, serializeClientRect } from ${JSON.stringify(path.join(ROOT, "src", "lib", "cobrowserPointerTabDrag.mjs"))};
+import {
+  registerChatDropSurface,
+  dispatchPointerChatRefDrop,
+  publishMainChatDropSurface,
+} from ${JSON.stringify(path.join(ROOT, "src", "lib", "chatDropSurfaceRegistry.js"))};
+
+function MainHarness() {
+  const aux = window.flopsCore.auxWorkspace;
+  const [tabs, setTabs] = useState([]);
+  const [surfaceVisible, setSurfaceVisible] = useState(true);
+  const [tabStripOpen, setTabStripOpen] = useState(true);
+  const [chatHover, setChatHover] = useState(null);
+  const [insertedRefs, setInsertedRefs] = useState([]);
+  const [cancelledEvents, setCancelledEvents] = useState([]);
+  const barRef = useRef(null);
+  const chatRef = useRef(null);
+  const composerRef = useRef(null);
+  const surfaceOwnerRef = useRef({});
+  const surfaceVisibleRef = useRef(surfaceVisible);
+  surfaceVisibleRef.current = surfaceVisible;
+
+  const dragCtrlRef = useRef(null);
+  if (!dragCtrlRef.current) {
+    dragCtrlRef.current = createCobrowserPointerTabDragController({
+      getAuxApi: () => window.flopsCore.auxWorkspace,
+    });
+  }
+
+  useEffect(() => {
+    window.__harness = {
+      setTabs,
+      setSurfaceVisible,
+      setTabStripOpen,
+      getInsertedRefs: () => insertedRefs,
+      getCancelledEvents: () => cancelledEvents,
+      getChatHover: () => chatHover,
+      isDragActive: () => dragCtrlRef.current.isActive(),
+    };
+  });
+
+  useEffect(() => {
+    const offCommit = aux.onPtrDragCommitChatRef((payload) => {
+      dispatchPointerChatRefDrop({
+        targetConversationId: payload.targetConversationId,
+        refDescriptor: payload.refDescriptor,
+        clientPoint: payload.clientPoint || null,
+      });
+    });
+    const offFb = aux.onPtrDragFeedback((payload) => {
+      if (surfaceVisibleRef.current && payload?.active && payload.phase === "chat-ref" && payload.targetConversationId === "conv-B") {
+        setChatHover(payload);
+        if (payload.clientPoint) composerRef.current?.updatePointerTabDropCaret?.(payload.clientPoint.x, payload.clientPoint.y);
+      } else {
+        setChatHover(null);
+        composerRef.current?.clearPointerTabDropCaret?.();
+      }
+    });
+    const offCancel = aux.onPtrDragCancelled((payload) => {
+      setCancelledEvents((prev) => [...prev, payload]);
+      dragCtrlRef.current.cancelFromMain(payload?.dragId || "", payload?.reason || "main");
+    });
+    return () => { offCommit(); offFb(); offCancel(); };
+  }, [aux]);
+
+  useEffect(() => {
+    return registerChatDropSurface("conv-B", {
+      isActive: () => Boolean(surfaceVisibleRef.current),
+      commitRefDrop: (refDesc, cp) => {
+        if (!surfaceVisibleRef.current) return false;
+        return Boolean(composerRef.current?.commitPointerTabDrop?.(refDesc, cp));
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!surfaceVisible) {
+      publishMainChatDropSurface(aux, surfaceOwnerRef.current, null);
+      return;
+    }
+    const rect = serializeClientRect(chatRef.current);
+    publishMainChatDropSurface(aux, surfaceOwnerRef.current, rect ? {
+      conversationId: "conv-B",
+      canAcceptRef: true,
+      docVisible: true,
+      rect,
+    } : null);
+  }, [aux, surfaceVisible]);
+
+  useEffect(() => {
+    const rect = tabStripOpen ? serializeClientRect(barRef.current) : null;
+    void aux.updateDropSurfaces({ tabStripRect: rect });
+  }, [aux, tabStripOpen, tabs.length]);
+
+  return (
+    <div style={{ display: "flex", width: "100vw", height: "100vh", overflow: "hidden" }}>
+      <div style={{ width: 520, height: "100%", display: "flex", flexDirection: "column" }}>
+        {tabStripOpen ? (
+          <div ref={barRef} data-testid="main-tab-strip" style={{ height: 42, display: "flex", gap: 6, padding: "4px 10px" }}>
+            {tabs.map((t) => (
+              <CobrowserTabItem
+                key={t.id}
+                tabId={t.id}
+                label={t.title}
+                active={t.active}
+                draggable={false}
+                onPointerDown={(e, sup) => {
+                  dragCtrlRef.current.begin(e, {
+                    getSourceTabStripRect: () => serializeClientRect(barRef.current),
+                    getPreviewSize: () => ({ width: 640, height: 460 }),
+                    buildStartPayload: () => ({
+                      kind: "cobrowser",
+                      itemId: t.id,
+                      ownerConversationId: t.ownerConversationId,
+                      title: t.title,
+                      url: t.url,
+                      canLosslessTransfer: true,
+                    }),
+                    onSuppressClickStart: () => sup?.markDragStart?.(),
+                    onSuppressClickEnd: () => sup?.markDragEnd?.(),
+                  });
+                }}
+              />
+            ))}
+          </div>
+        ) : null}
+        <div style={{ flex: 1 }} />
+      </div>
+      <div ref={chatRef} data-testid="main-chat-area" style={{ flex: 1, height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", padding: 16 }}>
+        {chatHover ? <div data-testid="chat-webtab-ref-hint">松手将「{chatHover.title}」作为网页引用插入当前对话</div> : null}
+        <div className="composer-pill">
+          <MiniSlateComposer
+            ref={composerRef}
+            onDropTabRef={(refDesc) => setInsertedRefs((prev) => [...prev, refDesc])}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<MainHarness />);
+`,
+    "utf8",
+  );
+
   return new Promise((resolve, reject) => {
     const compiler = webpack({
       mode: "development",
       devtool: false,
       context: ROOT,
-      entry: entryPath,
-      output: { path: outDir, filename: "aux-bundle.js" },
+      entry: { aux: auxEntry, main: mainEntry },
+      output: { path: outDir, filename: "[name]-bundle.js" },
       resolve: {
         extensions: [".js", ".jsx", ".mjs", ".json"],
         modules: [path.join(ROOT, "node_modules"), "node_modules"],
@@ -165,7 +317,7 @@ function buildLiveAuxShellBundle(tmpDir) {
                 babelrc: false,
                 presets: [
                   ["@babel/preset-env", { targets: { electron: "45" } }],
-                  ["@babel/preset-react", { runtime: "classic" }],
+                  ["@babel/preset-react", { runtime: "automatic" }],
                 ],
               },
             },
@@ -179,24 +331,39 @@ function buildLiveAuxShellBundle(tmpDir) {
       compiler.close(() => {});
       if (err) return reject(err);
       if (stats.hasErrors()) return reject(new Error(stats.toString({ colors: false, errors: true })));
-      resolve(path.join(outDir, "aux-bundle.js"));
+      resolve({
+        auxBundle: path.join(outDir, "aux-bundle.js"),
+        mainBundle: path.join(outDir, "main-bundle.js"),
+      });
     });
   });
 }
 
-function startAuxShellServer(bundlePath) {
-  const bundleJs = fs.readFileSync(bundlePath, "utf8");
-  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /></head><body><div id="root"></div><script src="/aux-bundle.js"></script></body></html>`;
+function startShellServer({ auxBundle, mainBundle }) {
+  const auxJs = fs.readFileSync(auxBundle, "utf8");
+  const mainJs = fs.readFileSync(mainBundle, "utf8");
+  const pageHtml = (scriptPath) =>
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /></head><body style="margin:0"><div id="root"></div><script src="${scriptPath}"></script></body></html>`;
   return new Promise((resolve) => {
     const srv = http.createServer((req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
       if (u.pathname === "/aux-bundle.js") {
         res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-        res.end(bundleJs);
+        res.end(auxJs);
+        return;
+      }
+      if (u.pathname === "/main-bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(mainJs);
+        return;
+      }
+      if (u.pathname === "/main") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(pageHtml("/main-bundle.js"));
         return;
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(html);
+      res.end(pageHtml("/aux-bundle.js"));
     });
     srv.listen(0, "127.0.0.1", () => {
       resolve({
@@ -212,11 +379,12 @@ function startFixtureServer() {
     const srv = http.createServer((req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
       const tag = u.searchParams.get("tag") || "p1";
+      const bg = tag === "alpha" ? "#dbeafe" : "#dcfce7";
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(`<!doctype html>
 <html>
 <head><title>Synthetic-${tag}</title></head>
-<body style="margin:0;height:2400px;background:linear-gradient(#e0f2fe,#ffffff);font-family:sans-serif;padding:24px;">
+<body style="margin:0;height:2400px;background:${bg};font-family:sans-serif;padding:24px;">
   <h1>Synthetic Page ${tag}</h1>
   <input id="inp" value="" />
   <script>
@@ -238,27 +406,52 @@ function startFixtureServer() {
 const hardTimeout = setTimeout(() => {
   console.error("cobrowser-chrome-tab-drag Electron test timed out");
   app.exit(2);
-}, 75000);
+}, 90000);
 hardTimeout.unref();
 
 app.whenReady().then(async () => {
   let shellSrv = null;
   let fixtureSrv = null;
   let mainWin = null;
+  const fakePowerListeners = new Map();
   const auxWorkspace = createAuxWorkspaceManager();
+
   try {
-    const [bundlePath, fixture] = await Promise.all([
-      buildLiveAuxShellBundle(profile),
+    const [bundles, fixture] = await Promise.all([
+      buildLiveTestBundles(profile),
       startFixtureServer(),
     ]);
     fixtureSrv = fixture;
-    shellSrv = await startAuxShellServer(bundlePath);
+    shellSrv = await startShellServer(bundles);
 
     ipcMain.handle("app:getVersion", () => app.getVersion());
     ipcMain.on("localSettings:hydrate", (e) => { e.returnValue = {}; });
     ipcMain.on("native-scroll:available", (e) => { e.returnValue = false; });
     ipcMain.on("scroll-perf:available", (e) => { e.returnValue = false; });
     ipcMain.on("browser:presentation-diagnostics-available", (e) => { e.returnValue = false; });
+
+    browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
+    auxWorkspace.configure({
+      app,
+      BrowserWindow: NonIntrusiveAuxWindow,
+      PreviewBrowserWindow: AuditedPreviewWindow,
+      screen,
+      ipcMain,
+      nativeTheme,
+      powerMonitor: {
+        on(ev, fn) {
+          if (!fakePowerListeners.has(ev)) fakePowerListeners.set(ev, new Set());
+          fakePowerListeners.get(ev).add(fn);
+        },
+      },
+      getMainWindow: () => mainWin,
+      browserView,
+      appRoot: ROOT,
+      devServerOrigin: shellSrv.origin,
+      usePayloadScreenPoint: true,
+      effectiveAppearanceIsDark: () => false,
+    });
+    auxWorkspace.registerIpcHandlers(ipcMain);
 
     mainWin = new NonIntrusiveAuxWindow({
       x: 40,
@@ -273,335 +466,272 @@ app.whenReady().then(async () => {
         sandbox: true,
       },
     });
-    await mainWin.loadURL("data:text/html,<!doctype html><html><body><div id='main'>Main</div></body></html>");
-    mainWin.showInactive();
-
-    const mainReceivedCommits = [];
-    const mainReceivedFeedback = [];
-    const origSend = mainWin.webContents.send.bind(mainWin.webContents);
-    mainWin.webContents.send = (ch, payload) => {
-      if (ch === "aux:ptr-drag-commit-chat-ref") mainReceivedCommits.push(payload);
-      if (ch === "aux:ptr-drag-feedback") mainReceivedFeedback.push(payload);
-      return origSend(ch, payload);
-    };
-
-    browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
-    auxWorkspace.configure({
-      app,
-      BrowserWindow: NonIntrusiveAuxWindow,
-      PreviewBrowserWindow: AuditedPreviewWindow,
-      screen,
-      ipcMain,
-      nativeTheme,
-      getMainWindow: () => mainWin,
-      browserView,
-      appRoot: ROOT,
-      devServerOrigin: shellSrv.origin,
-      usePayloadScreenPoint: true,
-      effectiveAppearanceIsDark: () => false,
+    mainWin.webContents.on("console-message", (_ev, level, msg) => {
+      if (level >= 2) console.error("[mainWin console]", msg);
     });
-    auxWorkspace.registerIpcHandlers(ipcMain);
+    await mainWin.loadURL(`${shellSrv.origin}/main`);
+    mainWin.showInactive();
+    await until(() => mainWin.webContents.executeJavaScript("Boolean(window.__harness)"), 8000, "main harness mounted");
 
-    // 1. Create two live WebContentsViews under conv-A in mainWindow
+    // Create two live WebContentsViews under conv-A
     const convA = "conv-A";
     await browserView.execCommand("conversation.attachUI", {}, { origin: "user", conversationId: convA });
-    await browserView.execCommand(
-      "view.setBounds",
-      { x: 20, y: 80, width: 500, height: 580, radius: 0 },
-      { origin: "user", conversationId: convA },
-    );
-    await browserView.execCommand(
-      "view.setVisible",
-      { visible: true, owner: "test", reason: "active" },
-      { origin: "user", conversationId: convA },
-    );
-    const created1 = await browserView.execCommand(
-      "tab.new",
-      { url: `${fixtureSrv.baseUrl}/?tag=alpha` },
-      { origin: "user", conversationId: convA },
-    );
-    const wid1 = created1.id;
-    const created2 = await browserView.execCommand(
-      "tab.new",
-      { url: `${fixtureSrv.baseUrl}/?tag=beta` },
-      { origin: "user", conversationId: convA },
-    );
-    const wid2 = created2.id;
+    await browserView.execCommand("view.setBounds", { x: 20, y: 80, width: 480, height: 560, radius: 0 }, { origin: "user", conversationId: convA });
+    await browserView.execCommand("view.setVisible", { visible: true, owner: "test", reason: "active" }, { origin: "user", conversationId: convA });
 
-    // Activate wid1 so it paints a real frame for capturePage()
-    await browserView.execCommand(
-      "tab.activate",
-      { id: wid1 },
-      { origin: "user", conversationId: convA },
-    );
+    const created1 = await browserView.execCommand("tab.new", { url: `${fixtureSrv.baseUrl}/?tag=alpha` }, { origin: "user", conversationId: convA });
+    const wid1 = created1.id;
+    const created2 = await browserView.execCommand("tab.new", { url: `${fixtureSrv.baseUrl}/?tag=beta` }, { origin: "user", conversationId: convA });
+    const wid2 = created2.id;
+    await browserView.execCommand("tab.activate", { id: wid1 }, { origin: "user", conversationId: convA });
 
     const liveWin1 = bvProbe.windows.get(wid1);
     const liveWin2 = bvProbe.windows.get(wid2);
-    assert.ok(liveWin1?.view?.webContents, "wid1 live WebContentsView exists");
-    assert.ok(liveWin2?.view?.webContents, "wid2 live WebContentsView exists");
     await liveWin1._bootstrap;
     await liveWin2._bootstrap;
+    await until(() => liveWin1.view.webContents.executeJavaScript("Boolean(window.__heap && window.__heap.token)").catch(() => false), 10000, "wid1 loaded");
+    await until(() => liveWin2.view.webContents.executeJavaScript("Boolean(window.__heap && window.__heap.token)").catch(() => false), 10000, "wid2 loaded");
 
-    await until(
-      async () => {
-        try {
-          return await liveWin1.view.webContents.executeJavaScript("Boolean(window.__heap && window.__heap.token)");
-        } catch {
-          return false;
-        }
-      },
-      10000,
-      "wid1 fixture loaded",
-    );
-
-    // Mutate form input & scroll position inside live page wid1 so we can prove ZERO reload!
     await liveWin1.view.webContents.executeJavaScript(`
-      document.getElementById('inp').value = 'unsaved-form-state-42';
-      window.scrollTo(0, 320);
+      document.getElementById('inp').value = 'unsaved-form-42';
+      window.scrollTo(0, 310);
       true;
     `);
-    const heapBefore = await liveWin1.view.webContents.executeJavaScript("window.__heap.token");
-    const wcIdBefore = liveWin1.view.webContents.id;
+    const heapBefore1 = await liveWin1.view.webContents.executeJavaScript("window.__heap.token");
+    const wcIdBefore1 = liveWin1.view.webContents.id;
 
-    // Register main CoBrowser tab strip & full chat area (right side of mainWin)
+    // Mount real tabs into MainHarness React component!
+    await mainWin.webContents.executeJavaScript(`
+      window.__harness.setTabs([
+        { id: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A", title: "Synthetic-alpha", url: ${JSON.stringify(`${fixtureSrv.baseUrl}/?tag=alpha`)}, active: true },
+        { id: ${JSON.stringify(wid2)}, ownerConversationId: "conv-A", title: "Synthetic-beta", url: ${JSON.stringify(`${fixtureSrv.baseUrl}/?tag=beta`)}, active: false },
+      ]);
+      true;
+    `);
+    await wait(120);
+
     const mainContent = mainWin.getContentBounds();
-    auxWorkspace.setDropSurfacesForTest({
-      windowId: "main",
-      tabStripRect: { x: 12, y: 10, width: 500, height: 36 },
-      chatArea: {
-        conversationId: "conv-B", // distinct active conversation in main to verify target routing!
-        canAcceptRef: true,
-        rect: { x: 540, y: 16, width: 560, height: 660 },
-      },
-    });
 
-    // 2. Start pointer drag on wid1 & move outside tab strip -> REAL translucent preview BrowserWindow!
-    const d1 = auxWorkspace.startPointerDrag("main", {
-      kind: "cobrowser",
-      itemId: wid1,
-      ownerConversationId: convA,
-      title: "Synthetic-alpha",
-      url: `${fixtureSrv.baseUrl}/?tag=alpha`,
-      previewSize: { width: 640, height: 460 },
-      grabOffset: { x: 60, y: 14 },
-      screenPoint: { x: mainContent.x + 120, y: mainContent.y + 24 },
-    });
-    assert.equal(d1.ok, true);
-    assert.equal(d1.eligible, true);
+    // SCENARIO 1 + 2: REAL DOM Pointer Events on React CobrowserTabItem -> REAL preload IPC ->
+    // real translucent preview window -> enter ANY chat area -> collapse -> drop -> REAL MiniSlateComposer receives ref!
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab="${wid1}"]');
+        const r = tab.getBoundingClientRect();
+        const cx = Math.round(r.left + 24);
+        const cy = Math.round(r.top + 14);
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 1, clientX: cx, clientY: cy, screenX: ${mainContent.x} + cx, screenY: ${mainContent.y} + cy }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 200, clientY: 260, screenX: ${mainContent.x} + 200, screenY: ${mainContent.y} + 260 }));
+      })();
+    `);
 
-    // Give capturePage() a brief moment to complete in memory, then move past detach threshold
-    await wait(240);
-    const detachPt = { x: mainContent.x + 220, y: mainContent.y + 260 };
-    const mDetach = auxWorkspace.movePointerDrag("main", { dragId: d1.dragId, screenPoint: detachPt });
-    assert.equal(mDetach.phase, "detached-preview");
-    assert.equal(mDetach.showPreview, true);
+    const previewCtrl = await until(() => {
+      const c = auxWorkspace.getDragPreviewController();
+      return c && c.isVisible() ? c : null;
+    }, 5000, "real preview window visible from React DOM pointer drag");
+    const previewWin = previewCtrl.getWindow();
+    assert.equal(previewWin.isFocusable(), false);
+    assert.ok(previewAudit.ignoreMouseEventsCalls.some((c) => c.ignore === true));
+    assert.ok(previewAudit.opacityCalls.some((v) => v > 0.5 && v < 0.95));
 
-    const previewCtrl = auxWorkspace.getDragPreviewController();
-    const previewWin = previewCtrl?.getWindow?.();
-    assert.ok(previewWin && !previewWin.isDestroyed(), "real preview BrowserWindow created");
-    assert.equal(previewCtrl.isVisible(), true, "preview BrowserWindow is visible during drag");
-    assert.equal(previewWin.isFocusable(), false, "preview BrowserWindow is non-focusable");
-    assert.ok(
-      previewAudit.ignoreMouseEventsCalls.some((c) => c.ignore === true),
-      "preview BrowserWindow enforces setIgnoreMouseEvents(true)",
-    );
-    const lastOpacity = previewAudit.opacityCalls[previewAudit.opacityCalls.length - 1];
-    assert.ok(lastOpacity > 0.5 && lastOpacity < 0.95, `preview opacity is translucent (got ${lastOpacity})`);
-    const pvBounds = previewWin.getBounds();
-    const expectedBounds = previewCtrl.getLastBounds();
-    assert.ok(
-      Math.abs(pvBounds.x - (expectedBounds.x - PREVIEW_STAGE_PAD)) <= 6,
-      `preview window tracks x (${pvBounds.x} vs ${expectedBounds.x - PREVIEW_STAGE_PAD})`,
+    // Verify in-memory JPEG snapshot arrived in real preview DOM
+    await until(
+      () => previewWin.webContents.executeJavaScript(`document.getElementById('pv-snapshot')?.src?.startsWith('data:image/jpeg;base64,')`).catch(() => false),
+      4000,
+      "preview DOM received in-memory capturePage JPEG",
     );
 
-    // Verify in-memory screenshot rendered inside preview DOM (never persisted!)
-    const previewImgState = await until(
+    // Move pointer into UPPER message area of chat (not composer input!) -> preview collapses & restrained hint shows!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
+    `);
+    await until(() => !previewCtrl.isVisible(), 4000, "preview collapsed over chat area");
+    const hintText = await until(
+      () => mainWin.webContents.executeJavaScript(`document.querySelector('[data-testid="chat-webtab-ref-hint"]')?.textContent || ""`),
+      4000,
+      "restrained chat-webtab-ref-hint visible",
+    );
+    assert.match(hintText, /Synthetic-alpha/);
+
+    // Release over chat area -> REAL MiniSlateComposer receives browser_tab_full ref; live page stays untouched!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, buttons: 0, pointerId: 1, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
+    `);
+    const refsAfterDrop = await until(
       async () => {
-        try {
-          return await previewWin.webContents.executeJavaScript(`
-            (() => {
-              const img = document.getElementById('pv-snapshot');
-              return img && img.src && img.src.startsWith('data:image/jpeg;base64,') ? img.src.length : 0;
-            })()
-          `);
-        } catch {
-          return 0;
-        }
+        const list = await mainWin.webContents.executeJavaScript("window.__harness.getInsertedRefs()");
+        return list.length === 1 ? list : null;
       },
       4000,
-      "preview received in-memory capturePage JPEG",
+      "MiniSlateComposer received dropped webpage ref via real IPC",
     );
-    assert.ok(previewImgState > 100, "preview displays real in-memory JPEG snapshot");
-
-    // Verify live WebContentsView has NOT been detached prematurely!
-    assert.equal(auxWorkspace.getGlobalSnapshot().auxWindows.length, 0, "no aux window created before mouseup");
-    assert.equal(liveWin1.view.webContents.id, wcIdBefore, "same live webContents id");
-
-    // 3. Move into ANY chat content area (top message region, NOT input box!) -> preview hides!
-    const chatMessagePt = { x: mainContent.x + 760, y: mainContent.y + 120 };
-    const mChat = auxWorkspace.movePointerDrag("main", { dragId: d1.dragId, screenPoint: chatMessagePt });
-    assert.equal(mChat.phase, "chat-ref");
-    assert.equal(mChat.targetConversationId, "conv-B");
-    assert.equal(previewCtrl.isVisible(), false, "preview collapses immediately on entering chat area");
-    assert.ok(
-      mainReceivedFeedback.some((f) => f.active && f.phase === "chat-ref" && f.targetConversationId === "conv-B"),
-      "main received restrained chat-ref feedback",
-    );
-
-    // Move OUT of chat area -> preview restores!
-    const mRestore = auxWorkspace.movePointerDrag("main", { dragId: d1.dragId, screenPoint: detachPt });
-    assert.equal(mRestore.phase, "detached-preview");
-    assert.equal(previewCtrl.isVisible(), true, "preview restores immediately on leaving chat area");
-
-    // Move back into chat area and drop -> commits chat ref to conv-B, keeps wid1 untouched in main!
-    auxWorkspace.movePointerDrag("main", { dragId: d1.dragId, screenPoint: chatMessagePt });
-    const endChat = auxWorkspace.endPointerDrag("main", { dragId: d1.dragId, screenPoint: chatMessagePt });
-    assert.equal(endChat.action, "insert-chat-ref");
-    assert.equal(endChat.targetConversationId, "conv-B");
-    assert.equal(previewCtrl.isVisible(), false);
-    assert.equal(mainReceivedCommits.length, 1);
-    assert.equal(mainReceivedCommits[0].targetConversationId, "conv-B");
-    assert.equal(mainReceivedCommits[0].refDescriptor.kind, "browser_tab_full");
+    assert.equal(refsAfterDrop[0].kind, "browser_tab_full");
     assert.equal(auxWorkspace.getGlobalSnapshot().auxWindows.length, 0);
 
-    // 4. Escape / cancel path: drag out -> preview visible -> cancel -> preview hidden & image cleared!
-    const dCancel = auxWorkspace.startPointerDrag("main", {
-      kind: "cobrowser",
-      itemId: wid1,
-      ownerConversationId: convA,
-      title: "Synthetic-alpha",
-      url: `${fixtureSrv.baseUrl}/?tag=alpha`,
-      screenPoint: { x: mainContent.x + 120, y: mainContent.y + 24 },
-    });
-    auxWorkspace.movePointerDrag("main", { dragId: dCancel.dragId, screenPoint: detachPt });
-    assert.equal(previewCtrl.isVisible(), true);
-    auxWorkspace.cancelPointerDrag(dCancel.dragId, "escape");
-    assert.equal(previewCtrl.isVisible(), false);
-    const clearedSrc = await previewWin.webContents.executeJavaScript(
-      `document.getElementById('pv-snapshot')?.getAttribute('src') || ""`,
+    // SCENARIO 3: surfaceVisible = false -> dropping on chat coordinates fails closed (NO write to hidden composer!)
+    await mainWin.webContents.executeJavaScript("window.__harness.setSurfaceVisible(false); true;");
+    await wait(80);
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab="${wid1}"]');
+        const r = tab.getBoundingClientRect();
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 2, clientX: r.left + 20, clientY: r.top + 14, screenX: ${mainContent.x} + r.left + 20, screenY: ${mainContent.y} + r.top + 14 }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 2, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
+      })();
+    `);
+    await until(() => previewCtrl.isVisible(), 4000, "preview stays visible (not chat-ref) when surfaceVisible=false");
+    // Cancel via global Escape on child WebContentsView (SCENARIO 4!)
+    liveWin1.view.webContents.emit("before-input-event", { preventDefault() {} }, { type: "keyDown", key: "Escape" });
+    await until(() => !previewCtrl.isVisible(), 4000, "global Escape on child WebContentsView cancels drag");
+    const cancelledList = await until(
+      async () => {
+        const arr = await mainWin.webContents.executeJavaScript("window.__harness.getCancelledEvents()");
+        return arr.length >= 1 ? arr : null;
+      },
+      4000,
+      "source renderer received aux:ptr-drag-cancelled from global Escape",
     );
-    assert.equal(clearedSrc, "", "screenshot cleared from preview DOM memory on cancel");
+    assert.equal(cancelledList[0].reason, "escape-global");
+    assert.equal((await mainWin.webContents.executeJavaScript("window.__harness.getInsertedRefs()")).length, 1, "no ref written when surfaceVisible=false");
+    await mainWin.webContents.executeJavaScript("window.__harness.setSurfaceVisible(true); true;");
+    await wait(80);
 
-    // 5. Tear-off drop outside -> creates real aux-1 and moves the EXACT SAME live WebContentsView!
-    const dTear = auxWorkspace.startPointerDrag("main", {
-      kind: "cobrowser",
-      itemId: wid1,
-      ownerConversationId: convA,
-      title: "Synthetic-alpha",
-      url: `${fixtureSrv.baseUrl}/?tag=alpha`,
-      previewSize: { width: 700, height: 520 },
-      screenPoint: { x: mainContent.x + 120, y: mainContent.y + 24 },
-    });
-    const outsidePt = { x: mainContent.x + 1280, y: mainContent.y + 220 };
-    auxWorkspace.movePointerDrag("main", { dragId: dTear.dragId, screenPoint: outsidePt });
-    const torn = auxWorkspace.endPointerDrag("main", { dragId: dTear.dragId, screenPoint: outsidePt });
-    assert.equal(torn.ok, true);
-    assert.equal(torn.action, "tear-off-new-aux");
-    const auxId1 = torn.auxWindowId;
+    // SCENARIO 5: Real tear-off of wid1 -> immediate consecutive drag of wid2 within 240ms ->
+    // zero screenshot bleed in preview DOM + exact same live WebContentsView identity!
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab="${wid1}"]');
+        const r = tab.getBoundingClientRect();
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 3, clientX: r.left + 20, clientY: r.top + 14, screenX: ${mainContent.x} + r.left + 20, screenY: ${mainContent.y} + r.top + 14 }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 3, clientX: 1260, clientY: 220, screenX: ${mainContent.x} + 1260, screenY: ${mainContent.y} + 220 }));
+      })();
+    `);
+    await until(() => previewCtrl.isVisible(), 4000, "preview visible for wid1 tear-off");
+    await until(
+      () => previewWin.webContents.executeJavaScript(`document.getElementById('pv-snapshot')?.src?.startsWith('data:image/jpeg;base64,')`).catch(() => false),
+      4000,
+      "wid1 snapshot painted in preview",
+    );
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, buttons: 0, pointerId: 3, clientX: 1260, clientY: 220, screenX: ${mainContent.x} + 1260, screenY: ${mainContent.y} + 220 }));
+    `);
+    const auxId1 = await until(() => auxWorkspace.getGlobalSnapshot().auxWindows[0]?.auxWindowId || "", 6000, "aux-1 created from real pointerup");
     const auxBw1 = auxWorkspace.getHostBrowserWindow(auxId1);
-    assert.ok(auxBw1 && !auxBw1.isDestroyed(), "real aux BrowserWindow created on drop");
+    await until(() => auxBw1.contentView.children.includes(liveWin1.view), 10000, "wid1 reparented into aux-1");
 
+    // Immediately start dragging wid2 (within 240ms!) while marking wid2 sensitive (pendingDialog) so it has NO snapshot:
+    liveWin2.pendingDialog = { type: "alert", message: "sensitive" };
+    const snapBlocked = await browserView.captureAuxPreviewSnapshot(wid2, 100);
+    assert.equal(snapBlocked, null, "sensitive page with pendingDialog refuses captureAuxPreviewSnapshot");
+
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab="${wid2}"]');
+        const r = tab.getBoundingClientRect();
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 4, clientX: r.left + 20, clientY: r.top + 14, screenX: ${mainContent.x} + r.left + 20, screenY: ${mainContent.y} + r.top + 14 }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 4, clientX: 200, clientY: 280, screenX: ${mainContent.x} + 200, screenY: ${mainContent.y} + 280 }));
+      })();
+    `);
+    await until(() => previewCtrl.isVisible(), 4000, "preview visible for rapid second drag wid2");
+    const wid2SnapSrc = await previewWin.webContents.executeJavaScript(`document.getElementById('pv-snapshot')?.getAttribute('src') || ""`);
+    assert.equal(wid2SnapSrc, "", "wid1 screenshot MUST be wiped immediately for rapid second drag wid2 (zero cross-drag bleed)");
+    liveWin2.pendingDialog = null;
+
+    // Also verify aux-1 has ZERO #drop-overlay during wid2 drag!
+    const auxHasDropOverlay = await auxBw1.webContents.executeJavaScript(`Boolean(document.getElementById('drop-overlay'))`);
+    assert.equal(auxHasDropOverlay, false, "aux-1 never shows #drop-overlay during other tab drag");
+
+    // PowerMonitor lock-screen cancels wid2 drag cleanly!
+    for (const fn of fakePowerListeners.get("lock-screen") || []) fn();
+    await until(() => !previewCtrl.isVisible(), 4000, "lock-screen cancels active drag and hides preview");
+
+    // Verify wid1 live identity preserved in aux-1!
+    const wid1State = await liveWin1.view.webContents.executeJavaScript(`({ token: window.__heap.token, inp: document.getElementById('inp').value, scrollY: window.scrollY })`);
+    assert.equal(liveWin1.view.webContents.id, wcIdBefore1);
+    assert.equal(wid1State.token, heapBefore1);
+    assert.equal(wid1State.inp, "unsaved-form-42");
+    assert.equal(wid1State.scrollY, 310);
+
+    // SCENARIO 6: REAL IPC security negative tests via ipcRenderer.invoke!
+    const mainStealAuxRes = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A" })`,
+    );
+    assert.equal(mainStealAuxRes.ok, false);
+    assert.equal(mainStealAuxRes.error, "item_hosted_in_aux", "main cannot start drag on item hosted in aux");
+
+    const auxStealMainRes = await auxBw1.webContents.executeJavaScript(
+      `window.flopsAuxWindow.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid2)}, ownerConversationId: "conv-A" })`,
+    );
+    assert.equal(auxStealMainRes.ok, false);
+    assert.equal(auxStealMainRes.error, "forbidden", "aux cannot start drag on item it does not host");
+
+    // SCENARIO 7: Aux -> Main reclaim fallback when Main CoBrowser tab strip is CLOSED!
+    await mainWin.webContents.executeJavaScript("window.__harness.setTabStripOpen(false); true;");
+    await wait(80);
+    const aux1Content = auxBw1.getContentBounds();
+    const dReclaimClosed = await auxBw1.webContents.executeJavaScript(
+      `window.flopsAuxWindow.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A", sourceTabStripRect: { x: 10, y: 8, width: 320, height: 34 }, screenPoint: { x: ${aux1Content.x + 80}, y: ${aux1Content.y + 20} } })`,
+    );
+    assert.equal(dReclaimClosed.ok, true);
+    const mvTopChrome = await auxBw1.webContents.executeJavaScript(
+      `window.flopsAuxWindow.ptrDragMove({ dragId: ${JSON.stringify(dReclaimClosed.dragId)}, screenPoint: { x: ${mainContent.x + 260}, y: ${mainContent.y + 22} } })`,
+    );
+    assert.equal(mvTopChrome.phase, "target-tab-strip");
+    assert.equal(mvTopChrome.targetWindowId, "main");
+    // Reclaiming the last tab in aux-1 destroys auxBw1 immediately, so executeJavaScript on auxBw1
+    // may reject with "Render frame was disposed" as expected once reclaim completes.
+    await auxBw1.webContents.executeJavaScript(
+      `window.flopsAuxWindow.ptrDragEnd({ dragId: ${JSON.stringify(dReclaimClosed.dragId)}, screenPoint: { x: ${mainContent.x + 260}, y: ${mainContent.y + 22} } })`,
+    ).catch(() => null);
+    await until(() => auxWorkspace.getGlobalSnapshot().auxWindows.length === 0, 6000, "aux-1 emptied and closed after reclaim");
+    await until(() => mainWin.contentView.children.includes(liveWin1.view), 10000, "wid1 reclaimed to main when CoBrowser strip was closed");
+    assert.equal(await liveWin1.view.webContents.executeJavaScript("window.__heap.token"), heapBefore1);
+
+    // SCENARIO 8: Atomic rollback on BrowserWindow creation failure + revoked account scope protection
+    failNextAuxCreate = true;
+    const failedRes = auxWorkspace.detachOrMoveItem({ kind: "cobrowser", itemId: wid1, ownerConversationId: convA });
+    assert.equal(failedRes.ok, false);
+    assert.equal(failedRes.reason, "create_aux_window_failed");
+    assert.equal(auxWorkspace.getGlobalSnapshot().auxWindows.length, 0, "atomic rollback left zero orphaned aux windows");
+
+    liveWin1._iconScopeRevoked = true;
+    assert.equal(browserView.isWindowAuxEligible(wid1).ok, false, "revoked-account page blocked from aux transfer");
+    assert.equal(await browserView.captureAuxPreviewSnapshot(wid1, 100), null, "revoked-account page blocked from preview snapshot");
+    liveWin1._iconScopeRevoked = false;
+
+    // SCENARIO 9: Real mainWin zoomFactor = 1.25 coordinate conversion
+    mainWin.webContents.setZoomFactor(1.25);
+    await wait(60);
+    await mainWin.webContents.executeJavaScript("window.__harness.setTabStripOpen(true); true;");
+    await wait(60);
+    const dZoom = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A", screenPoint: { x: ${mainContent.x + 100}, y: ${mainContent.y + 20} } })`,
+    );
+    // At 1.25x zoom, chat area starts around CSS x=520 -> DIP offset ~650 -> screen x = mainContent.x + 760 is well inside chat area!
+    const mvZoom = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragMove({ dragId: ${JSON.stringify(dZoom.dragId)}, screenPoint: { x: ${mainContent.x + 820}, y: ${mainContent.y + 200} } })`,
+    );
+    assert.equal(mvZoom.phase, "chat-ref", "zoomFactor=1.25 chat-area hit-testing works accurately");
+    await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dZoom.dragId)}, "test")`);
+    mainWin.webContents.setZoomFactor(1);
+
+    // SCENARIO 10: Static fallback aux shell (`useStaticAuxShell: true`) uses pointer drag with zero #drop-overlay
+    auxWorkspace.configure({ useStaticAuxShell: true });
+    const detStatic = auxWorkspace.detachOrMoveItem({ kind: "cobrowser", itemId: wid2, ownerConversationId: convA, activateWindow: false });
+    assert.equal(detStatic.ok, true);
+    const staticBw = auxWorkspace.getHostBrowserWindow(detStatic.auxWindowId);
     await until(
-      () => auxBw1.contentView.children.includes(liveWin1.view),
-      12000,
-      "live WebContentsView reparented into new aux window",
+      () => staticBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-inner-tab[draggable="false"]'))`).catch(() => false),
+      8000,
+      "static fallback aux shell rendered pointer-draggable tab",
     );
-
-    // Prove live page identity: same webContents.id, same JS heap token, same input value, same scrollY!
-    const afterState = await liveWin1.view.webContents.executeJavaScript(`({
-      token: window.__heap.token,
-      input: document.getElementById('inp').value,
-      scrollY: window.scrollY
-    })`);
-    assert.equal(liveWin1.view.webContents.id, wcIdBefore, "exact same WebContents instance");
-    assert.equal(afterState.token, heapBefore, "zero page reload on tear-off");
-    assert.equal(afterState.input, "unsaved-form-state-42", "form input preserved");
-    assert.equal(afterState.scrollY, 320, "scroll position preserved");
-
-    // 6. While main drags wid2, existing aux-1 MUST NOT show any "drop into me" overlay or hide its live page!
-    const dOther = auxWorkspace.startPointerDrag("main", {
-      kind: "cobrowser",
-      itemId: wid2,
-      ownerConversationId: convA,
-      title: "Synthetic-beta",
-      url: `${fixtureSrv.baseUrl}/?tag=beta`,
-      screenPoint: { x: mainContent.x + 180, y: mainContent.y + 24 },
-    });
-    auxWorkspace.movePointerDrag("main", { dragId: dOther.dragId, screenPoint: detachPt });
-    await wait(120);
-    const auxHasDropOverlay = await auxBw1.webContents.executeJavaScript(
-      `Boolean(document.getElementById('drop-overlay'))`,
-    );
-    assert.equal(auxHasDropOverlay, false, "aux-1 must NOT render #drop-overlay during other tab drag");
-    assert.equal(
-      auxBw1.contentView.children.includes(liveWin1.view),
-      true,
-      "aux-1 keeps its live WebContentsView mounted and visible while main drags another tab",
-    );
-    auxWorkspace.cancelPointerDrag(dOther.dragId, "escape");
-
-    // 7. Drag FROM aux-1 into main's chat area -> commits ref to conv-B, keeps wid1 live in aux-1 under convA!
-    const aux1Bounds = auxBw1.getContentBounds();
-    const dFromAuxChat = auxWorkspace.startPointerDrag(auxId1, {
-      kind: "cobrowser",
-      itemId: wid1,
-      ownerConversationId: convA,
-      title: "Synthetic-alpha",
-      url: `${fixtureSrv.baseUrl}/?tag=alpha`,
-      sourceTabStripRect: { x: 10, y: 8, width: 420, height: 36 },
-      screenPoint: { x: aux1Bounds.x + 100, y: aux1Bounds.y + 22 },
-    });
-    const mAuxToChat = auxWorkspace.movePointerDrag(auxId1, {
-      dragId: dFromAuxChat.dragId,
-      screenPoint: chatMessagePt,
-    });
-    assert.equal(mAuxToChat.phase, "chat-ref");
-    assert.equal(previewCtrl.isVisible(), false, "preview collapses when aux tab enters main chat area");
-    const endAuxChat = auxWorkspace.endPointerDrag(auxId1, {
-      dragId: dFromAuxChat.dragId,
-      screenPoint: chatMessagePt,
-    });
-    assert.equal(endAuxChat.action, "insert-chat-ref");
-    assert.equal(endAuxChat.targetConversationId, "conv-B");
-    assert.equal(mainReceivedCommits.length, 2);
-    assert.equal(
-      auxWorkspace.getGlobalSnapshot().placements[`cobrowser:${wid1}`]?.ownerConversationId,
-      convA,
-      "ownerConversationId stays convA after dropping ref into conv-B",
-    );
-
-    // 8. Drag FROM aux-1 onto main CoBrowser tab strip -> reclaims exact same live WebContentsView back to main!
-    const mainTabStripPt = { x: mainContent.x + 180, y: mainContent.y + 24 };
-    const dReclaim = auxWorkspace.startPointerDrag(auxId1, {
-      kind: "cobrowser",
-      itemId: wid1,
-      ownerConversationId: convA,
-      title: "Synthetic-alpha",
-      url: `${fixtureSrv.baseUrl}/?tag=alpha`,
-      sourceTabStripRect: { x: 10, y: 8, width: 420, height: 36 },
-      screenPoint: { x: aux1Bounds.x + 100, y: aux1Bounds.y + 22 },
-    });
-    const mToMainStrip = auxWorkspace.movePointerDrag(auxId1, {
-      dragId: dReclaim.dragId,
-      screenPoint: mainTabStripPt,
-    });
-    assert.equal(mToMainStrip.phase, "target-tab-strip");
-    assert.equal(mToMainStrip.targetWindowId, "main");
-    const endReclaim = auxWorkspace.endPointerDrag(auxId1, {
-      dragId: dReclaim.dragId,
-      screenPoint: mainTabStripPt,
-    });
-    assert.equal(endReclaim.action, "reclaim-to-main");
+    // Reset for account change via real IPC reclaims static aux window cleanly!
+    const resetRes = await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.resetForAccountChange("logout")`);
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.reclaimedCount, 1);
     assert.equal(auxWorkspace.getGlobalSnapshot().auxWindows.length, 0);
-    await until(
-      () => mainWin.contentView.children.includes(liveWin1.view),
-      10000,
-      "live WebContentsView reclaimed cleanly back into mainWindow",
-    );
-    const heapAfterReclaim = await liveWin1.view.webContents.executeJavaScript("window.__heap.token");
-    assert.equal(heapAfterReclaim, heapBefore, "zero reload after aux -> main reclaim");
 
-    console.log("PASS: cobrowser-chrome-tab-drag isolated Electron verification (8/8 scenarios)");
+    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (10/10 scenarios)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();

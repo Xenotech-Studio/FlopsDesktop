@@ -378,11 +378,16 @@ function OrdinaryCobrowserPane({
       );
       setIncomingMainTabStripDrop(targeted);
     });
+    const offPtrCancelled = auxWorkspace.onPtrDragCancelled?.((payload) => {
+      if (!alive) return;
+      pointerTabDragRef.current?.cancelFromMain?.(payload?.dragId || "", payload?.reason || "main-cancelled");
+    });
     return () => {
       alive = false;
       offGlobal?.();
       offDrag?.();
       offPtrFeedback?.();
+      offPtrCancelled?.();
       setAuxActiveDrag(null);
       setIncomingMainTabStripDrop(false);
     };

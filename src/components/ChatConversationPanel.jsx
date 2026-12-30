@@ -7753,13 +7753,25 @@ function ChatConversationPanel({
   const handleDropTabRefRef = useRef(handleDropTabRef);
   handleDropTabRefRef.current = handleDropTabRef;
 
+  const isChatDropSurfaceLiveNow = useCallback(() => {
+    const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
+    return Boolean(
+      isActiveRef.current &&
+      surfaceVisibleRef.current &&
+      !conversationDeletedForShowDocRef.current &&
+      composerAccessRef.current?.act &&
+      docVisible &&
+      !hasVisibleAriaModal(),
+    );
+  }, []);
+
   useEffect(() => {
     const cid = String(panelId || "").trim();
     if (!cid || showWelcomeChrome || conversationDeleted) return undefined;
     return registerChatDropSurface(cid, {
-      isActive: () => Boolean(isActiveRef.current && composerAccessRef.current?.act),
+      isActive: isChatDropSurfaceLiveNow,
       commitRefDrop: (refDesc, clientPoint) => {
-        if (!composerAccessRef.current?.act) return false;
+        if (!isChatDropSurfaceLiveNow()) return false;
         if (composerRef.current?.commitPointerTabDrop) {
           return Boolean(composerRef.current.commitPointerTabDrop(refDesc, clientPoint));
         }
@@ -7767,13 +7779,13 @@ function ChatConversationPanel({
         return true;
       },
     });
-  }, [panelId, showWelcomeChrome, conversationDeleted]);
+  }, [panelId, showWelcomeChrome, conversationDeleted, isChatDropSurfaceLiveNow]);
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     const owner = chatSurfaceOwnerRef.current;
     const cid = String(panelId || "").trim();
-    const eligibleSurface = Boolean(isActive && cid && !showWelcomeChrome && !conversationDeleted);
+    const eligibleSurface = Boolean(isActive && surfaceVisible && cid && !showWelcomeChrome && !conversationDeleted);
     if (!auxApi || !eligibleSurface) {
       publishMainChatDropSurface(auxApi, owner, null);
       setWebTabChatRefHover(null);
@@ -7782,14 +7794,17 @@ function ChatConversationPanel({
     }
 
     const pushBounds = () => {
+      const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
+      const modalBlocked = hasVisibleAriaModal();
       const rect = serializeClientRect(chatBodyMainRef.current);
-      if (!rect) {
+      if (!rect || !docVisible || modalBlocked) {
         publishMainChatDropSurface(auxApi, owner, null);
         return;
       }
       publishMainChatDropSurface(auxApi, owner, {
         conversationId: cid,
         canAcceptRef: Boolean(composerAccessRef.current?.act),
+        docVisible,
         rect,
       });
     };
@@ -7800,13 +7815,15 @@ function ChatConversationPanel({
     const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(pushBounds) : null;
     if (ro && el) ro.observe(el);
     window.addEventListener("resize", pushBounds);
+    document.addEventListener("visibilitychange", pushBounds);
     return () => {
       cancelAnimationFrame(rafId);
       ro?.disconnect();
       window.removeEventListener("resize", pushBounds);
+      document.removeEventListener("visibilitychange", pushBounds);
       publishMainChatDropSurface(auxApi, owner, null);
     };
-  }, [coreApi, isActive, panelId, showWelcomeChrome, conversationDeleted, composerCanAct, leftPaneLayoutActive]);
+  }, [coreApi, isActive, surfaceVisible, panelId, showWelcomeChrome, conversationDeleted, composerCanAct, leftPaneLayoutActive]);
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
@@ -7814,10 +7831,8 @@ function ChatConversationPanel({
     const cid = String(panelId || "").trim();
     return auxApi.onPtrDragFeedback((payload) => {
       const matchesHere = Boolean(
-        isActiveRef.current &&
         cid &&
-        !conversationDeleted &&
-        composerAccessRef.current?.act &&
+        isChatDropSurfaceLiveNow() &&
         payload &&
         payload.active &&
         payload.phase === "chat-ref" &&
@@ -7842,7 +7857,7 @@ function ChatConversationPanel({
         return { title: nextTitle, url: nextUrl, overComposer };
       });
     });
-  }, [coreApi, panelId, conversationDeleted]);
+  }, [coreApi, panelId, isChatDropSurfaceLiveNow]);
   const onComposerPasteText = useCallback(
     (text) => {
       if (pasteConversationReference(text)) return true;

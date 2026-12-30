@@ -350,6 +350,18 @@ html[data-platform="darwin"] .aux-inner-bar.is-top-row {
   border-top: 1px solid var(--aux-border);
 }
 
+.aux-inner-tabs.is-ptr-drop-target::after {
+  content: "";
+  display: inline-block;
+  width: 2.5px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--aux-accent, #3b82f6);
+  align-self: center;
+  margin-left: 2px;
+  flex: 0 0 auto;
+}
+
 .aux-nav-notice {
   padding: 6px 12px;
   background: rgba(220, 38, 38, 0.12);

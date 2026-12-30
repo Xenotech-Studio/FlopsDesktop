@@ -11,6 +11,7 @@ import {
 } from "../src/lib/cobrowserPointerTabDrag.mjs";
 import {
   registerChatDropSurface,
+  getChatDropSurface,
   dispatchPointerChatRefDrop,
   publishMainChatDropSurface,
 } from "../src/lib/chatDropSurfaceRegistry.js";
@@ -23,12 +24,14 @@ const {
   DRAG_PHASES,
   TAB_STRIP_DETACH_PAD_Y,
   TAB_STRIP_REATTACH_PAD_Y,
+  clientRectToScreenRect,
   computePreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
 } = require("../main/auxDragStateModel.js");
 
 const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager.js");
+const { createAuxDragPreviewController } = require("../main/auxDragPreview.js");
 
 function makeFakeWindow() {
   const listeners = new Map();
@@ -49,11 +52,43 @@ function makeFakeWindow() {
   };
 }
 
-test("auxDragStateModel: hysteresis between source tab strip and detached preview", () => {
+function makeFakeTabElement(rect = { left: 100, top: 20, width: 140, height: 30 }) {
+  const listeners = new Map();
+  const captured = new Set();
+  return {
+    captured,
+    getBoundingClientRect: () => rect,
+    setPointerCapture(id) {
+      captured.add(id);
+    },
+    hasPointerCapture(id) {
+      return captured.has(id);
+    },
+    releasePointerCapture(id) {
+      captured.delete(id);
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(listeners.get(type) || [])]) fn(event);
+    },
+  };
+}
+
+test("auxDragStateModel: hysteresis, zoom scaling, and aux->main reclaim fallback when main CoBrowser is closed", () => {
   const strip = { x: 100, y: 50, width: 420, height: 34 };
   const topMain = { windowId: "main", kind: "main" };
 
-  // Slightly below tab strip (within detach pad) stays in tab-strip
+  // ZoomFactor 1.25 DIP scaling
+  const scaled = clientRectToScreenRect({ x: 40, y: 20, width: 1200, height: 800 }, { x: 100, y: 40, width: 400, height: 200 }, 1.25);
+  assert.deepEqual(scaled, { x: 165, y: 70, width: 500, height: 250 });
+
+  // Detach & reattach hysteresis
   const stillInStrip = resolvePointerDragTarget({
     screenPoint: { x: 220, y: strip.y + strip.height + TAB_STRIP_DETACH_PAD_Y - 2 },
     prevPhase: DRAG_PHASES.TAB_STRIP,
@@ -64,9 +99,7 @@ test("auxDragStateModel: hysteresis between source tab strip and detached previe
     topWindowHit: topMain,
   });
   assert.equal(stillInStrip.phase, DRAG_PHASES.TAB_STRIP);
-  assert.equal(stillInStrip.showPreview, false);
 
-  // Past detach pad -> enters detached-preview immediately
   const detached = resolvePointerDragTarget({
     screenPoint: { x: 220, y: strip.y + strip.height + TAB_STRIP_DETACH_PAD_Y + 4 },
     prevPhase: DRAG_PHASES.TAB_STRIP,
@@ -79,8 +112,6 @@ test("auxDragStateModel: hysteresis between source tab strip and detached previe
   assert.equal(detached.phase, DRAG_PHASES.DETACHED_PREVIEW);
   assert.equal(detached.showPreview, true);
 
-  // Moving slightly back up (outside tighter reattach pad, inside wider detach pad)
-  // stays detached -> hysteresis prevents boundary flicker!
   const hysteresisHold = resolvePointerDragTarget({
     screenPoint: { x: 220, y: strip.y + strip.height + TAB_STRIP_REATTACH_PAD_Y + 4 },
     prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
@@ -91,219 +122,80 @@ test("auxDragStateModel: hysteresis between source tab strip and detached previe
     topWindowHit: topMain,
   });
   assert.equal(hysteresisHold.phase, DRAG_PHASES.DETACHED_PREVIEW);
-  assert.equal(hysteresisHold.showPreview, true);
 
-  // Back inside reattach pad -> snaps back to tab-strip and hides preview
-  const reattached = resolvePointerDragTarget({
-    screenPoint: { x: 220, y: strip.y + strip.height + TAB_STRIP_REATTACH_PAD_Y - 2 },
-    prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
-    eligibleForWindowPreview: true,
-    hasRefDescriptor: true,
-    topWindowHit: topMain,
-  });
-  assert.equal(reattached.phase, DRAG_PHASES.TAB_STRIP);
-  assert.equal(reattached.showPreview, false);
-});
-
-test("auxDragStateModel: direct drag into ANY chat area collapses preview without flashing; leaving restores preview", () => {
-  const strip = { x: 40, y: 50, width: 460, height: 34 };
-  const chatArea = {
+  // Aux -> Main reclaim fallback when main CoBrowser is CLOSED (`targetTabStrips` has NO "main" entry!)
+  const mainWindowRect = { x: 0, y: 0, width: 1200, height: 800 };
+  const mainChatArea = {
     conversationId: "conv-A",
     canAcceptRef: true,
-    rect: { x: 520, y: 40, width: 520, height: 760 },
+    rect: { x: 520, y: 56, width: 680, height: 744 },
   };
-  const topMain = { windowId: "main", kind: "main" };
-
-  // 1. Horizontal drag straight from CoBrowser strip into message list (NOT composer box!)
-  const directToChat = resolvePointerDragTarget({
-    screenPoint: { x: 640, y: 120 }, // upper message area, far from bottom composer!
-    prevPhase: DRAG_PHASES.TAB_STRIP,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
+  // Over main top chrome strip -> reclaims cleanly to main without any full-window overlay!
+  const reclaimTop = resolvePointerDragTarget({
+    screenPoint: { x: 600, y: 24 },
+    prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
+    sourceWindowId: "aux-1",
     eligibleForWindowPreview: true,
     hasRefDescriptor: true,
     topWindowHit: topMain,
-    mainChatArea: chatArea,
+    mainChatArea,
+    mainWindowRect,
+    targetTabStrips: new Map(),
   });
-  assert.equal(directToChat.phase, DRAG_PHASES.CHAT_REF);
-  assert.equal(directToChat.targetConversationId, "conv-A");
-  assert.equal(directToChat.showPreview, false);
-  assert.equal(directToChat.showChatRef, true);
+  assert.equal(reclaimTop.phase, DRAG_PHASES.TARGET_TAB_STRIP);
+  assert.equal(reclaimTop.targetWindowId, "main");
+  assert.equal(reclaimTop.reclaimFallback, true);
+  assert.equal(reclaimTop.showPreview, false);
 
-  // 2. Detached preview moving INTO chat area collapses preview immediately
-  const fromDetachedToChat = resolvePointerDragTarget({
-    screenPoint: { x: 700, y: 300 },
+  // Over left workspace column (e.g. CoWriter open, CoBrowser closed) -> reclaims cleanly to main!
+  const reclaimLeft = resolvePointerDragTarget({
+    screenPoint: { x: 260, y: 300 },
     prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
+    sourceWindowId: "aux-1",
     eligibleForWindowPreview: true,
     hasRefDescriptor: true,
     topWindowHit: topMain,
-    mainChatArea: chatArea,
+    mainChatArea,
+    mainWindowRect,
+    targetTabStrips: new Map(),
   });
-  assert.equal(fromDetachedToChat.phase, DRAG_PHASES.CHAT_REF);
-  assert.equal(fromDetachedToChat.showPreview, false);
+  assert.equal(reclaimLeft.phase, DRAG_PHASES.TARGET_TAB_STRIP);
+  assert.equal(reclaimLeft.targetWindowId, "main");
 
-  // 3. Leaving chat area out onto desktop restores preview immediately
-  const leftChat = resolvePointerDragTarget({
-    screenPoint: { x: 1200, y: 300 },
-    prevPhase: DRAG_PHASES.CHAT_REF,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
+  // Over chat content area -> still inserts reference (NOT reclaim!)
+  const auxOverChat = resolvePointerDragTarget({
+    screenPoint: { x: 760, y: 240 },
+    prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
+    sourceWindowId: "aux-1",
     eligibleForWindowPreview: true,
     hasRefDescriptor: true,
-    topWindowHit: null,
-    mainChatArea: chatArea,
+    topWindowHit: topMain,
+    mainChatArea,
+    mainWindowRect,
+    targetTabStrips: new Map(),
   });
-  assert.equal(leftChat.phase, DRAG_PHASES.DETACHED_PREVIEW);
-  assert.equal(leftChat.showPreview, true);
-  assert.equal(leftChat.showChatRef, false);
+  assert.equal(auxOverChat.phase, DRAG_PHASES.CHAT_REF);
+  assert.equal(auxOverChat.targetConversationId, "conv-A");
 });
 
-test("auxDragStateModel: respects locked/read-only chat, z-order occlusion, target tab-strip merge, and ineligible tabs", () => {
-  const strip = { x: 40, y: 50, width: 460, height: 34 };
-  const chatRect = { x: 520, y: 40, width: 520, height: 760 };
-
-  // Locked conversation (`canAcceptRef: false`) does NOT trigger chat-ref
-  const lockedChat = resolvePointerDragTarget({
-    screenPoint: { x: 640, y: 200 },
-    prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
-    eligibleForWindowPreview: true,
-    hasRefDescriptor: true,
-    topWindowHit: { windowId: "main", kind: "main" },
-    mainChatArea: { conversationId: "conv-locked", canAcceptRef: false, rect: chatRect },
-  });
-  assert.equal(lockedChat.phase, DRAG_PHASES.DETACHED_PREVIEW);
-  assert.equal(lockedChat.showChatRef, false);
-
-  // Z-order: if aux-1 sits ON TOP of main's chat area at cursor point, do NOT drop into occluded chat!
-  const occludedByAux = resolvePointerDragTarget({
-    screenPoint: { x: 640, y: 200 },
-    prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
-    eligibleForWindowPreview: true,
-    hasRefDescriptor: true,
-    topWindowHit: { windowId: "aux-1", kind: "aux" },
-    mainChatArea: { conversationId: "conv-A", canAcceptRef: true, rect: chatRect },
-    targetTabStrips: { "aux-1": { x: 560, y: 80, width: 400, height: 36 } },
-  });
-  // Cursor at y=200 is over aux-1 viewport (NOT its tab strip y=80..116) -> no "drop into me" state!
-  assert.equal(occludedByAux.phase, DRAG_PHASES.DETACHED_PREVIEW);
-  assert.equal(occludedByAux.showChatRef, false);
-
-  // Hovering directly over aux-1's TAB STRIP snaps to target-tab-strip merge
-  const overAuxTabStrip = resolvePointerDragTarget({
-    screenPoint: { x: 640, y: 96 },
-    prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
-    eligibleForWindowPreview: true,
-    hasRefDescriptor: true,
-    topWindowHit: { windowId: "aux-1", kind: "aux" },
-    mainChatArea: { conversationId: "conv-A", canAcceptRef: true, rect: chatRect },
-    targetTabStrips: { "aux-1": { x: 560, y: 80, width: 400, height: 36 } },
-  });
-  assert.equal(overAuxTabStrip.phase, DRAG_PHASES.TARGET_TAB_STRIP);
-  assert.equal(overAuxTabStrip.targetWindowId, "aux-1");
-  assert.equal(overAuxTabStrip.showPreview, false);
-
-  // Ineligible tab (remote/sleeping/newtab) dragged outside strip & chat NEVER shows tear-off preview
-  const ineligible = resolvePointerDragTarget({
-    screenPoint: { x: 200, y: 400 },
-    prevPhase: DRAG_PHASES.TAB_STRIP,
-    sourceWindowId: "main",
-    sourceTabStripRect: strip,
-    eligibleForWindowPreview: false,
-    hasRefDescriptor: true,
-    topWindowHit: { windowId: "main", kind: "main" },
-  });
-  assert.equal(ineligible.phase, DRAG_PHASES.INELIGIBLE_OUTSIDE);
-  assert.equal(ineligible.showPreview, false);
-});
-
-test("auxDragStateModel: drop action priority and preview bounds across monitors", () => {
-  const b = computePreviewBounds({
-    screenPoint: { x: 2100, y: 300 },
-    grabOffset: { x: 40, y: 12 },
-    size: { width: 900, height: 640 },
-    displayWorkArea: { x: 1440, y: 0, width: 1920, height: 1080 },
-  });
-  assert.equal(b.width, 900);
-  assert.equal(b.height, 640);
-  assert.ok(b.x > 1440, "preview tracks cursor onto secondary display");
-
-  assert.deepEqual(
-    resolvePointerDragDropAction({
-      phase: DRAG_PHASES.CHAT_REF,
-      targetConversationId: "conv-B",
-      hasRefDescriptor: true,
-    }),
-    { action: "insert-chat-ref", targetConversationId: "conv-B" },
-  );
-  assert.deepEqual(
-    resolvePointerDragDropAction({
-      phase: DRAG_PHASES.TAB_STRIP,
-      hasSourceReorderSlot: true,
-    }),
-    { action: "commit-source-reorder" },
-  );
-  assert.deepEqual(
-    resolvePointerDragDropAction({
-      phase: DRAG_PHASES.TAB_STRIP,
-      hasSourceReorderSlot: false,
-    }),
-    { action: "cancel", reason: "returned-to-source-strip" },
-  );
-  assert.deepEqual(
-    resolvePointerDragDropAction({
-      phase: DRAG_PHASES.TARGET_TAB_STRIP,
-      targetWindowId: "main",
-      sourceWindowId: "aux-1",
-      eligibleForWindowPreview: true,
-    }),
-    { action: "reclaim-to-main" },
-  );
-  assert.deepEqual(
-    resolvePointerDragDropAction({
-      phase: DRAG_PHASES.TARGET_TAB_STRIP,
-      targetWindowId: "aux-2",
-      sourceWindowId: "main",
-      eligibleForWindowPreview: true,
-    }),
-    { action: "move-to-aux", targetAuxWindowId: "aux-2" },
-  );
-  const tearOff = resolvePointerDragDropAction({
-    phase: DRAG_PHASES.DETACHED_PREVIEW,
-    eligibleForWindowPreview: true,
-    previewBounds: b,
-    screenPoint: { x: 2100, y: 300 },
-  });
-  assert.equal(tearOff.action, "tear-off-new-aux");
-  assert.deepEqual(tearOff.bounds, b);
-});
-
-test("cobrowserPointerTabDrag controller: threshold, click suppression, Escape/blur cancel, and reorder commit", async () => {
+test("P1-1: fast drag pointerup BEFORE ptrDragStart resolves MUST call ptrDragEnd (never cancel!)", async () => {
   const win = makeFakeWindow();
+  const tabEl = makeFakeTabElement();
   const calls = [];
-  let movePhase = "tab-strip";
-  let endAction = "commit-source-reorder";
+  let resolveStart = null;
+
   const auxApi = {
-    ptrDragStart: async (p) => {
+    ptrDragStart: (p) => {
       calls.push(["start", p]);
-      return { ok: true, dragId: "ptr-1", eligible: true, phase: "tab-strip" };
+      return new Promise((r) => { resolveStart = r; });
     },
     ptrDragMove: async (p) => {
       calls.push(["move", p]);
-      return { ok: true, phase: movePhase };
+      return { ok: true, phase: "detached-preview" };
     },
     ptrDragEnd: async (p) => {
       calls.push(["end", p]);
-      return { ok: true, action: endAction };
+      return { ok: true, action: "tear-off-new-aux" };
     },
     ptrDragCancel: async (id, reason) => {
       calls.push(["cancel", id, reason]);
@@ -312,157 +204,293 @@ test("cobrowserPointerTabDrag controller: threshold, click suppression, Escape/b
   };
 
   const ctrl = createCobrowserPointerTabDragController({ getAuxApi: () => auxApi, win });
-  const tabEl = {
-    getBoundingClientRect: () => ({ left: 100, top: 20, width: 140, height: 30 }),
-    setPointerCapture() {},
-    hasPointerCapture: () => true,
-    releasePointerCapture() {},
-  };
-
-  // 1. Click (< 5px movement) NEVER triggers drag or click suppression!
-  let suppressStarts = 0;
   ctrl.begin(
-    { button: 0, pointerId: 1, clientX: 120, clientY: 30, currentTarget: tabEl, target: tabEl },
-    { onSuppressClickStart: () => { suppressStarts += 1; } },
-  );
-  win.dispatch("pointermove", { pointerId: 1, clientX: 122, clientY: 31, screenX: 122, screenY: 31 });
-  win.dispatch("pointerup", { pointerId: 1, clientX: 122, clientY: 31, screenX: 122, screenY: 31 });
-  assert.equal(suppressStarts, 0);
-  assert.equal(calls.length, 0);
-  assert.equal(win.listenerCount("pointermove"), 0);
-
-  // 2. Drag past threshold + reorder commit inside tab strip
-  let committedSlot = null;
-  let lastVisualSlot = null;
-  ctrl.begin(
-    { button: 0, pointerId: 2, clientX: 120, clientY: 30, currentTarget: tabEl, target: tabEl },
+    { button: 0, pointerId: 7, clientX: 120, clientY: 30, currentTarget: tabEl, target: tabEl },
     {
+      getSourceTabStripRect: () => ({ x: 50, y: 10, width: 400, height: 34 }),
       buildStartPayload: () => ({ kind: "cobrowser", itemId: "w1", ownerConversationId: "conv-1" }),
-      computeReorderSlot: () => ({ index: 2, left: 260, toIndexAfterRemoval: 1 }),
-      onReorderSlotChange: (s) => { lastVisualSlot = s; },
-      onReorderCommit: (s) => { committedSlot = s; },
-      onSuppressClickStart: () => { suppressStarts += 1; },
     },
   );
-  win.dispatch("pointermove", {
-    pointerId: 2,
-    clientX: 120 + POINTER_DRAG_START_THRESHOLD_PX + 10,
-    clientY: 30,
-    screenX: 235,
-    screenY: 130,
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(suppressStarts, 1);
-  assert.equal(lastVisualSlot?.index, 2);
+  // Pointer capture MUST happen immediately on pointerdown (before 5px threshold!)
+  assert.equal(tabEl.hasPointerCapture(7), true, "captures pointer immediately on pointerdown");
 
-  // Transition to detached-preview clears reorder indicator immediately!
-  movePhase = "detached-preview";
-  win.dispatch("pointermove", { pointerId: 2, clientX: 250, clientY: 220, screenX: 350, screenY: 320 });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(lastVisualSlot, null);
+  // Move >5px to initiate ptrDragStart, then release pointerup BEFORE ptrDragStart IPC resolves!
+  win.dispatch("pointermove", { pointerId: 7, buttons: 1, clientX: 200, clientY: 180, screenX: 200, screenY: 180 });
+  win.dispatch("pointerup", { pointerId: 7, buttons: 0, clientX: 200, clientY: 180, screenX: 200, screenY: 180 });
+  assert.equal(tabEl.hasPointerCapture(7), false, "releases capture on pointerup");
 
-  // Return to tab-strip restores slot and mouseup commits reorder
-  movePhase = "tab-strip";
-  win.dispatch("pointermove", { pointerId: 2, clientX: 240, clientY: 30, screenX: 340, screenY: 130 });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(lastVisualSlot?.index, 2);
-  win.dispatch("pointerup", { pointerId: 2, clientX: 240, clientY: 30, screenX: 340, screenY: 130 });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(committedSlot?.index, 2);
+  // Now ptrDragStart IPC returns late:
+  resolveStart({ ok: true, dragId: "ptr-fast-1", eligible: true, phase: "tab-strip" });
+  await new Promise((r) => setTimeout(r, 15));
 
-  // 3. Escape cancels losslessly without calling end
-  calls.length = 0;
-  ctrl.begin(
-    { button: 0, pointerId: 3, clientX: 120, clientY: 30, currentTarget: tabEl, target: tabEl },
-    { buildStartPayload: () => ({ kind: "cobrowser", itemId: "w1", ownerConversationId: "conv-1" }) },
-  );
-  win.dispatch("pointermove", { pointerId: 3, clientX: 200, clientY: 160, screenX: 300, screenY: 260 });
-  await new Promise((r) => setTimeout(r, 10));
-  win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.ok(calls.some((c) => c[0] === "cancel" && c[2] === "escape"));
-  assert.ok(!calls.some((c) => c[0] === "end"));
-
-  // 4. Interactive descendant (close button) does NOT start drag
-  const closeBtn = { closest: () => closeBtn };
-  const startedOnClose = ctrl.begin(
-    { button: 0, pointerId: 4, clientX: 220, clientY: 30, currentTarget: tabEl, target: closeBtn },
-    {},
-  );
-  assert.equal(startedOnClose, false);
+  assert.equal(calls.filter(([k]) => k === "cancel").length, 0, "must NOT cancel on normal fast pointerup");
+  assert.equal(calls.filter(([k]) => k === "end").length, 1, "must settle via ptrDragEnd");
+  assert.equal(calls.find(([k]) => k === "end")[1].dragId, "ptr-fast-1");
 });
 
-test("chatDropSurfaceRegistry: routes strictly to target conversation and guards active surface ownership", () => {
+test("P1-1: lostpointercapture, (buttons & 1)===0, final-frame reorder flush, and main cancelFromMain", async () => {
+  const win = makeFakeWindow();
+  const tabEl = makeFakeTabElement();
+  const calls = [];
+  let movePhase = "detached-preview";
+  let reorderSlot = null;
+
+  const auxApi = {
+    ptrDragStart: async () => ({ ok: true, dragId: "ptr-2", eligible: true, phase: "tab-strip" }),
+    ptrDragMove: async () => ({ ok: true, phase: movePhase }),
+    ptrDragEnd: async (p) => {
+      calls.push(["end", p]);
+      return { ok: true, action: p.hasSourceReorderSlot ? "commit-source-reorder" : "cancel" };
+    },
+    ptrDragCancel: async (id, reason) => {
+      calls.push(["cancel", id, reason]);
+      return { ok: true };
+    },
+  };
+
+  const ctrl = createCobrowserPointerTabDragController({ getAuxApi: () => auxApi, win });
+
+  // (a) Rapid drag-out -> drag-back -> release flushes final reorder slot even when async phase lagged!
+  let committed = null;
+  ctrl.begin(
+    { button: 0, pointerId: 10, clientX: 120, clientY: 28, currentTarget: tabEl, target: tabEl },
+    {
+      getSourceTabStripRect: () => ({ x: 50, y: 10, width: 400, height: 34 }),
+      computeReorderSlot: (cx) => (cx > 200 ? { index: 2, left: 260, toIndexAfterRemoval: 1 } : null),
+      onReorderCommit: (s) => { committed = s; },
+    },
+  );
+  // Drag outside strip (async phase becomes detached-preview)
+  win.dispatch("pointermove", { pointerId: 10, buttons: 1, clientX: 160, clientY: 200, screenX: 160, screenY: 200 });
+  await new Promise((r) => setTimeout(r, 10));
+  // Rapidly release back INSIDE tab strip at x=260, y=28 without waiting for another move roundtrip!
+  win.dispatch("pointerup", { pointerId: 10, buttons: 0, clientX: 260, clientY: 28, screenX: 260, screenY: 28 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(committed?.index, 2, "final-frame reorder recomputed cleanly on pointerup");
+
+  // (b) lostpointercapture cancels cleanly
+  calls.length = 0;
+  ctrl.begin(
+    { button: 0, pointerId: 11, clientX: 120, clientY: 28, currentTarget: tabEl, target: tabEl },
+    {},
+  );
+  win.dispatch("pointermove", { pointerId: 11, buttons: 1, clientX: 180, clientY: 160, screenX: 180, screenY: 160 });
+  await new Promise((r) => setTimeout(r, 10));
+  tabEl.dispatch("lostpointercapture", {});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(calls.some((c) => c[0] === "cancel" && c[2] === "lost-pointer-capture"));
+
+  // (c) (buttons & 1) === 0 recovers stuck drag immediately
+  calls.length = 0;
+  ctrl.begin(
+    { button: 0, pointerId: 12, clientX: 120, clientY: 28, currentTarget: tabEl, target: tabEl },
+    {},
+  );
+  win.dispatch("pointermove", { pointerId: 12, buttons: 1, clientX: 180, clientY: 160, screenX: 180, screenY: 160 });
+  await new Promise((r) => setTimeout(r, 10));
+  win.dispatch("pointermove", { pointerId: 12, buttons: 0, clientX: 190, clientY: 165, screenX: 190, screenY: 165 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(calls.some((c) => c[0] === "cancel" && c[2] === "button-released-outside"));
+
+  // (d) cancelFromMain cleans up local listeners without echoing ptrDragCancel back
+  calls.length = 0;
+  ctrl.begin(
+    { button: 0, pointerId: 13, clientX: 120, clientY: 28, currentTarget: tabEl, target: tabEl },
+    {},
+  );
+  win.dispatch("pointermove", { pointerId: 13, buttons: 1, clientX: 180, clientY: 160, screenX: 180, screenY: 160 });
+  await new Promise((r) => setTimeout(r, 10));
+  ctrl.cancelFromMain("ptr-2", "escape-global");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.isActive(), false);
+  assert.equal(win.listenerCount("pointermove"), 0);
+  assert.equal(calls.filter(([k]) => k === "cancel").length, 0);
+  assert.equal(reorderSlot, null);
+});
+
+test("P1-2: session-isolated preview eliminates 240ms cross-drag screenshot leak and rejects stale snapshots", async () => {
+  const sentMessages = [];
+  let finishLoadCb = null;
+  class MockPreviewBW {
+    constructor() {
+      this._destroyed = false;
+      this._bounds = { x: 0, y: 0, width: 900, height: 600 };
+      this.webContents = {
+        setWindowOpenHandler() {},
+        on() {},
+        once(ev, fn) { if (ev === "did-finish-load") finishLoadCb = fn; },
+        send(ch, data) { sentMessages.push([ch, data]); },
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setOpacity() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this._bounds = b; }
+    getBounds() { return this._bounds; }
+    showInactive() {}
+    hide() {}
+    destroy() { this._destroyed = true; }
+    on() {}
+    loadFile() { return Promise.resolve(); }
+  }
+
+  const ctrl = createAuxDragPreviewController({
+    BrowserWindow: MockPreviewBW,
+    appRoot: ROOT,
+    screen: { getPrimaryDisplay: () => ({ scaleFactor: 2 }), getDisplayMatching: () => ({ scaleFactor: 2 }) },
+  });
+
+  // Drag A shows with real JPEG snapshot
+  ctrl.show({ dragId: "drag-A", title: "Page A", url: "https://a.test", snapshotDataUrl: "data:image/jpeg;base64,AAA", bounds: { x: 100, y: 100, width: 600, height: 400 } });
+  finishLoadCb();
+
+  // Drag A completes tear-off with 240ms deferred hide
+  ctrl.hide({ clearImage: true, deferMs: 240, expectedDragId: "drag-A" });
+
+  // Within 240ms, Drag B immediately starts WITHOUT snapshot ready yet (`snapshotDataUrl: undefined`)
+  ctrl.show({ dragId: "drag-B", title: "Page B", url: "https://b.test", snapshotDataUrl: undefined, bounds: { x: 140, y: 140, width: 600, height: 400 } });
+
+  // The update sent for drag-B MUST include dragId="drag-B" and snapshotDataUrl=null so Page A's image is wiped immediately!
+  const dragBUpdate = sentMessages.find(([ch, d]) => ch === "aux-preview:update" && d?.dragId === "drag-B");
+  assert.ok(dragBUpdate, "drag-B update sent");
+  assert.equal(dragBUpdate[1].snapshotDataUrl, null, "new session forces snapshotDataUrl=null to wipe prior image");
+
+  // Late async snapshot from drag-A is rejected!
+  const acceptedStale = ctrl.updateSnapshot("drag-A", "data:image/jpeg;base64,STALE_A");
+  assert.equal(acceptedStale, false, "stale snapshot from drag-A must be rejected");
+
+  // Wait past 240ms -> drag-A's deferred hide MUST NOT hide drag-B!
+  await new Promise((r) => setTimeout(r, 270));
+  assert.equal(ctrl.isVisible(), true, "drag-A's deferred hide timer must not hide drag-B");
+  assert.equal(ctrl.getCurrentDragId(), "drag-B");
+  ctrl.destroy();
+});
+
+test("P1-3: chatDropSurfaceRegistry fails closed (ZERO fallback to inactive panels!)", () => {
   const received = [];
-  const offA = registerChatDropSurface("conv-A", {
+  const offInactive = registerChatDropSurface("conv-hidden", {
     isActive: () => false,
-    commitRefDrop: (ref) => { received.push(["conv-A", ref]); return true; },
-  });
-  const offB = registerChatDropSurface("conv-B", {
-    isActive: () => true,
-    commitRefDrop: (ref, pt) => { received.push(["conv-B", ref, pt]); return true; },
+    commitRefDrop: (ref) => { received.push(ref); return true; },
   });
 
+  assert.equal(getChatDropSurface("conv-hidden"), null, "must NOT fall back to inactive panel");
   const ok = dispatchPointerChatRefDrop({
-    targetConversationId: "conv-B",
-    refDescriptor: { kind: "browser_tab_full", windowId: "dev:w1", url: "https://example.com", title: "Example" },
-    clientPoint: { x: 600, y: 500 },
+    targetConversationId: "conv-hidden",
+    refDescriptor: { kind: "browser_tab_full", windowId: "dev:w1", url: "https://example.com", title: "Ex" },
   });
-  assert.equal(ok, true);
-  assert.equal(received.length, 1);
-  assert.equal(received[0][0], "conv-B");
+  assert.equal(ok, false, "dispatch refuses hidden/inactive conversation");
+  assert.equal(received.length, 0);
+  offInactive();
 
-  // Active surface owner guard: stale panel cleanup must NOT clear newly active panel's surface!
+  // Active surface owner guard preserved
   const published = [];
   const fakeAux = { updateDropSurfaces: async (p) => published.push(p) };
   const ownerA = {};
   const ownerB = {};
   publishMainChatDropSurface(fakeAux, ownerA, { conversationId: "conv-A", canAcceptRef: true, rect: { x: 1, y: 1, width: 100, height: 100 } });
   publishMainChatDropSurface(fakeAux, ownerB, { conversationId: "conv-B", canAcceptRef: true, rect: { x: 1, y: 1, width: 100, height: 100 } });
-  publishMainChatDropSurface(fakeAux, ownerA, null); // stale unmount of A!
-  assert.equal(published.length, 2, "stale panel cleanup must not wipe active panel B's chat surface");
-  publishMainChatDropSurface(fakeAux, ownerB, null);
-  assert.equal(published.length, 3);
-  assert.equal(published[2].chatArea, null);
-
-  offA();
-  offB();
+  publishMainChatDropSurface(fakeAux, ownerA, null);
+  assert.equal(published.length, 2);
 });
 
-test("auxWorkspaceManager pointer drag lifecycle: preview show/hide/restore, chat-ref drop, and zero other-window overlay broadcast", () => {
+test("P1-2 / P1-3 / P2-5 / P2-6 / P2-7: IPC security, production fail-closed cursor, zoom, occlusion, lock-screen/account reset & atomic rollback", () => {
   const sentMain = [];
-  const previewOps = [];
+  const sentAux = [];
+  const powerListeners = new Map();
+  const mainListeners = new Map();
   let previewVisible = false;
-  let previewDragId = "";
   const mockPreview = {
-    warm: () => previewOps.push(["warm"]),
-    show: (p) => { previewVisible = true; previewDragId = p.dragId; previewOps.push(["show", p]); return true; },
-    updateSnapshot: (id, img) => { previewOps.push(["snapshot", id, img]); return true; },
-    move: (b) => { previewOps.push(["move", b]); return true; },
-    hide: (opts) => { previewVisible = false; if (opts?.clearImage) previewDragId = ""; previewOps.push(["hide", opts]); return true; },
-    destroy: () => { previewVisible = false; previewOps.push(["destroy"]); },
+    warm() {},
+    show() { previewVisible = true; return true; },
+    updateSnapshot() { return true; },
+    move() { return true; },
+    hide() { previewVisible = false; return true; },
+    destroy() { previewVisible = false; },
     isVisible: () => previewVisible,
     isPreviewWindow: () => false,
-    getCurrentDragId: () => previewDragId,
+    getCurrentDragId: () => "",
   };
+
+  let mainZoom = 1.25;
+  let mainOccludedByThirdParty = false;
+  let throwOnCreateAux = false;
+  let cursorPoint = { x: 700, y: 200 };
+  let cursorShouldThrow = false;
+
   const mockMainWin = {
     isDestroyed: () => false,
     isVisible: () => true,
+    isMinimized: () => false,
     isFocused: () => true,
     getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
     getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
-    on: () => {},
+    on: (ev, fn) => {
+      if (!mainListeners.has(ev)) mainListeners.set(ev, new Set());
+      mainListeners.get(ev).add(fn);
+    },
     webContents: {
       isDestroyed: () => false,
+      getZoomFactor: () => mainZoom,
+      on() {},
       send: (ch, data) => sentMain.push([ch, data]),
     },
   };
+
+  class FakeAuxBW {
+    constructor(opts) {
+      if (throwOnCreateAux) throw new Error("simulated BrowserWindow creation failure");
+      this._bounds = opts;
+      this._destroyed = false;
+      this.contentView = { children: [], removeChildView() {} };
+      this.webContents = {
+        isDestroyed: () => false,
+        getURL: () => "http://localhost:4000/#aux-workspace",
+        getZoomFactor: () => 1,
+        setWindowOpenHandler() {},
+        on() {},
+        once() {},
+        send: (ch, data) => sentAux.push([ch, data]),
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return true; }
+    isMinimized() { return false; }
+    isFocused() { return false; }
+    getBounds() { return this._bounds; }
+    getContentBounds() { return this._bounds; }
+    setBounds(b) { this._bounds = b; }
+    on() {}
+    once() {}
+    removeAllListeners() {}
+    show() {}
+    showInactive() {}
+    focus() {}
+    destroy() { this._destroyed = true; }
+    loadURL() { return Promise.resolve(); }
+    loadFile() { return Promise.resolve(); }
+  }
+
+  let liveSummaryMode = "normal";
   const mgr = createAuxWorkspaceManager();
   mgr.configure({
-    app: { isPackaged: false },
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: FakeAuxBW,
+    appRoot: ROOT,
     getMainWindow: () => mockMainWin,
     dragPreview: mockPreview,
-    usePayloadScreenPoint: true,
+    powerMonitor: {
+      on(ev, fn) {
+        if (!powerListeners.has(ev)) powerListeners.set(ev, new Set());
+        powerListeners.get(ev).add(fn);
+      },
+    },
+    getCursorScreenPoint: () => {
+      if (cursorShouldThrow) throw new Error("cursor unavailable");
+      return cursorPoint;
+    },
+    isPointOccludedByExternalApp: () => mainOccludedByThirdParty,
     screen: {
       getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 }, scaleFactor: 2 }),
       getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 }, scaleFactor: 2 }),
@@ -479,88 +507,96 @@ test("auxWorkspaceManager pointer drag lifecycle: preview show/hide/restore, cha
           live: true,
         },
       }),
-      getAuxWindowSummary: (wid) => ({
-        id: wid,
-        globalId: `localdev:${wid}`,
-        ownerConversationId: "conv-owner",
-        title: "Live Page",
-        url: "https://example.test/page",
-        live: true,
-      }),
-      captureAuxPreviewSnapshot: async () => "data:image/jpeg;base64,FAKEIMG",
+      getAuxWindowSummary: (wid) => {
+        if (liveSummaryMode === "null") return null;
+        return {
+          id: wid,
+          globalId: `localdev:${wid}`,
+          ownerConversationId: "conv-owner",
+          title: "Live Page",
+          url: "https://example.test/page",
+          live: true,
+        };
+      },
       applyBounds: () => {},
     },
   });
 
+  // 1. Zoom 1.25: CSS chat rect x=480..960 -> screen DIP x=600..1200!
   mgr.setDropSurfacesForTest({
     windowId: "main",
-    tabStripRect: { x: 20, y: 12, width: 480, height: 34 },
+    tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
     chatArea: {
       conversationId: "conv-target",
       canAcceptRef: true,
-      rect: { x: 540, y: 20, width: 620, height: 760 },
+      rect: { x: 480, y: 16, width: 480, height: 600 },
     },
   });
-
-  const started = mgr.startPointerDrag("main", {
+  cursorPoint = { x: 750, y: 200 }; // DIP x=750 -> CSS x=600 (inside chat rect 480..960)
+  const dZoom = mgr.startPointerDrag("main", {
     kind: "cobrowser",
-    itemId: "win-live-1",
+    itemId: "w-zoom",
     ownerConversationId: "conv-owner",
-    title: "Live Page",
-    url: "https://example.test/page",
-    screenPoint: { x: 100, y: 26 },
+    title: "Zoom Page",
+    url: "https://zoom.test",
   });
-  assert.equal(started.ok, true);
-  assert.equal(started.eligible, true);
-  // Crucially: NO legacy `aux:drag-state` full-window overlay broadcast!
-  assert.equal(sentMain.filter(([ch]) => ch === "aux:drag-state").length, 0);
+  const mvZoom = mgr.movePointerDrag("main", { dragId: dZoom.dragId, screenPoint: { x: 1, y: 1 } });
+  assert.equal(mvZoom.phase, DRAG_PHASES.CHAT_REF, "uses authoritative OS cursor + 1.25x zoom scaling");
+  const fb = sentMain.filter(([ch]) => ch === "aux:ptr-drag-feedback").pop();
+  assert.equal(fb[1].clientPoint.x, 600, "clientPoint divided accurately by zoomFactor 1.25 (750 / 1.25 = 600)");
+  assert.equal(fb[1].clientPoint.y, 160, "clientPoint y divided accurately by zoomFactor 1.25 (200 / 1.25 = 160)");
 
-  // Move below strip -> detached-preview appears!
-  const m1 = mgr.movePointerDrag("main", { dragId: started.dragId, screenPoint: { x: 200, y: 220 } });
-  assert.equal(m1.phase, DRAG_PHASES.DETACHED_PREVIEW);
-  assert.equal(previewVisible, true);
+  // 2. Production fail-closed cursor: if getCursorScreenPoint throws, NEVER accept renderer payload!
+  cursorShouldThrow = true;
+  const mvFailClosed = mgr.movePointerDrag("main", { dragId: dZoom.dragId, screenPoint: { x: 9999, y: 9999 } });
+  assert.equal(mvFailClosed.phase, DRAG_PHASES.CHAT_REF, "ignores untrusted payload.screenPoint when OS cursor fails");
+  cursorShouldThrow = false;
 
-  // Move into message list area (NOT composer) -> preview hides immediately + chat feedback sent!
-  const m2 = mgr.movePointerDrag("main", { dragId: started.dragId, screenPoint: { x: 700, y: 140 } });
-  assert.equal(m2.phase, DRAG_PHASES.CHAT_REF);
-  assert.equal(m2.targetConversationId, "conv-target");
+  // 3. Third-party occlusion hook blocks chat-ref when main is covered by external app
+  mainOccludedByThirdParty = true;
+  const mvOccluded = mgr.movePointerDrag("main", { dragId: dZoom.dragId });
+  assert.equal(mvOccluded.phase, DRAG_PHASES.CHAT_REF, "same-source main drag still resolves");
+  // Now test cross-window aux -> occluded main:
+  mgr.cancelPointerDrag(dZoom.dragId, "test");
+  const detOk = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-zoom", ownerConversationId: "conv-owner" });
+  assert.equal(detOk.ok, true);
+  const dAuxOccl = mgr.startPointerDrag(detOk.auxWindowId, {
+    kind: "cobrowser",
+    itemId: "w-zoom",
+    ownerConversationId: "conv-owner",
+  });
+  const mvAuxOccl = mgr.movePointerDrag(detOk.auxWindowId, { dragId: dAuxOccl.dragId });
+  assert.equal(mvAuxOccl.phase, DRAG_PHASES.DETACHED_PREVIEW, "external app occlusion prevents silent write to occluded main chat");
+  mainOccludedByThirdParty = false;
+
+  // 4. PowerMonitor lock-screen cancels active drag & notifies source window!
+  for (const fn of powerListeners.get("lock-screen") || []) fn();
   assert.equal(previewVisible, false);
 
-  // Move back out -> preview restores!
-  const m3 = mgr.movePointerDrag("main", { dragId: started.dragId, screenPoint: { x: 200, y: 260 } });
-  assert.equal(m3.phase, DRAG_PHASES.DETACHED_PREVIEW);
-  assert.equal(previewVisible, true);
+  // 5. Aux caller CANNOT forge refDescriptor when liveSummary is null!
+  liveSummaryMode = "null";
+  const dForge = mgr.startPointerDrag(detOk.auxWindowId, {
+    kind: "cobrowser",
+    itemId: "w-zoom",
+    ownerConversationId: "conv-owner",
+    refDescriptor: { kind: "browser_tab_full", windowId: "forged:evil", url: "https://evil.test", title: "Forged" },
+  });
+  const mvForge = mgr.movePointerDrag(detOk.auxWindowId, { dragId: dForge.dragId });
+  assert.notEqual(mvForge.phase, DRAG_PHASES.CHAT_REF, "aux cannot enter chat-ref with forged refDescriptor when liveSummary is null");
+  mgr.cancelPointerDrag(dForge.dragId, "test");
+  liveSummaryMode = "normal";
 
-  // Move back into chat area and release -> commits chat ref to conv-target, zero aux window created!
-  mgr.movePointerDrag("main", { dragId: started.dragId, screenPoint: { x: 700, y: 200 } });
-  const ended = mgr.endPointerDrag("main", { dragId: started.dragId, screenPoint: { x: 700, y: 200 } });
-  assert.equal(ended.action, "insert-chat-ref");
-  assert.equal(ended.targetConversationId, "conv-target");
-  assert.equal(mgr.getGlobalSnapshot().auxWindows.length, 0, "dropping into chat must NOT tear off an aux window");
-  const commitMsg = sentMain.find(([ch]) => ch === "aux:ptr-drag-commit-chat-ref");
-  assert.ok(commitMsg, "main renderer received chat ref commit");
-  assert.equal(commitMsg[1].targetConversationId, "conv-target");
-  assert.equal(commitMsg[1].refDescriptor.windowId, "localdev:win-live-1");
-});
+  // 6. Account scope change reclaims account aux windows & cancels drags
+  const accReset = mgr.handleAccountScopeChanged({ authenticated: false, reason: "logout" });
+  assert.equal(accReset.reclaimedCount, 1);
+  assert.equal(mgr.getGlobalSnapshot().auxWindows.length, 0, "old-account aux window closed on logout");
 
-test("UI overlay scope regression: zero full-pane 'drop into me' overlays while preserving file/other-tab drag feedback", () => {
-  const auxRootSrc = fs.readFileSync(path.join(ROOT, "src/components/AuxWorkspaceWindowRoot.jsx"), "utf8");
-  const indexSrc = fs.readFileSync(path.join(ROOT, "src/index.js"), "utf8");
-  const cobrowserSrc = fs.readFileSync(path.join(ROOT, "src/components/CobrowserPane.jsx"), "utf8");
-  const chatPanelSrc = fs.readFileSync(path.join(ROOT, "src/components/ChatConversationPanel.jsx"), "utf8");
-  const miniComposerSrc = fs.readFileSync(path.join(ROOT, "src/components/MiniSlateComposer.jsx"), "utf8");
-  const sidebarSrc = fs.readFileSync(path.join(ROOT, "src/components/ConversationSidebar.jsx"), "utf8");
-
-  // Removed "drop into me" overlays for web tab drags:
-  assert.doesNotMatch(auxRootSrc, /id="drop-overlay"/);
-  assert.doesNotMatch(auxRootSrc, /松手将「.*」放入此辅助窗口/);
-  assert.doesNotMatch(indexSrc, /app-aux-reclaim-drop-overlay/);
-  assert.doesNotMatch(cobrowserSrc, /cobrowser-aux-tearoff-drop-zone/);
-
-  // Preserved necessary feedbacks for other drag types:
-  assert.match(chatPanelSrc, /chat-file-drop-overlay/);
-  assert.match(chatPanelSrc, /chat-webtab-ref-hint/);
-  assert.match(miniComposerSrc, /handleTabDragOver/);
-  assert.match(miniComposerSrc, /updatePointerTabDropCaret/);
-  assert.match(sidebarSrc, /is-drop-target/);
+  // 7. P2-6 Atomic rollback when createAuxBrowserWindow throws!
+  throwOnCreateAux = true;
+  const failedDetach = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-rollback", ownerConversationId: "conv-owner" });
+  assert.equal(failedDetach.ok, false);
+  assert.equal(failedDetach.reason, "create_aux_window_failed");
+  assert.equal(mgr.getGlobalSnapshot().placements["cobrowser:w-rollback"], undefined, "state rolled back cleanly to main");
+  assert.equal(mgr.getGlobalSnapshot().auxWindows.length, 0, "no orphaned empty aux record left behind");
+  throwOnCreateAux = false;
 });

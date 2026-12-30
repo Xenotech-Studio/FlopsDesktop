@@ -24,6 +24,8 @@
     return t ? t[0].toUpperCase() : "W";
   }
 
+  let activeDragId = "";
+
   function clearPreview() {
     if (snapshotEl) {
       snapshotEl.classList.remove("is-ready");
@@ -34,19 +36,31 @@
 
   api.onUpdate((payload) => {
     if (!payload || typeof payload !== "object") return;
+    const incomingId = typeof payload.dragId === "string" ? payload.dragId : "";
+
+    // Late async snapshot from a previous drag session MUST NEVER overwrite current preview!
+    if (payload.snapshotOnly) {
+      if (!incomingId || incomingId !== activeDragId) return;
+    } else if (incomingId && incomingId !== activeDragId) {
+      activeDragId = incomingId;
+      clearPreview();
+    }
+
     if (payload.theme === "dark" || payload.theme === "light") {
       document.documentElement.dataset.theme = payload.theme;
     }
     if (dotsEl && payload.platform) {
       dotsEl.classList.toggle("is-hidden", payload.platform !== "darwin");
     }
-    const title = String(payload.title || payload.url || "浏览器标签页");
-    const url = String(payload.url || "");
-    if (titleEl) titleEl.textContent = title;
-    if (addrEl) addrEl.textContent = url || title;
-    if (badgeEl) badgeEl.textContent = deriveBadgeChar(title, url);
-    if (skelTitleEl) skelTitleEl.textContent = title;
-    if (skelUrlEl) skelUrlEl.textContent = url;
+    if (!payload.snapshotOnly) {
+      const title = String(payload.title || payload.url || "浏览器标签页");
+      const url = String(payload.url || "");
+      if (titleEl) titleEl.textContent = title;
+      if (addrEl) addrEl.textContent = url || title;
+      if (badgeEl) badgeEl.textContent = deriveBadgeChar(title, url);
+      if (skelTitleEl) skelTitleEl.textContent = title;
+      if (skelUrlEl) skelUrlEl.textContent = url;
+    }
 
     if (typeof payload.snapshotDataUrl === "string" && payload.snapshotDataUrl.startsWith("data:image/")) {
       if (snapshotEl) {
@@ -59,5 +73,11 @@
     }
   });
 
-  api.onClear(clearPreview);
+  api.onClear((payload) => {
+    const clearId = payload && typeof payload === "object" && typeof payload.dragId === "string" ? payload.dragId : "";
+    // Ignore stale deferred clear from an older drag session!
+    if (clearId && activeDragId && clearId !== activeDragId) return;
+    activeDragId = "";
+    clearPreview();
+  });
 })();

@@ -69,15 +69,16 @@ function normalizeRect(rect) {
   };
 }
 
-function clientRectToScreenRect(contentBounds, clientRect) {
+function clientRectToScreenRect(contentBounds, clientRect, zoomFactor = 1) {
   const cb = normalizeRect(contentBounds);
   const cr = normalizeRect(clientRect);
   if (!cb || !cr) return null;
+  const z = Number.isFinite(Number(zoomFactor)) && Number(zoomFactor) > 0 ? Number(zoomFactor) : 1;
   return {
-    x: cb.x + cr.x,
-    y: cb.y + cr.y,
-    width: cr.width,
-    height: cr.height,
+    x: Math.round(cb.x + cr.x * z),
+    y: Math.round(cb.y + cr.y * z),
+    width: Math.max(1, Math.round(cr.width * z)),
+    height: Math.max(1, Math.round(cr.height * z)),
   };
 }
 
@@ -161,6 +162,7 @@ function resolvePointerDragTarget({
   hasRefDescriptor = false,
   topWindowHit = null,
   mainChatArea = null, // { conversationId, canAcceptRef, rect: screenRect }
+  mainWindowRect = null, // screenRect of mainWindow content bounds (for aux -> main reclaim when CoBrowser closed)
   targetTabStrips = null, // Map<windowId, screenRect> | Record<windowId, screenRect>
 } = {}) {
   const srcId = String(sourceWindowId || MAIN_HOST_ID).trim() || MAIN_HOST_ID;
@@ -209,11 +211,12 @@ function resolvePointerDragTarget({
 
   // 3. Another app window's browser tab strip (merge into existing aux or reclaim to main).
   //    ONLY triggers when hovering the target window's tab bar itself — NEVER full viewport!
-  if (eligibleForWindowPreview && topId && topId !== srcId && targetTabStrips) {
-    const stripRect =
-      targetTabStrips instanceof Map
+  if (eligibleForWindowPreview && topId && topId !== srcId) {
+    const stripRect = targetTabStrips
+      ? targetTabStrips instanceof Map
         ? targetTabStrips.get(topId)
-        : targetTabStrips[topId];
+        : targetTabStrips[topId]
+      : null;
     if (isFiniteRect(stripRect) && pointInRect(screenPoint, stripRect, TARGET_TAB_STRIP_PAD_X, TARGET_TAB_STRIP_PAD_Y)) {
       return {
         phase: DRAG_PHASES.TARGET_TAB_STRIP,
@@ -222,6 +225,34 @@ function resolvePointerDragTarget({
         showPreview: false,
         showChatRef: false,
       };
+    }
+
+    // 3b. Aux -> Main reclaim fallback when main window has NO open CoBrowser tab strip
+    //     (e.g. CoBrowser collapsed/closed, or main is in CoWriter/CoCoder/CoPlanner/chat-only):
+    //     hovering main's top chrome strip (top 54px, outside chat) OR left non-chat workspace
+    //     column reclaims cleanly back to main WITHOUT showing any full-window "drop into me" overlay!
+    if (topId === MAIN_HOST_ID && !isFiniteRect(stripRect) && isFiniteRect(mainWindowRect)) {
+      const inTopChrome =
+        Number(screenPoint?.y) >= mainWindowRect.y &&
+        Number(screenPoint?.y) <= mainWindowRect.y + 54 &&
+        Number(screenPoint?.x) >= mainWindowRect.x &&
+        Number(screenPoint?.x) <= mainWindowRect.x + mainWindowRect.width;
+      const inLeftWorkspaceColumn =
+        isFiniteRect(mainChatArea?.rect) &&
+        Number(screenPoint?.x) >= mainWindowRect.x &&
+        Number(screenPoint?.x) < mainChatArea.rect.x &&
+        Number(screenPoint?.y) >= mainWindowRect.y &&
+        Number(screenPoint?.y) <= mainWindowRect.y + mainWindowRect.height;
+      if (inTopChrome || inLeftWorkspaceColumn) {
+        return {
+          phase: DRAG_PHASES.TARGET_TAB_STRIP,
+          targetWindowId: MAIN_HOST_ID,
+          targetConversationId: "",
+          reclaimFallback: true,
+          showPreview: false,
+          showChatRef: false,
+        };
+      }
     }
   }
 

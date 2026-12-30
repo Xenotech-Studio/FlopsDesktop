@@ -1010,6 +1010,12 @@ function isWindowAuxEligible(rawWid) {
       blockedReason: "该标签页目前没有本机存活的浏览器实例（可能处于休眠态或位于远端设备），已阻止拖出以避免重建丢失上下文。",
     };
   }
+  if (win._iconScopeRevoked) {
+    return {
+      ok: false,
+      blockedReason: "该标签页归属的登录会话已变更，已阻止跨窗迁移以保护账号隔离。",
+    };
+  }
   if (isDefaultPageWindow(win) && !win.sharedTabId) {
     return {
       ok: false,
@@ -1022,6 +1028,11 @@ async function captureAuxPreviewSnapshot(rawWid, timeoutMs = 180) {
   const wid = normalizeObjectId(rawWid);
   const win = getWindow(wid);
   if (!win || !win.view || !win.view.webContents || win.view.webContents.isDestroyed()) return null;
+  // Fail-closed privacy guard: never capture revoked-account pages, active JS dialogs,
+  // pending showDocument confirmations, or active WebAuthn/passkey prompts.
+  if (win._iconScopeRevoked) return null;
+  if (win.pendingDialog || win.pendingShowDocument) return null;
+  if (lastWebAuthnWaiting?.windowId && lastWebAuthnWaiting.windowId === wid) return null;
   if (navigationOverlay(win.navigation?.snapshot())) return null;
   const sequence = win.navigation?.snapshot()?.sequence;
   const limitMs = Math.max(40, Math.min(1000, Number(timeoutMs) || 180));
@@ -1031,7 +1042,14 @@ async function captureAuxPreviewSnapshot(rawWid, timeoutMs = 180) {
       waitMs(limitMs).then(() => null),
     ]);
     if (!img || img.isEmpty()) return null;
-    if (navigationOverlay(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot()?.sequence) {
+    if (
+      win._iconScopeRevoked ||
+      win.pendingDialog ||
+      win.pendingShowDocument ||
+      (lastWebAuthnWaiting?.windowId && lastWebAuthnWaiting.windowId === wid) ||
+      navigationOverlay(win.navigation?.snapshot()) ||
+      sequence !== win.navigation?.snapshot()?.sequence
+    ) {
       return null;
     }
     return "data:image/jpeg;base64," + img.toJPEG(68).toString("base64");
@@ -12673,6 +12691,12 @@ async function runCommand(command, a, gkey, ctx) {
           w._sharedTitleNoMatch = null;
         }
         broadcastIconVariants('scope', { epoch: iconScope.epoch });
+        try {
+          auxHostBridge?.onAccountScopeChanged?.({
+            authenticated: !tokenCleared,
+            reason: tokenCleared ? "logout" : "account-switch",
+          });
+        } catch (_e) {}
       }
       void cobrowserProxy.setAuth({
         userId: a.userId != null ? String(a.userId || "").trim() : "",

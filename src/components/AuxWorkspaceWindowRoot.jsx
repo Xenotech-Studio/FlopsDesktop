@@ -143,6 +143,10 @@ export default function AuxWorkspaceWindowRoot() {
       );
       setIncomingTabStripDrop(isTargetedStrip);
     });
+    const offPtrCancelled = aux.onPtrDragCancelled?.((payload) => {
+      if (!alive) return;
+      pointerDragRef.current?.cancelFromMain?.(payload?.dragId || "", payload?.reason || "main-cancelled");
+    });
     void aux.ready?.().then((res) => {
       if (alive && res?.ok && res.state) {
         setAuxState(res.state);
@@ -152,6 +156,7 @@ export default function AuxWorkspaceWindowRoot() {
       alive = false;
       offState?.();
       offPtrFeedback?.();
+      offPtrCancelled?.();
     };
   }, [aux]);
 

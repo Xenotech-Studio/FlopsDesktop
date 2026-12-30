@@ -313,6 +313,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ptrDragCancel: (dragId, reason = "cancelled") =>
       ipcRenderer.invoke("aux:ptr-drag-cancel", { dragId, reason }),
     updateDropSurfaces: (payload) => ipcRenderer.invoke("aux:update-drop-surfaces", payload || {}),
+    resetForAccountChange: (reason = "logout") =>
+      ipcRenderer.invoke("aux:reset-for-account-change", { reason }),
     acceptReclaimDrop: (payload) => ipcRenderer.invoke("aux:accept-reclaim-drop", payload || {}),
     acceptTearOffDrop: (payload) => ipcRenderer.invoke("aux:accept-tear-off-drop", payload || {}),
     onPtrDragFeedback: (cb) => {
@@ -324,6 +326,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
       };
       ipcRenderer.on("aux:ptr-drag-feedback", listener);
       return () => ipcRenderer.removeListener("aux:ptr-drag-feedback", listener);
+    },
+    onPtrDragCancelled: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:ptr-drag-cancelled", listener);
+      return () => ipcRenderer.removeListener("aux:ptr-drag-cancelled", listener);
     },
     onPtrDragCommitChatRef: (cb) => {
       if (typeof cb !== "function") return () => {};

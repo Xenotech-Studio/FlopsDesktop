@@ -3219,6 +3219,9 @@ function App() {
       if (!coreApi || typeof coreApi.logout !== "function") {
         throw new Error("Core bridge is not available");
       }
+      try {
+        await coreApi.auxWorkspace?.resetForAccountChange?.("logout");
+      } catch {}
       await coreApi.logout();
       setSession(null);
       setStandaloneBrowserOpen(false);

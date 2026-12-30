@@ -1,8 +1,13 @@
 /**
  * Per-conversation registry of live chat content drop surfaces (`.chat-body-main`),
  * enabling pointer-driven webpage tab drags from EITHER main window OR any auxiliary
- * window to deliver webpage references strictly to the ACTUAL visible target
- * conversation's composer without auto-sending or mutating webpage ownership.
+ * window to deliver webpage references strictly to the ACTUAL visible, active,
+ * authorized target conversation's composer without auto-sending or mutating
+ * webpage ownership.
+ *
+ * Fail-closed invariant:
+ * - `getChatDropSurface()` NEVER falls back to an inactive / hidden / occluded panel.
+ * - If no registered panel reports `isActive() === true`, dispatch returns `false`.
  */
 
 const surfacesByConversation = new Map();
@@ -31,16 +36,15 @@ export function getChatDropSurface(conversationId) {
   if (!cid) return null;
   const set = surfacesByConversation.get(cid);
   if (!set || set.size === 0) return null;
-  let fallback = null;
   for (const entry of set) {
-    fallback = entry;
     try {
-      if (typeof entry.isActive === "function" && entry.isActive()) {
+      if (typeof entry.isActive === "function" && entry.isActive() === true) {
         return entry;
       }
     } catch (_e) {}
   }
-  return fallback;
+  // Fail closed: never fall back to an inactive or hidden conversation panel!
+  return null;
 }
 
 export function dispatchPointerChatRefDrop({ targetConversationId, refDescriptor, clientPoint = null } = {}) {

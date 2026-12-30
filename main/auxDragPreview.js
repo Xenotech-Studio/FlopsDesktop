@@ -233,14 +233,24 @@ function createAuxDragPreviewController({
     if (!bw || bw.isDestroyed()) return false;
     if (!enforcePreviewWindowProperties(bw)) return false;
 
-    currentDragId = String(dragId || "");
+    const nextDragId = String(dragId || "");
+    const sessionChanged = nextDragId !== currentDragId;
+    currentDragId = nextDragId;
     const theme = effectiveAppearanceIsDark?.() ? "dark" : "light";
+    // Session isolation: whenever a new drag session starts (even inside a prior 240ms
+    // deferred-hide window), ALWAYS force snapshotDataUrl to null if not yet ready so the
+    // preview renderer immediately wipes any previous tab's screenshot from DOM & memory!
+    const validSnap =
+      typeof snapshotDataUrl === "string" && snapshotDataUrl.startsWith("data:image/")
+        ? snapshotDataUrl
+        : null;
     const msg = {
+      dragId: nextDragId,
       theme,
       platform,
       title: String(title || ""),
       url: String(url || ""),
-      ...(snapshotDataUrl !== undefined ? { snapshotDataUrl } : {}),
+      ...(sessionChanged || snapshotDataUrl !== undefined ? { snapshotDataUrl: validSnap } : {}),
     };
 
     if (ready) {
@@ -248,7 +258,7 @@ function createAuxDragPreviewController({
         bw.webContents.send("aux-preview:update", msg);
       } catch (_e) {}
     } else {
-      pendingPayload = { ...(pendingPayload || {}), ...msg };
+      pendingPayload = sessionChanged ? msg : { ...(pendingPayload || {}), ...msg };
     }
 
     if (bounds) {
@@ -271,19 +281,25 @@ function createAuxDragPreviewController({
   }
 
   function updateSnapshot(dragId, snapshotDataUrl) {
-    if (!dragId || dragId !== currentDragId) return false;
+    const targetId = String(dragId || "");
+    if (!targetId || targetId !== currentDragId) return false;
     if (!isAlive()) return false;
-    const msg = {
-      snapshotDataUrl: typeof snapshotDataUrl === "string" && snapshotDataUrl.startsWith("data:image/")
+    const validSnap =
+      typeof snapshotDataUrl === "string" && snapshotDataUrl.startsWith("data:image/")
         ? snapshotDataUrl
-        : null,
-    };
+        : null;
     if (ready) {
       try {
-        win.webContents.send("aux-preview:update", msg);
+        win.webContents.send("aux-preview:update", {
+          dragId: targetId,
+          snapshotOnly: true,
+          snapshotDataUrl: validSnap,
+        });
       } catch (_e) {}
-    } else {
-      pendingPayload = { ...(pendingPayload || {}), ...msg };
+    } else if (pendingPayload && pendingPayload.dragId === targetId) {
+      // Preserve full initial payload (do NOT tag as snapshotOnly) so did-finish-load
+      // renders title, url, AND the freshly captured in-memory snapshot atomically.
+      pendingPayload = { ...pendingPayload, snapshotDataUrl: validSnap };
     }
     return true;
   }
@@ -293,18 +309,23 @@ function createAuxDragPreviewController({
     return applyBoundsStable(win, bounds);
   }
 
-  function hide({ clearImage = true, deferMs = 0 } = {}) {
+  function hide({ clearImage = true, deferMs = 0, expectedDragId = "" } = {}) {
     clearHideTimer();
+    const targetId = String(expectedDragId || currentDragId || "");
     const doHide = () => {
       hideTimer = null;
+      // Never let a deferred hide from an older drag session clobber a newly started session!
+      if (expectedDragId && currentDragId && currentDragId !== targetId) {
+        return;
+      }
       if (!isAlive()) {
         visible = false;
-        currentDragId = "";
+        if (clearImage) currentDragId = "";
         return;
       }
       if (clearImage && ready) {
         try {
-          win.webContents.send("aux-preview:clear");
+          win.webContents.send("aux-preview:clear", { dragId: targetId });
         } catch (_e) {}
       }
       if (clearImage) {

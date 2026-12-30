@@ -119,43 +119,245 @@
     });
   }
 
-  // Hard security & cross-window drop layer: ALWAYS prevent default browser drop
-  // navigation across the entire document, and accept active cross-window tab drops!
+  // Hard security layer: ALWAYS prevent default browser drop navigation across the document.
   document.addEventListener("dragover", (e) => {
     e.preventDefault();
-    if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = externalDragSession ? "move" : "none";
-    }
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
   });
-
   document.addEventListener("drop", (e) => {
     e.preventDefault();
-    if (externalDragSession) {
-      const dragId = externalDragSession.dragId;
-      externalDragSession = null;
-      dropBannerEl.classList.add("is-hidden");
-      dropOverlayEl.classList.add("is-hidden");
-      void aux.acceptExternalDrop(dragId).then((res) => {
-        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-      });
-    }
   });
 
-  // Escape cancels an in-flight drag initiated from this aux window.
-  window.addEventListener(
-    "keydown",
-    (e) => {
-      if (e.key === "Escape" && (activeDragItemKey || activeDragId)) {
-        dragCancelledInSelf = true;
-        const p = activeDragStartPromise;
-        const knownId = activeDragId;
-        void Promise.resolve(p)
-          .then((res) => aux.dragCancel(res?.dragSession?.dragId || knownId || ""))
+  function readClientRect(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    const r = el.getBoundingClientRect();
+    if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+      return null;
+    }
+    return {
+      x: Math.round(r.left),
+      y: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  }
+
+  function syncTabStripSurface() {
+    if (!aux.updateDropSurfaces) return;
+    const rect = readClientRect(innerBarEl || innerTabsEl);
+    void aux.updateDropSurfaces({ tabStripRect: rect }).catch(() => {});
+  }
+
+  let activePtrSession = null;
+  let suppressClickUntil = 0;
+
+  function cleanupPtrSession(s) {
+    if (!s) return;
+    if (s.tabEl && s.onLostCapture) {
+      try { s.tabEl.removeEventListener("lostpointercapture", s.onLostCapture); } catch (_e) {}
+    }
+    if (s.tabEl && s.pointerId != null) {
+      try {
+        if (s.tabEl.hasPointerCapture?.(s.pointerId)) s.tabEl.releasePointerCapture(s.pointerId);
+      } catch (_e) {}
+    }
+    window.removeEventListener("pointermove", s.onMove, true);
+    window.removeEventListener("pointerup", s.onUp, true);
+    window.removeEventListener("pointercancel", s.onCancelEv, true);
+    window.removeEventListener("keydown", s.onKeyDown, true);
+    window.removeEventListener("blur", s.onBlur, false);
+    window.removeEventListener("contextmenu", s.onContextMenu, true);
+    if (s.tabEl) s.tabEl.classList.remove("is-dragging");
+  }
+
+  function cancelPtrSession(reason, { notifyMain = true } = {}) {
+    const s = activePtrSession;
+    if (!s || s.completed || s.cancelled) return;
+    s.cancelled = true;
+    activePtrSession = null;
+    cleanupPtrSession(s);
+    if (s.started) {
+      suppressClickUntil = Date.now() + 200;
+      if (notifyMain && typeof aux.ptrDragCancel === "function") {
+        void Promise.resolve(s.startPromise)
+          .then((res) => {
+            const id = res?.dragId || s.dragId || "";
+            return id ? aux.ptrDragCancel(id, reason) : null;
+          })
           .catch(() => {});
       }
-    },
-    true,
-  );
+    }
+  }
+
+  function beginStaticPointerTabDrag(e, item) {
+    if (!aux.ptrDragStart || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("button, a, input")) return;
+    if (activePtrSession) cancelPtrSession("superseded");
+
+    const tabEl = e.currentTarget;
+    const tabRect = readClientRect(tabEl);
+    const s = {
+      pointerId: e.pointerId ?? null,
+      tabEl,
+      item,
+      startX: Number(e.clientX) || 0,
+      startY: Number(e.clientY) || 0,
+      grabOffset: tabRect
+        ? { x: Math.max(0, Math.round(e.clientX - tabRect.x)), y: Math.max(0, Math.round(e.clientY - tabRect.y)) }
+        : { x: 64, y: 14 },
+      started: false,
+      completed: false,
+      cancelled: false,
+      dragId: "",
+      startPromise: null,
+      onMove: null,
+      onUp: null,
+      onCancelEv: null,
+      onLostCapture: null,
+      onKeyDown: null,
+      onBlur: null,
+      onContextMenu: null,
+    };
+
+    const computeReorderIndex = (clientX) => {
+      const els = Array.from(innerTabsEl.querySelectorAll(".aux-inner-tab"));
+      if (els.length <= 1) return -1;
+      const fromIdx = els.findIndex((el) => el.dataset.itemKey === item.itemKey);
+      let insertIdx = els.length;
+      for (let i = 0; i < els.length; i += 1) {
+        const r = els[i].getBoundingClientRect();
+        if (clientX < r.left + r.width / 2) {
+          insertIdx = i;
+          break;
+        }
+      }
+      if (fromIdx >= 0 && (insertIdx === fromIdx || insertIdx === fromIdx + 1)) return -1;
+      return fromIdx >= 0 && insertIdx > fromIdx ? insertIdx - 1 : insertIdx;
+    };
+
+    s.onMove = (mv) => {
+      if (s.completed || s.cancelled) return;
+      if (s.pointerId != null && mv.pointerId != null && mv.pointerId !== s.pointerId) return;
+      if (typeof mv.buttons === "number" && (mv.buttons & 1) === 0) {
+        cancelPtrSession("button-released-outside");
+        return;
+      }
+      if (!s.started) {
+        if (Math.hypot((Number(mv.clientX) || 0) - s.startX, (Number(mv.clientY) || 0) - s.startY) < 5) return;
+        s.started = true;
+        tabEl.classList.add("is-dragging");
+        s.startPromise = Promise.resolve(
+          aux.ptrDragStart({
+            kind: item.kind,
+            itemId: item.itemId,
+            ownerConversationId: item.ownerConversationId,
+            title: item.title,
+            url: item.url,
+            canLosslessTransfer: true,
+            sourceTabStripRect: readClientRect(innerBarEl || innerTabsEl),
+            previewSize: { width: Math.round(window.innerWidth || 920), height: Math.round(window.innerHeight || 660) },
+            grabOffset: s.grabOffset,
+            screenPoint: { x: Math.round(mv.screenX), y: Math.round(mv.screenY) },
+          }),
+        )
+          .then((res) => {
+            if (res?.ok && res.dragId) s.dragId = res.dragId;
+            if (s.cancelled && s.dragId && aux.ptrDragCancel) {
+              void Promise.resolve(aux.ptrDragCancel(s.dragId, "cancelled-before-start")).catch(() => {});
+            }
+            return res;
+          })
+          .catch(() => null);
+      }
+      const stripRect = readClientRect(innerBarEl || innerTabsEl);
+      const pt = { x: Math.round(mv.screenX), y: Math.round(mv.screenY) };
+      void Promise.resolve(s.startPromise)
+        .then((res) => {
+          if (s.completed || s.cancelled) return null;
+          const id = res?.dragId || s.dragId || "";
+          if (!id) return null;
+          s.dragId = id;
+          return aux.ptrDragMove({
+            dragId: id,
+            screenPoint: pt,
+            sourceTabStripRect: stripRect,
+            hasSourceReorderSlot: computeReorderIndex(mv.clientX) >= 0,
+          });
+        })
+        .catch(() => {});
+    };
+
+    s.onUp = (up) => {
+      if (s.completed || s.cancelled) return;
+      if (s.pointerId != null && up.pointerId != null && up.pointerId !== s.pointerId) return;
+      s.completed = true;
+      if (activePtrSession === s) activePtrSession = null;
+      const toIndex = s.started ? computeReorderIndex(up.clientX) : -1;
+      const stripRect = readClientRect(innerBarEl || innerTabsEl);
+      cleanupPtrSession(s);
+      if (!s.started) return;
+      suppressClickUntil = Date.now() + 200;
+      const pt = { x: Math.round(up.screenX), y: Math.round(up.screenY) };
+      void Promise.resolve(s.startPromise)
+        .then((res) => {
+          if (s.cancelled) return null;
+          const id = res?.dragId || s.dragId || "";
+          if (!id) return null;
+          return aux.ptrDragEnd({
+            dragId: id,
+            screenPoint: pt,
+            sourceTabStripRect: stripRect,
+            hasSourceReorderSlot: toIndex >= 0,
+          });
+        })
+        .then((endRes) => {
+          if (endRes?.action === "commit-source-reorder" && toIndex >= 0) {
+            void aux.reorderInnerTab(item.ownerConversationId, item.itemKey, toIndex);
+          } else if (endRes?.blocked && endRes?.userMessage) {
+            showNavNotice(endRes.userMessage);
+          }
+        })
+        .catch(() => {});
+    };
+
+    s.onCancelEv = () => cancelPtrSession("pointer-cancel");
+    s.onLostCapture = () => {
+      if (s.completed || s.cancelled) return;
+      if (s.started) cancelPtrSession("lost-pointer-capture");
+      else {
+        s.cancelled = true;
+        if (activePtrSession === s) activePtrSession = null;
+        cleanupPtrSession(s);
+      }
+    };
+    s.onBlur = () => cancelPtrSession("window-blur");
+    s.onContextMenu = (ev) => {
+      if (s.started) {
+        try { ev.preventDefault(); } catch (_e) {}
+        cancelPtrSession("context-menu");
+      }
+    };
+    s.onKeyDown = (ev) => {
+      if (ev && ev.key === "Escape") {
+        if (s.started) {
+          try { ev.preventDefault(); ev.stopPropagation(); } catch (_e) {}
+        }
+        cancelPtrSession("escape");
+      }
+    };
+
+    activePtrSession = s;
+    try {
+      if (s.pointerId != null) tabEl.setPointerCapture?.(s.pointerId);
+      tabEl.addEventListener("lostpointercapture", s.onLostCapture);
+    } catch (_e) {}
+    window.addEventListener("pointermove", s.onMove, true);
+    window.addEventListener("pointerup", s.onUp, true);
+    window.addEventListener("pointercancel", s.onCancelEv, true);
+    window.addEventListener("keydown", s.onKeyDown, true);
+    window.addEventListener("blur", s.onBlur, false);
+    window.addEventListener("contextmenu", s.onContextMenu, true);
+  }
 
   function getActiveItem(state) {
     if (!state || state.displayMode !== "active") return null;
@@ -274,7 +476,7 @@
       tabEl.className = `aux-inner-tab${isSelected ? " is-active" : ""}`;
       tabEl.setAttribute("role", "tab");
       tabEl.setAttribute("aria-selected", String(Boolean(isSelected)));
-      tabEl.setAttribute("draggable", "true");
+      tabEl.setAttribute("draggable", "false");
       tabEl.dataset.itemKey = item.itemKey;
       tabEl.title = item.url ? `${item.title || item.url}\n${item.url}` : (item.title || item.itemId);
 
@@ -293,91 +495,15 @@
       });
 
       tabEl.append(labelEl, returnBtn);
-      tabEl.addEventListener("click", () => void aux.selectInnerTab(item.itemKey));
-
-      tabEl.addEventListener("dragstart", (e) => {
-        dropSettledInSelf = false;
-        dragCancelledInSelf = false;
-        activeDragItemKey = item.itemKey;
-        activeDragId = "";
-        const token = ++activeDragToken;
-        tabEl.classList.add("is-dragging");
-        try {
-          e.dataTransfer.setData("application/x-flops-aux-tab", item.itemKey);
-          e.dataTransfer.effectAllowed = "move";
-        } catch (_err) {}
-        activeDragStartPromise = aux
-          .dragStart({
-            kind: item.kind,
-            itemId: item.itemId,
-            ownerConversationId: item.ownerConversationId,
-            title: item.title,
-            url: item.url,
-          })
-          .then((res) => {
-            if (token === activeDragToken && res?.ok && res.dragSession) {
-              activeDragId = res.dragSession.dragId;
-            }
-            return res;
-          })
-          .catch(() => null);
+      tabEl.addEventListener("click", () => {
+        if (Date.now() < suppressClickUntil) return;
+        void aux.selectInnerTab(item.itemKey);
       });
-
-      tabEl.addEventListener("dragover", (e) => {
-        if (!activeDragItemKey || activeDragItemKey === item.itemKey) return;
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-      });
-
-      tabEl.addEventListener("drop", (e) => {
-        if (!activeDragItemKey || activeDragItemKey === item.itemKey) return;
-        e.preventDefault();
-        e.stopPropagation();
-        dropSettledInSelf = true;
-        void aux.reorderInnerTab(item.ownerConversationId, activeDragItemKey, idx);
-      });
-
-      tabEl.addEventListener("dragend", (e) => {
-        tabEl.classList.remove("is-dragging");
-        const startPromise = activeDragStartPromise;
-        const knownId = activeDragId;
-        const settled = dropSettledInSelf;
-        const cancelled = dragCancelledInSelf;
-        const dropEffect = e?.dataTransfer?.dropEffect || "none";
-        const screenPoint =
-          e && Number.isFinite(e.screenX) && Number.isFinite(e.screenY) && (e.screenX !== 0 || e.screenY !== 0)
-            ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
-            : null;
-
-        activeDragStartPromise = null;
-        activeDragId = "";
-        activeDragItemKey = "";
-        dropSettledInSelf = false;
-        dragCancelledInSelf = false;
-
-        void Promise.resolve(startPromise).then((res) => {
-          const dragId = res?.dragSession?.dragId || knownId || "";
-          if (!dragId) return;
-          if (cancelled || settled) {
-            void aux.dragCancel(dragId, { reason: "immediate" });
-            return;
-          }
-          if (dropEffect !== "none") {
-            void aux.dragCancel(dragId, { reason: "accepted-drop" });
-            return;
-          }
-          void aux.dragComplete({
-            dragId,
-            screenPoint,
-            settledInSource: false,
-            cancelled: false,
-          });
-        });
-      });
+      tabEl.addEventListener("pointerdown", (e) => beginStaticPointerTabDrag(e, item));
 
       innerTabsEl.appendChild(tabEl);
     }
+    syncTabStripSurface();
 
     btnReclaimActive.classList.toggle("is-hidden", !activeItem);
 
@@ -496,9 +622,16 @@
     });
   });
 
-  const ro = new ResizeObserver(() => syncViewportBounds());
+  const ro = new ResizeObserver(() => {
+    syncViewportBounds();
+    syncTabStripSurface();
+  });
   ro.observe(viewportEl);
-  window.addEventListener("resize", syncViewportBounds);
+  if (innerBarEl) ro.observe(innerBarEl);
+  window.addEventListener("resize", () => {
+    syncViewportBounds();
+    syncTabStripSurface();
+  });
 
   aux.onState((nextState) => render(nextState));
   aux.onThemeChanged?.((data) => {
@@ -509,6 +642,22 @@
     externalDragSession = null;
     dropBannerEl.classList.add("is-hidden");
     dropOverlayEl.classList.add("is-hidden");
+  });
+  aux.onPtrDragFeedback?.((payload) => {
+    const curAuxId = currentState?.auxWindowId || "";
+    const targeted = Boolean(
+      payload &&
+      payload.active &&
+      payload.phase === "target-tab-strip" &&
+      curAuxId &&
+      payload.targetWindowId === curAuxId,
+    );
+    innerTabsEl.classList.toggle("is-ptr-drop-target", targeted);
+  });
+  aux.onPtrDragCancelled?.((payload) => {
+    if (activePtrSession && (!payload?.dragId || !activePtrSession.dragId || activePtrSession.dragId === payload.dragId)) {
+      cancelPtrSession(payload?.reason || "main-cancelled", { notifyMain: false });
+    }
   });
 
   // aux:ready pushes initial aux:state synchronously from main; no redundant second fetch.

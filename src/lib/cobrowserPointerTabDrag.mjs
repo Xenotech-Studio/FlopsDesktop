@@ -5,21 +5,29 @@
  *
  * Replaces HTML5 `draggable` for web tabs so Electron never enters a blocking
  * native OS `NSDraggingSession` / Win32 `DoDragDrop` modal loop:
+ * - Captures pointer IMMEDIATELY on `pointerdown` so crossing the bottom tab
+ *   edge into a native `WebContentsView` within the first 5px never breaks drag
+ *   initiation or leaks listeners.
  * - Clicks / active-tab address-bar toggle / keyboard Enter/Space remain untouched
- *   until pointer moves past `DRAG_START_DISTANCE_PX` (5px).
- * - Inside source tab strip: shows clean reorder insertion line, no window preview.
- * - Leaving strip into chat area: no preview flash; collapses any open preview and
- *   shows restrained chat reference drop feedback.
- * - Leaving strip elsewhere (for lossless-eligible live tabs): main process shows
- *   a translucent cursor-following window preview; live WebContentsView stays intact
- *   until mouse-up.
- * - Escape / right-click / pointercancel / window blur / unmount cleanly cancel
- *   with zero side effects.
+ *   until pointer moves past `POINTER_DRAG_START_THRESHOLD_PX` (5px).
+ * - Fast-drag race safe: `completed` (normal `pointerup`) is strictly separate from
+ *   `cancelled`, so releasing before `ptrDragStart` IPC resolves STILL settles via
+ *   `ptrDragEnd` instead of spuriously calling `ptrDragCancel`.
+ * - Final-frame reorder flush: `pointerup` recomputes the reorder slot and local
+ *   in-strip status from `upEv` so rapid drag-out -> drag-back -> release never
+ *   drops the last frame.
+ * - Lost capture / `(buttons & 1) === 0` / Escape / right-click / window blur /
+ *   main-process cancel (`onPtrDragCancelled`) / unmount cleanly release capture
+ *   and cancel with zero side effects.
  */
 
 export const POINTER_DRAG_START_THRESHOLD_PX = 5;
 
 const INTERACTIVE_DESCENDANT_SELECTOR = "button, a, input, select, textarea, [data-no-tab-toggle]";
+const LOCAL_STRIP_REATTACH_PAD_X = 12;
+const LOCAL_STRIP_REATTACH_PAD_Y = 10;
+const LOCAL_STRIP_STAY_PAD_X = 24;
+const LOCAL_STRIP_STAY_PAD_Y = 22;
 
 function isInteractiveDescendant(event) {
   if (!event) return false;
@@ -48,6 +56,16 @@ export function serializeClientRect(el) {
   }
 }
 
+function pointInClientRect(clientX, clientY, rect, padX = 0, padY = 0) {
+  if (!rect || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+  return (
+    clientX >= rect.x - padX &&
+    clientX <= rect.x + rect.width + padX &&
+    clientY >= rect.y - padY &&
+    clientY <= rect.y + rect.height + padY
+  );
+}
+
 function screenPointFromEvent(e) {
   if (!e) return null;
   const sx = Number(e.screenX);
@@ -74,6 +92,11 @@ export function createCobrowserPointerTabDragController({
       } catch (_e) {}
       session.rafId = 0;
     }
+    if (session.captureEl && session.onLostCapture) {
+      try {
+        session.captureEl.removeEventListener?.("lostpointercapture", session.onLostCapture);
+      } catch (_e) {}
+    }
     if (session.captureEl && session.pointerId != null) {
       try {
         if (session.captureEl.hasPointerCapture?.(session.pointerId)) {
@@ -94,32 +117,46 @@ export function createCobrowserPointerTabDragController({
     }
   }
 
-  function cancelActive(reason = "cancelled") {
+  function finishLocalVisuals(session) {
+    if (!session || !session.started || session.visualsCleared) return;
+    session.visualsCleared = true;
+    try {
+      session.onDragActiveChange?.(false);
+    } catch (_e) {}
+    try {
+      session.onReorderSlotChange?.(null);
+    } catch (_e) {}
+    try {
+      session.onSuppressClickEnd?.();
+    } catch (_e) {}
+  }
+
+  function cancelActive(reason = "cancelled", { notifyMain = true } = {}) {
     const s = active;
-    if (!s || s.ended) return;
-    s.ended = true;
+    if (!s || s.completed || s.cancelled) return;
+    s.cancelled = true;
     active = null;
     cleanupListeners(s);
-    if (s.started) {
-      try {
-        s.onDragActiveChange?.(false);
-      } catch (_e) {}
-      try {
-        s.onReorderSlotChange?.(null);
-      } catch (_e) {}
-      try {
-        s.onSuppressClickEnd?.();
-      } catch (_e) {}
+    finishLocalVisuals(s);
+    if (s.started && notifyMain) {
       const aux = typeof getAuxApi === "function" ? getAuxApi() : null;
       if (aux && typeof aux.ptrDragCancel === "function") {
         void Promise.resolve(s.startPromise)
           .then((res) => {
             const id = res?.dragId || s.dragId || "";
+            if (!id) return null;
             return aux.ptrDragCancel(id, reason);
           })
           .catch(() => {});
       }
     }
+  }
+
+  function cancelFromMain(dragId = "", reason = "main-cancelled") {
+    const s = active;
+    if (!s || s.completed || s.cancelled) return;
+    if (dragId && s.dragId && s.dragId !== dragId) return;
+    cancelActive(reason, { notifyMain: false });
   }
 
   function begin(event, options = {}) {
@@ -154,7 +191,9 @@ export function createCobrowserPointerTabDragController({
       startClientY,
       grabOffset,
       started: false,
-      ended: false,
+      completed: false,
+      cancelled: false,
+      visualsCleared: false,
       dragId: "",
       startPromise: null,
       lastPhase: "tab-strip",
@@ -174,14 +213,22 @@ export function createCobrowserPointerTabDragController({
       onMove: null,
       onUp: null,
       onCancelEvent: null,
+      onLostCapture: null,
       onKeyDown: null,
       onBlur: null,
       onContextMenu: null,
     };
 
+    const isLocallyInStrip = (clientX, clientY, stripRect) => {
+      if (!stripRect) return session.lastPhase === "tab-strip";
+      const padX = session.lastPhase === "tab-strip" ? LOCAL_STRIP_STAY_PAD_X : LOCAL_STRIP_REATTACH_PAD_X;
+      const padY = session.lastPhase === "tab-strip" ? LOCAL_STRIP_STAY_PAD_Y : LOCAL_STRIP_REATTACH_PAD_Y;
+      return pointInClientRect(clientX, clientY, stripRect, padX, padY);
+    };
+
     const flushMove = () => {
       session.rafId = 0;
-      if (session.ended || !session.started || !session.pendingMoveEvent) return;
+      if (session.completed || session.cancelled || !session.started || !session.pendingMoveEvent) return;
       const moveEv = session.pendingMoveEvent;
       session.pendingMoveEvent = null;
 
@@ -189,16 +236,16 @@ export function createCobrowserPointerTabDragController({
         ? session.getSourceTabStripRect()
         : null;
       const screenPoint = screenPointFromEvent(moveEv);
+      const clientX = Number(moveEv.clientX);
+      const clientY = Number(moveEv.clientY);
 
-      // Optimistically compute local reorder slot only while inside source tab strip;
-      // clear immediately whenever main process reports detached-preview or chat-ref!
       let slot = null;
       if (
-        session.lastPhase === "tab-strip" &&
+        isLocallyInStrip(clientX, clientY, stripRect) &&
         typeof session.computeReorderSlot === "function" &&
-        Number.isFinite(Number(moveEv.clientX))
+        Number.isFinite(clientX)
       ) {
-        slot = session.computeReorderSlot(Number(moveEv.clientX));
+        slot = session.computeReorderSlot(clientX);
       }
       session.lastReorderSlot = slot;
       try {
@@ -210,7 +257,7 @@ export function createCobrowserPointerTabDragController({
 
       void Promise.resolve(session.startPromise)
         .then((startRes) => {
-          if (session.ended) return null;
+          if (session.completed || session.cancelled) return null;
           const dragId = startRes?.dragId || session.dragId || "";
           if (!dragId) return null;
           session.dragId = dragId;
@@ -222,7 +269,7 @@ export function createCobrowserPointerTabDragController({
           });
         })
         .then((moveRes) => {
-          if (session.ended || !moveRes || !moveRes.ok) return;
+          if (session.completed || session.cancelled || !moveRes || !moveRes.ok) return;
           const nextPhase = String(moveRes.phase || "tab-strip");
           const prevPhase = session.lastPhase;
           session.lastPhase = nextPhase;
@@ -233,8 +280,8 @@ export function createCobrowserPointerTabDragController({
                 session.onReorderSlotChange?.(null);
               } catch (_e) {}
             }
-          } else if (prevPhase !== "tab-strip" && typeof session.computeReorderSlot === "function") {
-            const refreshed = session.computeReorderSlot(Number(moveEv.clientX));
+          } else if (prevPhase !== "tab-strip" && typeof session.computeReorderSlot === "function" && Number.isFinite(clientX)) {
+            const refreshed = session.computeReorderSlot(clientX);
             session.lastReorderSlot = refreshed;
             try {
               session.onReorderSlotChange?.(refreshed);
@@ -245,8 +292,13 @@ export function createCobrowserPointerTabDragController({
     };
 
     session.onMove = (moveEv) => {
-      if (session.ended) return;
+      if (session.completed || session.cancelled) return;
       if (session.pointerId != null && moveEv.pointerId != null && moveEv.pointerId !== session.pointerId) {
+        return;
+      }
+      // Recover immediately if primary button was released outside window without delivering `pointerup`.
+      if (typeof moveEv.buttons === "number" && (moveEv.buttons & 1) === 0) {
+        cancelActive("button-released-outside");
         return;
       }
       const dx = (Number(moveEv.clientX) || 0) - session.startClientX;
@@ -259,11 +311,6 @@ export function createCobrowserPointerTabDragController({
           session.docBodyPrevUserSelect = document.body.style.userSelect;
           document.body.style.userSelect = "none";
         }
-        try {
-          if (session.captureEl && session.pointerId != null) {
-            session.captureEl.setPointerCapture?.(session.pointerId);
-          }
-        } catch (_e) {}
         try {
           session.onSuppressClickStart?.();
         } catch (_e) {}
@@ -294,8 +341,10 @@ export function createCobrowserPointerTabDragController({
             if (res?.ok && res.dragId) {
               session.dragId = res.dragId;
             }
-            if (session.ended && session.dragId && auxNow?.ptrDragCancel) {
-              void Promise.resolve(auxNow.ptrDragCancel(session.dragId, "ended-before-start")).catch(() => {});
+            // Only auto-cancel when explicitly CANCELLED before start returned —
+            // NEVER when normally completed (`pointerup`)!
+            if (session.cancelled && session.dragId && auxNow?.ptrDragCancel) {
+              void Promise.resolve(auxNow.ptrDragCancel(session.dragId, "cancelled-before-start")).catch(() => {});
             }
             return res;
           })
@@ -313,26 +362,31 @@ export function createCobrowserPointerTabDragController({
     };
 
     session.onUp = (upEv) => {
-      if (session.ended) return;
+      if (session.completed || session.cancelled) return;
       if (session.pointerId != null && upEv.pointerId != null && upEv.pointerId !== session.pointerId) {
         return;
       }
-      session.ended = true;
+      session.completed = true;
       if (active === session) active = null;
-      cleanupListeners(session);
 
+      // Flush final pointer position & reorder slot BEFORE tearing down state so rapid
+      // drags back into the tab strip never drop the final rAF frame!
+      const stripRect = typeof session.getSourceTabStripRect === "function"
+        ? session.getSourceTabStripRect()
+        : null;
+      const upClientX = Number(upEv.clientX);
+      const upClientY = Number(upEv.clientY);
+      let finalSlot = null;
+      if (session.started && typeof session.computeReorderSlot === "function" && Number.isFinite(upClientX)) {
+        if (isLocallyInStrip(upClientX, upClientY, stripRect)) {
+          finalSlot = session.computeReorderSlot(upClientX);
+        }
+      }
+
+      cleanupListeners(session);
       if (!session.started) return;
 
-      const finalSlot = session.lastPhase === "tab-strip" ? session.lastReorderSlot : null;
-      try {
-        session.onDragActiveChange?.(false);
-      } catch (_e) {}
-      try {
-        session.onReorderSlotChange?.(null);
-      } catch (_e) {}
-      try {
-        session.onSuppressClickEnd?.();
-      } catch (_e) {}
+      finishLocalVisuals(session);
 
       const auxNow = typeof getAuxApi === "function" ? getAuxApi() : null;
       if (!auxNow || typeof auxNow.ptrDragEnd !== "function") return;
@@ -340,11 +394,13 @@ export function createCobrowserPointerTabDragController({
       const endPoint = screenPointFromEvent(upEv);
       void Promise.resolve(session.startPromise)
         .then((startRes) => {
+          if (session.cancelled) return null;
           const dragId = startRes?.dragId || session.dragId || "";
           if (!dragId) return null;
           return auxNow.ptrDragEnd({
             dragId,
             screenPoint: endPoint,
+            sourceTabStripRect: stripRect,
             hasSourceReorderSlot: Boolean(finalSlot),
           });
         })
@@ -364,6 +420,17 @@ export function createCobrowserPointerTabDragController({
     };
 
     session.onCancelEvent = () => cancelActive("pointer-cancel");
+    session.onLostCapture = () => {
+      if (session.completed || session.cancelled) return;
+      if (session.started) {
+        cancelActive("lost-pointer-capture");
+      } else {
+        // Capture lost before drag threshold (e.g. OS stole focus): clean up listeners quietly.
+        session.cancelled = true;
+        if (active === session) active = null;
+        cleanupListeners(session);
+      }
+    };
     session.onBlur = () => cancelActive("window-blur");
     session.onContextMenu = (ctxEv) => {
       if (session.started) {
@@ -386,6 +453,15 @@ export function createCobrowserPointerTabDragController({
     };
 
     active = session;
+    // Capture pointer IMMEDIATELY on pointerdown so moving <5px downward into an embedded
+    // native WebContentsView still routes subsequent pointermove/pointerup to this controller.
+    try {
+      if (targetEl && session.pointerId != null) {
+        targetEl.setPointerCapture?.(session.pointerId);
+      }
+      targetEl?.addEventListener?.("lostpointercapture", session.onLostCapture);
+    } catch (_e) {}
+
     win.addEventListener("pointermove", session.onMove, true);
     win.addEventListener("pointerup", session.onUp, true);
     win.addEventListener("pointercancel", session.onCancelEvent, true);
@@ -398,6 +474,7 @@ export function createCobrowserPointerTabDragController({
   return {
     begin,
     cancel: cancelActive,
-    isActive: () => Boolean(active && active.started && !active.ended),
+    cancelFromMain,
+    isActive: () => Boolean(active && active.started && !active.completed && !active.cancelled),
   };
 }

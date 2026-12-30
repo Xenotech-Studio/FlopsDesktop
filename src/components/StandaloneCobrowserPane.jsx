@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, Globe, KeyRound, Plus, RotateCw, X } from "lucid
 import CobrowserDialog from "./CobrowserDialog.jsx";
 import { useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { isItemHostedInAux } from "./auxTabDisplayFilter.mjs";
+import { serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
 import "./StandaloneCobrowserPane.css";
 
 const GLOBAL_CONVERSATION_ID = "__global__";
@@ -58,6 +59,7 @@ export default function StandaloneCobrowserPane({
   const browser = typeof window !== "undefined" ? window.browser : null;
   const auxWorkspace = typeof window !== "undefined" ? window.flopsCore?.auxWorkspace || null : null;
   const viewportRef = useRef(null);
+  const tabsBarRef = useRef(null);
   const [tabs, setTabs] = useState([]);
   const [auxPlacements, setAuxPlacements] = useState({});
   const [activeId, setActiveId] = useState(null);
@@ -309,6 +311,26 @@ export default function StandaloneCobrowserPane({
     [browser, pendingDialog],
   );
 
+  useEffect(() => {
+    if (!active || !auxWorkspace?.updateDropSurfaces) return undefined;
+    const pushStrip = () => {
+      const rect = serializeClientRect(tabsBarRef.current);
+      void auxWorkspace.updateDropSurfaces({ tabStripRect: rect }).catch(() => {});
+    };
+    pushStrip();
+    const rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pushStrip) : 0;
+    const el = tabsBarRef.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(pushStrip) : null;
+    if (ro && el) ro.observe(el);
+    window.addEventListener("resize", pushStrip);
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener("resize", pushStrip);
+      void auxWorkspace.updateDropSurfaces({ tabStripRect: null }).catch(() => {});
+    };
+  }, [active, auxWorkspace, visibleTabs.length]);
+
   if (!active) return null;
 
   return (
@@ -317,7 +339,7 @@ export default function StandaloneCobrowserPane({
       data-testid="standalone-cobrowser"
       data-addressbar-hidden={showToolbar ? "false" : "true"}
     >
-      <div className="standalone-cobrowser__tabs" role="tablist" aria-label="浏览器标签页">
+      <div ref={tabsBarRef} className="standalone-cobrowser__tabs" role="tablist" aria-label="浏览器标签页">
         {visibleTabs.map((tab) => {
           const isCurrent = tab.id === activeTab?.id;
           return (

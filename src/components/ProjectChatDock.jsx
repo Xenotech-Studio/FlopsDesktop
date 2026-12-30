@@ -551,6 +551,7 @@ export default function ProjectChatDock({
                   {...panelProps}
                   panelId={cid}
                   isActive={isActive}
+                  surfaceVisible={Boolean(isActive && !showPicker)}
                   session={session}
                   coreApi={coreApi}
                   onError={onError}

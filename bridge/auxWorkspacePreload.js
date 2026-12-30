@@ -53,6 +53,12 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.on("aux:ptr-drag-feedback", handler);
     return () => ipcRenderer.removeListener("aux:ptr-drag-feedback", handler);
   },
+  onPtrDragCancelled: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:ptr-drag-cancelled", handler);
+    return () => ipcRenderer.removeListener("aux:ptr-drag-cancelled", handler);
+  },
   windowMinimize: () => ipcRenderer.invoke("app:window:minimize"),
   windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
   windowClose: () => ipcRenderer.invoke("app:window:close"),
