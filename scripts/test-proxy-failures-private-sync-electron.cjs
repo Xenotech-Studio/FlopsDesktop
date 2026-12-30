@@ -631,10 +631,21 @@ app.whenReady().then(async () => {
   assert.equal((await proxy.syncOnline()).ok, true);
   assert.equal(await proxy.setMode('auto'), true);
 
-  // 2j. Bounded setProxy timeout (9c audit): hung native setProxy MUST timeout fail-closed & unblock queue (never hang forever!)
-  proxy.__test__.setProxyTimeoutMs(300);
+  // 2j. Bounded setProxy timeout: hung native setProxy MUST timeout fail-closed & unblock queue (never hang forever!)
+  proxy.__test__.setProxyTimeoutMs(250);
+  let releaseHungOrd = null;
   let hungOrdEntered = false;
-  holdOrdinarySetProxy = () => { hungOrdEntered = true; return new Promise(() => {}); }; // never resolves
+  let hungOrdNativeDone = null;
+  holdOrdinarySetProxy = () => {
+    hungOrdEntered = true;
+    return new Promise(r => { releaseHungOrd = r; });
+  };
+  const origRawOrd = ordinary.setProxy;
+  ordinary.setProxy = async cfg => {
+    const res = await origRawOrd(cfg);
+    if (hungOrdNativeDone) { const cb = hungOrdNativeDone; hungOrdNativeDone = null; cb(); }
+    return res;
+  };
   prefStatus = 'revoked';
   const hungStart = Date.now();
   const hungRevokePromise = proxy.syncOnline();
@@ -642,17 +653,119 @@ app.whenReady().then(async () => {
   const queuedModePromise = proxy.setMode('direct');
   const [hungRevokeRes, queuedModeOk] = await Promise.all([hungRevokePromise, queuedModePromise]);
   const hungElapsed = Date.now() - hungStart;
-  proxy.__test__.setProxyTimeoutMs(3000);
   assert.equal(hungRevokeRes.ok, false, 'hung setProxy MUST report ok=false');
   assert.equal(hungRevokeRes.applyError, 'proxy_apply_timeout_request_blocked', `expected timeout applyError, got: ${JSON.stringify(hungRevokeRes)}`);
   assert.ok(hungElapsed < 2000, `hung setProxy MUST unblock queue in bounded time, took ${hungElapsed}ms`);
   assert.equal(queuedModeOk, true, 'queued setMode(direct) MUST complete once hung head times out');
   assert.equal((await fetchText(wcA, P, '/ping-after-hung-timeout'))[0], 'ERR');
   assert.deepEqual(wireFor('/ping-after-hung-timeout'), [], 'ZERO packets escape on revoked private route after timeout');
+  // Now release the late hung ordinary call -> wait for its native setProxy + late reconciliation -> MUST restore ordinary to DIRECT!
+  const hungDoneWait = new Promise(r => { hungOrdNativeDone = r; });
+  releaseHungOrd();
+  await hungDoneWait;
+  await sleep(120);
+  ordinary.setProxy = origRawOrd;
+  await until(async () => (await rpc(ordinary, U)) === 'DIRECT', 'ordinary reconciled back to DIRECT after late hung revoke settled');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-ord-after-late-hung-revoke'))[1], 'DIRECT', 'ordinary stays DIRECT after late hung revoke finishes');
   prefStatus = 'active';
   assert.equal((await proxy.syncOnline()).ok, true);
+
+  // 2k. LATE SETPROXY COMPLETION OVERWRITE PROTECTION (ordinary + private + revoke + concurrent registration + retire)
+  // 2k-1. Ordinary session: PROXY-A times out -> PROXY-B succeeds -> delayed PROXY-A completes late -> MUST stay on PROXY-B!
+  assert.equal(await proxy.setManualSource('src_a'), true);
+  let releaseLateOrdA = null;
+  holdOrdinarySetProxy = () => new Promise(r => { releaseLateOrdA = r; });
+  assert.equal(await proxy.setMode('proxy'), false, 'ordinary PROXY-A timed out -> honest false');
+  assert.equal(proxy.publicState().blockedByRequestGate, true);
+  assert.equal(await proxy.setManualSource('src_b'), true);
+  assert.equal(await proxy.setMode('proxy'), true, 'subsequent ordinary PROXY-B succeeds');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-before'))[1], 'PROXY-B');
+  releaseLateOrdA(); // Delayed PROXY-A now executes native rawOrdSetProxy(PROXY-A) AFTER PROXY-B succeeded!
+  await sleep(160);
+  await until(async () => (await rpc(ordinary, U)) === `PROXY 127.0.0.1:${portB}`, 'ordinary reconciled back to PROXY-B');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-after'))[1], 'PROXY-B', 'ordinary MUST route to PROXY-B after delayed PROXY-A finishes');
+  assert.equal(wireFor('/ping-late-ord-after').some(w => w.via === 'PROXY-A'), false, 'ZERO packets to stale PROXY-A');
+
+  // 2k-2. Ordinary session: PROXY-A times out -> REVOCATION (FAIL_CLOSED) succeeds -> delayed PROXY-A completes late -> ZERO leak!
+  assert.equal(await proxy.setMode('direct'), true);
+  assert.equal(await proxy.setManualSource('src_a'), true);
+  let releaseLateOrdRevA = null;
+  holdOrdinarySetProxy = () => new Promise(r => { releaseLateOrdRevA = r; });
+  assert.equal(await proxy.setMode('proxy'), false, 'ordinary PROXY-A timed out');
   assert.equal(await proxy.setMode('auto'), true);
-  assert.equal((await fetchText(wcA, P, '/ping-after-hung-recovery'))[1], 'PROXY-A', 'recovers cleanly after timeout');
+  prefStatus = 'revoked';
+  assert.equal((await proxy.syncOnline()).ok, true, 'ordinary revocation succeeds while old PROXY-A still in-flight');
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'fail-closed gate MUST remain armed while timed-out PROXY-A is still in-flight');
+  releaseLateOrdRevA(); // Late PROXY-A fires native setProxy(PROXY-A) while revoked!
+  await until(() => proxy.publicState().blockedByRequestGate === false, 'reconcile completes and releases gate after late PROXY-A drains');
+  assert.equal(await rpc(ordinary, U), 'PROXY 127.0.0.1:1', 'ordinary MUST remain fail-closed after late PROXY-A completes');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-rev'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-late-ord-rev'), [], 'ZERO packets escape to revoked PROXY-A');
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await proxy.setMode('direct'), true);
+
+  // 2k-3. Private session: rule PROXY-A times out -> rule PROXY-B succeeds -> delayed PROXY-A completes late -> MUST stay on PROXY-B!
+  const L = 'priv-late-overwrite.test';
+  await fetchText(wcA, L, '/fail-late');
+  await until(() => privRows(tabA).some(r => r.domain === L), 'L failed');
+  let releaseLatePrivA = null;
+  holdBeforeSetProxy = () => new Promise(r => { releaseLatePrivA = r; });
+  const latePrivTxA = await privCmd('applyProxyFailures', { id: tabA, domains: [L], target: 'src_a' });
+  assert.equal(latePrivTxA.ok, false);
+  assert.equal(latePrivTxA.reason, 'proxy_apply_timeout_request_blocked');
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true);
+  assert.equal((await proxy.syncOnline()).ok, true);
+  const latePrivTxB = await privCmd('applyProxyFailures', { id: tabA, domains: [L], target: 'src_b' });
+  assert.equal(latePrivTxB.ok, true);
+  await until(() => !wcA.isLoading(), 'wcA settled after txB reload');
+  assert.equal((await fetchText(wcA, L, '/ping-late-priv-before'))[1], 'PROXY-B');
+  releaseLatePrivA(); // Delayed PAC(L->PROXY-A) now runs AFTER PAC(L->PROXY-B) succeeded!
+  await sleep(160);
+  await until(async () => (await rpc(privateSession, L)) === `PROXY 127.0.0.1:${portB}`, 'private session reconciled back to PROXY-B');
+  assert.equal((await fetchText(wcA, L, '/ping-late-priv-after'))[1], 'PROXY-B', 'private MUST route L to PROXY-B after delayed PROXY-A finishes');
+  assert.equal(wireFor('/ping-late-priv-after').some(w => w.via === 'PROXY-A'), false, 'ZERO packets to stale PROXY-A');
+
+  // 2k-4. Private session: active PROXY-A sync times out -> REVOCATION succeeds -> delayed PROXY-A completes late -> ZERO leak!
+  preference = { ...preference, revision: preference.revision + 1, default_route: 'src_a' };
+  let releaseLatePrivRevA = null;
+  holdBeforeSetProxy = () => new Promise(r => { releaseLatePrivRevA = r; });
+  assert.equal(await proxy.setMode('auto'), false, 'private auto PROXY-A timed out');
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true);
+  prefStatus = 'revoked';
+  assert.equal((await proxy.syncOnline()).ok, true, 'revocation succeeds while private PROXY-A still in-flight');
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true, 'private fail-closed gate MUST stay armed while timed-out PROXY-A is in-flight');
+  releaseLatePrivRevA(); // Late PROXY-A fires native setProxy(PROXY-A) while revoked!
+  await until(() => latestPriv().proxy.blockedByRequestGate === false, 'private reconcile completes after late PROXY-A drains');
+  assert.equal(await rpc(privateSession, U), 'PROXY 127.0.0.1:1', 'private MUST remain fail-closed after late PROXY-A completes');
+  assert.equal((await fetchText(wcA, U, '/ping-late-priv-rev'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-late-priv-rev'), [], 'ZERO private packets escape to revoked PROXY-A');
+  preference = { ...preference, revision: preference.revision + 1, default_route: 'direct' };
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+
+  // 2k-5. Concurrent private registration timeout + late completion -> aborted session MUST reconcile to FAIL_CLOSED (ZERO leak!)
+  preference = { ...preference, revision: preference.revision + 1, default_route: 'src_a' };
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal((await privCmdFor('late-reg-conv', 'late-reg-owner', 'bind')).ok, true);
+  let releaseLateRegA = null;
+  holdBeforeSetProxy = () => new Promise(r => { releaseLateRegA = r; });
+  const abortedRegRes = await privCmdFor('late-reg-conv', 'late-reg-owner', 'new');
+  assert.equal(abortedRegRes.ok, false, 'timed-out private registration MUST fail');
+  const abortedRegEv = [...partitions.values()].at(-1);
+  assert.notEqual(abortedRegEv.s, privateSession);
+  const abortedBefore = await abortedRegEv.s.fetch(url(U, '/ping-aborted-before')).then(r => r.text()).catch(e => 'ERR:' + e.message);
+  assert.ok(abortedBefore.startsWith('ERR:'));
+  releaseLateRegA(); // Late initial PROXY-A executes on aborted session!
+  await until(async () => (await rpc(abortedRegEv.s, U)) === 'PROXY 127.0.0.1:1', 'aborted session reconciled to FAIL_CLOSED after late init setProxy');
+  const abortedAfter = await abortedRegEv.s.fetch(url(U, '/ping-aborted-after')).then(r => r.text()).catch(e => 'ERR:' + e.message);
+  assert.ok(abortedAfter.startsWith('ERR:'));
+  assert.deepEqual(wireFor('/ping-aborted-'), [], 'ZERO packets from timed-out aborted registration session');
+  preference = { ...preference, revision: preference.revision + 1, default_route: 'direct' };
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await proxy.setManualSource('src_b'), true);
+  proxy.__test__.setProxyTimeoutMs(3000);
+  assert.equal((await fetchText(wcA, P, '/ping-after-hung-recovery'))[1], 'PROXY-A', 'recovers cleanly after all late timeout races');
 
   // --- P1 #2: Out-of-order concurrent syncOnline() (slow active arriving AFTER newer revoked) ---
   holdNextOnlineResponse = true;
@@ -926,6 +1039,38 @@ app.whenReady().then(async () => {
   assert.equal((await privCmd('close', { id: fourthTabId })).ok, true);
   await until(() => latestPriv().tabs.length === 0 && fourthEv.cleanup.includes('clearStorageData'), 'fourth session disposed');
 
+  // Also verify retiring a private session while an earlier timed-out setProxy(PROXY-A) is STILL in-flight:
+  // retireGate MUST stay armed until late PROXY-A settles and final FAIL_CLOSED reconcile completes!
+  assert.equal((await privCmd('new')).ok, true);
+  await until(() => latestPriv().tabs.length === 1, 'fifth fresh session for late-retire test');
+  const fifthEv = [...partitions.values()].at(-1);
+  assert.notEqual(fifthEv.s, fourthEv.s);
+  const fifthTabId = latestPriv().active;
+  assert.equal((await privCmd('navigate', { id: fifthTabId, url: url('home.review.test', '/fifth-late-retire') })).ok, true);
+  const fifthWc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === url('home.review.test', '/fifth-late-retire') && !w.isLoading()), 'fifthWc');
+  await fetchText(fifthWc, P, '/fail-fifth');
+  await until(() => privRows(fifthTabId).some(r => r.domain === P), 'fifth P failed');
+  proxy.__test__.setProxyTimeoutMs(250);
+  let releaseFifthLateA = null;
+  holdBeforeSetProxy = () => new Promise(r => { releaseFifthLateA = r; });
+  const fifthTxRes = await privCmd('applyProxyFailures', { id: fifthTabId, domains: [P], target: 'src_a' });
+  assert.equal(fifthTxRes.ok, false);
+  assert.equal(fifthTxRes.reason, 'proxy_apply_timeout_request_blocked');
+  // Now close last tab while releaseFifthLateA is STILL pending!
+  assert.equal((await privCmd('close', { id: fifthTabId })).ok, true);
+  await until(() => latestPriv().tabs.length === 0 && fifthEv.cleanup.includes('clearStorageData'), 'fifth session retired while late PROXY-A still pending');
+  // Release delayed PROXY-A AFTER retirement's FAIL_CLOSED already ran!
+  releaseFifthLateA();
+  await until(
+    () => fifthEv.registrations.filter(x => x[0] === 'onBeforeRequest').map(x => x[1]).join(',') === 'attach,detach',
+    'fifth retired session reconciled FAIL_CLOSED and cleanly detached after late PROXY-A settled',
+  );
+  assert.equal(await rpc(fifthEv.s, P), 'PROXY 127.0.0.1:1', 'retired session MUST stay fail-closed after late PROXY-A completes');
+  const fifthRetiredWire = await fifthEv.s.fetch(url(P, '/ping-fifth-late-retired')).then(r => r.text()).catch(e => 'ERR:' + e.message);
+  assert.ok(fifthRetiredWire.startsWith('ERR:'));
+  assert.deepEqual(wireFor('/ping-fifth-late-retired'), [], 'ZERO packets escape retired session after late PROXY-A settles');
+  proxy.__test__.setProxyTimeoutMs(3000);
+
   // --- P2: stop() preservation (pre-stop timeout + already-observed 503 preserved; stop-induced & raw wc.stop() after main completed filtered) ---
   const ordCmd = (name, args = {}) => browser.execCommand(name, args, { origin: 'user', conversationId: 'stop-conv' });
   const stopTab = await ordCmd('tab.new', { url: url('slow.test', '/slow-stop-doc') });
@@ -958,7 +1103,7 @@ app.whenReady().then(async () => {
   );
 
   // --- Privacy disk & API scan: ZERO private domain leaks ---
-  const sentinels = [D, P, U, B, E];
+  const sentinels = [D, P, U, B, E, L];
   assert.equal(network.some(x => x.path.startsWith('/api/') && sentinels.some(d => JSON.stringify(x).includes(d))), false, 'ZERO private domains in any API call');
   assert.equal(sentinels.some(d => JSON.stringify(proxy.publicState()).includes(d)), false);
 
@@ -1003,6 +1148,7 @@ app.whenReady().then(async () => {
       'resource_level_403_verified_authoritatively_without_false_revocation',
       'direct_mode_revocation_preserves_unrelated_inflight_post_forms',
       'bounded_setproxy_timeout_fail_closed_and_unblocks_queue',
+      'late_completing_setproxy_reconciled_for_ordinary_private_revoke_registration_and_retirement',
       'pre_gate_concurrent_with_retire_and_register_clean_detach_no_permanent_lock',
       'all_online_entrypoints_401_shared_unauthorized_and_delete_followup_503_fail_closed_with_honest_receipt',
       'transient_503_does_not_falsely_revoke_active_proxy',

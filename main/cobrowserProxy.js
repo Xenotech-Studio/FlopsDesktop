@@ -68,18 +68,127 @@ function effectiveSetProxyTimeoutMs() {
   return Number.isFinite(n) && n >= 50 ? n : DEFAULT_SET_PROXY_TIMEOUT_MS;
 }
 
+const sessionNativeStates = new WeakMap();
+
+function getSessionNativeState(ses) {
+  if (!ses || typeof ses !== "object") return null;
+  let st = sessionNativeStates.get(ses);
+  if (!st) {
+    st = {
+      timedOutInFlight: new Set(),
+      retired: false,
+      retireGate: null,
+    };
+    sessionNativeStates.set(ses, st);
+  }
+  return st;
+}
+
+function hasTimedOutInFlight(ses) {
+  const st = sessionNativeStates.get(ses);
+  return Boolean(st && st.timedOutInFlight.size > 0);
+}
+
+function scheduleLateSetProxyReconcile(ses) {
+  if (!ses || typeof ses.setProxy !== "function") return;
+  const st = getSessionNativeState(ses);
+  if (!st) return;
+
+  // Synchronously gate the session BEFORE queueing reconciliation so ZERO requests
+  // can escape through whatever stale config the late-settling setProxy just wrote.
+  const releaseReconcileGate = installRequestGate(ses, isWebRequestUrl);
+  stopSessionWebContentsSafe(ses);
+
+  // Invalidate cached key immediately so forced reconciliation always re-writes Chromium.
+  if (ses === browserSession()) {
+    ordinaryHolder.lastKey = "";
+  } else {
+    const rec = temporarySessions.get(ses);
+    if (rec) rec.lastKey = "";
+  }
+
+  enqueueProxyTask(async () => {
+    try {
+      if (st.retired) {
+        await closeSessionConnectionsSafe(ses);
+        try {
+          await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
+          if (st.timedOutInFlight.size === 0 && st.retireGate) {
+            try { st.retireGate(); } catch (_e) {}
+            st.retireGate = null;
+          }
+        } catch (_e) {
+          if (!st.retireGate) {
+            st.retireGate = installRequestGate(ses, isWebRequestUrl);
+          }
+        }
+        return;
+      }
+      if (ses === browserSession()) {
+        await applyOrdinarySession(state, online, {
+          force: true,
+          blockDuringTransition: true,
+          closeConnections: true,
+        });
+        notify();
+        return;
+      }
+      const rec = temporarySessions.get(ses);
+      if (rec && !rec.closed) {
+        await applySingleTemporarySession(ses, rec, state, online, {
+          force: true,
+          blockDuringTransition: true,
+          closeConnections: true,
+        });
+        try { rec.onSync?.(); } catch (_e) {}
+      }
+    } finally {
+      try { releaseReconcileGate(); } catch (_e) {}
+    }
+  });
+}
+
 function setProxyWithTimeout(ses, config, timeoutMs = effectiveSetProxyTimeoutMs()) {
   if (!ses || typeof ses.setProxy !== "function") return Promise.resolve();
+  const st = getSessionNativeState(ses);
+  const entry = { timedOut: false, settled: false };
   let timer = null;
+
+  const rawPromise = Promise.resolve().then(() => ses.setProxy(config));
+  // Observe rawPromise settlement even after timeout so:
+  // 1) late rejections never become unhandled rejections, and
+  // 2) if a timed-out setProxy completes later (possibly overwriting Chromium's live proxy),
+  //    we synchronously arm a gate and reconcile Chromium back to the authoritative config.
+  rawPromise.then(
+    () => {
+      entry.settled = true;
+      if (entry.timedOut && st) {
+        st.timedOutInFlight.delete(entry);
+        scheduleLateSetProxyReconcile(ses);
+      }
+    },
+    () => {
+      entry.settled = true;
+      if (entry.timedOut && st) {
+        st.timedOutInFlight.delete(entry);
+        scheduleLateSetProxyReconcile(ses);
+      }
+    },
+  );
+
   const timeoutPromise = new Promise((_resolve, reject) => {
     timer = setTimeout(() => {
+      if (!entry.settled) {
+        entry.timedOut = true;
+        st?.timedOutInFlight.add(entry);
+      }
       const err = new Error("set_proxy_timeout");
       err.code = "SET_PROXY_TIMEOUT";
       reject(err);
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
   });
-  return Promise.race([Promise.resolve().then(() => ses.setProxy(config)), timeoutPromise]).finally(() => {
+  return Promise.race([rawPromise, timeoutPromise]).finally(() => {
     if (timer) clearTimeout(timer);
   });
 }
@@ -258,7 +367,15 @@ async function applyVerifiedProxyToSession(ses, config, holder, { blockDuringTra
     holder.lastKey = key;
     holder.applyError = "";
     holder.effectiveFailClosed = false;
-    if (holder.blockedGate) {
+    // If installing a fail-closed config while an older timed-out setProxy is still in-flight,
+    // keep holder.blockedGate armed until the late call settles and final fail-closed reconcile
+    // completes so ZERO packets can escape even in the micro-window of late settlement.
+    const keepFailClosedGateForLateSettle = isFailClosedConfig(config) && hasTimedOutInFlight(ses);
+    if (keepFailClosedGateForLateSettle) {
+      if (!holder.blockedGate) {
+        holder.blockedGate = installRequestGate(ses, isWebRequestUrl);
+      }
+    } else if (holder.blockedGate) {
       try { holder.blockedGate(); } catch (_e) {}
       holder.blockedGate = null;
     }
@@ -1618,13 +1735,20 @@ function registerTemporarySession(ses, { onSync = null, validate = null } = {}) 
     if (rec.closed || (typeof validate === "function" && !validate())) {
       rec.closed = true;
       temporarySessions.delete(ses);
+      const st = getSessionNativeState(ses);
+      if (st) st.retired = true;
       if (typeof ses?.setProxy === "function") {
         try {
           await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
           drainHolderPreGates(rec);
-          releaseInit();
+          if (!st || st.timedOutInFlight.size === 0) {
+            releaseInit();
+          } else {
+            st.retireGate = releaseInit;
+          }
         } catch (_e) {
           // Keep initGate armed on failed retirement of aborted session.
+          if (st) st.retireGate = releaseInit;
           drainHolderPreGates(rec);
         }
       } else {
@@ -1657,8 +1781,15 @@ function registerTemporarySession(ses, { onSync = null, validate = null } = {}) 
     if (!res.ok) {
       rec.closed = true;
       temporarySessions.delete(ses);
+      const st = getSessionNativeState(ses);
+      if (st) st.retired = true;
       if (!rec.blockedGate && res.blockedByGate) {
         rec.blockedGate = installRequestGate(ses, isWebRequestUrl);
+      }
+      if (st && rec.blockedGate) {
+        if (st.retireGate && st.retireGate !== rec.blockedGate) { try { st.retireGate(); } catch (_e) {} }
+        st.retireGate = rec.blockedGate;
+        rec.blockedGate = null;
       }
       drainHolderPreGates(rec);
       releaseInit();
@@ -1667,12 +1798,19 @@ function registerTemporarySession(ses, { onSync = null, validate = null } = {}) 
     if (rec.closed || (typeof validate === "function" && !validate())) {
       rec.closed = true;
       temporarySessions.delete(ses);
+      const st = getSessionNativeState(ses);
+      if (st) st.retired = true;
       try {
         await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
         drainHolderPreGates(rec);
-        releaseInit();
+        if (!st || st.timedOutInFlight.size === 0) {
+          releaseInit();
+        } else {
+          st.retireGate = releaseInit;
+        }
       } catch (_e) {
         // Keep initGate armed permanently if fail-closed setProxy rejects/times out.
+        if (st) st.retireGate = releaseInit;
         drainHolderPreGates(rec);
       }
       return { ok: false, stale: true };
@@ -1784,6 +1922,8 @@ function updateTemporarySessionRules(ses, nextRules, { validate = null, target =
 
 function retireTemporarySession(ses) {
   const rec = temporarySessions.get(ses);
+  const st = getSessionNativeState(ses);
+  if (st) st.retired = true;
   let existingBlockedGate = null;
   if (rec) {
     rec.closed = true;
@@ -1796,20 +1936,29 @@ function retireTemporarySession(ses) {
   // Synchronously arm retirement gate BEFORE draining preGates or queuing setProxy so ZERO
   // requests can escape during close race OR permanently if setProxy(FAIL_CLOSED) rejects.
   const releaseRetireGate = installRequestGate(ses, isWebRequestUrl);
+  if (st) {
+    if (st.retireGate && st.retireGate !== releaseRetireGate) { try { st.retireGate(); } catch (_e) {} }
+    st.retireGate = releaseRetireGate;
+  }
   if (rec) drainHolderPreGates(rec);
   return enqueueProxyTask(async () => {
     await closeSessionConnectionsSafe(ses);
     if (typeof ses?.setProxy !== "function") {
       try { existingBlockedGate?.(); } catch (_e) {}
+      if (st && st.retireGate === releaseRetireGate) st.retireGate = null;
       try { releaseRetireGate(); } catch (_e) {}
       return { ok: true, blockedByGate: false };
     }
     try {
       await setProxyWithTimeout(ses, { ...FAIL_CLOSED_MANUAL_PROXY });
-      // Native fail-closed proxy verified installed -> cleanly release gates (detaching webRequest).
       try { existingBlockedGate?.(); } catch (_e) {}
-      try { releaseRetireGate(); } catch (_e) {}
-      return { ok: true, blockedByGate: false };
+      // Only release retireGate when NO earlier timed-out setProxy is still in-flight!
+      if (!st || st.timedOutInFlight.size === 0) {
+        if (st && st.retireGate === releaseRetireGate) st.retireGate = null;
+        try { releaseRetireGate(); } catch (_e) {}
+        return { ok: true, blockedByGate: false };
+      }
+      return { ok: true, blockedByGate: true };
     } catch (_e) {
       // setProxy failed or timed out on retirement: KEEP releaseRetireGate permanently armed so ZERO traffic escapes.
       try { existingBlockedGate?.(); } catch (_e2) {}
