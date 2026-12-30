@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Globe, KeyRound, Plus, RotateCw, X } from "lucide-react";
 import CobrowserDialog from "./CobrowserDialog.jsx";
+import { useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import "./StandaloneCobrowserPane.css";
 
 const GLOBAL_CONVERSATION_ID = "__global__";
@@ -37,6 +38,7 @@ export default function StandaloneCobrowserPane({
   const [address, setAddress] = useState("");
   const editingAddressRef = useRef(false);
   const openingInitialRef = useRef(false);
+  const occluded = useIsBrowserOccluded();
 
   const activeTab = tabs.find((t) => t.id === activeId) || tabs[0] || null;
 
@@ -127,17 +129,22 @@ export default function StandaloneCobrowserPane({
 
   useEffect(() => {
     if (!browser) return undefined;
-    const shouldShow = active && tabs.length > 0 && !pendingDialog;
+    const shouldShow = active && tabs.length > 0 && !pendingDialog && !occluded;
     if (shouldShow) {
       sendBounds();
       void browser.setVisible?.(true, GLOBAL_CONVERSATION_ID, VISIBILITY_OWNER, "active").catch(() => {});
     } else {
       void browser
-        .setVisible?.(false, GLOBAL_CONVERSATION_ID, VISIBILITY_OWNER, pendingDialog ? "dialog" : "inactive")
+        .setVisible?.(
+          false,
+          GLOBAL_CONVERSATION_ID,
+          VISIBILITY_OWNER,
+          occluded ? "occluded" : pendingDialog ? "dialog" : "inactive",
+        )
         .catch(() => {});
     }
     return undefined;
-  }, [active, browser, tabs.length, pendingDialog, sendBounds]);
+  }, [active, browser, tabs.length, pendingDialog, occluded, sendBounds]);
 
   useEffect(() => {
     if (!active || !viewportRef.current || typeof ResizeObserver === "undefined") return undefined;

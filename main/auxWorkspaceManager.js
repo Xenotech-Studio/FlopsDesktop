@@ -1506,9 +1506,13 @@ function createAuxWorkspaceManager() {
         }
         return { ok: true, deferred: false };
       }
+      if (!cur || (dragId && cur.dragId !== dragId)) {
+        return { ok: true, deferred: false, ignored: true };
+      }
       clearAcceptedDropGraceTimer();
-      state.clearDragSession(dragId);
-      broadcastDragState();
+      if (state.clearDragSession(dragId)) {
+        broadcastDragState();
+      }
       return { ok: true, deferred: false };
     });
   }

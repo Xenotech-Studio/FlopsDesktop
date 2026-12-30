@@ -11,9 +11,14 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
 import { JSDOM } from "jsdom";
 import { createTabDragManager, TAB_DRAG_MIMES } from "../src/flops-chat-ui/tabDragSession.js";
 import { createCobrowserAuxDragGuard } from "../src/lib/cobrowserAuxDragGuard.mjs";
+
+const require = createRequire(import.meta.url);
 
 function makeHarness({ dragStartDelayMs = 0 } = {}) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>");
@@ -173,4 +178,136 @@ test("genuine tear-off outside main window calls dragComplete with screenPoint",
     settledInSource: false,
     cancelled: false,
   });
+});
+
+test("StandaloneCobrowserPane yields native WebContentsView when browser occlusion is claimed and restores on release", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const visibleCalls = [];
+  let stateListener = null;
+  dom.window.browser = {
+    attachUI: () => Promise.resolve({ ok: true }),
+    detachUI: () => Promise.resolve({ ok: true }),
+    command: (cmd) => {
+      if (cmd === "tab.list") {
+        return Promise.resolve({
+          ok: true,
+          result: { tabs: [{ id: "win-standalone-1", url: "https://example.com", title: "Example" }], activeId: "win-standalone-1" },
+        });
+      }
+      return Promise.resolve({ ok: true, result: {} });
+    },
+    onState: (cb) => {
+      stateListener = cb;
+      return () => { stateListener = null; };
+    },
+    onWebAuthnWaiting: () => () => {},
+    getWebAuthnWaiting: () => Promise.resolve({ ok: true, waiting: null }),
+    setBounds: () => Promise.resolve({ ok: true }),
+    setVisible: (visible, cid, owner, reason) => {
+      visibleCalls.push({ visible, cid, owner, reason });
+      return Promise.resolve({ ok: true });
+    },
+  };
+
+  function compileCjs(relPath) {
+    const abs = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", relPath);
+    const code = babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: [["@babel/preset-react", { runtime: "classic" }]],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+    return { abs, code };
+  }
+
+  // Load real browserOcclusionRegistry.js in CommonJS so StandaloneCobrowserPane shares the exact singleton.
+  const occCompiled = compileCjs("src/lib/browserOcclusionRegistry.js");
+  const occMod = { exports: {} };
+  new Function("require", "module", "exports", occCompiled.code)(
+    (id) => (id === "react" ? React : require(id)),
+    occMod,
+    occMod.exports,
+  );
+  const { acquireBrowserOcclusion } = occMod.exports;
+
+  const paneCompiled = compileCjs("src/components/StandaloneCobrowserPane.jsx");
+  const paneMod = { exports: {} };
+  const DummyIcon = () => null;
+  new Function("require", "module", "exports", paneCompiled.code)(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "lucide-react") {
+        return new Proxy({}, { get: () => DummyIcon });
+      }
+      if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
+      if (id.endsWith("browserOcclusionRegistry.js")) return occMod.exports;
+      if (id.endsWith(".css")) return {};
+      return require(id);
+    },
+    paneMod,
+    paneMod.exports,
+  );
+  const StandaloneCobrowserPane = paneMod.exports.default;
+
+  const root = createRoot(dom.window.document.getElementById("root"));
+  try {
+    await act(async () => {
+      root.render(React.createElement(StandaloneCobrowserPane, { active: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    assert.ok(
+      visibleCalls.some((c) => c.visible === true && c.cid === "__global__" && c.reason === "active"),
+      "StandaloneCobrowserPane should show native view when active and not occluded",
+    );
+
+    visibleCalls.length = 0;
+    let releaseOcclusion;
+    await act(async () => {
+      releaseOcclusion = acquireBrowserOcclusion();
+    });
+    assert.ok(
+      visibleCalls.some((c) => c.visible === false && c.cid === "__global__" && c.reason === "occluded"),
+      "StandaloneCobrowserPane MUST yield native WebContentsView with reason='occluded' when browser occlusion is claimed",
+    );
+
+    visibleCalls.length = 0;
+    await act(async () => {
+      releaseOcclusion();
+    });
+    assert.ok(
+      visibleCalls.some((c) => c.visible === true && c.cid === "__global__" && c.reason === "active"),
+      "StandaloneCobrowserPane should restore native WebContentsView after occlusion release",
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+  }
 });

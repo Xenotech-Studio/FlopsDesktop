@@ -570,6 +570,30 @@ app.whenReady().then(async () => {
   assert.equal(staleAccept.action, "noop-no-session");
   assert.equal(mainWin.contentView.children.includes(tabA2.win.view), true);
 
+  // Order 7 (Stale immediate cancel for old dragId MUST NOT clear newer dragId's accepted-drop grace timer):
+  const dsGraceNew = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsGraceNew.ok, true);
+  const newGraceId = dsGraceNew.dragSession.dragId;
+  const deferNew = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(newGraceId)}, { reason: "accepted-drop" })`,
+  );
+  assert.equal(deferNew.deferred, true);
+  // Send a stale immediate cancel referencing an older dragId -> must be ignored without clearing newGraceId's grace timer!
+  const staleImmediate = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dsImmediate.dragSession.dragId)}, { reason: "immediate" })`,
+  );
+  assert.equal(staleImmediate.ok, true);
+  assert.equal(staleImmediate.ignored, true, "Order 7: stale dragId immediate cancel must be ignored");
+  assert.equal(
+    auxMgr.__state.getDragSession()?.dragId,
+    newGraceId,
+    "Order 7: stale dragId cancel must NOT clear newer dragSession",
+  );
+  // Wait for newGraceId's grace timer (250ms) to still fire cleanly (proving stale cancel did NOT cancel the timer)!
+  await until(() => auxMgr.__state.getDragSession() === null, 1500, "Order 7: newer dragId grace timer must still fire cleanly");
+
   // ── 4. M1 Least-Privilege IPC checks from inside aux1 renderer ──────────────
   const auxSyncUnheld = await aux1Bw.webContents.executeJavaScript(
     `window.flopsAuxWindow.syncConversation("conv-C")`,
@@ -794,6 +818,7 @@ app.whenReady().then(async () => {
       crossProcessRaceSimultaneousPromiseAll: true,
       crossProcessThirdPartyAcceptedDropGraceAutoCleanupNoTearOff: true,
       crossProcessImmediateCancelClearsSynchronously: true,
+      crossProcessStaleImmediateCancelPreservesNewGraceTimer: true,
       r3AuxSiteWaitControlSucceeded: waitCtrlRes.success === true,
       r4AuxHtmlFullscreenWithMainDestroyedSucceeded: true,
       r5AuxLocalhostPortNavAllowed: hostPortNav.ok === true,
