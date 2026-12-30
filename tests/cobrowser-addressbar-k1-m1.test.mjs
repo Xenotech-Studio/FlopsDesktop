@@ -107,6 +107,7 @@ function withDom(fn, url = "http://localhost:4000/") {
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,
     getComputedStyle: globalThis.getComputedStyle,
+    CSS: globalThis.CSS,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
   };
 
@@ -157,6 +158,7 @@ function withDom(fn, url = "http://localhost:4000/") {
   globalThis.requestAnimationFrame = fakeRaf;
   globalThis.cancelAnimationFrame = fakeCancelRaf;
   globalThis.getComputedStyle = win.getComputedStyle.bind(win);
+  globalThis.CSS = { escape: (s) => String(s) };
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
   const cleanup = () => {
@@ -1072,7 +1074,9 @@ test("K1 shared v2 sleeping/restoring/failed tab: Enter/Space preserves recovery
         "Enter on failed shared v2 tab must strictly retry recovery via /shared_tabs/open",
       );
 
-      // 3. Once live localTab materializes and becomes active -> Enter NOW toggles address bar normally!
+      // 3. Two-phase materialization -> async tab.activate:
+      //    Phase 2: localTab materializes in `tabs`, but activeId is NOT yet w-sleep (async activation in flight) ->
+      //    BOTH click and Enter/Space MUST still fall through to selectSharedTab (not toggle address bar)!
       await act(async () => {
         localTabs = [
           {
@@ -1082,7 +1086,30 @@ test("K1 shared v2 sleeping/restoring/failed tab: Enter/Space preserves recovery
             url: "https://sleep.example.com/",
             ownerConversationId: "conv-sleep",
           },
+          {
+            id: "w-other",
+            title: "Other Page",
+            url: "https://other.example.com/",
+            ownerConversationId: "conv-sleep",
+          },
         ];
+        activeId = "w-other";
+        browserStateCb?.({ groupKey: "conv-sleep", tabs: localTabs, activeId });
+        await waitTicks();
+        flushRaf();
+      });
+      await act(async () => {
+        sleepTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        sleepTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+        flushRaf();
+      });
+      assert.ok(
+        doc.querySelector(".cobrowser-addressbar"),
+        "Phase 2 (materialized but activeId !== windowId): click/Enter must NOT toggle address bar",
+      );
+
+      //    Phase 3: once activeId settles on w-sleep -> BOTH Enter and mouse click toggle address bar normally!
+      await act(async () => {
         activeId = "w-sleep";
         browserStateCb?.({ groupKey: "conv-sleep", tabs: localTabs, activeId });
         await waitTicks();
@@ -1095,7 +1122,15 @@ test("K1 shared v2 sleeping/restoring/failed tab: Enter/Space preserves recovery
       assert.equal(
         doc.querySelector(".cobrowser-addressbar"),
         null,
-        "once shared v2 tab is live & active, Enter toggles address bar",
+        "Phase 3 (live & active): Enter toggles address bar off",
+      );
+      await act(async () => {
+        sleepTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+        flushRaf();
+      });
+      assert.ok(
+        doc.querySelector(".cobrowser-addressbar"),
+        "Phase 3 (live & active): mouse click toggles address bar back on",
       );
     } finally {
       pendingOpenFail?.();
@@ -1103,4 +1138,627 @@ test("K1 shared v2 sleeping/restoring/failed tab: Enter/Space preserves recovery
       globalThis.fetch = prevFetch;
     }
   });
+});
+
+test("shared v2 authoritative gate: late failure after switch-to-remote or close-local-only NEVER locks active tab; handles offline, special newtab placeholder, and HOME_URL", async () => {
+  const realTabDragMod = loadModule(path.join(ROOT, "src", "flops-chat-ui", "tabDragSession.js"));
+  const waitTicks = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  let currentMockDevices = [];
+  const CobrowserPane = loadModule(
+    path.join(ROOT, "src", "components", "CobrowserPane.jsx"),
+    {
+      "src/flops-chat-ui/index.js": {
+        __esModule: true,
+        TAB_DRAG_MIMES: realTabDragMod.TAB_DRAG_MIMES,
+        tabDragSession: realTabDragMod.tabDragSession,
+        applyTabReorder: (ids) => ids,
+        computeTabReorderSlot: () => null,
+      },
+      "src/components/CobrowserPrivatePane.jsx": {
+        __esModule: true,
+        default: () => null,
+        usePrivateGroup: () => ({
+          state: { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } },
+          ready: true,
+          error: "",
+          command: async () => ({ ok: true }),
+          hostRef: { current: null },
+          viewportRef: { current: null },
+          syncLayout: () => {},
+        }),
+        PrivateGroupToggle: () => null,
+      },
+      "src/components/CobrowserSettingsModal.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDeviceBar.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalReferenceCard.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalWaitCard.jsx": { __esModule: true, default: () => null },
+      "src/components/LeftPaneLeadControls.jsx": { __esModule: true, default: () => null },
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
+      "src/cocoder-ui-core/lib/cocoderFs.js": {
+        __esModule: true,
+        cocoderListDevices: async () => currentMockDevices,
+        cocoderStatFile: async () => ({ exists: false }),
+        isPathWithinRoot: () => false,
+        pathDirname: (p) => p,
+      },
+      __authGateCacheKey: true,
+    },
+  ).default;
+
+  // Case A: Special `newtab` placeholder on a real webpage URL -> must stay in recovery (NOT toggle);
+  //         HOME_URL (`flops://newtab/`) -> default kind (MUST allow toggle on both mouse & Enter/Space)
+  {
+    currentMockDevices = [
+      { deviceId: "dev-1", name: "Local", online: true, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] },
+    ];
+    await withDom(async ({ win, doc, flushRaf }) => {
+      let selectedId = "st-real";
+      let rev = 1;
+      const sharedTabs = [
+        {
+          shared_tab_id: "st-real",
+          title: "Real Page With Newtab Placeholder",
+          canonical_url: "https://real.example.com/",
+          generation: 1,
+          instances: [{ device_id: "dev-1", window_id: "w-real" }],
+        },
+        {
+          shared_tab_id: "st-home",
+          title: "新标签页",
+          canonical_url: "flops://newtab/",
+          generation: 1,
+          instances: [{ device_id: "dev-1", window_id: "w-home" }],
+        },
+      ];
+      // Note: tabs ONLY has a `special: "newtab"` placeholder for st-real, and NO tab yet for st-home!
+      const localTabs = [
+        { id: "w-nt-placeholder", sharedTabId: "st-real", special: "newtab", title: "新标签页", url: "flops://newtab", ownerConversationId: "conv-a" },
+      ];
+      const activeId = "w-nt-placeholder";
+      let pendingOpen = null;
+
+      const prevFetch = globalThis.fetch;
+      const mockFetch = async (rawUrl, init) => {
+        const url = String(rawUrl || "");
+        if (url.includes("/shared_tabs/instances/open")) {
+          return new Promise((resolve) => {
+            pendingOpen = () => resolve({ ok: false, status: 503, json: async () => ({}), text: async () => "{}" });
+          });
+        }
+        if (url.includes("/shared_tabs/select")) {
+          const body = JSON.parse(String(init?.body || "{}"));
+          selectedId = body.shared_tab_id;
+          rev += 1;
+          const payload = { ok: true, shared_selection: { shared_tab_id: selectedId, revision: rev } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/shared_tabs")) {
+          const payload = { shared_tabs: sharedTabs, shared_selection: { shared_tab_id: selectedId, revision: rev } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/api/cobrowser/exec")) {
+          const body = JSON.parse(String(init?.body || "{}"));
+          const result = body.command === "get_state" ? { ok: true, tabs: localTabs, activeId } : { ok: true };
+          const payload = { ok: true, result };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/api/cobrowser/windows")) {
+          return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+        }
+        return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
+      };
+      win.fetch = mockFetch;
+      globalThis.fetch = mockFetch;
+
+      win.flopsCore = {
+        getCobrowserZoom: async () => ({ zoom: 1 }),
+        browser: {
+          identify: () => {},
+          attachUI: () => {},
+          detachUI: () => {},
+          setBounds: async () => ({ ok: true }),
+          setVisible: async () => ({ ok: true }),
+          onState: () => () => {},
+          onZoom: () => () => {},
+          onActivity: () => () => {},
+          onBookmarksChanged: () => () => {},
+          onBookmarkOpened: () => () => {},
+          onWebAuthnWaiting: () => () => {},
+          getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+          command: async (cmd) => (cmd === "bookmarks.list" ? { ok: true, result: { bookmarks: [] } } : { ok: true, result: {} }),
+        },
+      };
+
+      const root = createRoot(doc.getElementById("root"));
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              StrictMode,
+              null,
+              React.createElement(CobrowserPane, {
+                conversationId: "conv-a",
+                paneActive: true,
+                hideModeSwitcher: true,
+                session: { device_id: "dev-1", server_base_url: "https://api.example.invalid", access_token: "tok", user_id: "u-1" },
+              }),
+            ),
+          );
+          await waitTicks();
+          flushRaf();
+        });
+
+        const realTab = () => doc.querySelector('[data-cobrowser-tab="st-real"]');
+        const homeTab = () => doc.querySelector('[data-cobrowser-tab="st-home"]');
+        assert.ok(realTab()?.classList.contains("is-active"));
+
+        // Special newtab placeholder on real URL: even though activeId === w-nt-placeholder,
+        // sharedTabSelection returns { kind: "restore" } -> mouse click & Enter/Space MUST NOT toggle address bar!
+        await act(async () => {
+          realTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          realTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          realTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+          flushRaf();
+        });
+        assert.ok(
+          doc.querySelector(".cobrowser-addressbar"),
+          "special newtab placeholder on real webpage URL must preserve recovery (must NOT toggle address bar)",
+        );
+
+        // Switch to HOME_URL (`flops://newtab/`) -> sharedTabSelection returns { kind: "default" } ->
+        // even with no dedicated localTab in `tabs`, BOTH mouse click and Enter/Space MUST toggle address bar!
+        await act(async () => {
+          homeTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          await waitTicks();
+          flushRaf();
+        });
+        assert.ok(homeTab()?.classList.contains("is-active"));
+
+        await act(async () => {
+          homeTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          flushRaf();
+        });
+        assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "HOME_URL active tab Enter hides address bar");
+
+        await act(async () => {
+          homeTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          flushRaf();
+        });
+        assert.ok(doc.querySelector(".cobrowser-addressbar"), "HOME_URL active tab click restores address bar");
+      } finally {
+        pendingOpen?.();
+        await act(async () => { root.unmount(); });
+        globalThis.fetch = prevFetch;
+      }
+    });
+  }
+
+  // Case B: Offline / no local host (`online: false` -> `!localCanHostSharedTabs`) MUST NOT dead-lock active tab!
+  {
+    currentMockDevices = [
+      { deviceId: "dev-1", name: "Offline Local", online: false, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] },
+    ];
+    await withDom(async ({ win, doc, flushRaf }) => {
+      const sharedTabs = [
+        {
+          shared_tab_id: "st-off",
+          title: "Offline Shared Page",
+          canonical_url: "https://offline.example.com/",
+          generation: 1,
+          instances: [{ device_id: "dev-1", window_id: "w-off" }],
+        },
+      ];
+      const prevFetch = globalThis.fetch;
+      const mockFetch = async (rawUrl) => {
+        const url = String(rawUrl || "");
+        if (url.includes("/shared_tabs")) {
+          const payload = { shared_tabs: sharedTabs, shared_selection: { shared_tab_id: "st-off", revision: 1 } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/api/cobrowser/exec")) {
+          const payload = { ok: true, result: { ok: true, tabs: [], activeId: null } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+      };
+      win.fetch = mockFetch;
+      globalThis.fetch = mockFetch;
+
+      win.flopsCore = {
+        getCobrowserZoom: async () => ({ zoom: 1 }),
+        browser: {
+          identify: () => {},
+          attachUI: () => {},
+          detachUI: () => {},
+          setBounds: async () => ({ ok: true }),
+          setVisible: async () => ({ ok: true }),
+          onState: () => () => {},
+          onZoom: () => () => {},
+          onActivity: () => () => {},
+          onBookmarksChanged: () => () => {},
+          onBookmarkOpened: () => () => {},
+          onWebAuthnWaiting: () => () => {},
+          getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+          command: async (cmd) => (cmd === "bookmarks.list" ? { ok: true, result: { bookmarks: [] } } : { ok: true, result: {} }),
+        },
+      };
+
+      const root = createRoot(doc.getElementById("root"));
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              StrictMode,
+              null,
+              React.createElement(CobrowserPane, {
+                conversationId: "conv-off",
+                paneActive: true,
+                hideModeSwitcher: true,
+                session: { device_id: "dev-1", server_base_url: "https://api.example.invalid", access_token: "tok", user_id: "u-1" },
+              }),
+            ),
+          );
+          await waitTicks();
+          flushRaf();
+        });
+
+        const offTab = () => doc.querySelector('[data-cobrowser-tab="st-off"]');
+        assert.ok(offTab()?.classList.contains("is-active"));
+        await act(async () => {
+          offTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          flushRaf();
+        });
+        assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "offline unhostable tab Enter toggles address bar (never dead-locked)");
+        await act(async () => {
+          offTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          flushRaf();
+        });
+        assert.ok(doc.querySelector(".cobrowser-addressbar"), "offline unhostable tab click restores address bar");
+      } finally {
+        await act(async () => { root.unmount(); });
+        globalThis.fetch = prevFetch;
+      }
+    });
+  }
+
+  // Case C: Late async openSharedTabHere failure after (1) close-local-only (`markedLocallyClosed`)
+  //         OR (2) switching to remote live view (`isCross = true`) MUST NOT lock active tab!
+  {
+    currentMockDevices = [
+      { deviceId: "dev-1", name: "Local", online: true, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] },
+      { deviceId: "dev-remote", name: "Remote", online: true, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] },
+    ];
+    await withDom(async ({ win, doc, flushRaf }) => {
+      let pendingLocalOpenFail = null;
+      const sharedTab = {
+        shared_tab_id: "st-late",
+        title: "Dual-Device Page",
+        canonical_url: "https://dual.example.com/",
+        generation: 1,
+        instances: [
+          { device_id: "dev-1", window_id: "w-local" },
+          { device_id: "dev-remote", window_id: "w-remote" },
+        ],
+      };
+
+      const frameWaiters = [];
+      const prevFetch = globalThis.fetch;
+      const mockFetch = async (rawUrl, init) => {
+        const url = String(rawUrl || "");
+        if (url.includes("/shared_tabs/instances/open")) {
+          return new Promise((resolve) => {
+            pendingLocalOpenFail = () => resolve({ ok: false, status: 503, json: async () => ({}), text: async () => "{}" });
+          });
+        }
+        if (url.includes("/shared_tabs/instances/close")) {
+          const payload = { ok: true };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/shared_tabs")) {
+          // Deliberately keep stale `dev-1` instance in server list to prove `markedLocallyClosed` alone protects against late failure!
+          const payload = { shared_tabs: [sharedTab], shared_selection: { shared_tab_id: "st-late", revision: 1 } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/api/cobrowser/exec")) {
+          const body = JSON.parse(String(init?.body || "{}"));
+          if (body.command === "frame.start" || body.command === "frame.next") {
+            return new Promise((resolve) => {
+              frameWaiters.push(() =>
+                resolve({ ok: true, status: 200, json: async () => ({ ok: false, error: "stopped" }), text: async () => '{"ok":false}' }),
+              );
+            });
+          }
+          if (body.device_id === "dev-remote" && body.command === "get_state") {
+            const payload = {
+              ok: true,
+              result: {
+                ok: true,
+                tabs: [{ id: "w-remote", sharedTabId: "st-late", title: "Dual-Device Page", url: "https://dual.example.com/" }],
+                activeId: "w-remote",
+              },
+            };
+            return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+          }
+          const payload = { ok: true, result: { ok: true, tabs: [], activeId: null } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+      };
+      win.fetch = mockFetch;
+      globalThis.fetch = mockFetch;
+
+      win.flopsCore = {
+        getCobrowserZoom: async () => ({ zoom: 1 }),
+        browser: {
+          identify: () => {},
+          attachUI: () => {},
+          detachUI: () => {},
+          setBounds: async () => ({ ok: true }),
+          setVisible: async () => ({ ok: true }),
+          onState: () => () => {},
+          onZoom: () => () => {},
+          onActivity: () => () => {},
+          onBookmarksChanged: () => () => {},
+          onBookmarkOpened: () => () => {},
+          onWebAuthnWaiting: () => () => {},
+          getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+          command: async (cmd) => (cmd === "bookmarks.list" ? { ok: true, result: { bookmarks: [] } } : { ok: true, result: {} }),
+        },
+      };
+
+      const root = createRoot(doc.getElementById("root"));
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              StrictMode,
+              null,
+              React.createElement(CobrowserPane, {
+                conversationId: "conv-late",
+                paneActive: true,
+                hideModeSwitcher: true,
+                session: { device_id: "dev-1", server_base_url: "https://api.example.invalid", access_token: "tok", user_id: "u-1" },
+              }),
+            ),
+          );
+          await waitTicks();
+          flushRaf();
+        });
+
+        const lateTab = () => doc.querySelector('[data-cobrowser-tab="st-late"]');
+        assert.ok(lateTab()?.classList.contains("is-active"));
+        assert.ok(typeof pendingLocalOpenFail === "function", "local openSharedTabHere is in flight");
+
+        // Open tab context menu -> expand close submenu -> trigger "只关闭 本机" (sets locallyClosedSharedTabsRef -> markedLocallyClosed)
+        await act(async () => {
+          lateTab().dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+        });
+        const moreCloseBtn = doc.querySelector(".cobrowser-tab-ctx-dropdown__more-btn");
+        assert.ok(moreCloseBtn, "context menu contains 更多关闭选项 button");
+        await act(async () => {
+          moreCloseBtn.dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+        });
+        const closeLocalBtn = Array.from(doc.querySelectorAll(".cobrowser-instance-close-row__button")).find((b) =>
+          (b.getAttribute("aria-label") || "").includes("本机"),
+        );
+        assert.ok(closeLocalBtn, "close submenu contains 关闭本机网页实体 button");
+        await act(async () => {
+          closeLocalBtn.dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          await waitTicks();
+          flushRaf();
+        });
+
+        // Now resolve the stale in-flight local open with 503 failure -> writes stale sharedRestoreState!
+        await act(async () => {
+          pendingLocalOpenFail();
+          pendingLocalOpenFail = null;
+          await waitTicks();
+          flushRaf();
+        });
+
+        // Active tab MUST NOT be locked by stale failure after 仅关闭本机: Enter & mouse click toggle address bar!
+        await act(async () => {
+          lateTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          flushRaf();
+        });
+        assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "late failure after 仅关闭本机 must NOT lock Enter toggle");
+
+        await act(async () => {
+          lateTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          flushRaf();
+        });
+        assert.ok(doc.querySelector(".cobrowser-addressbar"), "late failure after 仅关闭本机 must NOT lock mouse toggle");
+
+        // Now switch to viewing the Remote device (`isCross = true`) via preview card's 远程查看 button:
+        const viewRemoteBtn = Array.from(doc.querySelectorAll("button")).find((b) => b.textContent.trim() === "远程查看");
+        assert.ok(viewRemoteBtn, "preview card renders 远程查看 button");
+        await act(async () => {
+          viewRemoteBtn.dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          await waitTicks();
+          flushRaf();
+        });
+        // Remote live tab active despite stale local sharedRestoreState -> Space & click toggle address bar!
+        await act(async () => {
+          lateTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+          flushRaf();
+        });
+        assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "remote view must NOT be locked by stale local failure (Space)");
+        await act(async () => {
+          lateTab().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          flushRaf();
+        });
+        assert.ok(doc.querySelector(".cobrowser-addressbar"), "remote view must NOT be locked by stale local failure (click)");
+      } finally {
+        pendingLocalOpenFail?.();
+        while (frameWaiters.length) frameWaiters.pop()?.();
+        await act(async () => { root.unmount(); });
+        globalThis.fetch = prevFetch;
+      }
+    });
+  }
+
+  // Case D: Late async openSharedTabHere failure arrives AFTER switching to remote view (`isCross = true`):
+  //         must NOT lock remote active tab on either mouse click or Enter/Space!
+  {
+    currentMockDevices = [
+      { deviceId: "dev-1", name: "Local", online: true, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] },
+      { deviceId: "dev-remote", name: "Remote", online: true, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] },
+    ];
+    await withDom(async ({ win, doc, flushRaf }) => {
+      let pendingLocalOpenFail = null;
+      const frameWaiters = [];
+      const sharedTab = {
+        shared_tab_id: "st-late-remote",
+        title: "Remote After Late Failure",
+        canonical_url: "https://remote-late.example.com/",
+        generation: 1,
+        instances: [
+          { device_id: "dev-1", window_id: "w-local" },
+          { device_id: "dev-remote", window_id: "w-remote" },
+        ],
+      };
+
+      const prevFetch = globalThis.fetch;
+      const mockFetch = async (rawUrl, init) => {
+        const url = String(rawUrl || "");
+        if (url.includes("/shared_tabs/instances/open")) {
+          return new Promise((resolve) => {
+            pendingLocalOpenFail = () => resolve({ ok: false, status: 503, json: async () => ({}), text: async () => "{}" });
+          });
+        }
+        if (url.includes("/shared_tabs/instances/close")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{"ok":true}' };
+        }
+        if (url.includes("/shared_tabs")) {
+          const payload = { shared_tabs: [sharedTab], shared_selection: { shared_tab_id: "st-late-remote", revision: 1 } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        if (url.includes("/api/cobrowser/exec")) {
+          const body = JSON.parse(String(init?.body || "{}"));
+          if (body.command === "frame.start" || body.command === "frame.next") {
+            return new Promise((resolve) => {
+              frameWaiters.push(() =>
+                resolve({ ok: true, status: 200, json: async () => ({ ok: false, error: "stopped" }), text: async () => '{"ok":false}' }),
+              );
+            });
+          }
+          if (body.device_id === "dev-remote" && body.command === "get_state") {
+            const payload = {
+              ok: true,
+              result: {
+                ok: true,
+                tabs: [{ id: "w-remote", sharedTabId: "st-late-remote", title: "Remote After Late Failure", url: "https://remote-late.example.com/" }],
+                activeId: "w-remote",
+              },
+            };
+            return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, result: { ok: true, tabs: [], activeId: null } }), text: async () => '{"ok":true,"result":{"ok":true,"tabs":[],"activeId":null}}' };
+        }
+        return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+      };
+      win.fetch = mockFetch;
+      globalThis.fetch = mockFetch;
+
+      win.flopsCore = {
+        getCobrowserZoom: async () => ({ zoom: 1 }),
+        browser: {
+          identify: () => {},
+          attachUI: () => {},
+          detachUI: () => {},
+          setBounds: async () => ({ ok: true }),
+          setVisible: async () => ({ ok: true }),
+          onState: () => () => {},
+          onZoom: () => () => {},
+          onActivity: () => () => {},
+          onBookmarksChanged: () => () => {},
+          onBookmarkOpened: () => () => {},
+          onWebAuthnWaiting: () => () => {},
+          getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+          command: async (cmd) => (cmd === "bookmarks.list" ? { ok: true, result: { bookmarks: [] } } : { ok: true, result: {} }),
+        },
+      };
+
+      const root = createRoot(doc.getElementById("root"));
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              StrictMode,
+              null,
+              React.createElement(CobrowserPane, {
+                conversationId: "conv-late-remote",
+                paneActive: true,
+                hideModeSwitcher: true,
+                session: { device_id: "dev-1", server_base_url: "https://api.example.invalid", access_token: "tok", user_id: "u-1" },
+              }),
+            ),
+          );
+          await waitTicks();
+          flushRaf();
+        });
+
+        const tabEl = () => doc.querySelector('[data-cobrowser-tab="st-late-remote"]');
+        assert.ok(typeof pendingLocalOpenFail === "function", "local open in flight");
+
+        // Close local only -> click 远程查看 BEFORE local open fails!
+        await act(async () => {
+          tabEl().dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+        });
+        const moreCloseBtn2 = doc.querySelector(".cobrowser-tab-ctx-dropdown__more-btn");
+        assert.ok(moreCloseBtn2, "context menu contains 更多关闭选项 button");
+        await act(async () => {
+          moreCloseBtn2.dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+        });
+        const closeLocalBtn2 = Array.from(doc.querySelectorAll(".cobrowser-instance-close-row__button")).find((b) =>
+          (b.getAttribute("aria-label") || "").includes("本机"),
+        );
+        assert.ok(closeLocalBtn2, "close submenu contains 关闭本机网页实体 button");
+        await act(async () => {
+          closeLocalBtn2.dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          await waitTicks();
+          flushRaf();
+        });
+        const viewRemoteBtn = Array.from(doc.querySelectorAll("button")).find((b) => b.textContent.trim() === "远程查看");
+        assert.ok(viewRemoteBtn, "远程查看 button visible");
+        await act(async () => {
+          viewRemoteBtn.dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          await waitTicks();
+          flushRaf();
+        });
+
+        // NOW fail the old local openSharedTabHere while ALREADY viewing remote (`isCross === true`)!
+        await act(async () => {
+          pendingLocalOpenFail();
+          pendingLocalOpenFail = null;
+          await waitTicks();
+          flushRaf();
+        });
+
+        // Remote active tab MUST remain toggleable on both Enter and mouse click!
+        await act(async () => {
+          tabEl().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          flushRaf();
+        });
+        assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "late local failure arriving during remote view must NOT lock Enter toggle");
+        await act(async () => {
+          tabEl().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+          flushRaf();
+        });
+        assert.ok(doc.querySelector(".cobrowser-addressbar"), "late local failure arriving during remote view must NOT lock mouse toggle");
+      } finally {
+        pendingLocalOpenFail?.();
+        while (frameWaiters.length) frameWaiters.pop()?.();
+        await act(async () => { root.unmount(); });
+        globalThis.fetch = prevFetch;
+      }
+    });
+  }
 });

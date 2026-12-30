@@ -5416,13 +5416,32 @@ function OrdinaryCobrowserPane({
                 // play the same identity without making this machine audible.
                 const localAudioTab = localTab;
                 const sharedSelected = !activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, sharedTabId: shared.shared_tab_id });
+                const markedLocallyClosed =
+                  Number(locallyClosedSharedTabsRef.current.get(shared.shared_tab_id) || 0) === Number(shared.generation || 0);
+                const effectiveSharedForSelection = markedLocallyClosed
+                  ? { ...shared, instances: (shared.instances || []).filter((row) => row?.device_id !== localDeviceId) }
+                  : shared;
+                const authSelection = sharedTabSelection(effectiveSharedForSelection, localDeviceId, tabs);
+                const authRemoteSelection = resolveRemoteSharedSelection(effectiveSharedForSelection, {
+                  isCross,
+                  crossDeviceId,
+                  tabs,
+                });
                 const sharedNeedsRecovery = Boolean(
                   followPresenting ||
-                  sharedRestoreState?.sharedTabId === shared.shared_tab_id ||
-                  (!isCross && Boolean(local) && !localTab) ||
-                  (!isCross && localTab && activeId !== localTab.id) ||
-                  (isCross && tabs.some((tab) => tab?.sharedTabId === shared.shared_tab_id && tab?.special !== "newtab" && activeId !== tab.id)),
+                  (isCross
+                    ? authRemoteSelection?.kind === "remote-pending" ||
+                      (authRemoteSelection?.kind === "remote-activate" && activeId !== authRemoteSelection.windowId)
+                    : (authSelection.kind === "restore" && localCanHostSharedTabs) ||
+                      (authSelection.kind === "activate" && activeId !== authSelection.windowId) ||
+                      (authSelection.kind === "default" && Boolean(localTab) && activeId !== localTab.id)),
                 );
+                const activeLocalWindowId =
+                  authSelection.kind === "activate"
+                    ? authSelection.windowId
+                    : authSelection.kind === "default"
+                      ? localTab?.id || null
+                      : null;
                 const sharedIcon = localTab ? (
                   <CobrowserTabIcon local newtab={localTab.special === "newtab"} loading={localTab.loading}
                     urls={localTab.faviconUrls || []} pageUrl={localTab.url || shared.canonical_url}
@@ -5479,7 +5498,7 @@ function OrdinaryCobrowserPane({
                     onClick={() => selectSharedTab(shared)}
                     onActiveClick={() => {
                       toggleAddressBar();
-                      if (!isCross && localTab && activeId === localTab.id) {
+                      if (!isCross && activeLocalWindowId && activeId === activeLocalWindowId) {
                         void restorePresentationRef.current?.("tab-reclick");
                       }
                     }}
