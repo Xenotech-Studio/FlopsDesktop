@@ -3344,6 +3344,10 @@ function createDirectUiSessionManager(deps = {}) {
       ...(typeof raw?.keyboardInterrupted === "boolean" && isKeyboardAction ? { keyboard_interrupted: raw.keyboardInterrupted } : {}),
       ...(typeof raw?.keysReleased === "boolean" && isKeyboardAction ? { keys_released: raw.keysReleased } : {}),
       ...(typeof raw?.modifiersReleased === "boolean" && isKeyboardAction ? { modifiers_released: raw.modifiersReleased } : {}),
+      ...(typeof raw?.shortcutRouting === "string" && raw.shortcutRouting && isKeyboardAction ? { shortcut_routing: raw.shortcutRouting } : {}),
+      ...(typeof raw?.shortcutBackgroundLimitation === "string" && raw.shortcutBackgroundLimitation && isKeyboardAction
+        ? { shortcut_background_limitation: raw.shortcutBackgroundLimitation }
+        : {}),
       ...(raw?.fallback_refused === true ? { fallback_refused: true } : {}),
       ...(dispatchErrorCode ? { dispatch_error_code: dispatchErrorCode } : {}),
       ...(timeoutOrigin ? { timeout_origin: timeoutOrigin } : {}),

@@ -3937,6 +3937,12 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
         outcomeState: "dispatched_keyboard",
         deliveryChannel: "macos_nsevent_post_to_pid",
         action: payload.action,
+        ...(payload.action === "press_key" && payload.keyCode === 0x00 && payload.modifierMask === (1 << 3)
+          ? { shortcutRouting: "macos_standard_keybinding_select_all" }
+          : {}),
+        ...(payload.action === "press_key" && payload.keyCode === 0x06 && payload.modifierMask === (1 << 3)
+          ? { shortcutBackgroundLimitation: "macos_menu_key_equivalent_requires_key_window" }
+          : {}),
         focusStolenByTarget: false,
         charsDispatched: payload.action === "type" ? [...String(payload.text || "")].length : 1,
         keyboardInterrupted: false,
@@ -4080,6 +4086,29 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
     assert.equal(intRes.retry_safe, false);
     modeOverride = null;
 
+    // 6b. Verify primary+a shortcut_routing & Cmd+Z shortcut_background_limitation passthrough
+    const obsA2b = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const selectAllRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA2b.session_frame_generation,
+      action: "press_key",
+      key: "a",
+      modifiers: ["primary"],
+    }, { sessionOwner: ownerA });
+    assert.equal(selectAllRes.ok, true);
+    assert.equal(selectAllRes.shortcut_routing, "macos_standard_keybinding_select_all");
+
+    const obsA2c = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const undoRes = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsA2c.session_frame_generation,
+      action: "press_key",
+      key: "z",
+      modifiers: ["primary"],
+    }, { sessionOwner: ownerA });
+    assert.equal(undoRes.ok, true);
+    assert.equal(undoRes.shortcut_background_limitation, "macos_menu_key_equivalent_requires_key_window");
+
     // 6. Same-PID multi-window keyboard ambiguity gate: binding sibling window 2003 (same PID 6001)
     //    MUST refuse keyboard actions on either window with same_pid_keyboard_window_ambiguous!
     const bindA2 = await env.ctrl.execCommand("bind_window", { pid: 6001, window_id: 2003 }, { sessionOwner: ownerC });
@@ -4154,6 +4183,8 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
   assert.ok(macosMmSrc.includes("CGEventKeyboardSetUnicodeString"));
   assert.ok(macosMmSrc.includes("kCGMouseEventDeltaX"));
   assert.ok(macosMmSrc.includes("kCGMouseEventDeltaY"));
+  assert.ok(macosMmSrc.includes("macos_standard_keybinding_select_all"));
+  assert.ok(macosMmSrc.includes("macos_menu_key_equivalent_requires_key_window"));
 });
 
 

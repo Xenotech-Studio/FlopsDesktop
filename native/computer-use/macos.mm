@@ -9368,6 +9368,8 @@ struct ScopedWindowKeyboardActionArgs {
   double clickY = 0.0;
   int32_t keyCode = -1;
   uint32_t modifierMask = 0;
+  std::string shortcutRouting;
+  std::string shortcutBackgroundLimitation;
   int64_t deadlineMs = 0;
   uint64_t expectedEmergencySeq = 0;
   uint64_t baselineSignalSeq = 0;
@@ -9388,6 +9390,8 @@ struct ScopedWindowKeyboardResult {
   std::string outcomeState;
   std::string deliveryChannel = "macos_nsevent_key_post_to_pid";
   std::string action;
+  std::string shortcutRouting;
+  std::string shortcutBackgroundLimitation;
   std::string diagnosticStage;
   std::string diagnosticAxError;
   bool focusStolenByTarget = false;
@@ -9981,6 +9985,8 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
   r.retrySafe = false;
   r.deliveryChannel = "macos_nsevent_key_post_to_pid";
   r.action = op.action;
+  r.shortcutRouting = op.shortcutRouting;
+  r.shortcutBackgroundLimitation = op.shortcutBackgroundLimitation;
   r.focusStolenByTarget = focusStolenByTarget;
   r.charsDispatched = charsDispatched;
   r.keyboardInterrupted = abortedMidDispatch;
@@ -10068,6 +10074,8 @@ napi_value ScopedWindowKeyboardResultToJs(napi_env env, const ScopedWindowKeyboa
   if (!r.outcomeState.empty()) SetPropString(env, obj, "outcomeState", r.outcomeState);
   if (!r.deliveryChannel.empty()) SetPropString(env, obj, "deliveryChannel", r.deliveryChannel);
   if (!r.action.empty()) SetPropString(env, obj, "action", r.action);
+  if (!r.shortcutRouting.empty()) SetPropString(env, obj, "shortcutRouting", r.shortcutRouting);
+  if (!r.shortcutBackgroundLimitation.empty()) SetPropString(env, obj, "shortcutBackgroundLimitation", r.shortcutBackgroundLimitation);
   if (!r.diagnosticStage.empty()) SetPropString(env, obj, "diagnosticStage", r.diagnosticStage);
   if (!r.diagnosticAxError.empty()) SetPropString(env, obj, "diagnosticAxError", r.diagnosticAxError);
   SetPropBool(env, obj, "focusStolenByTarget", r.focusStolenByTarget);
@@ -10374,102 +10382,230 @@ napi_value PerformScopedWindowKeyboardActionApi(napi_env env, napi_callback_info
       }
       if (!prebuilt->empty()) prebuilt->back().sleepAfterMs = 0;
     } else {
-      // press_key with safe modifier flagsChanged lifecycle (down -> keyDown -> keyUp -> modifier up)
-      struct ModSpec {
-        uint32_t bit;
-        uint16_t vk;
-        NSEventModifierFlags nsFlag;
-        CGEventFlags cgFlag;
-      };
-      static const ModSpec kMods[] = {
-          {kModCtrl, 0x3b, NSEventModifierFlagControl, kCGEventFlagMaskControl},
-          {kModAlt, 0x3a, NSEventModifierFlagOption, kCGEventFlagMaskAlternate},
-          {kModShift, 0x38, NSEventModifierFlagShift, kCGEventFlagMaskShift},
-          {kModCmd, 0x37, NSEventModifierFlagCommand, kCGEventFlagMaskCommand},
-      };
-      NSEventModifierFlags combinedNsMods = 0;
-      CGEventFlags combinedCgFlags = 0;
-      std::vector<ModSpec> activeMods;
-      for (const auto& m : kMods) {
-        if ((op.modifierMask & m.bit) != 0) {
-          activeMods.push_back(m);
-        }
-      }
+      // press_key with safe modifier flagsChanged lifecycle (down -> keyDown -> keyUp -> modifier up).
+      //
+      // Universal macOS background shortcut routing:
+      // In macOS AppKit, when a target process is in the background (NSApp.isActive == NO),
+      // [NSApp keyWindow] is nil. In Chromium/Chrome/Electron, RenderWidgetHostViewCocoa::performKeyEquivalent:
+      // returns NO when ![window isKeyWindow]; AppKit then routes Cmd+<menu-key> to [[NSApp mainMenu] performKeyEquivalent:],
+      // which consumes the event (preventing keyDown:) and sends [NSApp sendAction:to:nil] to a nil keyWindow -> silent drop.
+      //
+      // For pure Cmd+A (Select All, keyCode 0x00 + kModCmd), macOS NSStandardKeyBinding document selection
+      // (Cmd+ArrowUp -> Cmd+Shift+ArrowDown) is NOT bound to NSMenu, passes straight through keyDown: -> interpretKeyEvents:,
+      // and universally selects all text across Chromium/Chrome/Electron (<input>, <textarea>, contenteditable),
+      // AppKit NSTextField, and SwiftUI TextField in 100% background with zero focus steal or app hardcoding.
+      if (op.keyCode == 0x00 && op.modifierMask == kModCmd) {
+        op.shortcutRouting = "macos_standard_keybinding_select_all";
+        const NSEventModifierFlags cmdNs = NSEventModifierFlagCommand;
+        const CGEventFlags cmdCg = kCGEventFlagMaskCommand;
+        const NSEventModifierFlags cmdShiftNs = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        const CGEventFlags cmdShiftCg = kCGEventFlagMaskCommand | kCGEventFlagMaskShift;
 
-      bool firstKey = true;
-      for (const auto& m : activeMods) {
-        combinedNsMods |= m.nsFlag;
-        combinedCgFlags |= m.cgFlag;
-        ScopedCFRef<CGEventRef> mDown = BuildPublicWindowKeyCgEventOnMainThread(
-            op.windowNumber, NSEventTypeFlagsChanged, m.vk, @"", @"", combinedNsMods, combinedCgFlags, nullptr, 0);
-        if (!mDown) { buildOk = false; break; }
-        ScopedKeyEventItem mdItem;
-        mdItem.event = std::move(mDown);
-        mdItem.sleepAfterMs = 10;
-        mdItem.isFirstKeyEvent = firstKey;
-        mdItem.marksModDown = true;
-        prebuilt->push_back(std::move(mdItem));
-        firstKey = false;
-      }
-      // Build reverse-order modifier release events (also used on mid-dispatch abort!)
-      if (buildOk && !activeMods.empty()) {
-        NSEventModifierFlags remNs = combinedNsMods;
-        CGEventFlags remCg = combinedCgFlags;
-        for (auto it = activeMods.rbegin(); it != activeMods.rend(); ++it) {
-          remNs &= ~it->nsFlag;
-          remCg &= ~it->cgFlag;
-          ScopedCFRef<CGEventRef> relCopy = BuildPublicWindowKeyCgEventOnMainThread(
-              op.windowNumber, NSEventTypeFlagsChanged, it->vk, @"", @"", remNs, remCg, nullptr, 0);
-          if (!relCopy) { buildOk = false; break; }
-          modRel->push_back(std::move(relCopy));
-        }
-      }
+        NSString* upChars = @"";
+        NSString* upNoMod = @"";
+        NSString* downChars = @"";
+        NSString* downNoMod = @"";
+        ResolveKeyStringsForMacKeyCode(0x7e, kModCmd, &upChars, &upNoMod);
+        ResolveKeyStringsForMacKeyCode(0x7d, kModCmd | kModShift, &downChars, &downNoMod);
 
-      if (buildOk) {
-        NSString* chars = @"";
-        NSString* charsNoMod = @"";
-        ResolveKeyStringsForMacKeyCode(static_cast<uint16_t>(op.keyCode), op.modifierMask, &chars, &charsNoMod);
-        ScopedCFRef<CGEventRef> kDown = BuildPublicWindowKeyCgEventOnMainThread(
-            op.windowNumber, NSEventTypeKeyDown, static_cast<uint16_t>(op.keyCode), chars, charsNoMod, combinedNsMods, combinedCgFlags, nullptr, 0);
-        ScopedCFRef<CGEventRef> kUp = BuildPublicWindowKeyCgEventOnMainThread(
-            op.windowNumber, NSEventTypeKeyUp, static_cast<uint16_t>(op.keyCode), chars, charsNoMod, combinedNsMods, combinedCgFlags, nullptr, 0);
-        ScopedCFRef<CGEventRef> abortUp = BuildPublicWindowKeyCgEventOnMainThread(
-            op.windowNumber, NSEventTypeKeyUp, static_cast<uint16_t>(op.keyCode), chars, charsNoMod, 0, 0, nullptr, 0);
-        if (!kDown || !kUp || !abortUp) {
+        ScopedCFRef<CGEventRef> cmdDown = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeFlagsChanged, 0x37, @"", @"", cmdNs, cmdCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> upDown = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeKeyDown, 0x7e, upChars, upNoMod, cmdNs, cmdCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> upUp = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeKeyUp, 0x7e, upChars, upNoMod, cmdNs, cmdCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> upAbort = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeKeyUp, 0x7e, upChars, upNoMod, 0, 0, nullptr, 0);
+        ScopedCFRef<CGEventRef> shiftDown = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeFlagsChanged, 0x38, @"", @"", cmdShiftNs, cmdShiftCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> downDown = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeKeyDown, 0x7d, downChars, downNoMod, cmdShiftNs, cmdShiftCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> downUp = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeKeyUp, 0x7d, downChars, downNoMod, cmdShiftNs, cmdShiftCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> downAbort = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeKeyUp, 0x7d, downChars, downNoMod, 0, 0, nullptr, 0);
+        ScopedCFRef<CGEventRef> shiftUp = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeFlagsChanged, 0x38, @"", @"", cmdNs, cmdCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> cmdUp = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeFlagsChanged, 0x37, @"", @"", 0, 0, nullptr, 0);
+        ScopedCFRef<CGEventRef> relShift = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeFlagsChanged, 0x38, @"", @"", cmdNs, cmdCg, nullptr, 0);
+        ScopedCFRef<CGEventRef> relCmd = BuildPublicWindowKeyCgEventOnMainThread(
+            op.windowNumber, NSEventTypeFlagsChanged, 0x37, @"", @"", 0, 0, nullptr, 0);
+
+        if (!cmdDown || !upDown || !upUp || !upAbort || !shiftDown || !downDown || !downUp || !downAbort ||
+            !shiftUp || !cmdUp || !relShift || !relCmd) {
           buildOk = false;
         } else {
-          ScopedKeyEventItem dItem;
-          dItem.event = std::move(kDown);
-          dItem.abortKeyUpEvent = std::move(abortUp);
-          dItem.sleepAfterMs = 15;
-          dItem.isFirstKeyEvent = firstKey;
-          dItem.marksKeyDown = true;
-          dItem.countsChar = true;
-          prebuilt->push_back(std::move(dItem));
+          modRel->push_back(std::move(relShift));
+          modRel->push_back(std::move(relCmd));
 
-          ScopedKeyEventItem uItem;
-          uItem.event = std::move(kUp);
-          uItem.sleepAfterMs = activeMods.empty() ? 0 : 10;
-          uItem.marksKeyUp = true;
-          prebuilt->push_back(std::move(uItem));
+          ScopedKeyEventItem e1;
+          e1.event = std::move(cmdDown);
+          e1.sleepAfterMs = 10;
+          e1.isFirstKeyEvent = true;
+          e1.marksModDown = true;
+          prebuilt->push_back(std::move(e1));
+
+          ScopedKeyEventItem e2;
+          e2.event = std::move(upDown);
+          e2.abortKeyUpEvent = std::move(upAbort);
+          e2.sleepAfterMs = 12;
+          e2.marksKeyDown = true;
+          prebuilt->push_back(std::move(e2));
+
+          ScopedKeyEventItem e3;
+          e3.event = std::move(upUp);
+          e3.sleepAfterMs = 10;
+          e3.marksKeyUp = true;
+          prebuilt->push_back(std::move(e3));
+
+          ScopedKeyEventItem e4;
+          e4.event = std::move(shiftDown);
+          e4.sleepAfterMs = 10;
+          e4.marksModDown = true;
+          prebuilt->push_back(std::move(e4));
+
+          ScopedKeyEventItem e5;
+          e5.event = std::move(downDown);
+          e5.abortKeyUpEvent = std::move(downAbort);
+          e5.sleepAfterMs = 12;
+          e5.marksKeyDown = true;
+          e5.countsChar = true;
+          prebuilt->push_back(std::move(e5));
+
+          ScopedKeyEventItem e6;
+          e6.event = std::move(downUp);
+          e6.sleepAfterMs = 10;
+          e6.marksKeyUp = true;
+          prebuilt->push_back(std::move(e6));
+
+          ScopedKeyEventItem e7;
+          e7.event = std::move(shiftUp);
+          e7.sleepAfterMs = 8;
+          prebuilt->push_back(std::move(e7));
+
+          ScopedKeyEventItem e8;
+          e8.event = std::move(cmdUp);
+          e8.sleepAfterMs = 0;
+          e8.marksModUp = true;
+          prebuilt->push_back(std::move(e8));
         }
-      }
+      } else {
+        // Flag standard macOS NSMenu-bound Cmd+ shortcuts so callers receive an honest diagnostic
+        // that background macOS apps (with keyWindow == nil) may consume & drop menu key equivalents.
+        const bool isMenuBoundCmdShortcut =
+            (op.modifierMask == kModCmd &&
+             (op.keyCode == 0x08 ||  // Cmd+C
+              op.keyCode == 0x09 ||  // Cmd+V
+              op.keyCode == 0x07 ||  // Cmd+X
+              op.keyCode == 0x06 ||  // Cmd+Z
+              op.keyCode == 0x03 ||  // Cmd+F
+              op.keyCode == 0x0f ||  // Cmd+R
+              op.keyCode == 0x25 ||  // Cmd+L
+              op.keyCode == 0x11 ||  // Cmd+T
+              op.keyCode == 0x0d)) ||  // Cmd+W
+            (op.modifierMask == (kModCmd | kModShift) && op.keyCode == 0x06);  // Cmd+Shift+Z
+        if (isMenuBoundCmdShortcut) {
+          op.shortcutBackgroundLimitation = "macos_menu_key_equivalent_requires_key_window";
+        }
 
-      if (buildOk && !activeMods.empty()) {
-        NSEventModifierFlags remNs = combinedNsMods;
-        CGEventFlags remCg = combinedCgFlags;
-        for (size_t idx = activeMods.size(); idx > 0; --idx) {
-          const auto& m = activeMods[idx - 1];
-          remNs &= ~m.nsFlag;
-          remCg &= ~m.cgFlag;
-          ScopedCFRef<CGEventRef> mUp = BuildPublicWindowKeyCgEventOnMainThread(
-              op.windowNumber, NSEventTypeFlagsChanged, m.vk, @"", @"", remNs, remCg, nullptr, 0);
-          if (!mUp) { buildOk = false; break; }
-          ScopedKeyEventItem muItem;
-          muItem.event = std::move(mUp);
-          muItem.sleepAfterMs = (idx == 1) ? 0 : 8;
-          muItem.marksModUp = (idx == 1);
-          prebuilt->push_back(std::move(muItem));
+        struct ModSpec {
+          uint32_t bit;
+          uint16_t vk;
+          NSEventModifierFlags nsFlag;
+          CGEventFlags cgFlag;
+        };
+        static const ModSpec kMods[] = {
+            {kModCtrl, 0x3b, NSEventModifierFlagControl, kCGEventFlagMaskControl},
+            {kModAlt, 0x3a, NSEventModifierFlagOption, kCGEventFlagMaskAlternate},
+            {kModShift, 0x38, NSEventModifierFlagShift, kCGEventFlagMaskShift},
+            {kModCmd, 0x37, NSEventModifierFlagCommand, kCGEventFlagMaskCommand},
+        };
+        NSEventModifierFlags combinedNsMods = 0;
+        CGEventFlags combinedCgFlags = 0;
+        std::vector<ModSpec> activeMods;
+        for (const auto& m : kMods) {
+          if ((op.modifierMask & m.bit) != 0) {
+            activeMods.push_back(m);
+          }
+        }
+
+        bool firstKey = true;
+        for (const auto& m : activeMods) {
+          combinedNsMods |= m.nsFlag;
+          combinedCgFlags |= m.cgFlag;
+          ScopedCFRef<CGEventRef> mDown = BuildPublicWindowKeyCgEventOnMainThread(
+              op.windowNumber, NSEventTypeFlagsChanged, m.vk, @"", @"", combinedNsMods, combinedCgFlags, nullptr, 0);
+          if (!mDown) { buildOk = false; break; }
+          ScopedKeyEventItem mdItem;
+          mdItem.event = std::move(mDown);
+          mdItem.sleepAfterMs = 10;
+          mdItem.isFirstKeyEvent = firstKey;
+          mdItem.marksModDown = true;
+          prebuilt->push_back(std::move(mdItem));
+          firstKey = false;
+        }
+        // Build reverse-order modifier release events (also used on mid-dispatch abort!)
+        if (buildOk && !activeMods.empty()) {
+          NSEventModifierFlags remNs = combinedNsMods;
+          CGEventFlags remCg = combinedCgFlags;
+          for (auto it = activeMods.rbegin(); it != activeMods.rend(); ++it) {
+            remNs &= ~it->nsFlag;
+            remCg &= ~it->cgFlag;
+            ScopedCFRef<CGEventRef> relCopy = BuildPublicWindowKeyCgEventOnMainThread(
+                op.windowNumber, NSEventTypeFlagsChanged, it->vk, @"", @"", remNs, remCg, nullptr, 0);
+            if (!relCopy) { buildOk = false; break; }
+            modRel->push_back(std::move(relCopy));
+          }
+        }
+
+        if (buildOk) {
+          NSString* chars = @"";
+          NSString* charsNoMod = @"";
+          ResolveKeyStringsForMacKeyCode(static_cast<uint16_t>(op.keyCode), op.modifierMask, &chars, &charsNoMod);
+          ScopedCFRef<CGEventRef> kDown = BuildPublicWindowKeyCgEventOnMainThread(
+              op.windowNumber, NSEventTypeKeyDown, static_cast<uint16_t>(op.keyCode), chars, charsNoMod, combinedNsMods, combinedCgFlags, nullptr, 0);
+          ScopedCFRef<CGEventRef> kUp = BuildPublicWindowKeyCgEventOnMainThread(
+              op.windowNumber, NSEventTypeKeyUp, static_cast<uint16_t>(op.keyCode), chars, charsNoMod, combinedNsMods, combinedCgFlags, nullptr, 0);
+          ScopedCFRef<CGEventRef> abortUp = BuildPublicWindowKeyCgEventOnMainThread(
+              op.windowNumber, NSEventTypeKeyUp, static_cast<uint16_t>(op.keyCode), chars, charsNoMod, 0, 0, nullptr, 0);
+          if (!kDown || !kUp || !abortUp) {
+            buildOk = false;
+          } else {
+            ScopedKeyEventItem dItem;
+            dItem.event = std::move(kDown);
+            dItem.abortKeyUpEvent = std::move(abortUp);
+            dItem.sleepAfterMs = 15;
+            dItem.isFirstKeyEvent = firstKey;
+            dItem.marksKeyDown = true;
+            dItem.countsChar = true;
+            prebuilt->push_back(std::move(dItem));
+
+            ScopedKeyEventItem uItem;
+            uItem.event = std::move(kUp);
+            uItem.sleepAfterMs = activeMods.empty() ? 0 : 10;
+            uItem.marksKeyUp = true;
+            prebuilt->push_back(std::move(uItem));
+          }
+        }
+
+        if (buildOk && !activeMods.empty()) {
+          NSEventModifierFlags remNs = combinedNsMods;
+          CGEventFlags remCg = combinedCgFlags;
+          for (size_t idx = activeMods.size(); idx > 0; --idx) {
+            const auto& m = activeMods[idx - 1];
+            remNs &= ~m.nsFlag;
+            remCg &= ~m.cgFlag;
+            ScopedCFRef<CGEventRef> mUp = BuildPublicWindowKeyCgEventOnMainThread(
+                op.windowNumber, NSEventTypeFlagsChanged, m.vk, @"", @"", remNs, remCg, nullptr, 0);
+            if (!mUp) { buildOk = false; break; }
+            ScopedKeyEventItem muItem;
+            muItem.event = std::move(mUp);
+            muItem.sleepAfterMs = (idx == 1) ? 0 : 8;
+            muItem.marksModUp = (idx == 1);
+            prebuilt->push_back(std::move(muItem));
+          }
         }
       }
     }
