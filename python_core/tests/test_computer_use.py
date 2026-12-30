@@ -508,6 +508,24 @@ def test_run_local_computer_window_independent_tools_and_explicit_shared_passthr
     }
     assert "element_ref" not in calls[-1][1]
 
+    coord_click_non_act = run_tool(
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b1",
+            "expected_session_frame_generation": "s1:b1:3",
+            "action": "click",
+            "x": 120,
+            "y": 84,
+            "click_delivery": "non_activating",
+        },
+        task_id="t4b2",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert coord_click_non_act["ok"] is True
+    assert calls[-1][1]["click_delivery"] == "non_activating"
+
     coord_drag = run_tool(
         svc,
         "local_computer_window_action",

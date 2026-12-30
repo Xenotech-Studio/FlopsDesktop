@@ -2993,6 +2993,7 @@ function createDirectUiSessionManager(deps = {}) {
             : {
                 x: parsed.x,
                 y: parsed.y,
+                ...(parsed.action === "click" && parsed.click_delivery ? { clickDelivery: parsed.click_delivery } : {}),
               }),
           timeoutMs: nativeTimeoutMs,
           baselineSignalSeq,
@@ -3340,6 +3341,9 @@ function createDirectUiSessionManager(deps = {}) {
       ...(typeof raw?.stepsCompleted === "number" && isCoordAction ? { coord_steps_completed: raw.stepsCompleted } : {}),
       ...(typeof raw?.dragInterrupted === "boolean" && isCoordAction ? { drag_interrupted: raw.dragInterrupted } : {}),
       ...(typeof raw?.mouseUpReleased === "boolean" && isCoordAction ? { mouse_up_released: raw.mouseUpReleased } : {}),
+      ...(typeof raw?.coordDeliveryProfile === "string" && raw.coordDeliveryProfile && isCoordAction
+        ? { coord_delivery_profile: raw.coordDeliveryProfile }
+        : {}),
       ...(typeof raw?.charsDispatched === "number" && isKeyboardAction ? { chars_dispatched: raw.charsDispatched } : {}),
       ...(typeof raw?.keyboardInterrupted === "boolean" && isKeyboardAction ? { keyboard_interrupted: raw.keyboardInterrupted } : {}),
       ...(typeof raw?.keysReleased === "boolean" && isKeyboardAction ? { keys_released: raw.keysReleased } : {}),

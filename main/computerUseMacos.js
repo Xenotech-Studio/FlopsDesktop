@@ -1760,6 +1760,9 @@ function createMacosComputerUseBackend(deps = {}) {
         : {
             x: Number(payload.x),
             y: Number(payload.y),
+            ...(action === "click" && typeof (payload.clickDelivery ?? payload.click_delivery) === "string" && (payload.clickDelivery ?? payload.click_delivery).trim()
+              ? { clickDelivery: String(payload.clickDelivery ?? payload.click_delivery).trim().toLowerCase() }
+              : {}),
           }),
       timeoutMs,
       baselineSignalSeq,

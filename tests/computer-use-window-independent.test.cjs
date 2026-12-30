@@ -339,6 +339,11 @@ function createWindowIndependentEnv({
                   outcomeState: "dispatched_coord",
                   deliveryChannel: "macos_nsevent_post_to_pid",
                   action: payload.action,
+                  coordDeliveryProfile: payload.action === "drag"
+                    ? "first_mouse_drag"
+                    : (payload.action === "click" && payload.clickDelivery === "non_activating"
+                      ? "non_activating_click"
+                      : "standard"),
                   focusStolenByTarget: false,
                   stepsCompleted: payload.action === "drag" ? (payload.steps || 8) : 0,
                   dragInterrupted: false,
@@ -379,6 +384,11 @@ function createWindowIndependentEnv({
                   outcomeState: "dispatched_keyboard",
                   deliveryChannel: "macos_nsevent_post_to_pid",
                   action: payload.action,
+                  coordDeliveryProfile: payload.action === "drag"
+                    ? "first_mouse_drag"
+                    : (payload.action === "click" && payload.clickDelivery === "non_activating"
+                      ? "non_activating_click"
+                      : "standard"),
                   focusStolenByTarget: false,
                   charsDispatched: payload.action === "type" ? [...String(payload.text || "")].length : 1,
                   keyboardInterrupted: false,
@@ -4185,6 +4195,85 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
   assert.ok(macosMmSrc.includes("kCGMouseEventDeltaY"));
   assert.ok(macosMmSrc.includes("macos_standard_keybinding_select_all"));
   assert.ok(macosMmSrc.includes("macos_menu_key_equivalent_requires_key_window"));
+  assert.ok(macosMmSrc.includes("first_mouse_drag"));
+  assert.ok(macosMmSrc.includes("non_activating_click"));
+  assert.ok(macosMmSrc.includes("coordDeliveryProfile"));
+  assert.ok(macosMmSrc.includes("gestureEvNum"));
+
+  // 10. Generalized background coord delivery profiles: default standard click, opt-in non_activating click,
+  //     first_mouse_drag, and fail-closed validation for invalid or non-click click_delivery
+  const envCoord = createWindowIndependentEnv();
+  try {
+    const bindC = await envCoord.ctrl.execCommand("bind_window", { pid: 5001, window_id: 1001 }, { sessionOwner: ownerA });
+    assert.equal(bindC.ok, true);
+    const obsC1 = await envCoord.ctrl.execCommand("window_observe", { binding_id: bindC.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const stdClick = await envCoord.ctrl.execCommand("window_action", {
+      binding_id: bindC.binding_id,
+      expected_session_frame_generation: obsC1.session_frame_generation,
+      action: "click",
+      x: 50,
+      y: 60,
+    }, { sessionOwner: ownerA });
+    assert.equal(stdClick.ok, true);
+    assert.equal(stdClick.coord_delivery_profile, "standard");
+    assert.equal(envCoord.scopedCoordActionCalls.at(-1).clickDelivery, "standard");
+
+    const obsC2 = await envCoord.ctrl.execCommand("window_observe", { binding_id: bindC.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const nonActClick = await envCoord.ctrl.execCommand("window_action", {
+      binding_id: bindC.binding_id,
+      expected_session_frame_generation: obsC2.session_frame_generation,
+      action: "click",
+      x: 50,
+      y: 60,
+      click_delivery: "non_activating",
+    }, { sessionOwner: ownerA });
+    assert.equal(nonActClick.ok, true);
+    assert.equal(nonActClick.coord_delivery_profile, "non_activating_click");
+    assert.equal(envCoord.scopedCoordActionCalls.at(-1).clickDelivery, "non_activating");
+
+    const obsC3 = await envCoord.ctrl.execCommand("window_observe", { binding_id: bindC.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const dragRes = await envCoord.ctrl.execCommand("window_action", {
+      binding_id: bindC.binding_id,
+      expected_session_frame_generation: obsC3.session_frame_generation,
+      action: "drag",
+      from_x: 30,
+      from_y: 40,
+      to_x: 150,
+      to_y: 40,
+    }, { sessionOwner: ownerA });
+    assert.equal(dragRes.ok, true);
+    assert.equal(dragRes.coord_delivery_profile, "first_mouse_drag");
+
+    // Reject invalid click_delivery and reject click_delivery on non-click actions before dispatch
+    const obsC4 = await envCoord.ctrl.execCommand("window_observe", { binding_id: bindC.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    const badVal = await envCoord.ctrl.execCommand("window_action", {
+      binding_id: bindC.binding_id,
+      expected_session_frame_generation: obsC4.session_frame_generation,
+      action: "click",
+      x: 50,
+      y: 60,
+      click_delivery: "cmd_force",
+    }, { sessionOwner: ownerA });
+    assert.equal(badVal.ok, false);
+    assert.equal(badVal.dispatched, false);
+    assert.equal(badVal.errorCode, "invalid_arguments");
+
+    const badOnDrag = await envCoord.ctrl.execCommand("window_action", {
+      binding_id: bindC.binding_id,
+      expected_session_frame_generation: obsC4.session_frame_generation,
+      action: "drag",
+      from_x: 30,
+      from_y: 40,
+      to_x: 150,
+      to_y: 40,
+      click_delivery: "non_activating",
+    }, { sessionOwner: ownerA });
+    assert.equal(badOnDrag.ok, false);
+    assert.equal(badOnDrag.dispatched, false);
+    assert.equal(badOnDrag.errorCode, "invalid_arguments");
+  } finally {
+    envCoord.ctrl.destroy();
+  }
 });
 
 

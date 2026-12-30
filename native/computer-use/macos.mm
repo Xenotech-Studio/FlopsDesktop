@@ -8492,6 +8492,8 @@ struct ScopedWindowCoordActionArgs {
   int32_t pid = 0;
   int64_t windowNumber = 0;
   std::string action;
+  std::string clickDelivery = "standard";
+  std::string coordDeliveryProfile = "standard";
   double x = 0.0;
   double y = 0.0;
   double fromX = 0.0;
@@ -8518,6 +8520,7 @@ struct ScopedWindowCoordResult {
   std::string outcomeState;
   std::string deliveryChannel = "macos_nsevent_post_to_pid";
   std::string action;
+  std::string coordDeliveryProfile;
   std::string diagnosticStage;
   std::string diagnosticAxError;
   bool focusStolenByTarget = false;
@@ -8574,9 +8577,12 @@ ScopedCFRef<CGEventRef> BuildPublicWindowMouseCgEventOnMainThread(
     double winLocalTopX,
     double winLocalTopY,
     double primaryDisplayHeight,
-    int32_t clickCount) {
+    int32_t clickCount,
+    int32_t explicitEventNumber = 0) {
   @autoreleasepool {
-    const int32_t evNum = gScopedCoordEventCounter.fetch_add(1, std::memory_order_relaxed);
+    const int32_t evNum = (explicitEventNumber > 0)
+        ? explicitEventNumber
+        : gScopedCoordEventCounter.fetch_add(1, std::memory_order_relaxed);
     const NSPoint nsLoc = NSMakePoint(winLocalTopX, primaryDisplayHeight - winLocalTopY);
     const NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
     const float pressure = (evType == NSEventTypeLeftMouseDown ||
@@ -8988,6 +8994,7 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
   r.retrySafe = false;
   r.deliveryChannel = "macos_nsevent_post_to_pid";
   r.action = op.action;
+  r.coordDeliveryProfile = op.coordDeliveryProfile;
   r.focusStolenByTarget = focusStolenByTarget;
   r.stepsCompleted = stepsCompleted;
   r.dragInterrupted = abortedMidDispatch && (op.action == "drag");
@@ -9074,6 +9081,7 @@ napi_value ScopedWindowCoordResultToJs(napi_env env, const ScopedWindowCoordResu
   if (!r.outcomeState.empty()) SetPropString(env, obj, "outcomeState", r.outcomeState);
   if (!r.deliveryChannel.empty()) SetPropString(env, obj, "deliveryChannel", r.deliveryChannel);
   if (!r.action.empty()) SetPropString(env, obj, "action", r.action);
+  if (!r.coordDeliveryProfile.empty()) SetPropString(env, obj, "coordDeliveryProfile", r.coordDeliveryProfile);
   if (!r.diagnosticStage.empty()) SetPropString(env, obj, "diagnosticStage", r.diagnosticStage);
   if (!r.diagnosticAxError.empty()) SetPropString(env, obj, "diagnosticAxError", r.diagnosticAxError);
   SetPropBool(env, obj, "focusStolenByTarget", r.focusStolenByTarget);
@@ -9202,6 +9210,17 @@ napi_value PerformScopedWindowCoordActionApi(napi_env env, napi_callback_info in
     }
   }
 
+  std::string clickDeliveryRaw;
+  if (ReadJsOptionalStringProp(env, argv[0], "clickDelivery", &clickDeliveryRaw) && !clickDeliveryRaw.empty()) {
+    if (op.action != "click") {
+      return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "invalid_arguments", "clickDelivery is only supported when action is 'click'."));
+    }
+    if (clickDeliveryRaw != "standard" && clickDeliveryRaw != "non_activating") {
+      return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "invalid_arguments", "clickDelivery must be 'standard' or 'non_activating'."));
+    }
+    op.clickDelivery = clickDeliveryRaw;
+  }
+
   int32_t timeoutMs = 2500;
   napi_value timeoutVal = nullptr;
   if (napi_get_named_property(env, argv[0], "timeoutMs", &timeoutVal) == napi_ok &&
@@ -9243,13 +9262,13 @@ napi_value PerformScopedWindowCoordActionApi(napi_env env, napi_callback_info in
   }
   auto prebuilt = std::make_shared<std::vector<ScopedCoordEventItem>>();
   auto pushItem = [&](NSEventType evType, double lx, double ly, int32_t clickCount, int32_t sleepAfterMs,
-                      bool marksDown, bool marksUp, bool isDragStep, bool withAbortUp) -> bool {
+                      bool marksDown, bool marksUp, bool isDragStep, bool withAbortUp, int32_t gestureEvNum) -> bool {
     ScopedCoordEventItem item;
-    item.event = BuildPublicWindowMouseCgEventOnMainThread(op.windowNumber, evType, lx, ly, primaryDisplayHeight, clickCount);
+    item.event = BuildPublicWindowMouseCgEventOnMainThread(op.windowNumber, evType, lx, ly, primaryDisplayHeight, clickCount, gestureEvNum);
     if (!item.event) return false;
     if (withAbortUp) {
       const NSEventType upType = (evType == NSEventTypeRightMouseDown) ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
-      item.abortReleaseUpEvent = BuildPublicWindowMouseCgEventOnMainThread(op.windowNumber, upType, lx, ly, primaryDisplayHeight, 1);
+      item.abortReleaseUpEvent = BuildPublicWindowMouseCgEventOnMainThread(op.windowNumber, upType, lx, ly, primaryDisplayHeight, 1, gestureEvNum);
       if (!item.abortReleaseUpEvent) return false;
     }
     item.sleepAfterMs = sleepAfterMs;
@@ -9261,30 +9280,46 @@ napi_value PerformScopedWindowCoordActionApi(napi_env env, napi_callback_info in
   };
 
   bool buildOk = false;
+  const int32_t gestureEvNum = gScopedCoordEventCounter.fetch_add(1, std::memory_order_relaxed);
   if (op.action == "click") {
+    const bool nonActivating = (op.clickDelivery == "non_activating");
+    // Standard click uses clickCount=1 (required by Blink/WebKit DOM click synthesis).
+    // Opt-in non_activating click uses clickCount=0 on leftMouseDown (mods=0) to bypass AppKit's
+    // acceptsFirstMouse==NO first-click suppression on native/SwiftUI/Metal/AVLayer views without
+    // injecting Command/metaKey side effects or stealing window focus.
+    const int32_t downClickCount = nonActivating ? 0 : 1;
+    op.coordDeliveryProfile = nonActivating ? "non_activating_click" : "standard";
     buildOk =
-        pushItem(NSEventTypeLeftMouseDown, op.x, op.y, 1, 18, true, false, false, true) &&
-        pushItem(NSEventTypeLeftMouseUp, op.x, op.y, 1, 0, false, true, false, false);
+        pushItem(NSEventTypeLeftMouseDown, op.x, op.y, downClickCount, 18, true, false, false, true, gestureEvNum) &&
+        pushItem(NSEventTypeLeftMouseUp, op.x, op.y, 1, 0, false, true, false, false, gestureEvNum);
   } else if (op.action == "double_click") {
+    const int32_t secondGestureEvNum = gScopedCoordEventCounter.fetch_add(1, std::memory_order_relaxed);
+    op.coordDeliveryProfile = "standard";
     buildOk =
-        pushItem(NSEventTypeLeftMouseDown, op.x, op.y, 1, 16, true, false, false, true) &&
-        pushItem(NSEventTypeLeftMouseUp, op.x, op.y, 1, 24, false, true, false, false) &&
-        pushItem(NSEventTypeLeftMouseDown, op.x, op.y, 2, 16, true, false, false, true) &&
-        pushItem(NSEventTypeLeftMouseUp, op.x, op.y, 2, 0, false, true, false, false);
+        pushItem(NSEventTypeLeftMouseDown, op.x, op.y, 1, 16, true, false, false, true, gestureEvNum) &&
+        pushItem(NSEventTypeLeftMouseUp, op.x, op.y, 1, 24, false, true, false, false, gestureEvNum) &&
+        pushItem(NSEventTypeLeftMouseDown, op.x, op.y, 2, 16, true, false, false, true, secondGestureEvNum) &&
+        pushItem(NSEventTypeLeftMouseUp, op.x, op.y, 2, 0, false, true, false, false, secondGestureEvNum);
   } else if (op.action == "right_click") {
+    op.coordDeliveryProfile = "standard";
     buildOk =
-        pushItem(NSEventTypeRightMouseDown, op.x, op.y, 1, 18, true, false, false, true) &&
-        pushItem(NSEventTypeRightMouseUp, op.x, op.y, 1, 0, false, true, false, false);
+        pushItem(NSEventTypeRightMouseDown, op.x, op.y, 1, 18, true, false, false, true, gestureEvNum) &&
+        pushItem(NSEventTypeRightMouseUp, op.x, op.y, 1, 0, false, true, false, false, gestureEvNum);
   } else if (op.action == "drag") {
+    // Generalized macOS background drag: clickCount=0 on leftMouseDown (mods=0) bypasses AppKit's
+    // acceptsFirstMouse==NO drop on MTKView/AVSampleBufferDisplayLayer/SwiftUI DragGesture/NSTextView/WKWebView
+    // while clickCount=1 on dragged/up + consistent gesture eventNumber preserves full pointer/mouse drag
+    // streams on Chromium/Electron and AppKit NSControl sliders with zero Command/metaKey side effects.
+    op.coordDeliveryProfile = "first_mouse_drag";
     const int32_t stepSleepMs = std::clamp(op.durationMs / (op.steps + 1), 8, 120);
-    buildOk = pushItem(NSEventTypeLeftMouseDown, op.fromX, op.fromY, 1, stepSleepMs, true, false, false, true);
+    buildOk = pushItem(NSEventTypeLeftMouseDown, op.fromX, op.fromY, 0, stepSleepMs, true, false, false, true, gestureEvNum);
     double prevX = op.fromX;
     double prevY = op.fromY;
     for (int32_t i = 1; buildOk && i <= op.steps; ++i) {
       const double f = static_cast<double>(i) / static_cast<double>(op.steps);
       const double ix = op.fromX + (op.toX - op.fromX) * f;
       const double iy = op.fromY + (op.toY - op.fromY) * f;
-      buildOk = pushItem(NSEventTypeLeftMouseDragged, ix, iy, 1, stepSleepMs, false, false, true, true);
+      buildOk = pushItem(NSEventTypeLeftMouseDragged, ix, iy, 1, stepSleepMs, false, false, true, true, gestureEvNum);
       if (buildOk && !prebuilt->empty() && prebuilt->back().event) {
         CGEventSetIntegerValueField(prebuilt->back().event.ref, kCGMouseEventDeltaX, static_cast<int64_t>(std::llround(ix - prevX)));
         CGEventSetIntegerValueField(prebuilt->back().event.ref, kCGMouseEventDeltaY, static_cast<int64_t>(std::llround(iy - prevY)));
@@ -9293,7 +9328,7 @@ napi_value PerformScopedWindowCoordActionApi(napi_env env, napi_callback_info in
       prevY = iy;
     }
     if (buildOk) {
-      buildOk = pushItem(NSEventTypeLeftMouseUp, op.toX, op.toY, 1, 0, false, true, false, false);
+      buildOk = pushItem(NSEventTypeLeftMouseUp, op.toX, op.toY, 1, 0, false, true, false, false, gestureEvNum);
     }
   }
   if (!buildOk || prebuilt->empty()) {
@@ -10262,12 +10297,13 @@ napi_value PerformScopedWindowKeyboardActionApi(napi_env env, napi_callback_info
     if (!std::isfinite(primaryDisplayHeight) || primaryDisplayHeight <= 0.0) {
       return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "display_metrics_unavailable", "Unable to read primary macOS display height."));
     }
+    const int32_t preClickEvNum = gScopedCoordEventCounter.fetch_add(1, std::memory_order_relaxed);
     ScopedCFRef<CGEventRef> downEv = BuildPublicWindowMouseCgEventOnMainThread(
-        op.windowNumber, NSEventTypeLeftMouseDown, op.clickX, op.clickY, primaryDisplayHeight, 1);
+        op.windowNumber, NSEventTypeLeftMouseDown, op.clickX, op.clickY, primaryDisplayHeight, 1, preClickEvNum);
     ScopedCFRef<CGEventRef> upEv = BuildPublicWindowMouseCgEventOnMainThread(
-        op.windowNumber, NSEventTypeLeftMouseUp, op.clickX, op.clickY, primaryDisplayHeight, 1);
+        op.windowNumber, NSEventTypeLeftMouseUp, op.clickX, op.clickY, primaryDisplayHeight, 1, preClickEvNum);
     ScopedCFRef<CGEventRef> abortUpEv = BuildPublicWindowMouseCgEventOnMainThread(
-        op.windowNumber, NSEventTypeLeftMouseUp, op.clickX, op.clickY, primaryDisplayHeight, 1);
+        op.windowNumber, NSEventTypeLeftMouseUp, op.clickX, op.clickY, primaryDisplayHeight, 1, preClickEvNum);
     if (!downEv || !upEv || !abortUpEv) {
       return ResolvedPromise(env, MakeCheckboxSyncPreError(env, "coord_event_build_failed", "Failed to build pre-click mouse events for keyboard action."));
     }

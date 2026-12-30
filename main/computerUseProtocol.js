@@ -449,6 +449,11 @@ const WINDOW_DIRECT_UI_COORD_ACTIONS = Object.freeze([
   "drag",
 ]);
 
+const WINDOW_CLICK_DELIVERY_MODES = Object.freeze([
+  "standard",
+  "non_activating",
+]);
+
 const WINDOW_DIRECT_UI_KEYBOARD_ACTIONS = Object.freeze([
   "type",
   "press_key",
@@ -548,6 +553,33 @@ function normalizeWindowActionArgs(rawArgs = {}, platform = process.platform) {
       if (!py.ok) return { ok: false, errorCode: "invalid_arguments", error: py.error };
       out.x = px.value;
       out.y = py.value;
+      if (rawArgs.click_delivery !== undefined && rawArgs.click_delivery !== null && rawArgs.click_delivery !== "") {
+        if (action !== "click") {
+          return {
+            ok: false,
+            errorCode: "invalid_arguments",
+            error: "click_delivery is only supported when action is 'click'",
+          };
+        }
+        const cd = typeof rawArgs.click_delivery === "string" ? rawArgs.click_delivery.trim().toLowerCase() : "";
+        if (!WINDOW_CLICK_DELIVERY_MODES.includes(cd)) {
+          return {
+            ok: false,
+            errorCode: "invalid_arguments",
+            error: `Invalid click_delivery '${rawArgs.click_delivery}'. Allowed: ${WINDOW_CLICK_DELIVERY_MODES.join(", ")}`,
+          };
+        }
+        out.click_delivery = cd;
+      } else if (action === "click") {
+        out.click_delivery = "standard";
+      }
+    }
+    if (action === "drag" && rawArgs.click_delivery !== undefined && rawArgs.click_delivery !== null && rawArgs.click_delivery !== "") {
+      return {
+        ok: false,
+        errorCode: "invalid_arguments",
+        error: "click_delivery is only supported when action is 'click'",
+      };
     }
   } else if (isKeyboardAction) {
     const hasX = rawArgs.x !== undefined && rawArgs.x !== null && rawArgs.x !== "";

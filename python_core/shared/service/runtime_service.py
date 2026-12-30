@@ -11005,6 +11005,7 @@ class RuntimeService:
                     "expected_value",
                     "x",
                     "y",
+                    "click_delivery",
                     "from_x",
                     "from_y",
                     "to_x",
