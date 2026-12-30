@@ -36,6 +36,8 @@ function registerIpcHandlers(opts) {
     macosComputerUsePermissions,
     computerUse,
     onOpenExternalSelfLoopFallback = null,
+    isAuxWindow = null,
+    onAppearanceChanged = null,
   } = opts;
 
   ipcMain.handle('core:network:restart', event => {
@@ -263,6 +265,9 @@ function registerIpcHandlers(opts) {
     try {
       nativeTheme.themeSource = next;
     } catch (_e) {}
+    try {
+      onAppearanceChanged?.(next);
+    } catch (_e) {}
     return { appearance: next };
   });
   // Cobrowser 网页显示比例（全局）。只读：写入 + 应用到各视图走 browserView 的 view.setZoom 命令
@@ -478,8 +483,10 @@ function registerIpcHandlers(opts) {
   });
 
   ipcMain.handle("app:window:minimize", (event) => {
-    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
-    if (!w || w.isDestroyed()) return { ok: false };
+    if (!event || event.senderFrame !== event.sender?.mainFrame) return { ok: false, error: "forbidden" };
+    const w = BrowserWindow.fromWebContents(event.sender);
+    const allowed = w && !w.isDestroyed() && (w === getMainWindow() || Boolean(isAuxWindow?.(w)));
+    if (!allowed) return { ok: false, error: "forbidden" };
     try {
       w.minimize();
       return { ok: true };
@@ -488,8 +495,10 @@ function registerIpcHandlers(opts) {
     }
   });
   ipcMain.handle("app:window:toggleMaximize", (event) => {
-    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
-    if (!w || w.isDestroyed()) return { ok: false, isMaximized: false };
+    if (!event || event.senderFrame !== event.sender?.mainFrame) return { ok: false, isMaximized: false, error: "forbidden" };
+    const w = BrowserWindow.fromWebContents(event.sender);
+    const allowed = w && !w.isDestroyed() && (w === getMainWindow() || Boolean(isAuxWindow?.(w)));
+    if (!allowed) return { ok: false, isMaximized: false, error: "forbidden" };
     try {
       if (w.isMaximized()) w.unmaximize();
       else w.maximize();
@@ -499,8 +508,10 @@ function registerIpcHandlers(opts) {
     }
   });
   ipcMain.handle("app:window:close", (event) => {
-    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
-    if (!w || w.isDestroyed()) return { ok: false };
+    if (!event || event.senderFrame !== event.sender?.mainFrame) return { ok: false, error: "forbidden" };
+    const w = BrowserWindow.fromWebContents(event.sender);
+    const allowed = w && !w.isDestroyed() && (w === getMainWindow() || Boolean(isAuxWindow?.(w)));
+    if (!allowed) return { ok: false, error: "forbidden" };
     try {
       w.close();
       return { ok: true };
@@ -509,8 +520,10 @@ function registerIpcHandlers(opts) {
     }
   });
   ipcMain.handle("app:window:getMaximized", (event) => {
-    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
-    if (!w || w.isDestroyed()) return { isMaximized: false };
+    if (!event || event.senderFrame !== event.sender?.mainFrame) return { isMaximized: false, error: "forbidden" };
+    const w = BrowserWindow.fromWebContents(event.sender);
+    const allowed = w && !w.isDestroyed() && (w === getMainWindow() || Boolean(isAuxWindow?.(w)));
+    if (!allowed) return { isMaximized: false, error: "forbidden" };
     try {
       return { isMaximized: w.isMaximized() };
     } catch (_e) {

@@ -1,13 +1,14 @@
 "use strict";
 
 const path = require("path");
+const { pathToFileURL } = require("url");
 const { createAuxWorkspaceState, MAIN_HOST_ID } = require("./auxWorkspaceState");
 
 const DEFAULT_AUX_WIDTH = 980;
 const DEFAULT_AUX_HEIGHT = 720;
 const MIN_AUX_WIDTH = 460;
 const MIN_AUX_HEIGHT = 360;
-const TEAR_OFF_VERTICAL_THRESHOLD_PX = 36;
+const DRAG_STALE_TIMEOUT_MS = 30000;
 
 function pointInRect(pt, rect) {
   if (!pt || !rect) return false;
@@ -53,26 +54,83 @@ function clampWindowBoundsToDisplay(screen, rawBounds) {
 
 function createAuxWorkspaceManager() {
   const state = createAuxWorkspaceState();
-  // auxWindowId -> { id, bw, viewportBounds, ready, visible, closing, zOrder }
+  // auxWindowId -> { id, bw, viewportBounds, ready, visible, closing, zOrder, hiddenForBackground }
   const hostWindows = new Map();
   let zOrderCounter = 1;
+  let mainZOrder = 1;
+  const observedMainWindows = new WeakSet();
   let deps = null;
   let ipcRegistered = false;
   let shuttingDown = false;
+  let nativeThemeHooked = false;
+  let dragTimeoutHandle = null;
+
+  function expectedAuxShellPathname() {
+    if (!deps?.appRoot) return "";
+    try {
+      return new URL(pathToFileURL(path.join(deps.appRoot, "bridge", "aux-workspace-window.html")).href).pathname;
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function isAuxShellUrl(rawUrl) {
+    const expected = expectedAuxShellPathname();
+    if (!expected) return false;
+    try {
+      const parsed = new URL(String(rawUrl || ""));
+      return parsed.protocol === "file:" && parsed.pathname === expected;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function observeMainWindowFocus(mw) {
+    if (!mw || mw.isDestroyed() || observedMainWindows.has(mw)) return;
+    observedMainWindows.add(mw);
+    mw.on("focus", () => {
+      mainZOrder = ++zOrderCounter;
+    });
+    if (mw.isFocused?.()) mainZOrder = ++zOrderCounter;
+  }
 
   function getMainWindow() {
     try {
       const mw = deps?.getMainWindow?.();
-      return mw && !mw.isDestroyed() ? mw : null;
+      if (mw && !mw.isDestroyed()) {
+        observeMainWindowFocus(mw);
+        return mw;
+      }
+      return null;
     } catch (_e) {
       return null;
     }
   }
 
+  function ensureMainWindowAvailable() {
+    const existing = getMainWindow();
+    if (existing) return existing;
+    try {
+      const created = deps?.ensureMainWindow?.();
+      if (created && !created.isDestroyed()) {
+        observeMainWindowFocus(created);
+        return created;
+      }
+    } catch (_e) {}
+    return getMainWindow();
+  }
+
+  /**
+   * Strictly verifies BOTH BrowserWindow ownership AND that the webContents has
+   * NOT navigated away from `bridge/aux-workspace-window.html`.
+   */
   function findAuxIdByWebContents(wc) {
-    if (!wc) return "";
+    if (!wc || wc.isDestroyed?.()) return "";
     for (const [auxId, rec] of hostWindows.entries()) {
       if (rec.bw && !rec.bw.isDestroyed() && rec.bw.webContents === wc) {
+        let url = "";
+        try { url = wc.getURL(); } catch (_e) {}
+        if (!isAuxShellUrl(url)) return "";
         return auxId;
       }
     }
@@ -91,8 +149,21 @@ function createAuxWorkspaceManager() {
     return Boolean(findAuxIdByBrowserWindow(bw));
   }
 
+  function isMainCaller(event) {
+    if (!event || !event.sender || event.sender.isDestroyed?.()) return false;
+    if (event.senderFrame !== event.sender.mainFrame) return false;
+    const mw = getMainWindow();
+    return Boolean(mw && event.sender === mw.webContents);
+  }
+
+  function getAuxCallerId(event) {
+    if (!event || !event.sender || event.sender.isDestroyed?.()) return "";
+    if (event.senderFrame !== event.sender.mainFrame) return "";
+    return findAuxIdByWebContents(event.sender);
+  }
+
   function isTrustedHostWebContents(wc) {
-    if (!wc) return false;
+    if (!wc || wc.isDestroyed?.()) return false;
     const mw = getMainWindow();
     if (mw && mw.webContents === wc) return true;
     return Boolean(findAuxIdByWebContents(wc));
@@ -100,19 +171,18 @@ function createAuxWorkspaceManager() {
 
   function hasVisibleWindows() {
     for (const rec of hostWindows.values()) {
-      if (rec.bw && !rec.bw.isDestroyed() && rec.bw.isVisible()) return true;
+      if (rec.bw && !rec.bw.isDestroyed() && rec.visible && rec.bw.isVisible()) return true;
     }
     return false;
   }
 
-  function sendAuxSnapshot(auxId) {
-    const rec = hostWindows.get(auxId);
-    if (!rec || !rec.bw || rec.bw.isDestroyed() || !rec.ready) return;
-    const snap = state.getAuxWindowSnapshot(auxId);
-    if (!snap) return;
-    try {
-      rec.bw.webContents.send("aux:state", enrichAuxSnapshot(snap));
-    } catch (_e) {}
+  function syncMacDockAfterAuxClose() {
+    if (process.platform !== "darwin" || !deps?.app?.dock || shuttingDown) return;
+    const mw = getMainWindow();
+    const mainVisible = Boolean(mw && !mw.isDestroyed() && mw.isVisible());
+    if (!mainVisible && !hasVisibleWindows()) {
+      try { deps.app.dock.hide(); } catch (_e) {}
+    }
   }
 
   function enrichItem(item) {
@@ -133,6 +203,7 @@ function createAuxWorkspaceManager() {
             iconScopeEpoch: live.iconScopeEpoch,
             iconDocSeq: live.iconDocSeq,
             pendingDialog: live.pendingDialog,
+            navigationError: live.navigationError || null,
             devtoolsOpen: live.devtoolsOpen,
             special: live.special,
             sharedTabId: live.sharedTabId,
@@ -149,6 +220,16 @@ function createAuxWorkspaceManager() {
       ...snap,
       items: (snap.items || []).map(enrichItem),
     };
+  }
+
+  function sendAuxSnapshot(auxId) {
+    const rec = hostWindows.get(auxId);
+    if (!rec || !rec.bw || rec.bw.isDestroyed() || !rec.ready) return;
+    const snap = state.getAuxWindowSnapshot(auxId);
+    if (!snap) return;
+    try {
+      rec.bw.webContents.send("aux:state", enrichAuxSnapshot(snap));
+    } catch (_e) {}
   }
 
   function broadcastGlobalStateToMain(extra = null) {
@@ -168,8 +249,27 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  function clearDragTimeout() {
+    if (dragTimeoutHandle) {
+      clearTimeout(dragTimeoutHandle);
+      dragTimeoutHandle = null;
+    }
+  }
+
+  function armDragTimeout(dragId) {
+    clearDragTimeout();
+    dragTimeoutHandle = setTimeout(() => {
+      dragTimeoutHandle = null;
+      if (state.clearDragSession(dragId)) {
+        broadcastDragState();
+      }
+    }, DRAG_STALE_TIMEOUT_MS);
+    if (dragTimeoutHandle.unref) dragTimeoutHandle.unref();
+  }
+
   function broadcastDragState() {
     const drag = state.getDragSession();
+    if (!drag) clearDragTimeout();
     for (const rec of hostWindows.values()) {
       if (!rec.bw || rec.bw.isDestroyed() || !rec.ready) continue;
       try {
@@ -190,6 +290,21 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  function syncTheme() {
+    const isDark = typeof deps?.effectiveAppearanceIsDark === "function"
+      ? Boolean(deps.effectiveAppearanceIsDark())
+      : Boolean(deps?.nativeTheme?.shouldUseDarkColors);
+    const theme = isDark ? "dark" : "light";
+    const bg = isDark ? "#18181b" : "#ffffff";
+    for (const rec of hostWindows.values()) {
+      if (!rec.bw || rec.bw.isDestroyed()) continue;
+      try { rec.bw.setBackgroundColor(bg); } catch (_e) {}
+      if (rec.ready) {
+        try { rec.bw.webContents.send("aux:theme-changed", { theme }); } catch (_e) {}
+      }
+    }
+  }
+
   function detachAllChildViewsFrom(bw) {
     if (!bw || bw.isDestroyed()) return;
     try {
@@ -206,10 +321,11 @@ function createAuxWorkspaceManager() {
     const rec = hostWindows.get(auxId);
     if (!rec) return;
     rec.closing = true;
+    rec.visible = false;
     hostWindows.delete(auxId);
     const bw = rec.bw;
     if (bw && !bw.isDestroyed()) {
-      // CRITICAL: detach live WebContentsViews BEFORE destroying host BrowserWindow!
+      // Detach live WebContentsViews BEFORE destroying host BrowserWindow!
       detachAllChildViewsFrom(bw);
       try {
         bw.removeAllListeners("close");
@@ -217,6 +333,26 @@ function createAuxWorkspaceManager() {
         bw.destroy();
       } catch (_e) {}
     }
+    syncMacDockAfterAuxClose();
+  }
+
+  function reclaimWholeAuxSafely(auxId, reason = "aux-window-closed") {
+    const rec = hostWindows.get(auxId);
+    if (rec?.bw && !rec.bw.isDestroyed()) {
+      detachAllChildViewsFrom(rec.bw);
+    }
+    const res = state.reclaimAuxWindow(auxId);
+    hostWindows.delete(auxId);
+    if ((res.reclaimed || []).length > 0 && !getMainWindow()) {
+      ensureMainWindowAvailable();
+    }
+    deps?.browserView?.applyBounds?.();
+    broadcastGlobalStateToMain({
+      reclaimedItems: res.reclaimed || [],
+      reclaimReason: reason,
+    });
+    syncMacDockAfterAuxClose();
+    return res;
   }
 
   function createAuxBrowserWindow(auxId, { dropPoint = null, activate = true } = {}) {
@@ -267,6 +403,25 @@ function createAuxWorkspaceManager() {
       },
     });
 
+    // Hard security boundary (B2): aux shell webContents may NEVER navigate away
+    // from bridge/aux-workspace-window.html, open popups, attach webviews, or zoom.
+    bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    bw.webContents.on("will-navigate", (event, targetUrl) => {
+      if (!isAuxShellUrl(targetUrl)) {
+        event.preventDefault();
+      }
+    });
+    bw.webContents.on("will-attach-webview", (event) => {
+      event.preventDefault();
+    });
+    bw.webContents.on("did-finish-load", () => {
+      if (bw.isDestroyed()) return;
+      try {
+        void Promise.resolve(bw.webContents.setVisualZoomLevelLimits(1, 1)).catch(() => {});
+        bw.webContents.setZoomFactor(1);
+      } catch (_e) {}
+    });
+
     const rec = {
       id: auxId,
       bw,
@@ -274,16 +429,29 @@ function createAuxWorkspaceManager() {
       ready: false,
       visible: false,
       closing: false,
+      hiddenForBackground: false,
       zOrder: ++zOrderCounter,
       activateOnReady: activate !== false,
     };
     hostWindows.set(auxId, rec);
+
+    // Shell renderer crash recovery: safely detach live CoBrowser views and reclaim to main!
+    bw.webContents.on("render-process-gone", () => {
+      if (rec.closing || shuttingDown) return;
+      rec.closing = true;
+      rec.visible = false;
+      reclaimWholeAuxSafely(auxId, "aux-renderer-gone");
+      if (!bw.isDestroyed()) {
+        try { bw.destroy(); } catch (_e) {}
+      }
+    });
 
     bw.on("focus", () => {
       rec.zOrder = ++zOrderCounter;
     });
     bw.on("show", () => {
       rec.visible = true;
+      rec.hiddenForBackground = false;
       deps?.browserView?.applyBounds?.();
     });
     bw.on("hide", () => {
@@ -312,32 +480,21 @@ function createAuxWorkspaceManager() {
     }
 
     // Safe temporary default: closing an aux window NEVER destroys live pages.
-    // Detach child WebContentsViews FIRST, reclaim all items to main under their
-    // original ownerConversationId, then allow the empty shell window to close.
     bw.on("close", () => {
       if (rec.closing || shuttingDown) return;
       rec.closing = true;
-      detachAllChildViewsFrom(bw);
-      const res = state.reclaimAuxWindow(auxId);
-      hostWindows.delete(auxId);
-      deps?.browserView?.applyBounds?.();
-      broadcastGlobalStateToMain({
-        reclaimedItems: res.reclaimed || [],
-        reclaimReason: "aux-window-closed",
-      });
+      rec.visible = false;
+      reclaimWholeAuxSafely(auxId, "aux-window-closed");
     });
 
     bw.on("closed", () => {
       if (!rec.closing && !shuttingDown) {
-        const res = state.reclaimAuxWindow(auxId);
-        hostWindows.delete(auxId);
-        deps?.browserView?.applyBounds?.();
-        broadcastGlobalStateToMain({
-          reclaimedItems: res.reclaimed || [],
-          reclaimReason: "aux-window-closed",
-        });
+        rec.closing = true;
+        rec.visible = false;
+        reclaimWholeAuxSafely(auxId, "aux-window-closed");
       } else {
         hostWindows.delete(auxId);
+        syncMacDockAfterAuxClose();
       }
     });
 
@@ -359,7 +516,7 @@ function createAuxWorkspaceManager() {
     return rec;
   }
 
-  function validateTransfer({ kind, itemId, ownerConversationId, meta = null }) {
+  function validateTransfer({ kind, itemId, ownerConversationId }) {
     const k = String(kind || "").trim().toLowerCase();
     const id = String(itemId || "").trim();
     const owner = String(ownerConversationId || "").trim();
@@ -408,6 +565,7 @@ function createAuxWorkspaceManager() {
           iconScopeEpoch: check.summary.iconScopeEpoch,
           iconDocSeq: check.summary.iconDocSeq,
           pendingDialog: check.summary.pendingDialog,
+          navigationError: check.summary.navigationError || null,
           devtoolsOpen: check.summary.devtoolsOpen,
           sharedTabId: check.summary.sharedTabId,
           special: check.summary.special,
@@ -471,7 +629,6 @@ function createAuxWorkspaceManager() {
       activate: activateWindow,
     });
 
-    // Clean up any source aux window that became empty after aux1 -> aux2 move.
     for (const emptyId of placed.emptiedAuxWindowIds || []) {
       destroyAuxBrowserWindow(emptyId);
     }
@@ -484,7 +641,6 @@ function createAuxWorkspaceManager() {
       });
     }
 
-    // Reconcile native WebContentsView attachment & bounds immediately.
     deps?.browserView?.applyBounds?.();
     broadcastAllAuxSnapshots();
     broadcastGlobalStateToMain();
@@ -513,7 +669,11 @@ function createAuxWorkspaceManager() {
       : state.getItemPlacement(kind, itemId);
     if (!existing) return { ok: false, reason: "item_not_in_aux" };
 
-    // Remove native child view from its aux window BEFORE destroying if empty.
+    // Ensure main window exists so reclaimed page never becomes a headless orphan!
+    if (!getMainWindow()) {
+      ensureMainWindowAvailable();
+    }
+
     const auxRec = hostWindows.get(existing.hostWindowId);
     const res = state.reclaimItemToMain({ itemKey: existing.itemKey });
     if (!res.ok) return res;
@@ -522,8 +682,13 @@ function createAuxWorkspaceManager() {
       destroyAuxBrowserWindow(emptyId);
     }
     if (auxRec && auxRec.bw && !auxRec.bw.isDestroyed() && hostWindows.has(existing.hostWindowId)) {
-      // applyBounds will remount the reclaimed view back into mainWindow if presented.
       sendAuxSnapshot(existing.hostWindowId);
+    }
+
+    if (activateInMain && res.kind === "cobrowser" && deps?.browserView?.execCommand) {
+      void deps.browserView
+        .execCommand("tab.activate", { id: res.itemId }, { origin: "user", conversationId: res.ownerConversationId })
+        .catch(() => {});
     }
 
     deps?.browserView?.applyBounds?.();
@@ -569,7 +734,6 @@ function createAuxWorkspaceManager() {
       }
     }
 
-    // Also refresh initiating aux window so its own UI reflects the switch.
     if (sourceWindowId && sourceWindowId !== MAIN_HOST_ID) {
       sendAuxSnapshot(sourceWindowId);
     }
@@ -578,37 +742,83 @@ function createAuxWorkspaceManager() {
     return res;
   }
 
-  function findHitWindowAtPoint(screenPoint, excludeWindowId = "") {
+  /**
+   * Unified Z-order window hit-testing INCLUDING `mainWindow` AND `sourceWindowId`.
+   * Never skips the source window, preventing background windows from stealing
+   * drops that actually landed inside the foreground source window!
+   */
+  function findTopWindowAtPoint(screenPoint) {
     if (!screenPoint) return null;
-    // Check aux windows in reverse zOrder (most recently focused first).
-    const sortedAux = [...hostWindows.values()]
-      .filter((r) => r.id !== excludeWindowId && r.bw && !r.bw.isDestroyed() && r.bw.isVisible())
-      .sort((a, b) => b.zOrder - a.zOrder);
-    for (const rec of sortedAux) {
+    const candidates = [];
+    for (const rec of hostWindows.values()) {
+      if (!rec.bw || rec.bw.isDestroyed() || !rec.visible || !rec.bw.isVisible()) continue;
       try {
-        if (pointInRect(screenPoint, rec.bw.getBounds())) {
-          return { windowId: rec.id, kind: "aux", bw: rec.bw };
-        }
+        candidates.push({
+          windowId: rec.id,
+          kind: "aux",
+          bw: rec.bw,
+          zOrder: rec.zOrder,
+          focused: Boolean(rec.bw.isFocused?.()),
+          bounds: rec.bw.getBounds(),
+        });
       } catch (_e) {}
     }
-    if (excludeWindowId !== MAIN_HOST_ID) {
-      const mw = getMainWindow();
-      if (mw && !mw.isDestroyed() && mw.isVisible()) {
-        try {
-          if (pointInRect(screenPoint, mw.getBounds())) {
-            return { windowId: MAIN_HOST_ID, kind: "main", bw: mw };
-          }
-        } catch (_e) {}
-      }
+    const mw = getMainWindow();
+    if (mw && !mw.isDestroyed() && mw.isVisible()) {
+      try {
+        candidates.push({
+          windowId: MAIN_HOST_ID,
+          kind: "main",
+          bw: mw,
+          zOrder: mainZOrder,
+          focused: Boolean(mw.isFocused?.()),
+          bounds: mw.getBounds(),
+        });
+      } catch (_e) {}
+    }
+    candidates.sort((a, b) => (b.zOrder - a.zOrder) || (Number(b.focused) - Number(a.focused)));
+    for (const c of candidates) {
+      if (pointInRect(screenPoint, c.bounds)) return c;
     }
     return null;
+  }
+
+  function acceptExternalDropOnAux(targetAuxId, { dragId = "", activateWindow = true } = {}) {
+    const session = state.getDragSession();
+    if (!session) return { ok: true, action: "noop-no-session" };
+    if (dragId && session.dragId !== dragId) return { ok: true, action: "noop-stale-session" };
+    if (session.sourceWindowId === targetAuxId) return { ok: true, action: "noop-same-window" };
+
+    state.clearDragSession(session.dragId);
+    broadcastDragState();
+
+    if (session.canLosslessTransfer === false) {
+      return {
+        ok: false,
+        blocked: true,
+        action: "blocked",
+        reason: session.blockedReason || "lossless_transfer_unavailable",
+        userMessage:
+          session.blockedReason || "当前标签页暂不支持无损跨窗口迁移，已阻止操作以保护状态。",
+      };
+    }
+
+    const moved = detachOrMoveItem({
+      kind: session.kind,
+      itemId: session.itemId,
+      ownerConversationId: session.ownerConversationId,
+      targetAuxWindowId: targetAuxId,
+      activateWindow,
+      syncConversation: false,
+    });
+    return { ...moved, action: moved.ok ? "moved-to-existing-aux-drop" : "blocked" };
   }
 
   function completeDrag({
     dragId = "",
     screenPoint = null,
     settledInSource = false,
-    sourceTabBarScreenRect = null,
+    cancelled = false,
     activateWindow = true,
   } = {}) {
     const session = state.getDragSession();
@@ -619,8 +829,8 @@ function createAuxWorkspaceManager() {
     state.clearDragSession(session.dragId);
     broadcastDragState();
 
-    if (settledInSource) {
-      return { ok: true, action: "noop-settled-in-source" };
+    if (cancelled || settledInSource) {
+      return { ok: true, action: cancelled ? "noop-cancelled" : "noop-settled-in-source" };
     }
 
     if (session.canLosslessTransfer === false) {
@@ -644,21 +854,27 @@ function createAuxWorkspaceManager() {
     }
     if (!pt) return { ok: true, action: "noop-no-point" };
 
-    // 1. Check if dropped on another existing window (aux or main).
-    const hit = findHitWindowAtPoint(pt, session.sourceWindowId);
-    if (hit && hit.kind === "aux") {
+    // 1. Unified topmost hit check (includes sourceWindowId!).
+    // If cursor landed inside the foreground source window itself -> safe NO-OP!
+    const topHit = findTopWindowAtPoint(pt);
+    if (topHit && topHit.windowId === session.sourceWindowId) {
+      return { ok: true, action: "noop-inside-source-window" };
+    }
+
+    // 2. Topmost hit is a DIFFERENT app window -> dock into that window or reclaim to main!
+    if (topHit && topHit.kind === "aux" && topHit.windowId !== session.sourceWindowId) {
       const moved = detachOrMoveItem({
         kind: session.kind,
         itemId: session.itemId,
         ownerConversationId: session.ownerConversationId,
-        targetAuxWindowId: hit.windowId,
+        targetAuxWindowId: topHit.windowId,
         dropPoint: pt,
         activateWindow,
         syncConversation: false,
       });
       return { ...moved, action: moved.ok ? "moved-to-existing-aux" : "blocked" };
     }
-    if (hit && hit.kind === "main" && session.sourceWindowId !== MAIN_HOST_ID) {
+    if (topHit && topHit.kind === "main" && session.sourceWindowId !== MAIN_HOST_ID) {
       const reclaimed = reclaimItemToMain({
         itemKey: session.itemKey,
         activateInMain: true,
@@ -666,31 +882,16 @@ function createAuxWorkspaceManager() {
       return { ...reclaimed, action: reclaimed.ok ? "reclaimed-to-main" : "noop" };
     }
 
-    // 2. Check if dropped far enough from source tab strip / outside source window -> tear off!
+    // 3. Dropped on desktop space outside ALL app windows -> tear off!
     if (session.sourceWindowId === MAIN_HOST_ID) {
+      // Extra guard: verify cursor is truly outside mainWindow bounds even if mainWindow was hidden.
       const mw = getMainWindow();
-      let outsideMain = false;
-      if (mw && !mw.isDestroyed()) {
+      if (mw && !mw.isDestroyed() && mw.isVisible()) {
         try {
-          outsideMain = !pointInRect(pt, mw.getBounds());
+          if (pointInRect(pt, mw.getBounds())) {
+            return { ok: true, action: "noop-inside-main" };
+          }
         } catch (_e) {}
-      }
-      let farFromTabBar = false;
-      if (sourceTabBarScreenRect) {
-        const dy = Math.max(
-          0,
-          sourceTabBarScreenRect.y - pt.y,
-          pt.y - (sourceTabBarScreenRect.y + sourceTabBarScreenRect.height),
-        );
-        const dx = Math.max(
-          0,
-          sourceTabBarScreenRect.x - pt.x,
-          pt.x - (sourceTabBarScreenRect.x + sourceTabBarScreenRect.width),
-        );
-        farFromTabBar = dy >= TEAR_OFF_VERTICAL_THRESHOLD_PX || dx >= TEAR_OFF_VERTICAL_THRESHOLD_PX;
-      }
-      if (!outsideMain && !farFromTabBar) {
-        return { ok: true, action: "noop-inside-source" };
       }
       const detached = detachOrMoveItem({
         kind: session.kind,
@@ -702,21 +903,18 @@ function createAuxWorkspaceManager() {
       return { ...detached, action: detached.ok ? "torn-off-new-aux" : "blocked" };
     }
 
-    // Source was an aux window -> check if dropped outside its own bounds to tear off into another new aux window.
+    // Source was an aux window and cursor is outside it -> tear off into a new aux window (or reposition if single tab).
     const srcRec = hostWindows.get(session.sourceWindowId);
-    let outsideSrcAux = true;
-    if (srcRec?.bw && !srcRec.bw.isDestroyed()) {
+    if (srcRec?.bw && !srcRec.bw.isDestroyed() && srcRec.visible) {
       try {
-        outsideSrcAux = !pointInRect(pt, srcRec.bw.getBounds());
+        if (pointInRect(pt, srcRec.bw.getBounds())) {
+          return { ok: true, action: "noop-inside-source-aux" };
+        }
       } catch (_e) {}
-    }
-    if (!outsideSrcAux) {
-      return { ok: true, action: "noop-inside-source-aux" };
     }
     const srcSnap = state.getAuxWindowSnapshot(session.sourceWindowId);
     const totalItemsInSrc = (srcSnap?.conversations || []).reduce((sum, c) => sum + c.itemCount, 0);
     if (totalItemsInSrc <= 1) {
-      // Single-tab aux window dragged outside itself: just move that window to drop point instead of recreating!
       if (srcRec?.bw && !srcRec.bw.isDestroyed()) {
         const b = srcRec.bw.getBounds();
         const nextBounds = clampWindowBoundsToDisplay(deps.screen, {
@@ -744,11 +942,17 @@ function createAuxWorkspaceManager() {
     if (!auxId) return false;
     const snap = state.getAuxWindowSnapshot(auxId);
     if (snap && snap.presentedItemKey) {
-      // Safe temporary default: Mod+W reclaims active inner tab back to main instead of destroying it.
-      reclaimItemToMain({ itemKey: snap.presentedItemKey, activateInMain: false });
+      const targetKey = snap.presentedItemKey;
+      // Defer reclaim to next tick so sibling before-input-event listeners (like
+      // pageNavigationRelay) in the same EventEmitter tick still see isAuxHosted === true
+      // and NEVER leak Mod+W to mainWindow!
+      setImmediate(() => {
+        reclaimItemToMain({ itemKey: targetKey, activateInMain: false });
+      });
       return true;
     }
-    try { bw.close(); } catch (_e) {}
+    // Safe temporary default: when aux is in empty-for-active-conversation state,
+    // Mod+W does NOT close the whole window and wipe preserved groups!
     return true;
   }
 
@@ -757,15 +961,41 @@ function createAuxWorkspaceManager() {
     if (!rec || !rec.bw || rec.bw.isDestroyed()) return false;
     try {
       if (rec.bw.isMinimized()) rec.bw.restore();
+      rec.visible = true;
+      rec.hiddenForBackground = false;
       rec.bw.show();
       rec.bw.focus();
+      rec.zOrder = ++zOrderCounter;
       return true;
     } catch (_e) {
       return false;
     }
   }
 
-  // Bridge registered into main/browserView.js so applyBounds / memorySaver / gcSweep stay coherent.
+  function hideAllForBackground() {
+    for (const rec of hostWindows.values()) {
+      if (!rec.bw || rec.bw.isDestroyed()) continue;
+      if (rec.visible || rec.bw.isVisible()) {
+        rec.hiddenForBackground = true;
+        rec.visible = false;
+        try { rec.bw.hide(); } catch (_e) {}
+      }
+    }
+    deps?.browserView?.applyBounds?.();
+  }
+
+  function restoreHiddenFromBackground() {
+    let restoredAny = false;
+    for (const rec of hostWindows.values()) {
+      if (!rec.bw || rec.bw.isDestroyed() || !rec.hiddenForBackground) continue;
+      rec.hiddenForBackground = false;
+      rec.visible = true;
+      try { rec.bw.showInactive(); } catch (_e) {}
+      restoredAny = true;
+    }
+    if (restoredAny) deps?.browserView?.applyBounds?.();
+  }
+
   const browserViewBridge = {
     getPresentation(wid) {
       const placement = state.getItemPlacement("cobrowser", wid);
@@ -795,6 +1025,19 @@ function createAuxWorkspaceManager() {
     isTrustedHostWebContents(wc) {
       return isTrustedHostWebContents(wc);
     },
+    onAuxPopupCreated(openerWid, childWid, ownerConvId, { foreground = true } = {}) {
+      const p = state.getItemPlacement("cobrowser", openerWid);
+      if (!p) return;
+      // Dock child popup into the same aux window when opener lives in an aux window!
+      detachOrMoveItem({
+        kind: "cobrowser",
+        itemId: childWid,
+        ownerConversationId: ownerConvId || p.ownerConversationId,
+        targetAuxWindowId: p.hostWindowId,
+        activateWindow: Boolean(foreground),
+        syncConversation: false,
+      });
+    },
     onWindowStateChanged(wid, summary) {
       if (!summary) return;
       const changed = state.updateItemMetadata({
@@ -811,6 +1054,7 @@ function createAuxWorkspaceManager() {
             iconScopeEpoch: summary.iconScopeEpoch,
             iconDocSeq: summary.iconDocSeq,
             pendingDialog: summary.pendingDialog,
+            navigationError: summary.navigationError || null,
             devtoolsOpen: summary.devtoolsOpen,
             live: true,
           },
@@ -849,22 +1093,24 @@ function createAuxWorkspaceManager() {
     if (deps.browserView?.setAuxHostBridge) {
       deps.browserView.setAuxHostBridge(browserViewBridge);
     }
+    if (deps.nativeTheme && !nativeThemeHooked) {
+      nativeThemeHooked = true;
+      deps.nativeTheme.on("updated", () => syncTheme());
+    }
+    getMainWindow();
   }
 
   function registerIpcHandlers(ipcMain) {
     if (ipcRegistered || !ipcMain) return;
     ipcRegistered = true;
 
-    const assertTrusted = (event) =>
-      Boolean(event && event.senderFrame === event.sender?.mainFrame && isTrustedHostWebContents(event.sender));
-
     ipcMain.handle("aux:get-state", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
-      const callerAuxId = findAuxIdByWebContents(event.sender);
-      if (callerAuxId) {
-        const snap = state.getAuxWindowSnapshot(callerAuxId);
+      const auxId = getAuxCallerId(event);
+      if (auxId) {
+        const snap = state.getAuxWindowSnapshot(auxId);
         return snap ? { ok: true, state: enrichAuxSnapshot(snap) } : { ok: false, error: "not_found" };
       }
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
       const reqAux = String(payload?.auxWindowId || "").trim();
       if (reqAux) {
         const snap = state.getAuxWindowSnapshot(reqAux);
@@ -874,7 +1120,7 @@ function createAuxWorkspaceManager() {
     });
 
     ipcMain.handle("aux:ready", (event) => {
-      const auxId = findAuxIdByWebContents(event.sender);
+      const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
       const rec = hostWindows.get(auxId);
       if (rec) {
@@ -885,7 +1131,7 @@ function createAuxWorkspaceManager() {
     });
 
     ipcMain.handle("aux:set-viewport-bounds", (event, bounds) => {
-      const auxId = findAuxIdByWebContents(event.sender);
+      const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
       const rec = hostWindows.get(auxId);
       if (!rec) return { ok: false, error: "not_found" };
@@ -909,27 +1155,50 @@ function createAuxWorkspaceManager() {
       return { ok: true };
     });
 
+    // Main-window ONLY: aux windows cannot overwrite global conversation title map.
     ipcMain.handle("aux:set-conversation-titles", (event, titleMap) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
       if (state.setConversationTitles(titleMap)) {
         broadcastAllAuxSnapshots();
       }
       return { ok: true };
     });
 
+    // Main can sync any conversation; an aux window can ONLY sync a conversation
+    // that actually belongs to its own `conversations` list!
     ipcMain.handle("aux:sync-conversation", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
-      const callerAuxId = findAuxIdByWebContents(event.sender);
-      const sourceWindowId = callerAuxId || MAIN_HOST_ID;
+      const cid = String(payload?.conversationId || "").trim();
+      if (!cid) return { ok: false, error: "invalid_conversation_id" };
+      const auxId = getAuxCallerId(event);
+      if (auxId) {
+        const snap = state.getAuxWindowSnapshot(auxId);
+        const holdsConv = Boolean(snap?.conversations?.some((c) => c.conversationId === cid));
+        if (!holdsConv) return { ok: false, error: "forbidden_conversation_not_in_aux" };
+        return syncActiveConversation({
+          conversationId: cid,
+          sourceWindowId: auxId,
+          userInitiated: payload?.userInitiated !== false,
+        });
+      }
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
       return syncActiveConversation({
-        conversationId: payload?.conversationId,
-        sourceWindowId,
+        conversationId: cid,
+        sourceWindowId: MAIN_HOST_ID,
         userInitiated: payload?.userInitiated !== false,
       });
     });
 
+    // Main-window ONLY (or aux window moving an item it already owns).
     ipcMain.handle("aux:detach-item", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
+      const auxId = getAuxCallerId(event);
+      if (auxId) {
+        const existing = state.getItemPlacement(payload?.kind, payload?.itemId);
+        if (!existing || existing.hostWindowId !== auxId) {
+          return { ok: false, error: "forbidden" };
+        }
+      } else if (!isMainCaller(event)) {
+        return { ok: false, error: "forbidden" };
+      }
       return detachOrMoveItem({
         kind: payload?.kind,
         itemId: payload?.itemId,
@@ -941,8 +1210,19 @@ function createAuxWorkspaceManager() {
       });
     });
 
+    // Main can reclaim any item; an aux window can ONLY reclaim items it owns!
     ipcMain.handle("aux:reclaim-item", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
+      const auxId = getAuxCallerId(event);
+      if (auxId) {
+        const existing = payload?.itemKey
+          ? Object.values(state.getGlobalSnapshot().placements).find((p) => p.itemKey === payload.itemKey)
+          : state.getItemPlacement(payload?.kind, payload?.itemId);
+        if (!existing || existing.hostWindowId !== auxId) {
+          return { ok: false, error: "forbidden" };
+        }
+      } else if (!isMainCaller(event)) {
+        return { ok: false, error: "forbidden" };
+      }
       return reclaimItemToMain({
         kind: payload?.kind,
         itemId: payload?.itemId,
@@ -951,17 +1231,30 @@ function createAuxWorkspaceManager() {
       });
     });
 
+    // Main-window ONLY (or aux focusing itself).
     ipcMain.handle("aux:focus-window", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
-      return { ok: focusAuxWindow(payload?.auxWindowId) };
+      const reqId = String(payload?.auxWindowId || "").trim();
+      const auxId = getAuxCallerId(event);
+      if (auxId) {
+        if (reqId !== auxId) return { ok: false, error: "forbidden" };
+        return { ok: focusAuxWindow(auxId) };
+      }
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      return { ok: focusAuxWindow(reqId) };
     });
 
+    // Aux window ONLY for its own tabs (or main explicitly selecting for a target aux).
     ipcMain.handle("aux:select-inner-tab", (event, payload) => {
-      const auxId = findAuxIdByWebContents(event.sender) || String(payload?.auxWindowId || "").trim();
-      if (!assertTrusted(event) || !auxId) return { ok: false, error: "forbidden" };
-      const res = state.selectInnerTabInAux(auxId, payload?.itemKey);
+      const auxId = getAuxCallerId(event);
+      let targetAuxId = auxId;
+      if (!auxId) {
+        if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+        targetAuxId = String(payload?.auxWindowId || "").trim();
+      }
+      if (!targetAuxId) return { ok: false, error: "forbidden" };
+      const res = state.selectInnerTabInAux(targetAuxId, payload?.itemKey);
       if (res.ok) {
-        sendAuxSnapshot(auxId);
+        sendAuxSnapshot(targetAuxId);
         deps?.browserView?.applyBounds?.();
         broadcastGlobalStateToMain();
       }
@@ -969,7 +1262,7 @@ function createAuxWorkspaceManager() {
     });
 
     ipcMain.handle("aux:reorder-inner-tab", (event, payload) => {
-      const auxId = findAuxIdByWebContents(event.sender);
+      const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
       const res = state.reorderInnerTabInAux(
         auxId,
@@ -982,7 +1275,7 @@ function createAuxWorkspaceManager() {
     });
 
     ipcMain.handle("aux:browser-action", async (event, payload) => {
-      const auxId = findAuxIdByWebContents(event.sender);
+      const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
       const itemId = String(payload?.itemId || "").trim();
       const placement = state.getItemPlacement("cobrowser", itemId);
@@ -995,9 +1288,25 @@ function createAuxWorkspaceManager() {
     });
 
     ipcMain.handle("aux:drag-start", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
-      const callerAuxId = findAuxIdByWebContents(event.sender);
-      const sourceWindowId = callerAuxId || MAIN_HOST_ID;
+      const auxId = getAuxCallerId(event);
+      const isMain = !auxId && isMainCaller(event);
+      if (!auxId && !isMain) return { ok: false, error: "forbidden" };
+      const sourceWindowId = auxId || MAIN_HOST_ID;
+      if (auxId) {
+        const srcRec = hostWindows.get(auxId);
+        if (srcRec) srcRec.zOrder = ++zOrderCounter;
+      } else {
+        mainZOrder = ++zOrderCounter;
+      }
+
+      // Aux window may only initiate drag for an item it currently hosts.
+      if (auxId) {
+        const existing = state.getItemPlacement(payload?.kind, payload?.itemId);
+        if (!existing || existing.hostWindowId !== auxId) {
+          return { ok: false, error: "forbidden" };
+        }
+      }
+
       let canLossless = payload?.canLosslessTransfer !== false;
       let blockedReason = String(payload?.blockedReason || "").trim();
       let ownerConv = String(payload?.ownerConversationId || "").trim();
@@ -1028,23 +1337,50 @@ function createAuxWorkspaceManager() {
         canLosslessTransfer: canLossless,
         blockedReason,
       });
-      if (started.ok) broadcastDragState();
+      if (started.ok) {
+        armDragTimeout(started.dragSession.dragId);
+        broadcastDragState();
+      }
       return started;
     });
 
+    // Explicit HTML5 drop on an aux window's full-viewport drop overlay!
+    ipcMain.handle("aux:accept-external-drop", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      return acceptExternalDropOnAux(auxId, {
+        dragId: payload?.dragId || "",
+        activateWindow: payload?.activateWindow !== false,
+      });
+    });
+
     ipcMain.handle("aux:drag-complete", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
+      const auxId = getAuxCallerId(event);
+      const isMain = !auxId && isMainCaller(event);
+      if (!auxId && !isMain) return { ok: false, error: "forbidden" };
+      const callerId = auxId || MAIN_HOST_ID;
+      const cur = state.getDragSession();
+      if (cur && cur.sourceWindowId !== callerId) {
+        return { ok: false, error: "forbidden" };
+      }
       return completeDrag({
         dragId: payload?.dragId,
         screenPoint: payload?.screenPoint || null,
         settledInSource: Boolean(payload?.settledInSource),
-        sourceTabBarScreenRect: payload?.sourceTabBarScreenRect || null,
+        cancelled: Boolean(payload?.cancelled),
         activateWindow: payload?.activateWindow !== false,
       });
     });
 
     ipcMain.handle("aux:drag-cancel", (event, payload) => {
-      if (!assertTrusted(event)) return { ok: false, error: "forbidden" };
+      const auxId = getAuxCallerId(event);
+      const isMain = !auxId && isMainCaller(event);
+      if (!auxId && !isMain) return { ok: false, error: "forbidden" };
+      const callerId = auxId || MAIN_HOST_ID;
+      const cur = state.getDragSession();
+      if (cur && cur.sourceWindowId !== callerId) {
+        return { ok: false, error: "forbidden" };
+      }
       state.clearDragSession(payload?.dragId || "");
       broadcastDragState();
       return { ok: true };
@@ -1053,6 +1389,7 @@ function createAuxWorkspaceManager() {
 
   function destroyAll() {
     shuttingDown = true;
+    clearDragTimeout();
     for (const auxId of Array.from(hostWindows.keys())) {
       destroyAuxBrowserWindow(auxId);
     }
@@ -1068,10 +1405,15 @@ function createAuxWorkspaceManager() {
     detachOrMoveItem,
     reclaimItemToMain,
     syncActiveConversation,
+    acceptExternalDropOnAux,
     completeDrag,
     handleSecondaryWindowModW,
     focusAuxWindow,
+    hideAllForBackground,
+    restoreHiddenFromBackground,
+    syncTheme,
     isAuxWindow,
+    isAuxShellUrl,
     isTrustedHostWebContents,
     hasVisibleWindows,
     getGlobalSnapshot: () => state.getGlobalSnapshot(),

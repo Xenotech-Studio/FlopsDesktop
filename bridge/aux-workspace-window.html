@@ -32,7 +32,7 @@
         <button id="btn-forward" type="button" class="aux-icon-btn" title="前进" aria-label="前进">→</button>
         <button id="btn-reload" type="button" class="aux-icon-btn" title="刷新" aria-label="刷新">↻</button>
         <form id="address-form" class="aux-address-form">
-          <input id="address-input" type="text" class="aux-address-input" placeholder="输入网址" autocomplete="off" spellcheck="false" />
+          <input id="address-input" type="text" class="aux-address-input" placeholder="输入网址（仅支持 http/https 或搜索词）" autocomplete="off" spellcheck="false" />
         </form>
         <button id="btn-devtools" type="button" class="aux-icon-btn" title="开发者工具" aria-label="开发者工具">{ }</button>
       </div>
@@ -41,9 +41,18 @@
       <div id="drop-banner" class="aux-drop-banner is-hidden" role="status">
         松手将标签放入此辅助窗口（保留原对话归属）
       </div>
+      <div id="nav-notice" class="aux-nav-notice is-hidden" role="alert"></div>
     </header>
 
     <main id="viewport" class="aux-viewport">
+      <!-- Full-viewport drop target shown while dragging a tab from another window (native view yields) -->
+      <section id="drop-overlay" class="aux-drop-overlay is-hidden" role="region" aria-label="拖放接收区域">
+        <div class="aux-drop-overlay-card">
+          <div class="aux-drop-overlay-title">松手放入此辅助窗口</div>
+          <p class="aux-drop-overlay-desc">原页面会话与所属对话将完整保留，不会重新加载或更改归属。</p>
+        </div>
+      </section>
+
       <!-- Explicit empty state when main switches to a conversation with no pages in this aux window -->
       <section id="empty-state" class="aux-empty-state is-hidden" role="status">
         <div class="aux-empty-card">
@@ -52,6 +61,17 @@
             已保留此辅助窗口中原有对话的页面与状态，未将其归入当前对话。
           </p>
           <div id="empty-conv-links" class="aux-empty-links"></div>
+        </div>
+      </section>
+
+      <!-- Navigation failure / renderer crash state -->
+      <section id="error-state" class="aux-empty-state is-hidden" role="alert">
+        <div class="aux-empty-card">
+          <div id="error-title" class="aux-empty-title">页面加载失败</div>
+          <p id="error-desc" class="aux-empty-desc"></p>
+          <div class="aux-empty-links">
+            <button id="error-retry-btn" type="button" class="aux-btn aux-btn--primary">重新加载</button>
+          </div>
         </div>
       </section>
 

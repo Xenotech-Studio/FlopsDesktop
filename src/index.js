@@ -2198,30 +2198,48 @@ function App() {
   const chatVisibleRef = useRef(chatVisible);
   chatVisibleRef.current = chatVisible;
   const prevChatVisibleForUnreadRef = useRef(chatVisible);
-  const passiveAuxUnreadHoldRef = useRef("");
+  const [passiveAuxUnreadHoldId, setPassiveAuxUnreadHoldId] = useState("");
+  const passiveAuxSwitchRef = useRef(false);
   const incomingAuxConvSyncRef = useRef("");
+  const lastAuxSyncSeqRef = useRef(0);
+  const openOrSelectConversationRef = useRef(null);
 
-  // 被动同步（辅助窗口切换对话、主窗口未聚焦）不提前清未读；主窗重新获焦后释放保护。
+  // 被动同步（辅助窗口切换对话、主窗口未聚焦）不提前清未读；主窗重新获焦后用 state 触发自动已读重评。
   useEffect(() => {
     const onWinFocus = () => {
-      passiveAuxUnreadHoldRef.current = "";
+      setPassiveAuxUnreadHoldId("");
     };
     window.addEventListener("focus", onWinFocus);
     return () => window.removeEventListener("focus", onWinFocus);
   }, []);
 
-  // 主/辅窗口当前对话双向联动（接收端不抢焦点、未聚焦时不提前清未读）。
+  // 主/辅窗口当前对话双向联动（接收端不抢焦点、未聚焦时不提前清未读、消费单调 seq 防乱序）。
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi || typeof auxApi.onConversationSync !== "function") return undefined;
     return auxApi.onConversationSync((ev) => {
+      const seq = Number(ev?.seq || 0);
+      if (seq > 0 && seq <= lastAuxSyncSeqRef.current) return;
+      if (seq > 0) lastAuxSyncSeqRef.current = seq;
       const nextId = String(ev?.conversationId || "").trim();
-      if (!nextId || nextId === String(conversationIdRef.current || "").trim()) return;
-      if (ev?.clearUnread === false && (typeof document === "undefined" || !document.hasFocus())) {
-        passiveAuxUnreadHoldRef.current = nextId;
+      if (!nextId || nextId === "__global__") return;
+      if (nextId === String(conversationIdRef.current || "").trim()) return;
+      const unfocused = typeof document === "undefined" || !document.hasFocus();
+      if (ev?.clearUnread === false && unfocused) {
+        setPassiveAuxUnreadHoldId(nextId);
+      } else {
+        setPassiveAuxUnreadHoldId("");
       }
+      passiveAuxSwitchRef.current = true;
       incomingAuxConvSyncRef.current = nextId;
-      setConversationId(nextId);
+      const isPinned = (conversationListRef.current || []).some((c) => c && c.id === nextId);
+      if (isPinned) {
+        setConversationId(nextId);
+      } else if (typeof openOrSelectConversationRef.current === "function") {
+        openOrSelectConversationRef.current(nextId);
+      } else {
+        setConversationId(nextId);
+      }
     });
   }, [coreApi]);
 
@@ -2250,10 +2268,16 @@ function App() {
 
   // 切离曾被手动标未读的活跃会话（换 tab 或离开聊天页去文档/项目/设置）时释放保护态，
   // 确保用户下一次切回该会话或返回聊天页时恢复正常自动已读。
+  // 被动无焦点同步（辅窗触发）不释放旧对话的手动未读保护。
   useEffect(() => {
     const cur = String(conversationId || "").trim();
     const prev = prevActiveConvForUnreadRef.current;
     prevActiveConvForUnreadRef.current = cur;
+    const wasPassive = passiveAuxSwitchRef.current;
+    passiveAuxSwitchRef.current = false;
+    if (wasPassive && (typeof document === "undefined" || !document.hasFocus())) {
+      return;
+    }
     if (prev && prev !== cur && manualUnreadHoldRef.current[prev]) {
       releaseManualUnreadHold(prev);
     }
@@ -2277,7 +2301,7 @@ function App() {
   // 例外：manualUnreadHoldById[id] 为真表示刚在当前会话手动标了未读，暂缓自动清直至用户切离或重新点击。
   useEffect(() => {
     const id = String(conversationId || "").trim();
-    if (passiveAuxUnreadHoldRef.current === id && (typeof document === "undefined" || !document.hasFocus())) {
+    if (passiveAuxUnreadHoldId && passiveAuxUnreadHoldId === id) {
       return;
     }
     if (!shouldAutoClearActiveUnread(id, panelUnreadById, manualUnreadHoldById, chatVisible)) return;
@@ -2285,11 +2309,11 @@ function App() {
     if (coreApi && typeof coreApi.getConversation === "function") {
       void Promise.resolve(coreApi.getConversation(id, { messagesLimit: 1 })).catch(() => {});
     }
-  }, [conversationId, panelUnreadById, manualUnreadHoldById, chatVisible, coreApi, clearPanelUnread]);
+  }, [conversationId, panelUnreadById, manualUnreadHoldById, chatVisible, coreApi, clearPanelUnread, passiveAuxUnreadHoldId]);
 
   const selectConversation = useCallback((id) => {
     if (!id) return;
-    passiveAuxUnreadHoldRef.current = "";
+    setPassiveAuxUnreadHoldId("");
     setHistoryDropdownOpen(false);
     setConversationId(id);
     // 显式点击 tab（含再次点击当前手动标未读的 tab）：释放保护并本地立即灭点。
@@ -2339,6 +2363,7 @@ function App() {
       return next;
     });
   }, [conversationId, setConversationList]);
+  openOrSelectConversationRef.current = openOrSelectConversation;
 
   const updateConversationMeta = useCallback((id, patch) => {
     if (patch && Object.prototype.hasOwnProperty.call(patch, "cowriter_layout")) {

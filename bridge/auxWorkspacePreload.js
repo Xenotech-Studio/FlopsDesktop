@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),
   dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
   dragCancel: (dragId) => ipcRenderer.invoke("aux:drag-cancel", { dragId }),
+  acceptExternalDrop: (dragId) => ipcRenderer.invoke("aux:accept-external-drop", { dragId }),
   windowMinimize: () => ipcRenderer.invoke("app:window:minimize"),
   windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
   windowClose: () => ipcRenderer.invoke("app:window:close"),
@@ -34,6 +35,12 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("aux:drag-state", handler);
     return () => ipcRenderer.removeListener("aux:drag-state", handler);
+  },
+  onThemeChanged: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:theme-changed", handler);
+    return () => ipcRenderer.removeListener("aux:theme-changed", handler);
   },
   onMaximizedState: (cb) => {
     if (typeof cb !== "function") return () => {};

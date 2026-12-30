@@ -26,10 +26,16 @@
   const addressInput = document.getElementById("address-input");
   const btnDevtools = document.getElementById("btn-devtools");
   const dropBannerEl = document.getElementById("drop-banner");
+  const navNoticeEl = document.getElementById("nav-notice");
   const viewportEl = document.getElementById("viewport");
+  const dropOverlayEl = document.getElementById("drop-overlay");
   const emptyStateEl = document.getElementById("empty-state");
   const emptyTitleEl = document.getElementById("empty-title");
   const emptyConvLinksEl = document.getElementById("empty-conv-links");
+  const errorStateEl = document.getElementById("error-state");
+  const errorTitleEl = document.getElementById("error-title");
+  const errorDescEl = document.getElementById("error-desc");
+  const errorRetryBtn = document.getElementById("error-retry-btn");
   const dialogLayerEl = document.getElementById("dialog-layer");
   const dialogTitleEl = document.getElementById("dialog-title");
   const dialogMessageEl = document.getElementById("dialog-message");
@@ -39,10 +45,37 @@
 
   let currentState = null;
   let editingAddress = false;
+  let activeDragStartPromise = null;
   let activeDragId = "";
   let activeDragItemKey = "";
+  let activeDragToken = 0;
   let dropSettledInSelf = false;
+  let dragCancelledInSelf = false;
+  let externalDragSession = null;
   let currentDialog = null;
+  let navNoticeTimer = null;
+  const maxButtons = [];
+
+  function showNavNotice(msg) {
+    if (!navNoticeEl) return;
+    if (navNoticeTimer) clearTimeout(navNoticeTimer);
+    navNoticeEl.textContent = String(msg || "");
+    navNoticeEl.classList.toggle("is-hidden", !msg);
+    if (msg) {
+      navNoticeTimer = setTimeout(() => {
+        navNoticeTimer = null;
+        navNoticeEl.classList.add("is-hidden");
+      }, 3500);
+    }
+  }
+
+  function updateMaximizeIcons(isMaximized) {
+    const label = isMaximized ? "❐" : "□";
+    for (const btn of maxButtons) {
+      btn.textContent = label;
+      btn.title = isMaximized ? "还原窗口" : "最大化窗口";
+    }
+  }
 
   function buildWinControls(container) {
     if (platform !== "win32") return;
@@ -58,8 +91,13 @@
     maxBtn.type = "button";
     maxBtn.className = "aux-win-btn";
     maxBtn.textContent = "□";
-    maxBtn.title = "最大化 / 还原";
-    maxBtn.addEventListener("click", () => void aux.windowToggleMaximize());
+    maxBtn.title = "最大化窗口";
+    maxBtn.addEventListener("click", () => {
+      void aux.windowToggleMaximize().then((res) => {
+        if (res && typeof res.isMaximized === "boolean") updateMaximizeIcons(res.isMaximized);
+      });
+    });
+    maxButtons.push(maxBtn);
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -72,6 +110,52 @@
   }
   buildWinControls(winControlsL1);
   buildWinControls(winControlsL2);
+  if (platform === "win32") {
+    void aux.windowGetMaximized?.().then((res) => {
+      if (res && typeof res.isMaximized === "boolean") updateMaximizeIcons(res.isMaximized);
+    });
+    aux.onMaximizedState?.((data) => {
+      if (data && typeof data.isMaximized === "boolean") updateMaximizeIcons(data.isMaximized);
+    });
+  }
+
+  // Hard security & cross-window drop layer: ALWAYS prevent default browser drop
+  // navigation across the entire document, and accept active cross-window tab drops!
+  document.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = externalDragSession ? "move" : "none";
+    }
+  });
+
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    if (externalDragSession) {
+      const dragId = externalDragSession.dragId;
+      externalDragSession = null;
+      dropBannerEl.classList.add("is-hidden");
+      dropOverlayEl.classList.add("is-hidden");
+      void aux.acceptExternalDrop(dragId).then((res) => {
+        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+      });
+    }
+  });
+
+  // Escape cancels an in-flight drag initiated from this aux window.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" && (activeDragItemKey || activeDragId)) {
+        dragCancelledInSelf = true;
+        const p = activeDragStartPromise;
+        const knownId = activeDragId;
+        void Promise.resolve(p)
+          .then((res) => aux.dragCancel(res?.dragSession?.dragId || knownId || ""))
+          .catch(() => {});
+      }
+    },
+    true,
+  );
 
   function getActiveItem(state) {
     if (!state || state.displayMode !== "active") return null;
@@ -82,11 +166,14 @@
   function syncViewportBounds() {
     if (!currentState) return;
     const activeItem = getActiveItem(currentState);
+    // Yield native WebContentsView during cross-window drop overlay, JS dialog, or nav error!
     const hasNativePage = Boolean(
+      !externalDragSession &&
       activeItem &&
       activeItem.kind === "cobrowser" &&
       currentState.displayMode === "active" &&
-      !activeItem.meta?.pendingDialog,
+      !activeItem.meta?.pendingDialog &&
+      !activeItem.meta?.navigationError,
     );
     if (!hasNativePage) {
       void aux.setViewportBounds(null);
@@ -139,7 +226,6 @@
       winControlsL2.classList.toggle("is-hidden", showConvBar);
     }
 
-    // Layer 1 conversation tabs (only visible when holding >= 2 conversations)
     if (showConvBar) {
       convTabsEl.innerHTML = "";
       for (const conv of state.conversations || []) {
@@ -177,7 +263,6 @@
       }
     }
 
-    // Layer 2 inner tabs
     innerTabsEl.innerHTML = "";
     const activeItem = getActiveItem(state);
     const items = state.displayMode === "active" ? state.items || [] : [];
@@ -208,20 +293,20 @@
       });
 
       tabEl.append(labelEl, returnBtn);
-
-      tabEl.addEventListener("click", () => {
-        void aux.selectInnerTab(item.itemKey);
-      });
+      tabEl.addEventListener("click", () => void aux.selectInnerTab(item.itemKey));
 
       tabEl.addEventListener("dragstart", (e) => {
         dropSettledInSelf = false;
+        dragCancelledInSelf = false;
         activeDragItemKey = item.itemKey;
+        activeDragId = "";
+        const token = ++activeDragToken;
         tabEl.classList.add("is-dragging");
         try {
           e.dataTransfer.setData("application/x-flops-aux-tab", item.itemKey);
           e.dataTransfer.effectAllowed = "move";
         } catch (_err) {}
-        void aux
+        activeDragStartPromise = aux
           .dragStart({
             kind: item.kind,
             itemId: item.itemId,
@@ -230,13 +315,18 @@
             url: item.url,
           })
           .then((res) => {
-            if (res?.ok && res.dragSession) activeDragId = res.dragSession.dragId;
-          });
+            if (token === activeDragToken && res?.ok && res.dragSession) {
+              activeDragId = res.dragSession.dragId;
+            }
+            return res;
+          })
+          .catch(() => null);
       });
 
       tabEl.addEventListener("dragover", (e) => {
         if (!activeDragItemKey || activeDragItemKey === item.itemKey) return;
         e.preventDefault();
+        e.stopPropagation();
         if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       });
 
@@ -248,14 +338,38 @@
         void aux.reorderInnerTab(item.ownerConversationId, activeDragItemKey, idx);
       });
 
-      tabEl.addEventListener("dragend", () => {
+      tabEl.addEventListener("dragend", (e) => {
         tabEl.classList.remove("is-dragging");
-        const dragId = activeDragId;
+        const startPromise = activeDragStartPromise;
+        const knownId = activeDragId;
         const settled = dropSettledInSelf;
+        const cancelled = dragCancelledInSelf;
+        const dropEffect = e?.dataTransfer?.dropEffect || "none";
+        const screenPoint =
+          e && Number.isFinite(e.screenX) && Number.isFinite(e.screenY) && (e.screenX !== 0 || e.screenY !== 0)
+            ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
+            : null;
+
+        activeDragStartPromise = null;
         activeDragId = "";
         activeDragItemKey = "";
         dropSettledInSelf = false;
-        void aux.dragComplete({ dragId, settledInSource: settled });
+        dragCancelledInSelf = false;
+
+        void Promise.resolve(startPromise).then((res) => {
+          const dragId = res?.dragSession?.dragId || knownId || "";
+          if (!dragId) return;
+          if (cancelled || settled || dropEffect !== "none") {
+            void aux.dragCancel(dragId);
+            return;
+          }
+          void aux.dragComplete({
+            dragId,
+            screenPoint,
+            settledInSource: false,
+            cancelled: false,
+          });
+        });
       });
 
       innerTabsEl.appendChild(tabEl);
@@ -263,9 +377,9 @@
 
     btnReclaimActive.classList.toggle("is-hidden", !activeItem);
 
-    // Browser toolbar & empty state
     if (state.displayMode === "empty-for-active-conversation") {
       browserToolbarEl.classList.add("is-hidden");
+      errorStateEl.classList.add("is-hidden");
       emptyStateEl.classList.remove("is-hidden");
       const convLabel = state.activeConversationTitle || state.activeConversationId || "当前对话";
       emptyTitleEl.textContent = `当前主对话「${convLabel}」在此辅助窗口暂无页面`;
@@ -291,10 +405,19 @@
         const rawUrl = String(activeItem.url || "");
         addressInput.value = rawUrl === "about:blank" || rawUrl === "flops://newtab" ? "" : rawUrl;
       }
+      const navErr = activeItem.meta?.navigationError || null;
+      if (navErr) {
+        errorStateEl.classList.remove("is-hidden");
+        errorTitleEl.textContent = navErr.crashed ? "网页渲染进程已崩溃" : "页面加载失败";
+        errorDescEl.textContent = `${navErr.errorDescription || "无法加载该网页"}${navErr.url ? ` (${navErr.url})` : ""}`;
+      } else {
+        errorStateEl.classList.add("is-hidden");
+      }
       renderDialog(activeItem);
       document.title = `${activeItem.title || activeItem.url || "CoBrowser"} — Flops 辅助窗口`;
     } else {
       browserToolbarEl.classList.add("is-hidden");
+      errorStateEl.classList.add("is-hidden");
       emptyStateEl.classList.remove("is-hidden");
       renderDialog(null);
     }
@@ -306,7 +429,10 @@
     const activeItem = getActiveItem(currentState);
     if (activeItem) void aux.reclaimItem(activeItem.itemKey, true);
   });
-
+  errorRetryBtn.addEventListener("click", () => {
+    const activeItem = getActiveItem(currentState);
+    if (activeItem) void aux.browserAction(activeItem.itemId, "reload", { hard: true });
+  });
   btnBack.addEventListener("click", () => {
     const activeItem = getActiveItem(currentState);
     if (activeItem) void aux.browserAction(activeItem.itemId, "back");
@@ -339,7 +465,15 @@
     if (!activeItem || !val) return;
     editingAddress = false;
     addressInput.blur();
-    void aux.browserAction(activeItem.itemId, "navigate", { url: val });
+    void aux.browserAction(activeItem.itemId, "navigate", { url: val }).then((res) => {
+      if (res && res.ok === false) {
+        showNavNotice(
+          res.error === "disallowed_protocol" || res.error === "internal_management_url_disallowed"
+            ? "已拦截不安全或内部协议地址（辅助窗口仅允许 http/https 网页或搜索词）。"
+            : `导航失败：${res.error || "未知错误"}`,
+        );
+      }
+    });
   });
 
   dialogCancelBtn.addEventListener("click", () => {
@@ -363,15 +497,19 @@
   window.addEventListener("resize", syncViewportBounds);
 
   aux.onState((nextState) => render(nextState));
+  aux.onThemeChanged?.((data) => {
+    if (data?.theme) document.documentElement.dataset.theme = data.theme;
+  });
   aux.onDragState((payload) => {
     const draggingFromOther = Boolean(
       payload?.active && payload.drag && payload.drag.sourceWindowId !== currentState?.auxWindowId,
     );
+    externalDragSession = draggingFromOther ? payload.drag : null;
     dropBannerEl.classList.toggle("is-hidden", !draggingFromOther);
-    requestAnimationFrame(syncViewportBounds);
+    dropOverlayEl.classList.toggle("is-hidden", !draggingFromOther);
+    syncViewportBounds();
   });
 
-  void aux.ready().then(() => aux.getState()).then((res) => {
-    if (res?.ok && res.state) render(res.state);
-  });
+  // aux:ready pushes initial aux:state synchronously from main; no redundant second fetch.
+  void aux.ready();
 })();

@@ -464,11 +464,12 @@ function hideAllWindowsToBackground() {
   // so relying on the window "hide" event would drop pending debounced geometry updates on Cmd+Q.
   flushMainWindowState();
   macosComputerUsePermissions?.closeHelperWindow();
+  auxWorkspace.hideAllForBackground();
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
     // 投屏宿主不能 hide：整窗隐藏会断掉合成，远端正在看的画面当场冻住（实测隐藏后零帧）。
     if (browserView.isCastHostWindow(win)) continue;
-    if (!win.isDestroyed() && !floatBall.isDeskPetFloatingFamilyWindow(win)) {
+    if (!win.isDestroyed() && !floatBall.isDeskPetFloatingFamilyWindow(win) && !auxWorkspace.isAuxWindow(win)) {
       win.hide();
     }
   }
@@ -516,7 +517,7 @@ function reportOtherPathInstancesBestEffort() {
 }
 
 async function clearMainWindowUiLayoutCacheFromMenu() {
-  const win = BrowserWindow.getFocusedWindow() || getMainWindow();
+  const win = getMainWindow();
   if (!win || win.isDestroyed()) {
     await dialog.showMessageBox({
       type: "warning",
@@ -891,6 +892,7 @@ function showMainWindow() {
   if (!mainWindow.isVisible()) {
     mainWindow.show();
   }
+  auxWorkspace.restoreHiddenFromBackground();
   mainWindow.focus();
   focusMainWindowWebContents();
 }
@@ -1467,6 +1469,10 @@ app.whenReady().then(async () => {
     ipcMain,
     nativeTheme,
     getMainWindow,
+    ensureMainWindow: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+      return mainWindow;
+    },
     browserView,
     appRoot: __dirname,
     getSelectedIconPath,
@@ -1575,6 +1581,8 @@ app.whenReady().then(async () => {
       reregisterGlobalQuickOpenShortcut,
       macosComputerUsePermissions,
       computerUse,
+      isAuxWindow: (win) => auxWorkspace.isAuxWindow(win),
+      onAppearanceChanged: () => auxWorkspace.syncTheme(),
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
@@ -1621,6 +1629,8 @@ app.whenReady().then(async () => {
     macosComputerUsePermissions,
     computerUse,
     onOpenExternalSelfLoopFallback: (url) => macosBrowserOpenUrl.handleIncomingUrl(url),
+    isAuxWindow: (win) => auxWorkspace.isAuxWindow(win),
+    onAppearanceChanged: () => auxWorkspace.syncTheme(),
   });
   macosBrowserOpenUrl.registerIpcHandlers(ipcMain);
   floatBall.registerIpcHandlers(ipcMain);

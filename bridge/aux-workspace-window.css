@@ -350,6 +350,49 @@ html[data-platform="darwin"] .aux-inner-bar.is-top-row {
   border-top: 1px solid var(--aux-border);
 }
 
+.aux-nav-notice {
+  padding: 6px 12px;
+  background: rgba(220, 38, 38, 0.12);
+  color: var(--aux-danger);
+  font-size: 12px;
+  text-align: center;
+  border-top: 1px solid var(--aux-border);
+}
+
+.aux-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--aux-bg);
+  border: 2px dashed var(--aux-accent);
+}
+
+.aux-drop-overlay-card {
+  max-width: 380px;
+  padding: 20px 24px;
+  border-radius: 12px;
+  background: var(--aux-surface);
+  border: 1px solid var(--aux-border);
+  text-align: center;
+}
+
+.aux-drop-overlay-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--aux-accent);
+  margin-bottom: 6px;
+}
+
+.aux-drop-overlay-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--aux-text-muted);
+}
+
 /* Native WebContentsView host area */
 .aux-viewport {
   position: relative;

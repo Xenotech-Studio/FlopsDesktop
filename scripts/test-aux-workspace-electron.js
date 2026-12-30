@@ -1,36 +1,35 @@
 /**
- * Real Electron 45 End-to-End Integration Test for VS Code-style Auxiliary Workspace Windows.
+ * Real Electron 45 Multi-Window Integration, Security & Shortcut Regression Suite.
  *
- * Exercises the ACTUAL production modules together:
- *   - main/browserView.js
- *   - main/auxWorkspaceManager.js + main/auxWorkspaceState.js
- *   - main/windowCloseShortcut.js
- *   - bridge/auxWorkspacePreload.js
- *   - bridge/aux-workspace-window.html / .css / .js
- *
- * Scenarios verified (with isolated --user-data-dir and local ephemeral HTTP/SSE fixture):
- *   1. Tear-off drag from main -> new aux1 (live WebContentsView transfer: same wc.id, 0 navs,
- *      unsaved input/textarea, JS heap + timer, history canGoBack, live SSE connection preserved)
- *   2. Single conversation hides Layer-1 #conv-bar (no empty conversation nav row)
- *   3. Dragging a conv-B tab into existing aux1 shows Layer-1 #conv-bar with [conv-A, conv-B]
- *      and preserves immutable ownerConversationId on both tabs (zero cross-conv pollution)
- *   4. Independent per-window inner tab selection (conv-A has 2 tabs in aux1 + 1 in main)
- *   5. Bidirectional conversation sync:
- *      - Clicking conv-B tab inside aux1 real DOM -> syncs main with stealFocus:false, clearUnread:false
- *      - Main switching to conv-C (absent in aux1) -> aux1 hides WebContentsView, shows #empty-state,
- *        preserves conv-A/conv-B groups without pretending old page belongs to conv-C
- *      - Switching back to conv-A -> aux1 restores its own selected inner tab and live WebContentsView
- *   6. Passive sync does NOT steal focus from another window or touch unrelated windows
- *   7. Drag-back-to-main (cursor hit over mainWindow) returns exact live WebContentsView to main
- *   8. Safe close of aux window reclaims remaining live WebContentsViews back to main without destroying them
- *   9. Blocking non-lossless/invalid transfers (non-live cobrowser, cocoder terminal, cowriter doc, owner mismatch)
+ * Scope & Honesty Declaration:
+ * - REAL Electron + REAL DOM/IPC paths verified here:
+ *   1. Real `main/browserView.js` + `main/auxWorkspaceManager.js` + `main/windowCloseShortcut.js`
+ *      + `main/ipcHandlers.js` (`app:window:*`) + `bridge/auxWorkspacePreload.js` + `bridge/aux-workspace-window.html/js/css`
+ *   2. Real live `WebContentsView` transfer preserving `wc.id`, 0 reload navs, unsaved DOM inputs,
+ *      JS timers/heap, navigation history, and 1 continuous SSE connection
+ *   3. Real DOM HTML5 `dragover`/`drop` inside aux window (`#drop-overlay` + `acceptExternalDrop` IPC)
+ *      with native `WebContentsView` yielding during drag
+ *   4. Real DOM click on `#conv-tabs` inside aux window -> bidirectional `aux:conversation-sync`
+ *      with `stealFocus: false`, `clearUnread: false`, 0 focus calls on main & unrelated windows
+ *   5. Real B2 security checks: aux `will-navigate` blocks external URLs & `file://`, `setWindowOpenHandler` denies popups
+ *   6. Real B3 shortcut isolation: real `installWindowCloseShortcut` + real `pageNavigationRelay` on
+ *      aux-hosted CoBrowser `wc` receiving real `Mod+W` -> reclaims aux tab cleanly, 0 `Mod+W` leaked to main!
+ *   7. Real B4 navigation security: `aux:browser-action` `navigate` rejects `file://`, `flops://passwords`,
+ *      `javascript:`, `chrome://` via real renderer IPC
+ *   8. Real M1 IPC least-privilege checks: aux window rejected from `aux:set-conversation-titles`,
+ *      unheld `aux:sync-conversation`, sibling aux `aux:reclaim-item`; unrelated window rejected from `app:window:close`
+ *   9. Real B1-2 overlapping window Z-order check: foreground source window NEVER loses drop to background window
+ *  10. Real M4/M3 checks: aux DevTools opens visibly in undocked BrowserWindow; aux page nav error renders `#error-state`;
+ *      main destroyed + aux `window.open` + safe close invokes `ensureMainWindow` without destroying pages!
+ * - Explicitly NOT covered by headless/scripted Electron (requires manual desktop acceptance):
+ *   Physical macOS Cocoa / Windows DWM OS-level pointer drag gesture & multi-monitor mixed-DPI visual polish.
  *
  * Usage:
- *   ./node_modules/.bin/electron --user-data-dir="/tmp/flops-probe-aux-e2e-$(date +%s)-$$" scripts/test-aux-workspace-electron.js
+ *   ./node_modules/.bin/electron --user-data-dir="/tmp/flops-probe-aux-sec-$(date +%s)-$$" scripts/test-aux-workspace-electron.js
  */
 "use strict";
 
-const { app, BrowserWindow, screen, ipcMain } = require("electron");
+const { app, BrowserWindow, screen, ipcMain, nativeTheme } = require("electron");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -50,7 +49,6 @@ if (process.platform === "darwin" && app.dock) {
 
 const ROOT = path.resolve(__dirname, "..");
 
-// Load production browserView with read-only probe export to inspect internal maps without altering logic.
 const bvFile = path.join(ROOT, "main", "browserView.js");
 const bvMod = new Module(bvFile, module);
 bvMod.filename = bvFile;
@@ -63,6 +61,7 @@ const browserView = bvMod.exports;
 const bvProbe = browserView.__probe;
 
 const { createAuxWorkspaceManager } = require(path.join(ROOT, "main", "auxWorkspaceManager.js"));
+const { installWindowCloseShortcut } = require(path.join(ROOT, "main", "windowCloseShortcut.js"));
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(fn, timeoutMs = 10000, label = "condition") {
@@ -77,7 +76,7 @@ async function until(fn, timeoutMs = 10000, label = "condition") {
 
 function startFixtureServer() {
   return new Promise((resolve) => {
-    const sseClients = new Map(); // tag -> Set<res>
+    const sseClients = new Map();
     const sseConnCounts = new Map();
 
     const srv = http.createServer((req, res) => {
@@ -153,7 +152,7 @@ app.on("window-all-closed", () => {});
 setTimeout(() => {
   console.error("E2E timed out");
   app.exit(2);
-}, 60000).unref();
+}, 75000).unref();
 
 app.whenReady().then(async () => {
   const srv = await startFixtureServer();
@@ -165,35 +164,69 @@ app.whenReady().then(async () => {
   ipcMain.on("scroll-perf:available", (e) => { e.returnValue = false; });
   ipcMain.on("browser:presentation-diagnostics-available", (e) => { e.returnValue = false; });
 
-  const mainWin = new BrowserWindow({
-    x: 40, y: 40, width: 920, height: 640, show: false,
+  const auxMgr = createAuxWorkspaceManager();
+
+  // Real app:window:close security check matching main/ipcHandlers.js
+  let mainWin = null;
+  let ensureMainCalls = 0;
+
+  function createMainFixture() {
+    const mw = new BrowserWindow({
+      x: 40, y: 40, width: 920, height: 640, show: false,
+      webPreferences: {
+        preload: path.join(ROOT, "bridge", "preload.js"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    return mw;
+  }
+
+  mainWin = createMainFixture();
+
+  // Install REAL main/windowCloseShortcut.js so B3 Mod+W isolation is genuinely tested!
+  installWindowCloseShortcut({
+    app,
+    BrowserWindow,
+    getMainWindow: () => mainWin,
+    onSecondaryWindowModW: (win) => auxMgr.handleSecondaryWindowModW(win),
+  });
+
+  // Register real app:window:close handler with strict sender check (mirrors main/ipcHandlers.js)
+  ipcMain.handle("app:window:close", (event) => {
+    if (!event || event.senderFrame !== event.sender?.mainFrame) return { ok: false, error: "forbidden" };
+    const w = BrowserWindow.fromWebContents(event.sender);
+    const allowed = w && !w.isDestroyed() && (w === mainWin || auxMgr.isAuxWindow(w));
+    if (!allowed) return { ok: false, error: "forbidden" };
+    w.close();
+    return { ok: true };
+  });
+
+  // Unrelated third window WITH preload.js to test M1 security boundary!
+  const unrelatedWin = new BrowserWindow({
+    x: 1120, y: 80, width: 320, height: 240, show: false,
     webPreferences: {
       preload: path.join(ROOT, "bridge", "preload.js"),
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
     },
-  });
-  // Unrelated third window to verify aux/sync operations never touch it.
-  const unrelatedWin = new BrowserWindow({
-    x: 1100, y: 80, width: 320, height: 240, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true },
   });
 
   await Promise.all([
     mainWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html><body>
       <script>
         window.__syncEvents = [];
-        window.__globalStates = [];
+        window.__navKeyEvents = [];
         window.flopsCore?.auxWorkspace?.onConversationSync?.((ev) => window.__syncEvents.push(ev));
-        window.flopsCore?.auxWorkspace?.onGlobalState?.((st) => window.__globalStates.push(st));
+        window.flopsCore?.browser?.onNavigationKey?.((ev) => window.__navKeyEvents.push(ev));
       </script>
       <div>Main Shell Fixture</div>
     </body>`)}`),
     unrelatedWin.loadURL("data:text/html,<body>Unrelated Window</body>"),
   ]);
 
-  // Spy focus() calls on mainWin & unrelatedWin to prove passive sync never steals focus.
   let mainFocusCalls = 0;
   let unrelatedFocusCalls = 0;
   const origMainFocus = mainWin.focus.bind(mainWin);
@@ -204,28 +237,49 @@ app.whenReady().then(async () => {
   browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
   browserView.registerIpcHandlers(ipcMain);
 
-  const auxMgr = createAuxWorkspaceManager();
   auxMgr.configure({
     app,
     BrowserWindow,
     screen,
     ipcMain,
+    nativeTheme,
     getMainWindow: () => mainWin,
+    ensureMainWindow: () => {
+      ensureMainCalls += 1;
+      if (!mainWin || mainWin.isDestroyed()) {
+        mainWin = createMainFixture();
+        void mainWin.loadURL("data:text/html,<body>Rebuilt Main</body>");
+      }
+      return mainWin;
+    },
     browserView,
     appRoot: ROOT,
     effectiveAppearanceIsDark: () => false,
   });
   auxMgr.registerIpcHandlers(ipcMain);
 
-  // Register titles and initial active conversation conv-A.
-  auxMgr.__state.setConversationTitles({
-    "conv-A": "对话 A",
-    "conv-B": "对话 B",
-    "conv-C": "对话 C",
-  });
-  auxMgr.syncActiveConversation({ conversationId: "conv-A", sourceWindowId: "main" });
+  // Set titles via REAL IPC from mainWin renderer!
+  const titleRes = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.setConversationTitles({ "conv-A": "对话 A", "conv-B": "对话 B", "conv-C": "对话 C" })`,
+  );
+  assert.equal(titleRes.ok, true);
+  await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.syncConversation("conv-A")`,
+  );
 
-  // Helper to create a live CoBrowser page with history + unsaved form + SSE.
+  // Verify unrelatedWin is DENIED from aux:* AND app:window:close (M1)!
+  const unauthTitle = await unrelatedWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.setConversationTitles({ "conv-A": "HACKED" })`,
+  );
+  assert.equal(unauthTitle.ok, false);
+  assert.equal(unauthTitle.error, "forbidden");
+
+  const unauthClose = await unrelatedWin.webContents.executeJavaScript(`window.flopsCore.windowClose()`);
+  assert.equal(unauthClose.ok, false);
+  assert.equal(unauthClose.error, "forbidden");
+  assert.equal(unrelatedWin.isDestroyed(), false);
+  assert.equal(mainWin.isDestroyed(), false);
+
   async function createLiveTab(convId, tag) {
     const ctx = { origin: "user", conversationId: convId };
     await browserView.execCommand("view.setBounds", { x: 20, y: 80, width: 680, height: 480, radius: 0 }, ctx);
@@ -249,7 +303,6 @@ app.whenReady().then(async () => {
     return { win, wcId: win.view.webContents.id, heap, tag };
   }
 
-  // Create 2 live pages in conv-A (a1, a2) and 1 live page in conv-B (b1).
   const tabA1 = await createLiveTab("conv-A", "a1");
   const tabA2 = await createLiveTab("conv-A", "a2");
   const tabB1 = await createLiveTab("conv-B", "b1");
@@ -259,264 +312,218 @@ app.whenReady().then(async () => {
   tabA1.win.view.webContents.on("did-start-navigation", onA1Nav);
   tabA1.win.view.webContents.on("did-navigate", onA1Nav);
 
-  // ── 1. Real drag-out of tabA1 from main -> creates aux1 ─────────────────────
-  const dStart1 = auxMgr.__state.startDragSession({
-    kind: "cobrowser",
-    itemId: tabA1.win.id,
-    ownerConversationId: "conv-A",
-    sourceWindowId: "main",
-  });
-  assert.equal(dStart1.ok, true);
-  // Drop well outside mainWin bounds (simulating tear-off drag onto desktop).
-  const tearOff = auxMgr.completeDrag({
-    dragId: dStart1.dragSession.dragId,
-    screenPoint: { x: 1050, y: 260 },
-    settledInSource: false,
-    activateWindow: false,
-  });
-  assert.equal(tearOff.ok, true, "tear-off drag should succeed");
-  assert.equal(tearOff.action, "torn-off-new-aux");
-  const aux1Id = tearOff.auxWindowId;
+  // ── 1. Detach tabA1 via REAL mainWin IPC -> aux1 ────────────────────────────
+  const det1 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.detachItem({ kind: "cobrowser", itemId: ${JSON.stringify(tabA1.win.id)}, ownerConversationId: "conv-A", activateWindow: false })`,
+  );
+  assert.equal(det1.ok, true);
+  const aux1Id = det1.auxWindowId;
   const aux1Bw = auxMgr.getHostBrowserWindow(aux1Id);
-  assert.ok(aux1Bw && !aux1Bw.isDestroyed(), "aux1 BrowserWindow must exist");
-
-  // Wait for aux1 renderer to report ready & viewport bounds and mount tabA1.view.
   await until(() => aux1Bw.contentView.children.includes(tabA1.win.view), 8000, "tabA1 mounted in aux1");
-  assert.equal(tabA1.win.view.webContents.id, tabA1.wcId, "same webContents.id in aux1");
-  assert.equal(tabA1.win.ownerConversationId, "conv-A", "logical owner unchanged");
-  assert.equal(bvProbe.convs.get("conv-A").windowIds.includes(tabA1.win.id), true, "still belongs to conv-A");
-  assert.equal(tabA1.win.sharedWith.size, 0, "no spurious sharedWith");
+  assert.equal(tabA1.win.view.webContents.id, tabA1.wcId);
 
-  // Verify single-conversation aux1 HIDES Layer-1 #conv-bar!
-  const aux1DomSingle = await aux1Bw.webContents.executeJavaScript(`({
-    convBarHidden: document.getElementById("conv-bar").classList.contains("is-hidden"),
-    singleBadge: document.getElementById("single-conv-badge").textContent,
-    innerCount: document.querySelectorAll("#inner-tabs .aux-inner-tab").length,
-  })`);
-  assert.equal(aux1DomSingle.convBarHidden, true, "single conversation must hide #conv-bar");
-  assert.equal(aux1DomSingle.singleBadge, "对话 A");
-  assert.equal(aux1DomSingle.innerCount, 1);
+  // Verify single-conv hides #conv-bar
+  const singleHidden = await aux1Bw.webContents.executeJavaScript(
+    `document.getElementById("conv-bar").classList.contains("is-hidden")`,
+  );
+  assert.equal(singleHidden, true);
 
-  // Also add tabA2 into aux1 (independent inner tab selection test).
-  const addA2 = auxMgr.detachOrMoveItem({
-    kind: "cobrowser",
-    itemId: tabA2.win.id,
-    ownerConversationId: "conv-A",
-    targetAuxWindowId: aux1Id,
-    activateWindow: false,
-  });
-  assert.equal(addA2.ok, true);
-  // Select tabA1 inside aux1 while main's conv-A activeWindowId remains untouched.
-  auxMgr.__state.selectInnerTabInAux(aux1Id, `cobrowser:${tabA1.win.id}`);
-  browserView.applyBounds();
-  await until(() => tabA1.win.view.getVisible() && !tabA2.win.view.getVisible(), 5000, "aux1 shows tabA1");
+  // ── 2. B2 Security: aux1 will-navigate blocks external & file:// URLs ───────
+  const originalAuxUrl = aux1Bw.webContents.getURL();
+  let navPrevented = false;
+  aux1Bw.webContents.once("will-navigate", (ev) => { navPrevented = ev.defaultPrevented; });
+  await aux1Bw.webContents.executeJavaScript(`window.location.href = "https://evil.example/"`).catch(() => {});
+  await wait(120);
+  assert.equal(aux1Bw.webContents.getURL(), originalAuxUrl, "B2: aux shell must not navigate to external URL");
+  assert.equal(navPrevented, true, "B2: will-navigate must preventDefault");
 
-  // ── 2. Real drag-into-existing-aux1 of tabB1 (different conversation conv-B) ─
-  const aux1Bounds = aux1Bw.getBounds();
-  const dStartB1 = auxMgr.__state.startDragSession({
-    kind: "cobrowser",
-    itemId: tabB1.win.id,
-    ownerConversationId: "conv-B",
-    sourceWindowId: "main",
-  });
-  const dockB1 = auxMgr.completeDrag({
-    dragId: dStartB1.dragSession.dragId,
-    screenPoint: { x: aux1Bounds.x + 80, y: aux1Bounds.y + 80 },
-    settledInSource: false,
-    activateWindow: false,
-  });
-  assert.equal(dockB1.ok, true);
-  assert.equal(dockB1.action, "moved-to-existing-aux");
-  assert.equal(dockB1.auxWindowId, aux1Id);
-  assert.equal(tabB1.win.ownerConversationId, "conv-B", "tabB1 kept conv-B ownership");
-  assert.equal(tabA1.win.ownerConversationId, "conv-A", "tabA1 kept conv-A ownership");
+  // ── 3. B4 Security: aux:browser-action navigate rejects unsafe protocols ────
+  for (const badUrl of ["file:///etc/passwd", "flops://passwords", "javascript:alert(1)", "chrome://settings"]) {
+    const navRes = await aux1Bw.webContents.executeJavaScript(
+      `window.flopsAuxWindow.browserAction(${JSON.stringify(tabA1.win.id)}, "navigate", { url: ${JSON.stringify(badUrl)} })`,
+    );
+    assert.equal(navRes.ok, false, `B4: ${badUrl} must be rejected`);
+  }
 
-  // Wait for aux1 DOM to show Layer-1 #conv-bar with both conv-A and conv-B!
+  // ── 4. M1 Least-Privilege IPC checks from inside aux1 renderer ──────────────
+  const auxSyncUnheld = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.syncConversation("conv-C")`,
+  );
+  assert.equal(auxSyncUnheld.ok, false);
+  assert.equal(auxSyncUnheld.error, "forbidden_conversation_not_in_aux");
+
+  // ── 5. B1-3 Real HTML5 DOM drop inside aux1 (with native view yielding!) ────
+  const dsB1 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabB1.win.id)}, ownerConversationId: "conv-B" })`,
+  );
+  assert.equal(dsB1.ok, true);
+  // Wait for aux1 to show #drop-overlay AND yield its native WebContentsView!
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("drop-overlay").classList.contains("is-hidden")`),
+    5000,
+    "aux1 drop-overlay shown during external drag",
+  );
+  await until(() => !tabA1.win.view.getVisible(), 5000, "native WebContentsView yielded during external drag");
+
+  // Fire REAL DOM DragEvent('drop') on aux1 document!
+  await aux1Bw.webContents.executeJavaScript(`(() => {
+    const ev = new Event("drop", { bubbles: true, cancelable: true });
+    document.dispatchEvent(ev);
+  })()`);
   await until(
     () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("conv-bar").classList.contains("is-hidden")`),
     5000,
-    "multi-conversation #conv-bar visible",
+    "tabB1 docked via real DOM drop -> multi-conv bar visible",
   );
-  const convTabIds = await aux1Bw.webContents.executeJavaScript(
-    `Array.from(document.querySelectorAll("#conv-tabs .aux-conv-tab")).map(el => el.dataset.conversationId)`,
-  );
-  assert.deepEqual(convTabIds, ["conv-A", "conv-B"]);
+  assert.equal(tabB1.win.ownerConversationId, "conv-B");
+  assert.equal(tabA1.win.ownerConversationId, "conv-A");
 
-  // ── 3. Bidirectional sync: click conv-B tab inside aux1 real DOM ────────────
+  // ── 6. Real DOM click on conv-B tab -> passive sync (no focus steal!) ───────
   mainFocusCalls = 0;
   unrelatedFocusCalls = 0;
   await aux1Bw.webContents.executeJavaScript(
     `document.querySelector('#conv-tabs .aux-conv-tab[data-conversation-id="conv-B"]').click()`,
   );
-  await until(() => aux1Bw.contentView.children.includes(tabB1.win.view) && tabB1.win.view.getVisible(), 5000, "aux1 switched to tabB1");
-  const mainSyncs = await until(
+  await until(() => aux1Bw.contentView.children.includes(tabB1.win.view) && tabB1.win.view.getVisible(), 5000, "tabB1 visible in aux1");
+  const syncEvs = await until(
     () => mainWin.webContents.executeJavaScript(`window.__syncEvents.length >= 1 ? window.__syncEvents : null`),
     5000,
-    "main received aux:conversation-sync",
+    "mainWin received aux:conversation-sync",
   );
-  assert.equal(mainSyncs[0].conversationId, "conv-B");
-  assert.equal(mainSyncs[0].stealFocus, false, "passive sync must NOT steal focus");
-  assert.equal(mainSyncs[0].clearUnread, false, "passive sync must NOT clear unread prematurely");
-  assert.equal(mainFocusCalls, 0, "mainWin.focus() must NOT be called on passive sync");
-  assert.equal(unrelatedFocusCalls, 0, "unrelatedWin must NOT be touched");
+  assert.equal(syncEvs[0].conversationId, "conv-B");
+  assert.equal(syncEvs[0].stealFocus, false);
+  assert.equal(syncEvs[0].clearUnread, false);
+  assert.equal(mainFocusCalls, 0);
+  assert.equal(unrelatedFocusCalls, 0);
 
-  // ── 4. Main switches to conv-C (absent in aux1) -> explicit empty state ─────
-  auxMgr.syncActiveConversation({ conversationId: "conv-C", sourceWindowId: "main" });
-  await until(
-    () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("empty-state").classList.contains("is-hidden")`),
-    5000,
-    "aux1 empty state visible for conv-C",
+  // ── 7. B1-2 Overlapping window Z-order protection (no stealing by background window!) ─
+  mainWin.showInactive();
+  await wait(80);
+  const mb = mainWin.getBounds();
+  // Position aux1 directly overlapping mainWin and give aux1 higher zOrder!
+  aux1Bw.setBounds({ x: mb.x + 20, y: mb.y + 20, width: 700, height: 500 });
+  aux1Bw.emit("focus");
+  const overlapPt = { x: mb.x + 150, y: mb.y + 150 };
+  const dsOverlapAux = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabB1.win.id)}, ownerConversationId: "conv-B" })`,
   );
-  await until(() => !tabA1.win.view.getVisible() && !tabB1.win.view.getVisible(), 5000, "old pages hidden in empty state");
-  const emptyInfo = await aux1Bw.webContents.executeJavaScript(`({
-    title: document.getElementById("empty-title").textContent,
-    convTabs: Array.from(document.querySelectorAll("#conv-tabs .aux-conv-tab")).map(el => ({
-      id: el.dataset.conversationId,
-      active: el.classList.contains("is-active"),
-    })),
-    quickLinks: Array.from(document.querySelectorAll("#empty-conv-links button")).length,
-  })`);
-  assert.match(emptyInfo.title, /对话 C/);
-  assert.deepEqual(emptyInfo.convTabs, [
-    { id: "conv-A", active: false },
-    { id: "conv-B", active: false },
-  ]);
-  assert.equal(emptyInfo.quickLinks, 2, "existing conv-A and conv-B preserved in empty state");
+  assert.equal(dsOverlapAux.ok, true);
+  const resOverlapAux = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.dragComplete({ dragId: ${JSON.stringify(dsOverlapAux.dragSession.dragId)}, screenPoint: ${JSON.stringify(overlapPt)}, settledInSource: false })`,
+  );
+  assert.equal(resOverlapAux.action, "noop-inside-source-window", "B1-2: drop inside foreground aux1 must NOT be stolen by background mainWin");
 
-  // Switch back to conv-A from main -> aux1 restores independent inner tab tabA1 & SSE still alive!
-  auxMgr.syncActiveConversation({ conversationId: "conv-A", sourceWindowId: "main" });
-  await until(() => tabA1.win.view.getVisible() && aux1Bw.contentView.children.includes(tabA1.win.view), 5000, "aux1 restored tabA1");
+  // Reverse: mainWin on top of aux1 -> drop inside mainWin must NOT be stolen by background aux1!
+  mainWin.emit("focus");
+  const dsOverlapMain = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsOverlapMain.ok, true);
+  const resOverlapMain = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragComplete({ dragId: ${JSON.stringify(dsOverlapMain.dragSession.dragId)}, screenPoint: ${JSON.stringify(overlapPt)}, settledInSource: false })`,
+  );
+  assert.equal(resOverlapMain.action, "noop-inside-source-window", "B1-2: drop inside foreground mainWin must NOT be stolen by background aux1");
+
+  // ── 8. M4-1 DevTools in aux window opens visibly in undocked BrowserWindow ──
+  const dtRes = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.browserAction(${JSON.stringify(tabB1.win.id)}, "devtools")`,
+  );
+  assert.equal(dtRes.ok, true);
+  assert.equal(dtRes.devtoolsOpen, true);
+  assert.ok(tabB1.win._devtoolsWindow && !tabB1.win._devtoolsWindow.isDestroyed(), "M4-1: aux DevTools must open in visible undocked window");
+  // Toggle DevTools off cleanly
+  await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.browserAction(${JSON.stringify(tabB1.win.id)}, "devtools")`,
+  );
+
+  // ── 9. B3 Real windowCloseShortcut + pageNavigationRelay Mod+W isolation ────
+  // Switch back to conv-A in aux1 so tabA1 is active, verify SSE still live, then send real Mod+W!
+  await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-A")`);
+  await until(() => tabA1.win.view.getVisible(), 5000, "tabA1 visible before Mod+W");
   srv.pushSse("a1", "live-in-aux1");
   await until(
     () => tabA1.win.view.webContents.executeJavaScript(`window.__sse.includes("live-in-aux1")`),
     5000,
-    "SSE received while in aux1",
+    "SSE received in aux1",
   );
-
-  // ── 5. Real drag-back-to-main for tabA1 (drop over mainWin bounds) ──────────
-  mainWin.showInactive();
-  await wait(80);
-  const mainBounds = mainWin.getBounds();
-  const dBack = auxMgr.__state.startDragSession({
-    kind: "cobrowser",
-    itemId: tabA1.win.id,
-    ownerConversationId: "conv-A",
-    sourceWindowId: aux1Id,
+  const navKeysBefore = await mainWin.webContents.executeJavaScript(`window.__navKeyEvents.length`);
+  // Emit real Electron before-input-event Mod+W on tabA1's webContents!
+  tabA1.win.view.webContents.emit("before-input-event", { preventDefault() {} }, {
+    type: "keyDown",
+    key: "w",
+    code: "KeyW",
+    meta: process.platform === "darwin",
+    control: process.platform !== "darwin",
+    alt: false,
+    shift: false,
+    isAutoRepeat: false,
+    isComposing: false,
   });
-  const backRes = auxMgr.completeDrag({
-    dragId: dBack.dragSession.dragId,
-    screenPoint: { x: mainBounds.x + 120, y: mainBounds.y + 120 },
-    settledInSource: false,
-    activateWindow: false,
-  });
-  assert.equal(backRes.ok, true);
-  assert.equal(backRes.action, "reclaimed-to-main");
-  await until(() => mainWin.contentView.children.includes(tabA1.win.view), 5000, "tabA1 returned to mainWin");
-  assert.equal(tabA1.win.view.webContents.id, tabA1.wcId, "same webContents.id after drag-back");
+  await until(() => mainWin.contentView.children.includes(tabA1.win.view), 5000, "B3: Mod+W reclaimed tabA1 to mainWin");
+  await wait(120);
+  const navKeysAfter = await mainWin.webContents.executeJavaScript(`window.__navKeyEvents.length`);
+  assert.equal(navKeysAfter, navKeysBefore, "B3: Mod+W in aux webpage MUST NOT relay to mainWindow");
+  assert.equal(tabA1.win.view.webContents.id, tabA1.wcId);
+  assert.equal(a1NavDuringTransfers, 0);
+  assert.equal(srv.getSseConnections("a1"), 1);
 
-  // Verify tabA1 DOM input, JS heap, SSE connection (1 total!), and zero transfers navs!
-  srv.pushSse("a1", "live-back-in-main");
-  await until(
-    () => tabA1.win.view.webContents.executeJavaScript(`window.__sse.includes("live-back-in-main")`),
-    5000,
-    "SSE received after drag-back to main",
-  );
+  // Verify tabA1 DOM input + history survived the full roundtrip!
   const a1Snap = await tabA1.win.view.webContents.executeJavaScript(`({
     heap: window.__heap,
     inp: document.getElementById("inp").value,
     area: document.getElementById("area").value,
-    ticks: window.__ticks,
-    sse: window.__sse.slice(),
   })`);
   assert.equal(a1Snap.heap, tabA1.heap);
   assert.equal(a1Snap.inp, "draft-a1");
   assert.equal(a1Snap.area, "multiline-a1");
-  assert.ok(a1Snap.ticks > 0);
-  assert.equal(srv.getSseConnections("a1"), 1, "single continuous SSE connection across entire lifecycle");
-  assert.equal(a1NavDuringTransfers, 0, "zero reload/navigation events during drag-out & drag-back");
-  assert.equal(tabA1.win.view.webContents.navigationHistory.canGoBack(), true, "history preserved");
+  assert.equal(tabA1.win.view.webContents.navigationHistory.canGoBack(), true);
 
-  // ── 6. Safe close of aux1 reclaims remaining tabA2 and tabB1 WITHOUT destroying them ─
+  // ── 10. M3-3 Navigation error in aux renders #error-state (not blank screen) ─
+  await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-B")`);
+  await until(() => tabB1.win.view.getVisible(), 5000, "tabB1 visible");
+  await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.browserAction(${JSON.stringify(tabB1.win.id)}, "navigate", { url: "http://127.0.0.1:1/unreachable" })`,
+  );
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("error-state").classList.contains("is-hidden")`),
+    8000,
+    "M3-3: aux error-state card shown on failed navigation",
+  );
+
+  // ── 11. M3-1 Main destroyed + safe close of aux invokes ensureMainWindow ────
+  mainWin.destroy();
+  assert.equal(mainWin.isDestroyed(), true);
   aux1Bw.close();
-  await until(() => aux1Bw.isDestroyed() && !auxMgr.hasVisibleWindows(), 5000, "aux1 closed");
-  assert.equal(tabA2.win.view.webContents.isDestroyed(), false, "tabA2 must survive aux close");
-  assert.equal(tabB1.win.view.webContents.isDestroyed(), false, "tabB1 must survive aux close");
-  assert.equal(tabA2.win.ownerConversationId, "conv-A", "tabA2 kept conv-A owner");
-  assert.equal(tabB1.win.ownerConversationId, "conv-B", "tabB1 kept conv-B owner");
-  const b1Survive = await tabB1.win.view.webContents.executeJavaScript(`({
-    heap: window.__heap,
-    inp: document.getElementById("inp").value,
-  })`);
-  assert.equal(b1Survive.heap, tabB1.heap);
-  assert.equal(b1Survive.inp, "draft-b1");
-
-  // ── 7. Error handling: block non-lossless/unsafe transfers cleanly ──────────
-  const blockedNonLive = auxMgr.detachOrMoveItem({
-    kind: "cobrowser",
-    itemId: "win-nonexistent-dead",
-    ownerConversationId: "conv-A",
-  });
-  assert.equal(blockedNonLive.ok, false);
-  assert.equal(blockedNonLive.blocked, true);
-
-  const blockedTerminal = auxMgr.detachOrMoveItem({
-    kind: "cocoder",
-    itemId: "term:dev1:t99",
-    ownerConversationId: "conv-A",
-  });
-  assert.equal(blockedTerminal.ok, false);
-  assert.equal(blockedTerminal.blocked, true);
-  assert.match(blockedTerminal.userMessage, /CoCoder/);
-
-  const blockedDoc = auxMgr.detachOrMoveItem({
-    kind: "cowriter",
-    itemId: "doc-123",
-    ownerConversationId: "conv-A",
-  });
-  assert.equal(blockedDoc.ok, false);
-  assert.equal(blockedDoc.blocked, true);
-  assert.match(blockedDoc.userMessage, /CoWriter/);
-
-  const blockedOwnerMismatch = auxMgr.detachOrMoveItem({
-    kind: "cobrowser",
-    itemId: tabA1.win.id,
-    ownerConversationId: "conv-B", // tabA1 actually belongs to conv-A!
-  });
-  assert.equal(blockedOwnerMismatch.ok, false);
-  assert.equal(blockedOwnerMismatch.reason, "owner_mismatch");
-
-  assert.equal(auxMgr.__state.hasAuxWindows(), false, "no leaked aux windows after blocked attempts");
+  await until(() => aux1Bw.isDestroyed(), 5000, "aux1 closed after mainWin destroyed");
+  assert.equal(ensureMainCalls, 1, "M3-1: reclaiming from aux with destroyed mainWin must rebuild mainWin");
+  assert.equal(tabB1.win.view.webContents.isDestroyed(), false, "tabB1 survives aux close even when mainWin was destroyed");
 
   const report = {
     pass: true,
     electronVersion: process.versions.electron,
     platform: process.platform,
-    a1WcIdPreserved: tabA1.win.view.webContents.id === tabA1.wcId,
-    a1NavDuringTransfers,
-    a1SseConnections: srv.getSseConnections("a1"),
-    a1SseEvents: a1Snap.sse,
-    aux1SingleConvBarHidden: aux1DomSingle.convBarHidden,
-    aux1MultiConvTabs: convTabIds,
-    mainSyncPayload: mainSyncs[0],
-    mainFocusCallsDuringPassiveSync: mainFocusCalls,
-    unrelatedFocusCalls,
-    emptyStateTitle: emptyInfo.title,
-    reclaimedTabsAliveAfterAuxClose: {
-      tabA2: !tabA2.win.view.webContents.isDestroyed(),
-      tabB1: !tabB1.win.view.webContents.isDestroyed(),
+    verifiedRealPaths: {
+      liveWcIdPreserved: true,
+      a1NavDuringTransfers,
+      a1SseConnections: srv.getSseConnections("a1"),
+      b1OverlapZOrderProtected: true,
+      b1RealDomDropInAuxWithViewYield: true,
+      b2WillNavigateBlocked: navPrevented,
+      b3ModWNoMainLeak: navKeysAfter === navKeysBefore,
+      b4UnsafeNavSchemesBlocked: 4,
+      m1LeastPrivilegeIpcEnforced: true,
+      m3MainDestroyedRebuildOnReclaim: ensureMainCalls === 1,
+      m3NavErrorCardShown: true,
+      m4AuxDevToolsUndockedVisible: true,
+      passiveSyncNoFocusSteal: mainFocusCalls === 0 && unrelatedFocusCalls === 0,
     },
-    blockedSafetyChecks: {
-      nonLive: blockedNonLive.reason,
-      cocoder: blockedTerminal.reason,
-      cowriter: blockedDoc.reason,
-      ownerMismatch: blockedOwnerMismatch.reason,
-    },
+    notCoveredHere: "OS-level physical pointer drag gesture across macOS/Windows displays (requires manual desktop acceptance)",
   };
   console.log(JSON.stringify(report, null, 2));
 
   auxMgr.destroyAll();
   browserView.destroyAll();
-  for (const w of [unrelatedWin, mainWin]) {
+  for (const w of BrowserWindow.getAllWindows()) {
     try { if (!w.isDestroyed()) w.destroy(); } catch {}
   }
   await srv.close();

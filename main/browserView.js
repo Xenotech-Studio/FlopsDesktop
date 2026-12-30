@@ -274,7 +274,7 @@ const newtabHandoff = require('./cobrowserNewtabHandoff').createNewtabHandoff({
 });
 const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenController({
   main: () => getMainWindow(),
-  presented: win => !!presentingConvForWindow(win.id),
+  presented: win => !!presentingConvForWindow(win.id) || !!getAuxPresentation(win.id)?.visible,
   casting: win => !!win._castHosted && !!win._frameStream,
   mount: (...args) => mountPage(...args),
   layout: () => applyBounds(),
@@ -924,6 +924,15 @@ function getAuxWindowSummary(rawWid) {
     liveTitle = wc.getTitle() || win.title || "";
     loading = loading || wc.isLoading() || wc.isLoadingMainFrame();
   } catch (_e) {}
+  const navSnap = win.navigation?.snapshot?.() || null;
+  const navError = navigationOverlay(navSnap)
+    ? {
+        failed: true,
+        crashed: Boolean(navSnap?.crashed || navSnap?.state === "crashed"),
+        errorDescription: String(navSnap?.errorDescription || navSnap?.reason || navSnap?.errorCode || "页面加载失败或渲染异常"),
+        url: String(navSnap?.url || liveUrl || ""),
+      }
+    : null;
   return {
     id: win.id,
     globalId: globalWindowId(win.id),
@@ -932,7 +941,7 @@ function getAuxWindowSummary(rawWid) {
     special: win.special || "",
     localOnly: Boolean(win._localOnly),
     title: liveTitle,
-    url: navigationAddress(win.navigation?.snapshot(), liveUrl) || liveUrl,
+    url: navigationAddress(navSnap, liveUrl) || liveUrl,
     loading,
     canGoBack,
     canGoForward,
@@ -940,6 +949,7 @@ function getAuxWindowSummary(rawWid) {
     iconScopeEpoch: win._iconScopeEpoch || 0,
     iconDocSeq: win._iconDocGen || 0,
     pendingDialog: win.pendingDialog || null,
+    navigationError: navError,
     devtoolsOpen: isWindowDevToolsOpen(win),
     live: true,
   };
@@ -956,7 +966,37 @@ function isWindowAuxEligible(rawWid) {
       blockedReason: "该标签页目前没有本机存活的浏览器实例（可能处于休眠态或位于远端设备），已阻止拖出以避免重建丢失上下文。",
     };
   }
+  if (isDefaultPageWindow(win) && !win.sharedTabId) {
+    return {
+      ok: false,
+      blockedReason: "空白默认新标签页没有需要保留的网页状态，请先打开具体网址后再移入独立辅助窗口。",
+    };
+  }
   return { ok: true, summary: getAuxWindowSummary(wid) };
+}
+function resolveSafeAuxNavUrl(rawInput) {
+  const s = String(rawInput || "").trim();
+  if (!s) return { ok: false, error: "empty_url" };
+  if (typeof isInternalManagementUrl === "function" && isInternalManagementUrl(s)) {
+    return { ok: false, error: "internal_management_url_disallowed" };
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    try {
+      const parsed = new URL(s);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { ok: false, error: "disallowed_protocol" };
+      }
+      return { ok: true, url: parsed.toString() };
+    } catch (_e) {
+      return { ok: false, error: "invalid_url" };
+    }
+  }
+  // Plain host/domain or search query -> always resolve strictly to http(s).
+  if (!/\s/.test(s) && /^(localhost(?::\d+)?|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|[^/\s]+\.[^/\s]+)(\/.*)?$/i.test(s)) {
+    const scheme = /^(localhost|127\.0\.0\.1)(?::\d+)?(\/|$)/i.test(s) ? "http://" : "https://";
+    return { ok: true, url: `${scheme}${s}` };
+  }
+  return { ok: true, url: `https://www.bing.com/search?q=${encodeURIComponent(s)}` };
 }
 async function operateAuxWindow(rawWid, action, args = {}) {
   const wid = normalizeObjectId(rawWid);
@@ -968,10 +1008,24 @@ async function operateAuxWindow(rawWid, action, args = {}) {
   try {
     switch (String(action || "")) {
       case "back":
-        if (wc.navigationHistory?.canGoBack?.()) wc.navigationHistory.goBack();
+        if (wc.navigationHistory?.canGoBack?.()) {
+          grantIconProductNavigation(win, { source: "back" });
+          if (win.sharedTabId) {
+            win._sharedGestureBudget = true;
+            win._sharedGestureAt = nowMs();
+          }
+          wc.navigationHistory.goBack();
+        }
         return { ok: true };
       case "forward":
-        if (wc.navigationHistory?.canGoForward?.()) wc.navigationHistory.goForward();
+        if (wc.navigationHistory?.canGoForward?.()) {
+          grantIconProductNavigation(win, { source: "forward" });
+          if (win.sharedTabId) {
+            win._sharedGestureBudget = true;
+            win._sharedGestureAt = nowMs();
+          }
+          wc.navigationHistory.goForward();
+        }
         return { ok: true };
       case "reload":
         reloadPage(win, Boolean(args?.hard));
@@ -981,12 +1035,17 @@ async function operateAuxWindow(rawWid, action, args = {}) {
         return { ok: true };
       case "navigate": {
         const rawUrl = String(args?.url || "").trim();
-        if (!rawUrl) return { ok: false, error: "empty_url" };
-        const validated = validateNavigateArgs({ url: rawUrl });
-        if (!validated.ok) return { ok: false, error: validated.error || "invalid_url" };
-        grantIconProductNavigation(win, { source: "aux-addressbar" });
-        await requestNavigation(win, validated.url, { origin: "user" });
-        return { ok: true };
+        const checked = resolveSafeAuxNavUrl(rawUrl);
+        if (!checked.ok) return checked;
+        if (win.sharedTabId) {
+          win._sharedGestureBudget = true;
+          win._sharedGestureAt = nowMs();
+          promoteSharedDefaultWindow(win);
+          void publishSharedCanonicalFromGesture(win, checked.url);
+        }
+        grantIconProductNavigation(win, { expectedUrl: checked.url, source: "aux-addressbar" });
+        await requestNavigation(win, checked.url, { origin: "user" });
+        return { ok: true, url: checked.url };
       }
       case "devtools":
         toggleWindowDevTools(win);
@@ -1016,7 +1075,7 @@ async function operateAuxWindow(rawWid, action, args = {}) {
 function pageBounds(win, bounds, reason) {
   // Delayed ordinary mount/recovery callbacks must not cover a private surface.
   // Off-screen casting retains its own geometry and ordinary capture target.
-  if (embeddedPrivateBrowser?.blocksOrdinary() && !win._castHosted) bounds = hiddenBoundsFor(win);
+  if (embeddedPrivateBrowser?.blocksOrdinary() && !win._castHosted && !isAuxHosted(win.id)) bounds = hiddenBoundsFor(win);
   const before = win.view.getBounds();
   try { win.view.setBounds(bounds); }
   catch (error) {
@@ -1038,7 +1097,7 @@ function schedulePageRepaint(win) {
     win._repaintTimer = null;
     try {
       if (windows.get(win.id) !== win || win.view.webContents.isDestroyed() ||
-          embeddedPrivateBrowser?.blocksOrdinary() || navigationOverlay(win.navigation?.snapshot())) return;
+          (!isAuxHosted(win.id) && embeddedPrivateBrowser?.blocksOrdinary()) || navigationOverlay(win.navigation?.snapshot())) return;
       const auxPres = getAuxPresentation(win.id);
       const auxVisible = Boolean(
         auxPres &&
@@ -3041,9 +3100,10 @@ function openWindowDevTools(win) {
   if (!win || isWindowDevToolsOpen(win)) return true;
   const wc = win.view && win.view.webContents;
   const mainWin = getMainWindow();
+  const auxHosted = isAuxHosted(win.id);
   if (!wc || wc.isDestroyed()) return false;
   // 兜底：将来某版 Electron 若拿掉 setDevToolsWebContents，退回独立窗口（能用 > 好看）。
-  if (typeof wc.setDevToolsWebContents !== "function" || !mainWin) {
+  if (typeof wc.setDevToolsWebContents !== "function" || (!mainWin && !auxHosted)) {
     try {
       wc.openDevTools({ mode: "detach" });
       win._devtoolsDetached = true;
@@ -3073,6 +3133,18 @@ function openWindowDevTools(win) {
         return { action: "deny" };
       });
     } catch (_e) {}
+    if (auxHosted) {
+      const undockWin = ensureUndockWindow(win);
+      undockWin.contentView.addChildView(view);
+      const b = undockWin.getContentBounds();
+      view.setBounds({ x: 0, y: 0, width: b.width, height: b.height });
+      wc.setDevToolsWebContents(view.webContents);
+      wc.openDevTools({ mode: "detach" });
+      wireDevToolsDockBridge(win, view);
+      win._devtoolsView = view;
+      win._devtoolsDock = "undock";
+      return true;
+    }
     mainWin.contentView.addChildView(view);
     // 先摆到屏外：bounds 由随后的 applyBounds 统一给（单一出口，这里不自作主张）。
     view.setBounds({ x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: DEVTOOLS_DEFAULT_WIDTH, height: 480 });
@@ -3498,6 +3570,7 @@ function ensureShellReloadShortcut() {
 }
 
 function presentingConvForWindow(wid) {
+  if (isAuxHosted(wid)) return null;
   if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
   for (const [, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && !conv._closingIds?.has(wid) && hasArea(conv.bounds)) return conv;
@@ -3516,6 +3589,7 @@ function releasePresentedPlayback(win) {
 
 /** 与 presentingConvForWindow 同判据，但返回**对话 key**（供把选区引用路由回正在看它的那个对话的 composer）。 */
 function presentingConvKeyForWindow(wid) {
+  if (isAuxHosted(wid)) return null;
   if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
   for (const [cid, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return cid;
@@ -4620,12 +4694,14 @@ function observePresentationWindow() {
 function applyBounds() {
   observePresentationWindow();
   externalWaits.cancelUnpresented();
-  if (passkeyManager && lastWebAuthnWaiting?.windowId && !presentingConvForWindow(lastWebAuthnWaiting.windowId)) {
+  if (passkeyManager && lastWebAuthnWaiting?.windowId && !presentingConvForWindow(lastWebAuthnWaiting.windowId) && !getAuxPresentation(lastWebAuthnWaiting.windowId)?.visible) {
     passkeyManager.cancelForWindowId(lastWebAuthnWaiting.windowId, "tab_switched");
   }
   const privatePresented = embeddedPrivateBrowser?.blocksOrdinary() === true;
   if (privatePresented) {
-    for (const win of windows.values()) htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
+    for (const win of windows.values()) {
+      if (!isAuxHosted(win.id)) htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
+    }
   }
   // 外壳侧 F12 的挂钩点之三：主窗口可能是**后建的/重建的**（关掉所有窗口再从 dock 拉起来），
   // 那时 configure 早跑完了、也未必有新网页要建。applyBounds 每次显隐/切标签都会走，
@@ -5969,11 +6045,11 @@ function popupNavigationOptions({ referrer, postBody }) {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false,
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false, allowWithoutMain = false,
   sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = "", instanceId = "", iconScopeRevoked = false }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
-  if (!mainWin) throw new Error("main window not available");
+  if (!mainWin && !allowWithoutMain) throw new Error("main window not available");
 
   // window.open supplies a live guest; OpenURLFromTab (Cmd/middle click) does not.
   // Never pass BrowserWindowConstructorOptions wholesale: even an explicitly
@@ -6121,10 +6197,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // Starts at ordinary window-session creation, before the requested page is
   // bootstrapped. Private views are created by a separate module and never pass here.
   attachConsoleLog(win);
-  const externalApps = installExternalAppNavigation(wc, { getHost: getMainWindow,
+  const externalApps = installExternalAppNavigation(wc, { getHost: () => getAuxPresentation(win.id)?.hostWindow || getMainWindow(),
     getNavigation: () => win.navigation,
-    getPresentation: () => { const conv = presentingConvForWindow(win.id);
-      return conv && !win._castHosted ? { bounds: roundRect(conv.bounds), view } : null; },
+    getPresentation: () => {
+      const ap = getAuxPresentation(win.id);
+      if (ap?.visible && hasArea(ap.bounds)) return { bounds: roundRect(ap.bounds), view };
+      const conv = presentingConvForWindow(win.id);
+      return conv && !win._castHosted ? { bounds: roundRect(conv.bounds), view } : null;
+    },
     allowInternal: target => isDefaultPageWindow(win) && target === homePageUrl() });
   try {
     win.dialogs = installDialogs(wc, {
@@ -6461,6 +6541,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 navigationOptions: popupNavigationOptions(details),
                 recordHistory: win.recordHistory !== false,
                 suppressLegacySync: true,
+                allowWithoutMain: isAuxHosted(win.id),
                 iconScopeRevoked: openerIconRevoked,
               });
               recordPresentation(ownerKey, 'popup-native-created', {
@@ -6479,6 +6560,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
               // its own pointer; follow mode independently decides visibility.
               const active = origin === "agent" || !background;
               attachWindowToConv(win.ownerConversationId, child.id, { active, origin, insertAfter: globalWindowId(win.id) });
+              if (isAuxHosted(win.id)) {
+                try { auxHostBridge?.onAuxPopupCreated?.(win.id, child.id, win.ownerConversationId, { foreground: active }); } catch (_e) {}
+              }
               if (background) {
                 // OpenURLFromTab (a plain link Cmd/middle-click, unlike a
                 // target=_blank guest) makes the adopted WebContentsView
@@ -6802,6 +6886,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   if (typeof wc.setZoomMode === "function") wc.setZoomMode("isolated");
   const zoomShortcut = (direction) => {
     if (!["in", "out", "reset"].includes(direction)) return;
+    if (isAuxHosted(win.id)) {
+      try {
+        const cur = wc.getZoomFactor();
+        const next = direction === "reset" ? 1 : direction === "in" ? Math.min(3, +(cur + 0.1).toFixed(2)) : Math.max(0.25, +(cur - 0.1).toFixed(2));
+        wc.setZoomFactor(next);
+      } catch (_e) {}
+      return;
+    }
     const groupKey = presentingConvKeyForWindow(win.id);
     if (!groupKey) return;
     getMainWindow()?.webContents?.send("browser:zoom-shortcut", { groupKey, windowId: win.id, direction });
@@ -6853,11 +6945,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // before-input-event handler cannot inspect the focused DOM without an async
   // round trip (and preventing first would already break native text editing).
   win._relayPageNavigation = installPageNavigationRelay(wc, () => getMainWindow()?.webContents, {
-    shouldRelay: () => !htmlFullscreen.hostFor(win),
+    shouldRelay: () => !htmlFullscreen.hostFor(win) && !isAuxHosted(win.id),
   });
   win._relayMacWorkspaceKeys = installMacWorkspaceKeyRelay(
     wc,
-    () => getMainWindow()?.webContents,
+    () => (isAuxHosted(win.id) ? null : getMainWindow()?.webContents),
     { relayCommandD: true, relayCommandEscape: true },
   );
   win._zoomShortcut = zoomShortcut;
@@ -6871,8 +6963,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("context-menu", (_e, params) => {
     try {
       const menu = buildPageContextMenu(win, params);
-      const mainWin = getMainWindow();
-      if (menu && mainWin) menu.popup({ window: mainWin });
+      const targetWin = getAuxPresentation(win.id)?.hostWindow || getMainWindow();
+      if (menu && targetWin && !targetWin.isDestroyed()) menu.popup({ window: targetWin });
     } catch (_e2) {}
   });
 
@@ -6886,7 +6978,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   try {
     view.setVisible(false);
-    mountPage(win, mainWin, "create");
+    if (mainWin && !mainWin.isDestroyed()) mountPage(win, mainWin, "create");
     // 新加的子 view 在最顶层，会压住底部遮罩和中缝 —— 标记待重排，下一次 applyBounds 把它们提回去。
     // 中缝这条**必须**提回去：网页现在垫在它底下 2px（见 devtoolsLayout），被网页压住那条线就没了。
     cornerMasks.orderDirty = true;
@@ -13009,7 +13101,7 @@ function registerIpcHandlers(ipcMain) {
     try { origin = new URL(frame.url).origin; } catch (_) { return { success: false, reason: "forbidden" }; }
     if (!/^https?:\/\//.test(origin)) return { success: false, reason: "forbidden" };
     return externalRequests.request(raw, { windowId: win.id, documentId: win._navSeq,
-      documentUrl: frame.url, origin, conversationId: presentingConvKeyForWindow(win.id) });
+      documentUrl: frame.url, origin, conversationId: presentingConvKeyForWindow(win.id) || (isAuxHosted(win.id) ? groupKeyOf(win.ownerConversationId) : null) });
   });
   function waitIpcDocument(event) {
     const win = [...windows.values()].find(w => w.view.webContents === event.sender);
@@ -13018,7 +13110,8 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle("browser:waitForTask", (event, raw) => {
     const context = waitIpcDocument(event);
     if (!context) return { success: false, reason: "forbidden" };
-    const conversationId = presentingConvKeyForWindow(context.windowId);
+    const win = getWindow(context.windowId);
+    const conversationId = presentingConvKeyForWindow(context.windowId) || (win && isAuxHosted(win.id) ? groupKeyOf(win.ownerConversationId) : null);
     return externalWaits.request(raw, { ...context,
       conversationId: conversationId && conversationId !== GLOBAL_GROUP ? conversationId : null });
   });
@@ -13027,8 +13120,9 @@ function registerIpcHandlers(ipcMain) {
       return { success: false, reason: "invalid_params" };
     }
     const context = waitIpcDocument(event);
-    if (!context || embeddedPrivateBrowser?.blocksOrdinary()) return { success: false, reason: "forbidden" };
-    const conversationId = presentingConvKeyForWindow(context.windowId);
+    if (!context || (!isAuxHosted(context.windowId) && embeddedPrivateBrowser?.blocksOrdinary())) return { success: false, reason: "forbidden" };
+    const win = getWindow(context.windowId);
+    const conversationId = presentingConvKeyForWindow(context.windowId) || (win && isAuxHosted(win.id) ? groupKeyOf(win.ownerConversationId) : null);
     if (!conversationId || conversationId === GLOBAL_GROUP) return { success: false, reason: "no_conversation" };
     try {
       const reply = await postWait("/site-control", {
