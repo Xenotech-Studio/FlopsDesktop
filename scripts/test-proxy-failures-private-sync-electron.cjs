@@ -704,7 +704,7 @@ app.whenReady().then(async () => {
   assert.deepEqual(wireFor('/ping-late-ord-blocked'), [], 'ZERO packets escape before PROXY-A drains');
   await hammerDuringRelease(ordinary, U, '/ping-a2b-burst', () => releaseLateOrdA());
   await until(async () => proxy.publicState().blockedByRequestGate === false && (await rpc(ordinary, U)) === `PROXY 127.0.0.1:${portB}`, 'ordinary reconciled cleanly to PROXY-B after PROXY-A drained');
-  assert.equal(wireFor('/ping-a2b-burst').some(w => w.via === 'PROXY-A' || w.via === 'DIRECT'), false, 'ZERO packets to stale PROXY-A or DIRECT during A2b drain');
+  assert.equal(wireFor('/ping-a2b-burst').some(w => w.via === 'PROXY-A' || w.via === 'origin'), false, 'ZERO packets to stale PROXY-A or plaintext origin during A2b drain');
   assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-after'))[1], 'PROXY-B', 'ordinary routes cleanly to PROXY-B after drain');
 
   // 2k-2 (A3b + A3c): Ordinary PROXY-A times out -> switch to direct + revoke (and fallback fault) -> ZERO leaks to PROXY-A!
@@ -797,7 +797,7 @@ app.whenReady().then(async () => {
   assert.equal(proxy.publicState().blockedByRequestGate, true, 'A2d MUST keep blockedGate armed across account switch while Account-1 call pending');
   await hammerDuringRelease(ordinary, U, '/ping-a2d-burst', () => releaseA2d());
   await until(async () => proxy.publicState().blockedByRequestGate === false && (await rpc(ordinary, U)) === `PROXY 127.0.0.1:${portB}`, 'Account 2 reconciled cleanly to PROXY-B after Account-1 PROXY-A drained');
-  assert.equal(wireFor('/ping-a2d-burst').some(w => w.via === 'PROXY-A' || w.via === 'DIRECT'), false, 'ZERO cross-account packets to Account-1 PROXY-A or DIRECT');
+  assert.equal(wireFor('/ping-a2d-burst').some(w => w.via === 'PROXY-A' || w.via === 'origin'), false, 'ZERO cross-account packets to Account-1 PROXY-A or plaintext origin');
   assert.equal((await fetchText(ordWin.webContents, U, '/ping-a2d-after'))[1], 'PROXY-B');
   // Restore Account 1 cleanly
   preference = savedPref;
@@ -891,6 +891,44 @@ app.whenReady().then(async () => {
   assert.equal((await fetchText(freshIsoWc, U, '/ping-fresh-iso'))[1], 'PROXY-A', 'fresh private session is completely unaffected by another permanently wedged session');
   assert.equal((await privCmdFor('fresh-iso-conv', 'fresh-iso-owner', 'close', { id: freshIsoTab })).ok, true);
   await until(() => freshIsoEv.cleanup.includes('clearStorageData'), 'fresh-iso retired cleanly');
+
+  // 2k-7 (EDGE1): Late reconcile primary setProxy rejects & fallback FAIL_CLOSED succeeds ->
+  // online.syncError MUST refresh from stale timeout wording to actual apply-failed wording,
+  // AND MUST NOT mask another live session's still-pending timeout or non-timeout error!
+  assert.equal(await proxy.setMode('auto'), true);
+  let releaseEdge1Ord = null;
+  let releaseEdge1Priv = null;
+  holdOrdinarySetProxy = () => new Promise(r => { releaseEdge1Ord = r; });
+  holdBeforeSetProxy = () => new Promise(r => { releaseEdge1Priv = r; });
+  prefStatus = 'revoked';
+  const edge1Sync = await proxy.syncOnline();
+  assert.equal(edge1Sync.ok, false);
+  assert.equal(proxy.publicState().online.syncError, '代理配置下发超时，已阻断该会话未安全生效的请求');
+  // Inject fault on ordinary's late reconcile primary setProxy -> fallback FAIL_CLOSED_MANUAL_PROXY succeeds!
+  // (1st fault is consumed when the held timed-out wrapper resumes past await hold(cfg); 2nd fault hits reconcile's primary setProxy.)
+  ordinarySetProxyFaults = 2;
+  releaseEdge1Ord();
+  await until(() => proxy.publicState().applyError === 'proxy_apply_failed_fail_closed', 'EDGE1 ordinary late reconcile fell back to fail-closed');
+  assert.equal(proxy.publicState().blockedByRequestGate, false);
+  // Private session STILL has an overdue timed-out setProxy in-flight -> MUST NOT mask private timeout!
+  assert.equal(
+    proxy.publicState().online.syncError,
+    '代理配置下发超时，已阻断该会话未安全生效的请求',
+    'EDGE1 must NOT mask another live session still in timeout state',
+  );
+  // Now drain private session cleanly -> ordinary still has proxy_apply_failed_fail_closed ->
+  // online.syncError MUST refresh from stale timeout wording to actual apply-failed wording (not cleared & not stale timeout)!
+  releaseEdge1Priv();
+  await until(
+    () => latestPriv().proxy.blockedByRequestGate === false && proxy.publicState().online.syncError === '代理配置下发失败，已阻断未安全生效的请求',
+    'EDGE1 online.syncError refreshed from stale timeout wording to actual apply-failed wording once no session has pending timeout',
+  );
+  assert.equal(await rpc(ordinary, U), 'PROXY 127.0.0.1:1');
+  // Finally restore active & verify full recovery clears online.syncError cleanly
+  prefStatus = 'active';
+  assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(proxy.publicState().online.syncError, '', 'EDGE1 recovery clears online.syncError cleanly');
+  assert.equal(proxy.publicState().applyError, '');
 
   preference = { ...preference, revision: preference.revision + 1, default_route: 'direct' };
   assert.equal((await proxy.syncOnline()).ok, true);

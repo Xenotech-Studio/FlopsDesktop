@@ -102,25 +102,36 @@ function isLocalApplySyncError(msg) {
   return msg === APPLY_FAILED_SYNC_ERROR || msg === APPLY_PENDING_SYNC_ERROR;
 }
 
-function allSessionsLocallyHealthy() {
-  if (ordinaryHolder.applyError || ordinaryHolder.blockedGate || hasTimedOutInFlight(browserSession())) {
-    return false;
-  }
+function currentLocalApplySyncError() {
+  let hasTimeout = false;
+  let hasOtherError = false;
+  const inspect = (ses, holder) => {
+    if (hasTimedOutInFlight(ses) || holder.applyError === "proxy_apply_timeout_request_blocked") {
+      hasTimeout = true;
+    } else if (holder.applyError || holder.blockedGate) {
+      hasOtherError = true;
+    }
+  };
+  inspect(browserSession(), ordinaryHolder);
   for (const [ses, rec] of temporarySessions.entries()) {
     if (rec.closed) continue;
-    if (rec.applyError || rec.blockedGate || hasTimedOutInFlight(ses)) {
-      return false;
-    }
+    inspect(ses, rec);
   }
-  return true;
+  if (hasTimeout) return APPLY_PENDING_SYNC_ERROR;
+  if (hasOtherError) return APPLY_FAILED_SYNC_ERROR;
+  return "";
 }
 
-function clearLocalApplySyncErrorIfAllHealthy() {
-  if (isLocalApplySyncError(online.syncError) && allSessionsLocallyHealthy()) {
-    online.syncError = "";
-    return true;
-  }
-  return false;
+function allSessionsLocallyHealthy() {
+  return currentLocalApplySyncError() === "";
+}
+
+function reconcileLocalApplySyncError() {
+  if (!isLocalApplySyncError(online.syncError)) return false;
+  const next = currentLocalApplySyncError();
+  if (online.syncError === next) return false;
+  online.syncError = next;
+  return true;
 }
 
 function adoptRetireGate(st, nextGate) {
@@ -182,8 +193,8 @@ function scheduleLateSetProxyReconcile(ses) {
         });
         if (allSessionsLocallyHealthy()) {
           lastAuthorizedSourcesKey = authorizedSourcesKeyOf(online);
-          clearLocalApplySyncErrorIfAllHealthy();
         }
+        reconcileLocalApplySyncError();
         notify();
         notifyAllTemporarySessions();
         return;
@@ -195,13 +206,12 @@ function scheduleLateSetProxyReconcile(ses) {
           blockDuringTransition: true,
           closeConnections: true,
         });
-        const healthy = allSessionsLocallyHealthy();
-        const cleared = healthy && clearLocalApplySyncErrorIfAllHealthy();
-        if (healthy) {
+        if (allSessionsLocallyHealthy()) {
           lastAuthorizedSourcesKey = authorizedSourcesKeyOf(online);
         }
+        const syncErrChanged = reconcileLocalApplySyncError();
         try { rec.onSync?.(); } catch (_e) {}
-        if (cleared) notify();
+        if (syncErrChanged) notify();
       }
     } finally {
       try { releaseReconcileGate(); } catch (_e) {}
@@ -766,8 +776,8 @@ async function applyCurrent({ force = false, cfg = state, onlineSnapshot = onlin
   }
   if (ordinaryRes.ok && privateRes.ok) {
     lastAuthorizedSourcesKey = authorizedSourcesKeyOf(onlineSnapshot);
-    clearLocalApplySyncErrorIfAllHealthy();
   }
+  reconcileLocalApplySyncError();
   return {
     ok: ordinaryRes.ok && privateRes.ok,
     ordinaryOk: ordinaryRes.ok,
@@ -2037,7 +2047,7 @@ function updateTemporarySessionRules(ses, nextRules, { validate = null, target =
         try { rec.blockedGate(); } catch (_e) {}
         rec.blockedGate = null;
       }
-      if (clearLocalApplySyncErrorIfAllHealthy()) notify();
+      if (reconcileLocalApplySyncError()) notify();
       try { releaseTxGate(); } catch (_e) {}
       return { ok: true };
     }
@@ -2066,6 +2076,7 @@ function retireTemporarySession(ses) {
   adoptRetireGate(st, releaseRetireGate);
   try { existingBlockedGate?.(); } catch (_e) {}
   if (rec) drainHolderPreGates(rec);
+  if (reconcileLocalApplySyncError()) notify();
   return enqueueProxyTask(async () => {
     await closeSessionConnectionsSafe(ses);
     if (typeof ses?.setProxy !== "function") {
