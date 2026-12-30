@@ -1502,6 +1502,12 @@ class RuntimeService:
         # agent 自建/关闭终端（local_terminal_open / local_terminal_close）再单列一位：
         # 同上，只有带 open_session 的执行端才该被后端暴露这两个工具。
         caps.append("executor.terminal.open")
+        from ...executor.system_terminal import (
+            SYSTEM_TERMINAL_CAPABILITY,
+            system_terminal_available,
+        )
+        if system_terminal_available():
+            caps.append(SYSTEM_TERMINAL_CAPABILITY)
         caps.append("executor.portfwd.control.v1")
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
@@ -11397,6 +11403,16 @@ class RuntimeService:
                 actor_user_id=str(a.get("_actor_user_id") or ""),
             )
             return get_terminal_manager().close_session(str(a.get("term_id") or ""), owner_scope=_scope)
+        if tool_name == "local_terminal_open_in_system_app":
+            a = arguments if isinstance(arguments, dict) else {}
+            from ...executor.system_terminal import open_terminal_in_system_app
+            return open_terminal_in_system_app(
+                get_terminal_manager(),
+                term_id=str(a.get("term_id") or ""),
+                explicit_cwd=str(a.get("cwd") or ""),
+                shared_dispatch=bool(a.get("_shared_dispatch")),
+                actor_user_id=str(a.get("_actor_user_id") or ""),
+            )
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_search_files":

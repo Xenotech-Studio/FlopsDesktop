@@ -13217,6 +13217,7 @@ function ChatConversationPanel({
             treeHeaderActions={treeDrawerPinAction}
             session={session}
             sessionId={panelId}
+            localDeviceId={session?.device_id || ""}
             roots={cocoderRoots}
             devices={cocoderDevices}
             deviceLabels={cocoderDeviceLabels}
