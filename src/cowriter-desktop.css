@@ -282,6 +282,8 @@
   text-overflow: ellipsis;
   box-shadow: 0 3px 11px -5px rgb(0 0 0 / 16%), 0 10px 24px -10px rgb(0 0 0 / 19%);
   transition: background-color 140ms ease, color 140ms ease;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 html[data-theme="dark"] .cowriter-workspace-expand-capsule {
@@ -1380,6 +1382,8 @@ html[data-theme="dark"] .coplanner-detail-card {
   margin-right: auto;
   overflow: visible;
   padding: 0;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* 本元素只是布局撑条（flex:1 + margin-right:auto 把关闭/更多挤到右端），自身无外观：
@@ -3088,6 +3092,8 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-t
   gap: 8px;
   padding: 14px 12px 10px 12px;
   border-bottom: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 65%, transparent);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .cowriter-flowdoc-tree-panel-title {
@@ -3835,6 +3841,8 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-context-menu {
   width: max-content;
   max-width: 100%;
   min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
   /* 查询容器改挂到父级 .cowriter-flowdoc-tree-panel-header-slot（见其 container-type）：
      本元素自身若是容器则 contain:inline-size 会锁死其 inline 尺寸，窄屏无法 width:max-content
      收缩到刚好包住内容（灰底会溢出留白）；容器上移后本元素可自由 shrink-wrap。 */

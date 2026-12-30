@@ -447,3 +447,41 @@ test('external tree top mode-tab vertical alignment with chat status capsules is
     'centered dialog header must keep 14px top padding untouched',
   );
 });
+
+test('non-content UI chrome controls disable accidental drag text selection without blanket disabling content areas', () => {
+  const appCss = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const cowriterCss = readFileSync(new URL('../src/cowriter-desktop.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const capsulesCss = readFileSync(
+    new URL('../src/components/ConversationStatusCapsules.css', import.meta.url),
+    'utf8',
+  ).replace(/\r\n/g, '\n');
+
+  const blockHasNoSelect = (src, selector) => {
+    const idx = src.indexOf(`\n${selector} {`);
+    assert(idx >= 0, `expected standalone selector block ${selector}`);
+    const end = src.indexOf('}', idx);
+    const body = src.slice(idx, end);
+    return body.includes('user-select: none;') && body.includes('-webkit-user-select: none;');
+  };
+
+  assert(blockHasNoSelect(appCss, '.tabs'), '.tabs must disable drag selection');
+  assert(blockHasNoSelect(appCss, '.app-top-bar'), '.app-top-bar must disable drag selection');
+  assert(blockHasNoSelect(appCss, '.conversation-bar'), '.conversation-bar must disable drag selection');
+  assert(blockHasNoSelect(appCss, '.project-nav-menu'), '.project-nav-menu must disable drag selection');
+  assert(blockHasNoSelect(appCss, '.subscription-usage-ring'), '.subscription-usage-ring must disable drag selection');
+  assert(
+    appCss.includes('.subscription-usage-ring img {') &&
+      appCss.includes('-webkit-user-drag: none;'),
+    '.subscription-usage-ring img must disable drag & selection',
+  );
+
+  assert(blockHasNoSelect(cowriterCss, '.sidebar-mode-switcher'), '.sidebar-mode-switcher must disable drag selection');
+  assert(blockHasNoSelect(cowriterCss, '.cowriter-flowdoc-tree-panel-header'), '.cowriter-flowdoc-tree-panel-header must disable drag selection');
+  assert(blockHasNoSelect(cowriterCss, '.cowriter-doc-tabs'), '.cowriter-doc-tabs must disable drag selection');
+  assert(blockHasNoSelect(cowriterCss, '.cowriter-workspace-expand-capsule'), '.cowriter-workspace-expand-capsule must disable drag selection');
+  assert(blockHasNoSelect(capsulesCss, '.conversation-status-capsules'), '.conversation-status-capsules must disable drag selection');
+
+  // Guard against blanket user-select: none on body / root / chat / editor / tree body
+  assert(!/^(?:html|body|\*)\s*\{[^}]*user-select:\s*none/m.test(appCss), 'must not apply blanket user-select: none to html/body/*');
+  assert(!/\.cowriter-flowdoc-tree-panel-body\s*\{[^}]*user-select:\s*none/.test(cowriterCss), 'must not disable selection on CoWriter directory tree body');
+});

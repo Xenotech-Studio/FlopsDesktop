@@ -35,6 +35,8 @@
   inset: 0 calc(var(--status-right) - var(--status-ink-right)) auto calc(var(--status-left) - var(--status-ink-left));
   height: var(--status-row-height);
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .conversation-status-capsule-track {
