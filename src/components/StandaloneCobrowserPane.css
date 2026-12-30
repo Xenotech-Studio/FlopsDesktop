@@ -156,25 +156,3 @@
   color: var(--text-secondary, #52525b);
   text-align: center;
 }
-
-.login-browser-entry {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
-}
-
-.login-browser-entry__label {
-  margin: 0 0 8px;
-  font-size: 12px;
-  color: var(--text-secondary, #6b7280);
-}
-
-.login-browser-entry__form {
-  display: flex;
-  gap: 8px;
-}
-
-.login-browser-entry__input {
-  flex: 1 1 auto;
-  min-width: 0;
-}

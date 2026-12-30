@@ -171,6 +171,13 @@ test('openExternal self-loop guard triggers ONLY on macOS when FlopsDesktop is t
 test('logged-in top capsule removes browser button and reuses Settings > 桌面偏好 > 工具与诊断 secondary entry', async () => {
   const indexSrc = fs.readFileSync(path.resolve(__dirname, '../src/index.js'), 'utf8');
   const settingsSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/SettingsTab.jsx'), 'utf8');
+  const loginSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/LoginForm.jsx'), 'utf8');
+
+  // LoginForm must not display the pre-login standalone browser prompt/entry.
+  assert.equal(loginSrc.includes('或直接使用内建浏览器'), false);
+  assert.equal(loginSrc.includes('login-browser-entry'), false);
+  assert.equal(loginSrc.includes('onOpenLocalBrowser'), false);
+  assert.equal(indexSrc.includes('onOpenLocalBrowser='), false);
 
   // Top main navigation capsule must contain ONLY Chat and 设置 (no browser button or selectMainTab("browser")).
   const mainModeStart = indexSrc.indexOf('<div className="main-mode-bar">');

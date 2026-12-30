@@ -4215,7 +4215,6 @@ function App() {
               onSubmit={handleLogin}
               loginError={error}
               loginDiagnostic={loginDiagnostic}
-              onOpenLocalBrowser={openLocalBrowserUrl}
             />
           ) : null}
 
