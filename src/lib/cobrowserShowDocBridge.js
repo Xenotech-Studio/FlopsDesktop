@@ -49,6 +49,63 @@ export function getCobrowserShowDocHost(conversationId) {
   return fallback;
 }
 
+/**
+ * Resolve a webpage `showDocument` path on `deviceId` against `roots` for that device.
+ * Used at conversation level (`ChatConversationPanel`) so `showDocument` works identically
+ * even when `CobrowserPane` is unmounted (S4 / 2nd consecutive call after switching to Cocoder).
+ */
+export async function resolveCobrowserShowDocPath({
+  deviceId,
+  localDeviceId = "",
+  conversationId = "",
+  path: targetPath,
+  roots = [],
+  browser = null,
+  statFile = null,
+  isPathWithinRoot = null,
+} = {}) {
+  const dev = String(deviceId || "").trim();
+  const p = String(targetPath || "").trim();
+  if (!dev || !p) return { ok: false, exists: false, kind: null, realPath: p, matchedRoot: null, openPath: "" };
+  const devRoots = (Array.isArray(roots) ? roots : [])
+    .filter((r) => r && r.deviceId === dev && r.path)
+    .map((r) => String(r.path));
+  if (dev === String(localDeviceId || "").trim() && browser && typeof browser.command === "function") {
+    try {
+      const res = await browser.command("showdoc.resolve", { path: p, roots: devRoots }, conversationId);
+      const r = res && res.ok && res.result ? res.result : res;
+      if (r && r.ok !== false && typeof r.exists === "boolean") return r;
+    } catch (_e) {}
+  }
+  let exists = false;
+  let kind = null;
+  if (typeof statFile === "function") {
+    try {
+      await statFile({ deviceId: dev, path: p });
+      exists = true;
+      kind = "file";
+    } catch (e) {
+      const msg = String((e && e.message) || e || "");
+      if (/not a file/i.test(msg)) {
+        exists = true;
+        kind = "dir";
+      }
+    }
+  }
+  const matched = typeof isPathWithinRoot === "function"
+    ? devRoots.find((rp) => isPathWithinRoot(p, rp)) || null
+    : null;
+  return {
+    ok: true,
+    exists,
+    kind,
+    realPath: p,
+    matchedRoot: matched ? { path: matched, realPath: matched } : null,
+    openPath: matched ? p : "",
+    degraded: true,
+  };
+}
+
 export function buildSelectionQuoteRef(payload, formatTitle = (s) => s) {
   if (!payload || typeof payload !== "object") return null;
   const wid = String(payload.window_id || "").trim();

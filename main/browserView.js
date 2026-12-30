@@ -9030,13 +9030,19 @@ async function onShowDocumentRequest(req, u, win) {
 function abortShowDocument(win, reason) {
   const p = win && win.pendingShowDocument;
   if (!p) return;
-  const entry = dialogWaiters.get(p.requestId);
+  const reqId = p.requestId;
+  const entry = dialogWaiters.get(reqId);
   if (entry) {
     try {
       entry.finish(false, { reason: reason || "aborted", expose: true });
     } catch (_e) {}
   } else {
     win.pendingShowDocument = null;
+  }
+  if (isAuxHosted(win.id)) {
+    try {
+      auxHostBridge?.onShowDocumentAborted?.(win.id, groupKeyOf(win.ownerConversationId), reqId);
+    } catch (_e) {}
   }
 }
 
@@ -13154,8 +13160,10 @@ function registerIpcHandlers(ipcMain) {
     if (event.senderFrame !== event.sender.mainFrame || (!isMainOrChrome && !callerAuxId)) return null;
     if (callerAuxId && payload && typeof payload === 'object' && payload.windowId) {
       const reqWid = normalizeObjectId(payload.windowId);
-      const auxPres = reqWid ? getAuxPresentation(reqWid) : null;
-      if (!auxPres || auxPres.auxWindowId !== callerAuxId) return null;
+      // R2: check hosting aux window (covers both active AND inactive tabs in callerAuxId),
+      // while strictly blocking cross-aux or main-hosted favicon queries.
+      const hostAuxId = reqWid ? (auxHostBridge?.getHostAuxId?.(reqWid) || "") : "";
+      if (!hostAuxId || hostAuxId !== callerAuxId) return null;
     }
     if (payload && typeof payload === 'object' && payload.windowId && payload.docSeq != null && !payload.cacheOnly && payload.action !== 'commit') {
       const targetId = normalizeObjectId(payload.windowId);

@@ -57,7 +57,6 @@ import {
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
 import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
-import { registerCobrowserShowDocHost } from "../lib/cobrowserShowDocBridge.js";
 
 let relayTimingSequence = 0;
 
@@ -1196,12 +1195,10 @@ function OrdinaryCobrowserPane({
     const epoch = conversationEpochRef.current;
     setLocalMainSharedOverrideId("");
     setActiveId(reclaimedLocalId, epoch);
-    if (!paneActiveRef.current) {
-      if (typeof onLocalRestoreFromAuxRef.current === "function") {
-        onLocalRestoreFromAuxRef.current();
-      } else if (typeof onSelectLayoutModeRef.current === "function") {
-        onSelectLayoutModeRef.current("cobrowser");
-      }
+    // R4: never call onSelectLayoutMode("cobrowser") (which mutates server cowriter_layout
+    // and hijacks unrelated/background modes). Only invoke purely-local restore callback.
+    if (!paneActiveRef.current && typeof onLocalRestoreFromAuxRef.current === "function") {
+      onLocalRestoreFromAuxRef.current({ activateInMain: true });
     }
     const localTab = (tabsForAuxReclaimRef.current || []).find((tab) => tab && tab.id === reclaimedLocalId);
     if (localTab?.sharedTabId && typeof syncPendingSharedSelectionRef.current === "function") {
@@ -4954,20 +4951,6 @@ function OrdinaryCobrowserPane({
   showDocDevicesRef.current = devices;
   const showDocTargetRef = useRef(targetDeviceId);
   showDocTargetRef.current = targetDeviceId;
-
-  // Register this conversation's onShowDocument host so aux-window approved showDocument requests
-  // can hand off cleanly to C1 while CobrowserPane is mounted.
-  useEffect(() => {
-    if (typeof onShowDocument !== "function") return undefined;
-    return registerCobrowserShowDocHost(myGroupKey, {
-      isActive: () => Boolean(paneActiveRef.current),
-      getRoots: () => showDocRootsRef.current || [],
-      getDevices: () => showDocDevicesRef.current || [],
-      getLocalDeviceId: () => localDeviceId,
-      resolvePath: (dev, p) => resolveShowDocPath(dev, p),
-      onShowDocument: (payload) => onShowDocumentRef.current?.(payload),
-    });
-  }, [myGroupKey, onShowDocument, localDeviceId]);
 
   /** showdoc.* 两条命令的出口：与其它命令一样先走中继（本机远端一视同仁）；**本机**且中继没成时退回
    *  Electron 直连 IPC（browser.command → 同一个 execCommand）。中继会没成的现实原因：本机执行端 python_core

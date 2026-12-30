@@ -152,6 +152,7 @@ import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootMod
 // core CocoderPane 不再自 import 左区模式胶囊（宿主 chrome，含全部 sidebar 模式），由宿主注入。
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
+import { registerCobrowserShowDocHost, resolveCobrowserShowDocPath } from "../lib/cobrowserShowDocBridge.js";
 import {
   formatCocoderOpenErrorMessage,
   isUnknownStatToolError,
@@ -1720,7 +1721,7 @@ function ChatConversationPanel({
     open: id => handleOpenSubagentView({ sessionId: id, agentType: "flops" }),
   }), [coreApi, panelId, handleOpenSubagentView, subagentMetadataCapability]);
   const { beginRef: beginComposerRef, insertRef: insertRefIntoComposer } = useComposerReferences({
-    composerRef, recordsRef: refDataByKeyRef, scope: panelId, formatTitle: truncateMentionTitle,
+    composerRef, recordsRef: refDataByKeyRef, scope: panelId, formatTitle: truncateMentionTitle, isActive,
   });
   /** Cocoder 代码区 Cmd+L：选中片段 → local_file_lines 引用（excerpt，直接嵌内容）插入 composer。 */
   const insertCocoderSelectionRef = useCallback(
@@ -2270,6 +2271,11 @@ function ChatConversationPanel({
   /** Cobrowser（内建浏览器左栏）：该对话是否已开过浏览器工作区（无“打开项”概念，用布尔即可）。
    *  为 true 才进模式切换器/回退候选；标签隔离在主进程按 conversationId 分组（Phase 3）。 */
   const [cobrowserOpen, setCobrowserOpen] = useState(false);
+  /** Purely local display-layer collapse when all CoBrowser tabs of this conversation are
+   *  currently hosted in auxiliary windows (never mutates server cowriter_layout). */
+  const [cobrowserLocallyCollapsedConvId, setCobrowserLocallyCollapsedConvId] = useState("");
+  const cobrowserLocallyCollapsed = Boolean(panelId && cobrowserLocallyCollapsedConvId === String(panelId));
+  const cobrowserLocalCollapseReturnRef = useRef(null);
   /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，进入 coplanner 时自动选中。
    *  仅当尚未打开任何项目时才回填，避免覆盖用户手动打开/切换的多项目状态。
    *  注：这是「单项目」回退恢复（服务端 flowtask_project_id 仅存 active）。刷新后完整的多项目打开列表
@@ -3121,9 +3127,9 @@ function ChatConversationPanel({
     if (cowriterOpenDocIds.length > 0) modes.push("cowriter");
     if (coplannerOpenProjectIds.length > 0) modes.push("coplanner");
     if (cocoderOpenProjectIds.length > 0) modes.push("cocoder");
-    if (cobrowserOpen) modes.push("cobrowser");
+    if (cobrowserOpen && !cobrowserLocallyCollapsed) modes.push("cobrowser");
     return modes;
-  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length, cobrowserOpen]);
+  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length, cobrowserOpen, cobrowserLocallyCollapsed]);
   /** ⌘⇧←→ 的扁平列表只收「当前有打开项」的 mode，与切换器胶囊显示的那几格严格一致：
    *  眼睛看不到的模式就不该按得进去。当集合用，顺序以 WORKSPACE_FLAT_MODES 为准。 */
   const activeLeftPaneModesRef = useRef(activeLeftPaneModes);
@@ -4800,6 +4806,8 @@ function ChatConversationPanel({
   const handleOpenCobrowserFromComposer = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
+    setCobrowserLocallyCollapsedConvId("");
+    cobrowserLocalCollapseReturnRef.current = null;
     setWorkspaceMinimized(false);
     setCobrowserOpen(true);
     setChatLayoutMode("cobrowser");
@@ -4883,6 +4891,8 @@ function ChatConversationPanel({
       (previous === "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) ||
       (previous === "cocoder" && cocoderOpenProjectIdsRef.current.length > 0);
     const next = available ? previous : pickFallbackLayoutMode("cobrowser");
+    setCobrowserLocallyCollapsedConvId("");
+    cobrowserLocalCollapseReturnRef.current = null;
     setCobrowserOpen(false);
     setChatLayoutMode(next);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
@@ -4895,6 +4905,62 @@ function ChatConversationPanel({
       })();
     }
   }, [panelId, pickFallbackLayoutMode]);
+
+  /** Purely local collapse when every CoBrowser tab in this conversation moved to an aux window:
+   *  preserves other collaborative editors (CoWriter/CoPlanner/CoCoder) and NEVER writes server layout. */
+  const localCollapseCobrowserEmpty = useCallback(
+    ({ fallbackMode = null } = {}) => {
+      const cid = String(panelId || "").trim();
+      if (!cid) return;
+      setCobrowserLocallyCollapsedConvId(cid);
+      if (chatLayoutModeRef.current === "cobrowser") {
+        const next = fallbackMode || pickFallbackLayoutMode("cobrowser");
+        cobrowserLocalCollapseReturnRef.current = { convId: cid, switchedTo: next };
+        setChatLayoutMode(next);
+      }
+    },
+    [panelId, pickFallbackLayoutMode],
+  );
+
+  /** Purely local restore when a CoBrowser tab for this conversation is reclaimed from an aux window:
+   *  never writes server cowriter_layout and never hijacks a background conversation or an explicitly
+   *  switched editor mode. */
+  const localRestoreCobrowserFromAux = useCallback(
+    ({ activateInMain = false } = {}) => {
+      const cid = String(panelId || "").trim();
+      if (!cid) return;
+      const autoReturn = cobrowserLocalCollapseReturnRef.current;
+      cobrowserLocalCollapseReturnRef.current = null;
+      setCobrowserLocallyCollapsedConvId((prev) => (prev === cid ? "" : prev));
+      setCobrowserOpen(true);
+      if (!isActiveRef.current) return;
+      const curMode = chatLayoutModeRef.current;
+      const canLocallyShowBrowser =
+        curMode === "cobrowser" ||
+        curMode === "default" ||
+        (autoReturn && autoReturn.convId === cid && curMode === autoReturn.switchedTo);
+      if (activateInMain && canLocallyShowBrowser) {
+        setWorkspaceMinimized(false);
+        if (curMode !== "cobrowser") setChatLayoutMode("cobrowser");
+      }
+    },
+    [panelId, setWorkspaceMinimized],
+  );
+
+  useEffect(() => {
+    const auxApi = typeof window !== "undefined" ? window.flopsCore?.auxWorkspace : null;
+    const cid = String(panelId || "").trim();
+    if (!cid || !auxApi || typeof auxApi.onGlobalState !== "function") return undefined;
+    return auxApi.onGlobalState((st) => {
+      if (!st || !Array.isArray(st.reclaimedItems) || st.reclaimedItems.length === 0) return;
+      const hit = st.reclaimedItems.some(
+        (item) => item && item.kind === "cobrowser" && item.ownerConversationId === cid,
+      );
+      if (hit) {
+        localRestoreCobrowserFromAux({ activateInMain: Boolean(st.activateInMain) });
+      }
+    });
+  }, [panelId, localRestoreCobrowserFromAux]);
 
   /* 会话面板卸载时**不再销毁**本对话的浏览器窗口。
    *
@@ -5479,6 +5545,8 @@ function ChatConversationPanel({
         return;
       }
       if (next !== "cowriter" && next !== "coplanner" && next !== "cocoder" && next !== "cobrowser") return;
+      cobrowserLocalCollapseReturnRef.current = null;
+      if (next === "cobrowser") setCobrowserLocallyCollapsedConvId("");
       setWorkspaceMinimized(false);
       setChatLayoutMode((prev) => (prev === next ? prev : next));
       const cid = String(panelId || "").trim();
@@ -6028,6 +6096,45 @@ function ChatConversationPanel({
       },
     );
   }, [cocoderRoots, cocoderOpenAfterRoot, openCocoderTarget, settleCocoderWorkspacePick, showCocoderRefToast]);
+  /** Conversation-level CoBrowser showDocument host (survives S4 mode switches & repeated calls B2-a,
+   *  and reflects real conversation panel `isActive` even when CoBrowser left-pane is locally collapsed R3). */
+  const cocoderDevicesForShowDocRef = useRef(cocoderDevices);
+  cocoderDevicesForShowDocRef.current = cocoderDevices;
+  const onCobrowserShowDocumentRef = useRef(onCobrowserShowDocument);
+  onCobrowserShowDocumentRef.current = onCobrowserShowDocument;
+  const settleCocoderWorkspacePickRef = useRef(settleCocoderWorkspacePick);
+  settleCocoderWorkspacePickRef.current = settleCocoderWorkspacePick;
+  const showDocSessionRef = useRef(session);
+  showDocSessionRef.current = session;
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid) return undefined;
+    return registerCobrowserShowDocHost(cid, {
+      isActive: () => Boolean(isActiveRef.current),
+      getRoots: () => cocoderRootsRef.current || [],
+      getDevices: () => cocoderDevicesForShowDocRef.current || [],
+      getLocalDeviceId: () => String(showDocSessionRef.current?.device_id || "").trim(),
+      resolvePath: (dev, targetPath) =>
+        resolveCobrowserShowDocPath({
+          deviceId: dev,
+          localDeviceId: String(showDocSessionRef.current?.device_id || "").trim(),
+          conversationId: cid,
+          path: targetPath,
+          roots: cocoderRootsRef.current || [],
+          browser: typeof window !== "undefined" ? window.flopsCore?.browser : null,
+          statFile: ({ deviceId, path }) =>
+            cocoderStatFile({ session: showDocSessionRef.current, deviceId, path }),
+          isPathWithinRoot,
+        }),
+      onShowDocument: (payload) => onCobrowserShowDocumentRef.current?.(payload),
+      cancelShowDocumentPick: () => {
+        if (cobrowserShowDocResolveRef.current) {
+          settleCocoderWorkspacePickRef.current?.({ success: false, reason: "cancelled" });
+        }
+      },
+    });
+  }, [panelId]);
+
   /** tab 右键菜单开关：切换「自动在文件树中定位」对话级偏好。 */
   const toggleCocoderAutoSelectInTree = useCallback(() => setCocoderAutoSelectInTree((v) => !v), []);
 
@@ -10677,7 +10784,7 @@ function ChatConversationPanel({
     !workspaceMinimized && chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
   // cobrowser：mode 命中且已完成顶层 bootLoading 才挂载（boot 骨架期不提前露出原生 WebContentsView）。
   const cobrowserVisible =
-    !bootLoading && !workspaceMinimized && chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
+    !bootLoading && !workspaceMinimized && !cobrowserLocallyCollapsed && chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
 
   // 多态互斥：任一 mode 命中即左侧分栏可见（几何数学对各态通用，仅内容组件不同）
   // Keep the folded editor mounted to preserve its in-memory content and viewport.
@@ -12363,6 +12470,8 @@ function ChatConversationPanel({
             onNavStateChange={onCobrowserNavStateChange}
             cocoderRoots={cocoderRoots}
             onShowDocument={onCobrowserShowDocument}
+            onLocalCollapseEmpty={localCollapseCobrowserEmpty}
+            onLocalRestoreFromAux={localRestoreCobrowserFromAux}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

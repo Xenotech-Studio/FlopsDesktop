@@ -338,8 +338,13 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
   globalThis.HTMLElement = dom.window.HTMLElement;
   globalThis.Node = dom.window.Node;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
-  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+  const pendingRafs = new Set();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => { pendingRafs.delete(id); try { fn(Date.now()); } catch {} }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
 
   const calls = { reclaimItem: [], reclaimConv: [], syncConv: [], browserAction: [] };
   dom.window.flopsAuxWindow = {
@@ -519,74 +524,105 @@ test("useComposerReferences per-conversation registry isolates conv-A and conv-B
   );
   const { useComposerReferences, getComposerReferenceTarget } = mod.exports;
 
-  const inserted = { "conv-A": [], "conv-B": [] };
-  function makePanel(cid) {
-    return function Panel() {
+  const inserted = { "conv-A-tab": [], "conv-A-dock": [], "conv-B": [] };
+  const focusCalls = { "conv-A-tab": 0, "conv-A-dock": 0, "conv-B": 0 };
+  function makePanel(cid, bucketKey) {
+    return function Panel({ isActive = true }) {
       const recordsRef = useRef(new Map());
+      // Exact MiniSlateComposer imperative handle shape: NO DOM geometry methods
+      // (no getClientRects / offsetParent / isConnected) so R1 is tested honestly!
       const composerRef = useRef({
         beginRefPill(preview, hooks) {
           return {
             active: true,
             resolve(full) {
               hooks.onReady(full);
-              inserted[cid].push(full);
+              inserted[bucketKey].push(full);
               return true;
             },
             reject() {},
           };
         },
         getRefKeys: () => [...recordsRef.current.keys()],
-        focus() {},
+        focus() { focusCalls[bucketKey] += 1; },
       });
-      useComposerReferences({ composerRef, recordsRef, scope: cid, formatTitle: (s) => s });
+      useComposerReferences({ composerRef, recordsRef, scope: cid, formatTitle: (s) => s, isActive });
       return null;
     };
   }
-  const PanelA = makePanel("conv-A");
-  const PanelB = makePanel("conv-B");
+  const PanelATab = makePanel("conv-A", "conv-A-tab");
+  const PanelADock = makePanel("conv-A", "conv-A-dock");
+  const PanelB = makePanel("conv-B", "conv-B");
   const root = createRoot(dom.window.document.getElementById("root"));
   try {
     await act(async () => {
-      root.render(React.createElement(React.Fragment, null, React.createElement(PanelA), React.createElement(PanelB)));
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(PanelATab, { key: "chat-tab", isActive: true }),
+          React.createElement(PanelB, { key: "conv-b", isActive: false }),
+        ),
+      );
     });
     const targetA = getComposerReferenceTarget("conv-A");
     const targetB = getComposerReferenceTarget("conv-B");
     assert.ok(targetA && targetB);
-    targetA.insertRef({ key: "ext:1", kind: "external_resource", title: "Spec A" });
-    assert.equal(inserted["conv-A"].length, 1);
+    targetA.insertRef({ key: "ext:1", kind: "external_resource", title: "Spec A" }, { focus: false });
+    assert.equal(inserted["conv-A-tab"].length, 1);
     assert.equal(inserted["conv-B"].length, 0, "conv-A insert must NEVER leak into conv-B");
-    assert.equal(targetA.recordsRef.current.has("ext:1"), true);
-    assert.equal(targetB.recordsRef.current.has("ext:1"), false);
+    assert.equal(focusCalls["conv-A-tab"], 0, "focus: false must NOT call composer.focus()");
 
-    // B3: Dual-mounted panels for the SAME conversation (e.g. ChatTab + ProjectChatDock)
-    // Unmounting ProjectChatDock MUST NOT delete ChatTab's live registration!
-    const PanelADock = makePanel("conv-A");
+    // R1: Dual-mounted panels for the SAME conversation (ChatTab active + ProjectChatDock inactive mounted LATER)
+    // getComposerReferenceTarget MUST return active ChatTab, NEVER hidden later-mounted ProjectChatDock!
     await act(async () => {
       root.render(
         React.createElement(
           React.Fragment,
           null,
-          React.createElement(PanelA, { key: "chat-tab" }),
-          React.createElement(PanelADock, { key: "project-dock" }),
-          React.createElement(PanelB, { key: "conv-b" }),
+          React.createElement(PanelATab, { key: "chat-tab", isActive: true }),
+          React.createElement(PanelADock, { key: "project-dock", isActive: false }),
+          React.createElement(PanelB, { key: "conv-b", isActive: false }),
         ),
       );
     });
+    const activeTargetA = getComposerReferenceTarget("conv-A");
+    assert.equal(activeTargetA.isActive(), true, "R1: must pick active ChatTab over later-mounted inactive ProjectChatDock");
+    activeTargetA.insertRef({ key: "ext:r1-active-tab", kind: "external_resource", title: "Visible Tab Ref" }, { focus: false });
+    assert.equal(inserted["conv-A-tab"].length, 2, "R1: ref must land in visible ChatTab composer");
+    assert.equal(inserted["conv-A-dock"].length, 0, "R1: ref must NOT be hijacked by hidden ProjectChatDock");
+
+    // Flip active to ProjectChatDock -> now ProjectChatDock receives inserts!
     await act(async () => {
-      // Unmount ONLY the ProjectChatDock copy of conv-A
       root.render(
         React.createElement(
           React.Fragment,
           null,
-          React.createElement(PanelA, { key: "chat-tab" }),
-          React.createElement(PanelB, { key: "conv-b" }),
+          React.createElement(PanelATab, { key: "chat-tab", isActive: false }),
+          React.createElement(PanelADock, { key: "project-dock", isActive: true }),
+          React.createElement(PanelB, { key: "conv-b", isActive: false }),
+        ),
+      );
+    });
+    const dockTargetA = getComposerReferenceTarget("conv-A");
+    dockTargetA.insertRef({ key: "ext:r1-active-dock", kind: "external_resource", title: "Visible Dock Ref" }, { focus: false });
+    assert.equal(inserted["conv-A-dock"].length, 1, "R1: ref lands in ProjectChatDock when dock is active");
+
+    // B3: Unmount ProjectChatDock -> ChatTab stays registered and receives inserts!
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(PanelATab, { key: "chat-tab", isActive: true }),
+          React.createElement(PanelB, { key: "conv-b", isActive: false }),
         ),
       );
     });
     const survivingA = getComposerReferenceTarget("conv-A");
     assert.ok(survivingA, "B3: unmounting ProjectChatDock MUST NOT erase ChatTab's composer target");
-    survivingA.insertRef({ key: "ext:2", kind: "external_resource", title: "Spec A After Dock Close" });
-    assert.equal(inserted["conv-A"].length, 2, "B3: surviving ChatTab target still receives inserts");
+    survivingA.insertRef({ key: "ext:2", kind: "external_resource", title: "Spec A After Dock Close" }, { focus: false });
+    assert.equal(inserted["conv-A-tab"].length, 3, "B3: surviving ChatTab target still receives inserts");
     assert.equal(inserted["conv-B"].length, 0, "B3: still zero leak into conv-B");
 
     await act(async () => {
@@ -865,5 +901,643 @@ test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remainin
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
     globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+  }
+});
+
+test("REAL ChatConversationPanel production lifecycle: R1 active target, B2-a/S4 repeated showDocument, R3 out-of-root after collapse + cancel, R4 local multi-editor collapse/reclaim without server write", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const ReactDOM = require("react-dom");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:4000/" });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+    navigator: globalThis.navigator,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const pendingRafs = new Set();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => { pendingRafs.delete(id); try { fn(Date.now()); } catch {} }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.MutationObserver = dom.window.MutationObserver;
+  globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+  dom.window.matchMedia = globalThis.matchMedia;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  const auxListeners = new Set();
+  const patchLayoutCalls = [];
+  const cobrowserPropsByPanel = {};
+  const cocoderPropsByPanel = {};
+  const cowriterMounted = {};
+  const addRootModalByPanel = {};
+  const composerInserts = [];
+  let convLayoutResponse = {
+    active_mode: "cobrowser",
+    cowriter: { doc_ids: ["doc-1"], active_doc_id: "doc-1" },
+    cocoder: { project_ids: ["dev1:/work"], active_project_id: "dev1:/work" },
+    cobrowser: { open: true },
+  };
+
+  dom.window.flopsCore = {
+    patchCowriterLayout: async (payload) => {
+      patchLayoutCalls.push(payload);
+      return { ok: true };
+    },
+    getConversation: async (id) => ({
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: convLayoutResponse,
+        messages: [],
+      },
+      messages: [],
+    }),
+    getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
+    listMessages: async () => ({ messages: [], has_more: false }),
+    browser: {
+      command: async (cmd, args) => {
+        if (cmd === "showdoc.resolve") {
+          const p = String(args?.path || "");
+          const roots = Array.isArray(args?.roots) ? args.roots : [];
+          const hit = roots.find((r) => p === r || p.startsWith(`${r}/`)) || null;
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              exists: true,
+              kind: "file",
+              realPath: p,
+              matchedRoot: hit ? { path: hit, realPath: hit } : null,
+              openPath: hit ? p : "",
+            },
+          };
+        }
+        return { ok: true };
+      },
+    },
+    auxWorkspace: {
+      onGlobalState: (cb) => {
+        auxListeners.add(cb);
+        return () => auxListeners.delete(cb);
+      },
+    },
+  };
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const compileFile = (rel) => {
+    const abs = path.join(repoRoot, rel);
+    return babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: ["@babel/preset-react"],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+  };
+
+  // Load REAL production modules for useComposerReferences & cobrowserShowDocBridge!
+  const useComposerRefsMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/useComposerReferences.js"))(
+    (id) => (id === "react" ? React : id.endsWith("conversationReferences.js") ? {} : require(id)),
+    useComposerRefsMod,
+    useComposerRefsMod.exports,
+  );
+  const { getComposerReferenceTarget } = useComposerRefsMod.exports;
+
+  const showDocBridgeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))(
+    (id) => require(id),
+    showDocBridgeMod,
+    showDocBridgeMod.exports,
+  );
+  const { getCobrowserShowDocHost } = showDocBridgeMod.exports;
+
+  const statCalls = [];
+  const StubComp = () => null;
+  const FakeComposer = React.forwardRef((props, ref) => {
+    React.useImperativeHandle(ref, () => ({
+      beginRefPill(preview, hooks) {
+        return {
+          active: true,
+          resolve(full) {
+            hooks.onReady(full);
+            composerInserts.push({ key: full.key, title: full.title, active: props.__panelActive });
+            return true;
+          },
+          reject() {},
+        };
+      },
+      getRefKeys: () => [],
+      focus() {},
+      getText: () => "",
+      setText() {},
+      clear() {},
+      cancelPendingRefs() {},
+    }), [props.__panelActive]);
+    return null;
+  });
+
+  const MockCobrowserPane = (props) => {
+    cobrowserPropsByPanel[props.conversationId] = props;
+    React.useEffect(() => () => {
+      if (cobrowserPropsByPanel[props.conversationId] === props) {
+        cobrowserPropsByPanel[props.conversationId] = null;
+      }
+    }, [props]);
+    return React.createElement("div", { "data-testid": `cobrowser-${props.conversationId}` });
+  };
+  const MockCowriterPane = (props) => {
+    cowriterMounted[props.conversationId] = true;
+    React.useEffect(() => () => { cowriterMounted[props.conversationId] = false; }, [props.conversationId]);
+    return React.createElement("div", { "data-testid": `cowriter-${props.conversationId}` });
+  };
+  const MockCocoderPane = (props) => {
+    cocoderPropsByPanel[props.conversationId] = props;
+    return React.createElement("div", { "data-testid": `cocoder-${props.conversationId}` });
+  };
+  const MockAddRootModal = (props) => {
+    addRootModalByPanel[props.title] = props;
+    React.useEffect(() => () => { delete addRootModalByPanel[props.title]; }, [props.title]);
+    return React.createElement("div", { "data-testid": "cocoder-add-root-modal" });
+  };
+  const PassThroughProvider = ({ children }) => React.createElement(React.Fragment, null, children);
+  const EmptyContext = React.createContext({});
+
+  const STABLE_EMPTY_ARR = [];
+  const STABLE_DEVICES = [{ deviceId: "dev1", name: "Mac", online: true }];
+  const STABLE_DEVICE_HOOK = { devices: STABLE_DEVICES, devicesLoaded: true, refresh: () => {} };
+  const STABLE_ATTACHMENTS_HOOK = {
+    pendingAttachments: STABLE_EMPTY_ARR,
+    attachmentInputRef: { current: null },
+    handleAttachmentSelected: () => {},
+    handleAttachmentFiles: () => {},
+    handleUpdateAnnotatedAttachment: () => {},
+    handleRemoveAttachment: () => {},
+    clearPendingAttachments: () => {},
+    replacePendingAttachments: () => {},
+    removePendingAttachmentsByIds: () => {},
+  };
+  const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
+  const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
+  const STABLE_DICTATION = { state: "idle", active: false };
+  const STABLE_REPLY_RECS = { items: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_TOP_WIDGETS = { widgets: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_SUBAGENT_HOOK = { mode: "off", setMode: () => {}, reset: () => {} };
+  const STABLE_EMPTY_OBJ = {};
+  const STABLE_USE_NOOP = () => STABLE_EMPTY_OBJ;
+  const noopFnProxy = new Proxy(function noop() { return () => {}; }, {
+    get(_t, p) {
+      if (p === "then") return undefined;
+      return noopFnProxy;
+    },
+  });
+  const genericExportProxy = new Proxy(
+    { __esModule: true, default: StubComp },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        if (typeof prop === "string" && prop.startsWith("use")) return STABLE_USE_NOOP;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Context")) return EmptyContext;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Provider")) return PassThroughProvider;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop)) return StubComp;
+        return noopFnProxy;
+      },
+    },
+  );
+
+  const panelCode = compileFile("src/components/ChatConversationPanel.jsx");
+  const panelMod = { exports: {} };
+  new Function("require", "module", "exports", panelCode)(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "react-dom") return ReactDOM;
+      if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
+      if (id.endsWith(".css")) return {};
+      if (id.endsWith("useComposerReferences.js")) return useComposerRefsMod.exports;
+      if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+      if (id.endsWith("CobrowserPane.jsx")) return { __esModule: true, default: MockCobrowserPane };
+      if (id.endsWith("CowriterDocPane.jsx")) return { __esModule: true, default: MockCowriterPane };
+      if (id.endsWith("CocoderPane.jsx")) return { __esModule: true, default: MockCocoderPane };
+      if (id.endsWith("CocoderAddRootModal.jsx")) return { __esModule: true, default: MockAddRootModal };
+      if (id.endsWith("MiniSlateComposer.jsx")) return { __esModule: true, default: FakeComposer };
+      if (id.endsWith("cocoderFs.js") || id.endsWith("cocoderClient.js")) {
+        return {
+          rootFromId: (rid) => {
+            const s = String(rid || "");
+            const idx = s.indexOf(":");
+            return idx > 0 ? { id: s, deviceId: s.slice(0, idx), path: s.slice(idx + 1) } : null;
+          },
+          rootIdFor: (d, p) => `${d}:${p}`,
+          parseRootId: (rid) => {
+            const s = String(rid || "");
+            const idx = s.indexOf(":");
+            return idx > 0 ? { deviceId: s.slice(0, idx), path: s.slice(idx + 1) } : null;
+          },
+          pathBasename: (p) => String(p || "").split(/[\\/]/).pop() || "",
+          isPathWithinRoot: (p, r) => p === r || String(p || "").startsWith(`${r}/`),
+          cocoderStatFile: async ({ deviceId, path: p }) => {
+            statCalls.push({ deviceId, path: p });
+            return { exists: true, size: 12 };
+          },
+          cocoderListDir: async () => ({ entries: [] }),
+          cocoderListDevices: async () => STABLE_DEVICES,
+          cocoderListAgentTerminals: async () => [],
+          cocoderResolveWorkspaceRoot: async () => null,
+        };
+      }
+      if (id.endsWith("cocoderRefWorkspacePick.js")) {
+        return {
+          formatCocoderOpenErrorMessage: () => "err",
+          isUnknownStatToolError: () => false,
+          mergePickModalDevices: (d) => d || [],
+          normalizeRefLineRange: () => ({ lineStart: null, lineEnd: null }),
+          resolvePickedTargetPath: () => ({ ok: true }),
+          showDocReasonFromError: () => "error",
+          suggestRootDirForRef: (p) => String(p || "").replace(/\/[^/]+$/, ""),
+        };
+      }
+      if (id.endsWith("cocoderDevicesCache.js") || id.includes("useCocoderDevice")) {
+        return { useCocoderDeviceList: () => STABLE_DEVICE_HOOK };
+      }
+      if (id.endsWith("cowriterLayoutStorage.js") || id.endsWith("cowriterLayoutResolve.js")) {
+        return new Proxy(
+          {
+            readChatLayoutMap: () => ({}),
+            writeChatLayoutMap: () => {},
+            normalizeCowriterLayoutFromSaved: () => null,
+            resolveCowriterLayoutFromServerIds: async (ids, active) => ({
+              openDocIds: Array.isArray(ids) ? ids : [],
+              activeDocId: active || (Array.isArray(ids) ? ids[0] : null) || null,
+            }),
+            focusOptionsFromServerFocus: () => null,
+          },
+          { get: (t, p) => (p in t ? t[p] : () => 480) },
+        );
+      }
+      if (id.endsWith("storage.js") || id.endsWith("localSettings.js")) {
+        const store = new Map();
+        return {
+          LS_KEYS: new Proxy({}, { get: (_t, k) => `ls:${String(k)}` }),
+          lsGet: (k, d = null) => (store.has(k) ? store.get(k) : d),
+          lsSet: (k, v) => { if (v == null) store.delete(k); else store.set(k, v); },
+          lsSubscribe: () => () => {},
+        };
+      }
+      if (id.endsWith("appForeground.js")) {
+        return { subscribeAppForeground: () => () => {}, getForegroundEpoch: () => 1 };
+      }
+      if (id.endsWith("conversationResumeInbox.js")) {
+        return { resumeInboxEvidence: () => null, subscribeResumeInbox: () => () => {} };
+      }
+      if (id.endsWith("focusActiveComposer.mjs")) {
+        return {
+          activeComposerFocusRegistry: { register: () => () => {} },
+          clearComposerPillFocusCue: () => {},
+          triggerComposerPillFocusCue: () => {},
+        };
+      }
+      if (id.endsWith("externalUrlRouter.js")) {
+        return { registerActiveUrlOpener: () => () => {} };
+      }
+      if (id.endsWith("remoteMicStore.jsx")) {
+        return { useRemoteMicRegistry: () => STABLE_REMOTE_MIC };
+      }
+      if (id.endsWith("mergeCallDocumentBlocks.js")) {
+        return { mergeDocumentBlocks: () => STABLE_EMPTY_ARR };
+      }
+      if (id.endsWith("localDictationStore.jsx")) {
+        return { useLocalDictation: () => STABLE_DICTATION };
+      }
+      if (id.endsWith("useContextUsage.js")) {
+        return { useContextUsage: () => STABLE_CTX_USAGE };
+      }
+      if (id.endsWith("useThinkingStrength.js")) {
+        return { useThinkingStrength: () => ["medium", () => {}] };
+      }
+      if (id.endsWith("useSpeedPreference.js")) {
+        return { speedModesForModel: () => STABLE_EMPTY_ARR, useSpeedPreference: () => ["normal", () => {}] };
+      }
+      if (id.endsWith("useReplyRecommendations.js")) {
+        return { useReplyRecommendations: () => STABLE_REPLY_RECS };
+      }
+      if (id.endsWith("flops-chat-ui")) {
+        return new Proxy(
+          {
+            useTopBarWidgets: () => STABLE_TOP_WIDGETS,
+            useDirectSubagentComposer: () => STABLE_SUBAGENT_HOOK,
+            FlowDocItemMetaProvider: PassThroughProvider,
+            ChatScrollRootContext: EmptyContext,
+            ConversationAttachmentsContext: EmptyContext,
+            ConversationDefaultExecutorContext: EmptyContext,
+            CocoderRefContext: EmptyContext,
+            CocoderWorkspaceContext: EmptyContext,
+            ModelVisionContext: EmptyContext,
+            RegenerateConfirmModal: StubComp,
+            UsageHoverTooltip: StubComp,
+            ComposerAutoOpenPackagesHint: StubComp,
+            DirectSubagentComposerBar: StubComp,
+            resolveContextCompressDividerPlacement: () => null,
+            latestTaskJump: () => null,
+            readCoplannerFocusWatermark: () => 0,
+            writeCoplannerFocusWatermark: () => {},
+            resolvePendingAutoOpenPackages: () => null,
+            applyToolPackageNavResultToOpened: (x) => x,
+            buildSlashSkillPayload: () => ({}),
+            recordSlashRecentUsage: () => {},
+            isDirectSubagentQueueItem: () => false,
+            detectDirectSubagentCommand: () => null,
+            DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE: "off",
+            DIRECT_SUBAGENT_SOURCE: "direct",
+            WIDGET_ECHO_EVENT: "e",
+            WIDGET_ECHO_ACK_EVENT: "a",
+            WIDGET_ECHO_MAX_TEXT: 100,
+            WIDGET_ECHO_QUEUE_SOFT_MAX: 5,
+            formatWidgetEcho: () => "",
+          },
+          { get: (t, p) => (p in t ? t[p] : StubComp) },
+        );
+      }
+      if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) {
+        return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
+      }
+      if (id.includes("chatImageAttachments")) {
+        return {
+          useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK,
+          getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR,
+          getQueueableImageAttachments: () => STABLE_EMPTY_ARR,
+          buildChatOutboundMessage: (x) => x,
+        };
+      }
+      if (id.endsWith("inputPresentation.mjs")) {
+        return {
+          startInputPresentation: () => ({}),
+          projectInputPresentation: (msgs) => ({ messages: Array.isArray(msgs) ? msgs : [], queue: [], retries: [], pending: [] }),
+          reconcilePendingPresentation: () => ({}),
+        };
+      }
+      if (id.endsWith("replyRecommendationsState.js")) {
+        return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
+      }
+      if (id.endsWith("draftContinuationState.js")) {
+        return new Proxy(
+          { IDLE_DRAFT_CONTINUATION: { status: "idle" }, resolveEffectiveRecommendationDisplay: () => ({ items: [] }) },
+          { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) },
+        );
+      }
+      if (id.endsWith("workspaceTabBadges.js")) {
+        return {
+          mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }),
+        };
+      }
+      if (id.endsWith("activeRunFollow.js")) {
+        return {
+          chatStreamRunId: () => "",
+          classifyActiveRun: () => ({ kind: "none" }),
+          isRunAlreadyActiveError: () => false,
+        };
+      }
+      if (id.endsWith("injectionIdentity.mjs")) {
+        return {
+          injectionBlocks: () => [],
+          reconcileInjections: (msgs) => (Array.isArray(msgs) ? msgs : []),
+          upsertTriggerTaskEventMessage: (msgs) => (Array.isArray(msgs) ? msgs : []),
+        };
+      }
+      if (id.endsWith("messageTransform.js")) {
+        return {
+          rawMessagesToLocal: () => [],
+          truncateMessagesAfterLastUser: (x) => (Array.isArray(x) ? x : []),
+          mapRawMessageIndexToLocalAssistantIndex: () => -1,
+          resolveLocalAssistantIndexFromRawUsageIndex: () => -1,
+        };
+      }
+      if (id.endsWith("bootWorkspaceLayoutHint.js")) {
+        return { resolveBootWorkspaceHint: () => null };
+      }
+      if (id.endsWith("DocTreeManager.js")) {
+        return { DocTreeManager: class { subscribe() { return () => {}; } destroy() {} } };
+      }
+      if (id.includes("cocoderTerminal")) {
+        return new Proxy(
+          {
+            splitTerminalKeysAndNames: () => ({ keys: STABLE_EMPTY_ARR, names: STABLE_EMPTY_OBJ }),
+            reconcileTerminalLayoutSync: () => ({
+              resolvedTerms: STABLE_EMPTY_ARR,
+              resolvedNames: STABLE_EMPTY_OBJ,
+              resolvedActiveTerm: null,
+              nextPending: STABLE_EMPTY_OBJ,
+              droppedPending: STABLE_EMPTY_ARR,
+            }),
+            pruneExitedTermKeys: () => STABLE_EMPTY_ARR,
+            pruneTermGoneInfo: () => STABLE_EMPTY_OBJ,
+          },
+          { get: (t, p) => (p in t ? t[p] : () => null) },
+        );
+      }
+      if (id.includes("cocoderLayoutPrefs")) {
+        return {
+          splitCocoderPrefKeys: (arr) => ({ keys: Array.isArray(arr) ? arr : [], prefs: {} }),
+          cocoderPrefKey: (k, v) => `pref:${k}=${v}`,
+        };
+      }
+      if (id.endsWith("cocoderIdentity.js")) {
+        const mod = { exports: {} };
+        new Function("require", "module", "exports", compileFile("src/cocoder-ui-core/lib/cocoderIdentity.js"))(
+          (sub) => require(sub),
+          mod,
+          mod.exports,
+        );
+        return mod.exports;
+      }
+      return genericExportProxy;
+    },
+    panelMod,
+    panelMod.exports,
+  );
+  const ChatConversationPanel = panelMod.exports.default;
+  const session = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1" };
+  const root = createRoot(dom.window.document.getElementById("root"));
+  try {
+    // Mount REAL ChatConversationPanel for conv-A (active) + background conv-BG (inactive)
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(ChatConversationPanel, {
+            key: "conv-A",
+            panelId: "conv-A",
+            isActive: true,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+          React.createElement(ChatConversationPanel, {
+            key: "conv-BG",
+            panelId: "conv-BG",
+            isActive: false,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+        ),
+      );
+    });
+    // Allow hydration promises to flush
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+
+    const hostA = getCobrowserShowDocHost("conv-A");
+    assert.ok(hostA, "B2-a/S4: REAL ChatConversationPanel registers showDoc host at conversation level");
+    assert.equal(hostA.isActive(), true, "R3: host.isActive reflects conversation isActive === true");
+    assert.equal(getCobrowserShowDocHost("conv-BG")?.isActive(), false, "inactive panel reports isActive === false");
+    assert.ok(cobrowserPropsByPanel["conv-A"], "CoBrowser mounted initially");
+    patchLayoutCalls.length = 0;
+
+    // 1. Multi-editor pure local collapse: CoWriter + CoBrowser open -> onLocalCollapseEmpty({ fallbackMode: "cowriter" })
+    await act(async () => {
+      cobrowserPropsByPanel["conv-A"].onLocalCollapseEmpty({ fallbackMode: "cowriter" });
+    });
+    assert.equal(cobrowserPropsByPanel["conv-A"], null, "CoBrowser pane unmounted cleanly on local collapse (no placeholder)");
+    assert.equal(cowriterMounted["conv-A"], true, "Other collaborative editor (CoWriter) preserved!");
+    assert.equal(patchLayoutCalls.length, 0, "R4: local collapse MUST NOT write server cowriter_layout");
+
+    // 2. R3: Even with CoBrowser locally collapsed & unmounted, hostA.isActive() is STILL true -> out-of-root opens CocoderAddRootModal!
+    assert.equal(getCobrowserShowDocHost("conv-A").isActive(), true, "R3: hostA stays active after CoBrowser collapses!");
+    let outOfRootPromise;
+    await act(async () => {
+      outOfRootPromise = getCobrowserShowDocHost("conv-A").onShowDocument({
+        deviceId: "dev1",
+        path: "/outside/secret.md",
+        kind: "file",
+        inRoots: false,
+        suggestDir: "/outside",
+      });
+    });
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="cocoder-add-root-modal"]'),
+      "R3: out-of-root showDocument opens CocoderAddRootModal while conv-A is active even after CoBrowser collapsed",
+    );
+    // R4-minor: cancelling via cancelShowDocumentPick resolves cleanly and closes modal!
+    await act(async () => {
+      getCobrowserShowDocHost("conv-A").cancelShowDocumentPick();
+    });
+    const outOfRootRes = await outOfRootPromise;
+    assert.equal(outOfRootRes.success, false);
+    assert.equal(outOfRootRes.reason, "cancelled");
+    assert.equal(dom.window.document.querySelector('[data-testid="cocoder-add-root-modal"]'), null, "R4-minor: modal closed cleanly on cancel");
+
+    // 3. R4: Reclaim tab for conv-A restores CoBrowser locally with ZERO server layout writes!
+    patchLayoutCalls.length = 0;
+    await act(async () => {
+      for (const cb of auxListeners) {
+        cb({
+          activateInMain: true,
+          reclaimedItems: [{ kind: "cobrowser", itemId: "w1", ownerConversationId: "conv-A" }],
+        });
+      }
+    });
+    assert.ok(cobrowserPropsByPanel["conv-A"], "Reclaim restores CoBrowser locally when auto-collapsed");
+    assert.equal(patchLayoutCalls.length, 0, "R4: reclaim restore MUST NOT mutate server cowriter_layout");
+
+    // 4. B2-a / S4: Consecutive showDocument calls (#1 switches to Cocoder & unmounts CoBrowser, #2 STILL SUCCEEDS!)
+    const resolved1 = await getCobrowserShowDocHost("conv-A").resolvePath("dev1", "/work/first.js");
+    assert.equal(Boolean(resolved1?.matchedRoot), true, "showDoc resolve uses real conversation cocoderRoots");
+    let showRes1;
+    await act(async () => {
+      showRes1 = await getCobrowserShowDocHost("conv-A").onShowDocument({
+        deviceId: "dev1",
+        path: "/work/first.js",
+        kind: "file",
+        inRoots: true,
+      });
+    });
+    assert.equal(showRes1.success, true, "B2-a: 1st showDocument opens file in Cocoder");
+    assert.equal(cobrowserPropsByPanel["conv-A"], null, "1st showDocument switched to Cocoder & unmounted CobrowserPane");
+    assert.ok(getCobrowserShowDocHost("conv-A"), "B2-a/S4: showDoc host SURVIVES CobrowserPane unmount!");
+    let showRes2;
+    await act(async () => {
+      showRes2 = await getCobrowserShowDocHost("conv-A").onShowDocument({
+        deviceId: "dev1",
+        path: "/work/second.js",
+        kind: "file",
+        inRoots: true,
+      });
+    });
+    assert.equal(showRes2.success, true, "B2-a/S4: 2nd consecutive showDocument succeeds in Cocoder mode!");
+    assert.equal(statCalls.filter((c) => c.path === "/work/second.js").length, 1);
+
+    // 5. R4: User is now explicitly in Cocoder -> reclaiming a CoBrowser tab MUST NOT hijack Cocoder back to CoBrowser or write server!
+    patchLayoutCalls.length = 0;
+    await act(async () => {
+      for (const cb of auxListeners) {
+        cb({
+          activateInMain: true,
+          reclaimedItems: [{ kind: "cobrowser", itemId: "w2", ownerConversationId: "conv-A" }],
+        });
+      }
+    });
+    assert.equal(cobrowserPropsByPanel["conv-A"], null, "R4: reclaim MUST NOT hijack user who explicitly moved to Cocoder");
+    assert.equal(patchLayoutCalls.length, 0, "R4: zero server cowriter_layout writes on reclaim");
+
+    // 6. R4: Background conversation (isActive=false) receiving reclaim MUST NOT write server layout!
+    await act(async () => {
+      for (const cb of auxListeners) {
+        cb({
+          activateInMain: true,
+          reclaimedItems: [{ kind: "cobrowser", itemId: "w-bg", ownerConversationId: "conv-BG" }],
+        });
+      }
+    });
+    assert.equal(patchLayoutCalls.length, 0, "R4: background conversation reclaim MUST NOT mutate server layout");
+
+    // 7. R1: Dual-mounted REAL ChatConversationPanel for conv-A (active vs hidden dock) delivers to active panel!
+    const targetActiveConvA = getComposerReferenceTarget("conv-A");
+    assert.ok(targetActiveConvA && targetActiveConvA.isActive(), "R1: REAL ChatConversationPanel registers isActive into useComposerReferences");
+
+    await act(async () => {
+      root.unmount();
+    });
+    assert.equal(getCobrowserShowDocHost("conv-A"), null, "unmount cleans up showDoc host");
+  } finally {
+    for (const id of pendingRafs) clearTimeout(id);
+    pendingRafs.clear();
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
   }
 });

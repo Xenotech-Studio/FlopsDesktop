@@ -565,6 +565,7 @@ function App() {
   // BYOK：每供应商 API key 输入草稿 + 保存中状态
   const [providerKeyDrafts, setProviderKeyDrafts] = useState(() => ({}));
   const [providerKeySaving, setProviderKeySaving] = useState(() => ({}));
+  const [providerModelsRefreshing, setProviderModelsRefreshing] = useState(() => ({}));
   const [activeSettingsSection, setActiveSettingsSection] = useState("general");
   const [settingsAgentsTargetAgentId, setSettingsAgentsTargetAgentId] = useState("");
   const [settingsAgentsFocusToken, setSettingsAgentsFocusToken] = useState(0);
@@ -2261,7 +2262,8 @@ function App() {
       const target = getComposerReferenceTarget(cid);
       if (!target || typeof target.insertRef !== "function") return;
       const ref = buildSelectionQuoteRef(payload, truncateMentionTitle);
-      if (ref) target.insertRef(ref);
+      const shouldFocus = Boolean(target.isActive?.() && typeof document !== "undefined" && document.hasFocus());
+      if (ref) target.insertRef(ref, { focus: shouldFocus });
     });
   }, [coreApi]);
 
@@ -2286,12 +2288,13 @@ function App() {
         return;
       }
       try {
+        const shouldFocus = Boolean(target.isActive?.() && typeof document !== "undefined" && document.hasFocus());
         const result = await insertExternalReferenceIntoComposer(ref, {
           isCurrent: () => Boolean(getComposerReferenceTarget(cid)),
           getConversation: () => coreApi.getConversationMeta(cid),
           composer: target.composerRef,
           records: target.recordsRef,
-          insertRef: target.insertRef,
+          insertRef: (r) => target.insertRef(r, { focus: shouldFocus }),
         });
         reply(result);
       } catch (_e) {
@@ -2402,6 +2405,17 @@ function App() {
       } catch (_e) {
         reply({ success: false, reason: "error" });
       }
+    });
+  }, [coreApi]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onCancelShowDocument !== "function") return undefined;
+    return auxApi.onCancelShowDocument((payload) => {
+      const cid = String(payload?.conversationId || "").trim();
+      if (!cid || cid === "__global__") return;
+      const host = getCobrowserShowDocHost(cid);
+      host?.cancelShowDocumentPick?.();
     });
   }, [coreApi]);
 
@@ -3823,7 +3837,7 @@ function App() {
     if (!coreApi?.setProviderKey) {
       setAllowlistSaveError("当前 Core 未支持自配 API Key，请更新 Core（POST /core/models/provider_key）。");
       setProviderKeySaving((prev) => ({ ...prev, [providerKey]: false }));
-      return;
+      return false;
     }
     try {
       const res = await coreApi.setProviderKey({ provider: providerKey, api_key: apiKey });
@@ -3833,7 +3847,13 @@ function App() {
       const prov = providerKeysFromConfigResponse(res);
       if (prov) setAllowlistProviderKeys(prov);
       setProviderKeyDrafts((prev) => ({ ...prev, [providerKey]: "" }));
+      if (res?.catalog_discovery?.status === "failed") {
+        setAllowlistSaveError(
+          `已保存 API Key，但自动拉取模型目录失败（${res.catalog_discovery.error || "catalog_unavailable"}），保底模型仍可用，可点击「刷新模型」重试。`,
+        );
+      }
       refreshModelSwitcherFromAllowlistResponse(res);
+      return true;
     } catch (e) {
       const msg = e?.message || String(e);
       setAllowlistSaveError(
@@ -3841,8 +3861,31 @@ function App() {
           ? "当前 Core 未支持自配 API Key，请更新 Core（POST /core/models/provider_key）。"
           : msg,
       );
+      return false;
     } finally {
       setProviderKeySaving((prev) => ({ ...prev, [providerKey]: false }));
+    }
+  }
+
+  async function handleRefreshProviderModels(providerKey) {
+    setProviderModelsRefreshing((prev) => ({ ...prev, [providerKey]: true }));
+    setAllowlistSaveError("");
+    if (!coreApi?.refreshProviderModels) {
+      setAllowlistSaveError("当前 Core 未支持刷新供应商模型目录，请更新 Core。");
+      setProviderModelsRefreshing((prev) => ({ ...prev, [providerKey]: false }));
+      return;
+    }
+    try {
+      const res = await coreApi.refreshProviderModels({ provider: providerKey });
+      setModelConfigForSettings(res);
+      if (Array.isArray(res?.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+      const prov = providerKeysFromConfigResponse(res);
+      if (prov) setAllowlistProviderKeys(prov);
+      refreshModelSwitcherFromAllowlistResponse(res);
+    } catch (e) {
+      setAllowlistSaveError(`刷新模型目录失败：${e?.message || String(e)}`);
+    } finally {
+      setProviderModelsRefreshing((prev) => ({ ...prev, [providerKey]: false }));
     }
   }
 
@@ -4406,10 +4449,12 @@ function App() {
               }
               providerKeyDrafts={providerKeyDrafts}
               providerKeySaving={providerKeySaving}
+              providerModelsRefreshing={providerModelsRefreshing}
               onProviderKeyDraftChange={(provider, val) =>
                 setProviderKeyDrafts((prev) => ({ ...prev, [provider]: val }))
               }
               onSaveProviderKey={handleSaveProviderKey}
+              onRefreshProviderModels={handleRefreshProviderModels}
               startupSetting={startupSetting}
               onToggleStartup={handleToggleStartup}
               startupCtlLoading={startupCtlLoading}

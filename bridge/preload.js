@@ -373,6 +373,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
     replyDeliverShowDocument: (reqId, result) => {
       ipcRenderer.send("aux:deliver-showdoc-result", { reqId, result });
     },
+    onCancelShowDocument: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:cancel-showdoc", listener);
+      return () => ipcRenderer.removeListener("aux:cancel-showdoc", listener);
+    },
   },
   // Return the plain structured IPC result across contextBridge; throwing an Error
   // from an isolated preload strips custom properties such as err.loginDiagnostic.

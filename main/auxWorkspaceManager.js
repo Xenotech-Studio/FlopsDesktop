@@ -1284,6 +1284,23 @@ function createAuxWorkspaceManager() {
     isHosted(wid) {
       return Boolean(state.getItemPlacement("cobrowser", wid));
     },
+    getHostAuxId(wid) {
+      const placement = state.getItemPlacement("cobrowser", wid);
+      return placement && placement.hostWindowId && placement.hostWindowId !== MAIN_HOST_ID
+        ? placement.hostWindowId
+        : "";
+    },
+    onShowDocumentAborted(wid, ownerConversationId, requestId) {
+      const mw = getMainWindow();
+      if (!mw || mw.isDestroyed() || !mw.webContents || mw.webContents.isDestroyed()) return;
+      try {
+        mw.webContents.send("aux:cancel-showdoc", {
+          windowId: String(wid || ""),
+          conversationId: String(ownerConversationId || ""),
+          requestId: String(requestId || ""),
+        });
+      } catch (_e) {}
+    },
     isConversationHosted(gkey) {
       const snap = state.getGlobalSnapshot();
       return Object.values(snap.placements).some(

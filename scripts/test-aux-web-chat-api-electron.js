@@ -174,10 +174,12 @@ app.whenReady().then(async () => {
       window.__deliveredRefs = [];
       window.__deliveredShowDocs = [];
       window.__selectionQuotes = [];
+      window.__cancelledShowDocs = [];
       window.__showDocMode = "accept";
       window.flopsCore.browser.onExternalReferences((list) => { window.__mainExternalRefs.push(list); });
       window.flopsCore.browser.onExternalWaits((list) => { window.__mainExternalWaits.push(list); });
       window.flopsCore.browser.onSelectionQuote((q) => { window.__selectionQuotes.push(q); });
+      window.flopsCore.auxWorkspace.onCancelShowDocument((c) => { window.__cancelledShowDocs.push(c); });
       window.flopsCore.auxWorkspace.onDeliverExternalReference((payload) => {
         window.__deliveredRefs.push(payload);
         window.flopsCore.auxWorkspace.replyDeliverExternalReference(payload.reqId, {
@@ -576,8 +578,44 @@ app.whenReady().then(async () => {
   const showDocHideRes = await showDocHidePromise;
   assert.equal(showDocHideRes.success, false, "B2-c: minimizing aux1 must cancel pending showDocument immediately (no 180s hang)");
   assert.equal(winA.pendingShowDocument, null);
+  const cancelledShowDocs = await until(
+    () => mainWin.webContents.executeJavaScript(`window.__cancelledShowDocs.length >= 1 ? window.__cancelledShowDocs : null`),
+    5000,
+    "R4-minor: aux:cancel-showdoc sent to mainWin on minimize",
+  );
+  assert.equal(cancelledShowDocs.at(-1).conversationId, "conv-A", "R4-minor: cancel-showdoc must target conv-A");
   aux1Bw.restore();
   await until(() => winA.view.getVisible(), 5000, "B2-c: aux1 restored after showDocument minimize-cancel");
+
+  // R2: Add a 2nd tab (winA2) into aux1 so winA is inactive inside aux1 -> aux1 MUST STILL be authorized
+  // to query browser:iconAsset for its own inactive tab (returns non-null), while aux2 MUST get null!
+  const winA2 = await createTab("conv-A");
+  const detA2 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.detachItem({ kind: "cobrowser", itemId: ${JSON.stringify(winA2.id)}, ownerConversationId: "conv-A", targetAuxWindowId: ${JSON.stringify(detA.auxWindowId)}, activateWindow: false, activateInAux: true })`,
+  );
+  assert.equal(detA2.ok, true);
+  await until(
+    () => auxMgr.getAuxWindowSnapshot(detA.auxWindowId)?.activeItemKey === `cobrowser:${winA2.id}`,
+    5000,
+    "R2: winA2 became active tab in aux1 (making winA inactive)",
+  );
+  const aux1InactiveIcon = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.iconAsset({ windowId: ${JSON.stringify(winA.id)}, pageUrl: "${baseUrl}/app?c=conv-A", cacheOnly: true })`,
+  );
+  assert.notEqual(aux1InactiveIcon, null, "R2: aux1 MUST be allowed to fetch iconAsset for its own inactive tab");
+  const crossAuxInactiveIcon = await aux2Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.iconAsset({ windowId: ${JSON.stringify(winA.id)}, pageUrl: "${baseUrl}/app?c=conv-A", cacheOnly: true })`,
+  );
+  assert.equal(crossAuxInactiveIcon, null, "R2/Low-6: aux2 MUST STILL be blocked from querying aux1's inactive tab iconAsset");
+  // Switch aux1 back to winA for the remaining checks
+  await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.selectInnerTab(${JSON.stringify(`cobrowser:${winA.id}`)})`,
+  );
+  await until(
+    () => auxMgr.getAuxWindowSnapshot(detA.auxWindowId)?.activeItemKey === `cobrowser:${winA.id}`,
+    5000,
+    "R2: switched aux1 back to winA",
+  );
 
   // Fast unavailable (never hangs 180s when main host is unmounted in S4)
   await mainWin.webContents.executeJavaScript(`window.__showDocMode = "unavailable"`);
@@ -644,6 +682,8 @@ app.whenReady().then(async () => {
       b2cShowDocEscAndHideCancelNo180sHang: true,
       b4MainDragDoesNotCancelAuxConfirmationCards: true,
       b5ConfirmationCardsNameTargetConvAndSingleBadgeResyncs: true,
+      r2AuxInactiveTabFaviconAllowedAndCrossAuxBlocked: true,
+      r4MinorCancelShowDocRelayedToMainOnMinimize: true,
       low6CrossAuxIconAssetBlocked: true,
       p1InsertReferenceInAuxCardWhileMainOnConvB: true,
       p1InsertReferenceDeclineAndHideCancelUnpresented: true,
