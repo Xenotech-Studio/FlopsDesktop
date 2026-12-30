@@ -4950,7 +4950,7 @@ function ChatConversationPanel({
   useEffect(() => {
     const auxApi = typeof window !== "undefined" ? window.flopsCore?.auxWorkspace : null;
     const cid = String(panelId || "").trim();
-    if (!cid || !auxApi || typeof auxApi.onGlobalState !== "function") return undefined;
+    if (!cid || disableLeftPane || !auxApi || typeof auxApi.onGlobalState !== "function") return undefined;
     return auxApi.onGlobalState((st) => {
       if (!st || !Array.isArray(st.reclaimedItems) || st.reclaimedItems.length === 0) return;
       const hit = st.reclaimedItems.some(
@@ -4960,7 +4960,7 @@ function ChatConversationPanel({
         localRestoreCobrowserFromAux({ activateInMain: Boolean(st.activateInMain) });
       }
     });
-  }, [panelId, localRestoreCobrowserFromAux]);
+  }, [panelId, disableLeftPane, localRestoreCobrowserFromAux]);
 
   /* 会话面板卸载时**不再销毁**本对话的浏览器窗口。
    *
@@ -6108,7 +6108,7 @@ function ChatConversationPanel({
   showDocSessionRef.current = session;
   useEffect(() => {
     const cid = String(panelId || "").trim();
-    if (!cid) return undefined;
+    if (!cid || disableLeftPane) return undefined;
     return registerCobrowserShowDocHost(cid, {
       isActive: () => Boolean(isActiveRef.current),
       getRoots: () => cocoderRootsRef.current || [],
@@ -6122,6 +6122,7 @@ function ChatConversationPanel({
           path: targetPath,
           roots: cocoderRootsRef.current || [],
           browser: typeof window !== "undefined" ? window.flopsCore?.browser : null,
+          session: showDocSessionRef.current,
           statFile: ({ deviceId, path }) =>
             cocoderStatFile({ session: showDocSessionRef.current, deviceId, path }),
           isPathWithinRoot,
@@ -6133,7 +6134,7 @@ function ChatConversationPanel({
         }
       },
     });
-  }, [panelId]);
+  }, [panelId, disableLeftPane]);
 
   /** tab 右键菜单开关：切换「自动在文件树中定位」对话级偏好。 */
   const toggleCocoderAutoSelectInTree = useCallback(() => setCocoderAutoSelectInTree((v) => !v), []);

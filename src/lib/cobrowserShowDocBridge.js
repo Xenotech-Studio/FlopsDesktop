@@ -61,6 +61,8 @@ export async function resolveCobrowserShowDocPath({
   path: targetPath,
   roots = [],
   browser = null,
+  session = null,
+  fetchImpl = typeof fetch === "function" ? fetch : null,
   statFile = null,
   isPathWithinRoot = null,
 } = {}) {
@@ -70,12 +72,38 @@ export async function resolveCobrowserShowDocPath({
   const devRoots = (Array.isArray(roots) ? roots : [])
     .filter((r) => r && r.deviceId === dev && r.path)
     .map((r) => String(r.path));
-  if (dev === String(localDeviceId || "").trim() && browser && typeof browser.command === "function") {
+  const localDev = String(localDeviceId || "").trim();
+  if (dev === localDev && browser && typeof browser.command === "function") {
     try {
       const res = await browser.command("showdoc.resolve", { path: p, roots: devRoots }, conversationId);
-      const r = res && res.ok && res.result ? res.result : res;
+      const r = res && res.ok !== false && res.result && typeof res.result === "object" ? res.result : res;
       if (r && r.ok !== false && typeof r.exists === "boolean") return r;
     } catch (_e) {}
+  } else if (dev !== localDev && session && session.server_base_url && typeof fetchImpl === "function") {
+    const base = String(session.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session.access_token || "").trim();
+    if (base) {
+      try {
+        const resp = await fetchImpl(`${base}/api/cobrowser/exec`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          },
+          body: JSON.stringify({
+            device_id: dev,
+            conversation_id: conversationId,
+            command: "showdoc.resolve",
+            args: { path: p, roots: devRoots },
+          }),
+        });
+        if (resp && resp.ok) {
+          const res = await resp.json();
+          const r = res && res.ok !== false && res.result && typeof res.result === "object" ? res.result : res;
+          if (r && r.ok !== false && typeof r.exists === "boolean") return r;
+        }
+      } catch (_e) {}
+    }
   }
   let exists = false;
   let kind = null;

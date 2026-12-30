@@ -1519,10 +1519,155 @@ test("REAL ChatConversationPanel production lifecycle: R1 active target, B2-a/S4
     const targetActiveConvA = getComposerReferenceTarget("conv-A");
     assert.ok(targetActiveConvA && targetActiveConvA.isActive(), "R1: REAL ChatConversationPanel registers isActive into useComposerReferences");
 
+    // 8. B-DOCK: Dual-mounted REAL ChatTab (disableLeftPane=false, isActive=false) + ProjectChatDock (disableLeftPane=true, isActive=true)
+    //    for the SAME conversation conv-A, PLUS a dock-only conversation conv-dock-only (no left-pane host at all),
+    //    PLUS background conv-BG (disableLeftPane=false, isActive=false).
+    patchLayoutCalls.length = 0;
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(ChatConversationPanel, {
+            key: "conv-A",
+            panelId: "conv-A",
+            isActive: false,
+            disableLeftPane: false,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+          React.createElement(ChatConversationPanel, {
+            key: "conv-A-dock",
+            panelId: "conv-A",
+            isActive: true,
+            disableLeftPane: true,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+          React.createElement(ChatConversationPanel, {
+            key: "conv-dock-only",
+            panelId: "conv-dock-only",
+            isActive: true,
+            disableLeftPane: true,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+          React.createElement(ChatConversationPanel, {
+            key: "conv-BG",
+            panelId: "conv-BG",
+            isActive: false,
+            disableLeftPane: false,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+        ),
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+
+    // B-DOCK core: ProjectChatDock MUST NOT hijack showDocument host when ChatTab is inactive!
+    const dualHostA = getCobrowserShowDocHost("conv-A");
+    assert.ok(dualHostA, "B-DOCK: ChatTab still provides the showDoc host for conv-A");
+    assert.equal(
+      dualHostA.isActive(),
+      false,
+      "B-DOCK: active ProjectChatDock (disableLeftPane=true) MUST NOT hijack showDoc host or report hostActive=true",
+    );
+    // Out-of-root gate (same condition as src/index.js:2383): !inRoots && !host.isActive() => conversation-inactive
+    const outOfRootResolved = await dualHostA.resolvePath("dev1", "/outside/dock-blocked.md");
+    assert.equal(Boolean(outOfRootResolved?.matchedRoot), false);
+    assert.equal(!outOfRootResolved?.matchedRoot && !dualHostA.isActive(), true, "B-DOCK: out-of-root blocked as conversation-inactive while user is in ProjectChatDock");
+    assert.equal(dom.window.document.querySelector('[data-testid="cocoder-add-root-modal"]'), null, "B-DOCK: zero orphan CocoderAddRootModal rendered in dock");
+
+    // R1 + B-DOCK coexistence: composer reference target STILL picks the active ProjectChatDock composer!
+    const dualComposerA = getComposerReferenceTarget("conv-A");
+    assert.ok(dualComposerA && dualComposerA.isActive(), "R1 + B-DOCK: active ProjectChatDock still receives composer references while excluded from showDoc host");
+
+    // B-DOCK dock-only conversation: ZERO left-pane host registered -> getCobrowserShowDocHost returns null!
+    assert.equal(
+      getCobrowserShowDocHost("conv-dock-only"),
+      null,
+      "B-DOCK: dock-only conversation with disableLeftPane=true MUST NOT register any showDoc host",
+    );
+    // Reclaim event targeting dock-only conversation does not mutate server layout
+    await act(async () => {
+      for (const cb of auxListeners) {
+        cb({
+          activateInMain: true,
+          reclaimedItems: [{ kind: "cobrowser", itemId: "w-dock", ownerConversationId: "conv-dock-only" }],
+        });
+      }
+    });
+    assert.equal(patchLayoutCalls.length, 0, "B-DOCK: reclaim targeting disableLeftPane dock writes zero server layout");
+
+    // Background conversation remains isolated & inactive
+    assert.equal(getCobrowserShowDocHost("conv-BG")?.isActive(), false, "background conv-BG stays inactive and isolated");
+
+    // Switch back to ChatTab (ChatTab active, ProjectChatDock inactive) -> showDoc host is active again & modal works!
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(ChatConversationPanel, {
+            key: "conv-A",
+            panelId: "conv-A",
+            isActive: true,
+            disableLeftPane: false,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+          React.createElement(ChatConversationPanel, {
+            key: "conv-A-dock",
+            panelId: "conv-A",
+            isActive: false,
+            disableLeftPane: true,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+          React.createElement(ChatConversationPanel, {
+            key: "conv-BG",
+            panelId: "conv-BG",
+            isActive: false,
+            disableLeftPane: false,
+            session,
+            coreApi: dom.window.flopsCore,
+            initialCowriterLayout: convLayoutResponse,
+          }),
+        ),
+      );
+    });
+    assert.equal(getCobrowserShowDocHost("conv-A")?.isActive(), true, "B-DOCK: returning to ChatTab restores host.isActive() === true");
+    let reactivatedModalPromise;
+    await act(async () => {
+      reactivatedModalPromise = getCobrowserShowDocHost("conv-A").onShowDocument({
+        deviceId: "dev1",
+        path: "/outside/after-return.md",
+        kind: "file",
+        inRoots: false,
+        suggestDir: "/outside",
+      });
+    });
+    assert.ok(dom.window.document.querySelector('[data-testid="cocoder-add-root-modal"]'), "B-DOCK: permission modal opens in ChatTab once active again");
+    await act(async () => {
+      getCobrowserShowDocHost("conv-A").cancelShowDocumentPick();
+    });
+    const reactivatedRes = await reactivatedModalPromise;
+    assert.equal(reactivatedRes.success, false);
+    assert.equal(reactivatedRes.reason, "cancelled");
+    assert.equal(dom.window.document.querySelector('[data-testid="cocoder-add-root-modal"]'), null);
+
     await act(async () => {
       root.unmount();
     });
     assert.equal(getCobrowserShowDocHost("conv-A"), null, "unmount cleans up showDoc host");
+    assert.equal(getCobrowserShowDocHost("conv-BG"), null, "unmount cleans up background showDoc host");
   } finally {
     for (const id of pendingRafs) clearTimeout(id);
     pendingRafs.clear();
@@ -1540,4 +1685,77 @@ test("REAL ChatConversationPanel production lifecycle: R1 active target, B2-a/S4
     globalThis.matchMedia = prevGlobals.matchMedia;
     globalThis.fetch = prevGlobals.fetch;
   }
+});
+
+test("resolveCobrowserShowDocPath uses remote /api/cobrowser/exec showdoc.resolve for symlink protection and degrades cleanly on relay failure", async () => {
+  const { resolveCobrowserShowDocPath } = await import("../src/lib/cobrowserShowDocBridge.js");
+  const relayCalls = [];
+  const statCalls = [];
+
+  // 1. Remote FlopsDesktop relay succeeds -> returns realpath check rejecting symlink escape outside root!
+  const escaped = await resolveCobrowserShowDocPath({
+    deviceId: "dev-remote",
+    localDeviceId: "dev-local",
+    conversationId: "conv-R",
+    path: "/work/link-to-etc-passwd",
+    roots: [{ deviceId: "dev-remote", path: "/work" }],
+    session: { server_base_url: "https://server.test/", access_token: "tok-1" },
+    fetchImpl: async (url, init) => {
+      relayCalls.push({ url, body: JSON.parse(init.body), auth: init.headers.Authorization });
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          result: {
+            ok: true,
+            exists: true,
+            kind: "file",
+            realPath: "/etc/passwd",
+            matchedRoot: null,
+            openPath: "",
+          },
+        }),
+      };
+    },
+    statFile: async () => {
+      statCalls.push("should-not-run");
+      return { exists: true };
+    },
+    isPathWithinRoot: (p, r) => p === r || p.startsWith(`${r}/`),
+  });
+  assert.equal(relayCalls.length, 1);
+  assert.equal(relayCalls[0].url, "https://server.test/api/cobrowser/exec");
+  assert.equal(relayCalls[0].auth, "Bearer tok-1");
+  assert.deepEqual(relayCalls[0].body, {
+    device_id: "dev-remote",
+    conversation_id: "conv-R",
+    command: "showdoc.resolve",
+    args: { path: "/work/link-to-etc-passwd", roots: ["/work"] },
+  });
+  assert.equal(escaped.exists, true);
+  assert.equal(escaped.realPath, "/etc/passwd");
+  assert.equal(escaped.matchedRoot, null, "remote realpath relay blocks symlink escape outside /work");
+  assert.equal(escaped.degraded, undefined);
+  assert.equal(statCalls.length, 0);
+
+  // 2. Remote relay unavailable (e.g. non-FlopsDesktop headless executor) -> degrades cleanly to statFile + isPathWithinRoot
+  const degraded = await resolveCobrowserShowDocPath({
+    deviceId: "dev-headless",
+    localDeviceId: "dev-local",
+    conversationId: "conv-R",
+    path: "/work/app.js",
+    roots: [{ deviceId: "dev-headless", path: "/work" }],
+    session: { server_base_url: "https://server.test", access_token: "tok-1" },
+    fetchImpl: async () => ({ ok: false, status: 502 }),
+    statFile: async ({ deviceId, path: p }) => {
+      statCalls.push({ deviceId, path: p });
+      return { exists: true };
+    },
+    isPathWithinRoot: (p, r) => p === r || p.startsWith(`${r}/`),
+  });
+  assert.equal(degraded.exists, true);
+  assert.equal(degraded.kind, "file");
+  assert.equal(degraded.degraded, true);
+  assert.equal(degraded.matchedRoot?.path, "/work");
+  assert.equal(statCalls.length, 1);
 });
