@@ -1492,6 +1492,14 @@ app.whenReady().then(async () => {
     getMainWindow,
     effectiveAppearanceIsDark,
     appRoot: __dirname,
+    onWindowCollaborationDecision: async (payload) => runtime.requestRuntimeWithAutoStart(
+      "/core/chat/computer_use/collaboration_decision",
+      {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+        timeoutMs: 15000,
+      },
+    ),
     ...(getMacosYarnDevAcceptanceHost()
       ? {
           experimentalDirectUiEnabled: true,

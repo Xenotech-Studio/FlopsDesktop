@@ -463,6 +463,8 @@ const MIN_WINDOW_DRAG_STEPS = 2;
 const MAX_WINDOW_DRAG_STEPS = 30;
 const DEFAULT_WINDOW_DRAG_STEPS = 8;
 const DEFAULT_WINDOW_DRAG_DURATION_MS = 320;
+const DEFAULT_POST_ACTION_OBSERVE_AFTER_MS = 500;
+const MAX_POST_ACTION_OBSERVE_AFTER_MS = 5000;
 
 function normalizeWindowActionArgs(rawArgs = {}, platform = process.platform) {
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
@@ -654,6 +656,27 @@ function normalizeWindowActionArgs(rawArgs = {}, platform = process.platform) {
     }
     out.timeout_ms = Math.max(MIN_DIRECT_UI_TIMEOUT_MS, Math.min(MAX_WINDOW_ACTION_TIMEOUT_MS, Math.round(t)));
   }
+
+  if (rawArgs.observe_after_ms !== undefined && rawArgs.observe_after_ms !== null && rawArgs.observe_after_ms !== "") {
+    if (typeof rawArgs.observe_after_ms === "boolean") {
+      return { ok: false, errorCode: "invalid_arguments", error: "observe_after_ms must be a non-negative number (0..5000)" };
+    }
+    const o = Number(rawArgs.observe_after_ms);
+    if (!Number.isFinite(o) || o < 0 || o > MAX_POST_ACTION_OBSERVE_AFTER_MS) {
+      return {
+        ok: false,
+        errorCode: "invalid_arguments",
+        error: `observe_after_ms must be between 0 and ${MAX_POST_ACTION_OBSERVE_AFTER_MS} ms (0 disables auto-observe)`,
+      };
+    }
+    out.observe_after_ms = Math.round(o);
+    out.observe_after_ms_explicit = true;
+  } else {
+    out.observe_after_ms = DEFAULT_POST_ACTION_OBSERVE_AFTER_MS;
+    out.observe_after_ms_explicit = false;
+  }
+  out.observe_include_screenshot = rawArgs.observe_include_screenshot !== false;
+  out.observe_include_ui_tree = rawArgs.observe_include_ui_tree !== false;
 
   return out;
 }

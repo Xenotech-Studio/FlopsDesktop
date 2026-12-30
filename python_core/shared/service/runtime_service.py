@@ -4083,6 +4083,47 @@ class RuntimeService:
             result["resume_run_id"] = resume_run_id
         return result
 
+    def submit_computer_use_collaboration_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Forward a direct window-border paused-bar collaboration choice to the server.
+
+        Uses the active desktop session's K_user to resolve K_conv / K_agent even if
+        the conversation was started on Web or Mobile and never opened in Desktop UI.
+        """
+        session = self._load_session_or_raise()
+        p = payload if isinstance(payload, dict) else {}
+        conversation_id = str(p.get("conversation_id") or "").strip()
+        binding_id = str(p.get("binding_id") or "").strip()
+        decision = str(p.get("decision") or "").strip()
+        account_id = str(p.get("account_id") or "").strip()
+        interrupted_dispatched = bool(p.get("interrupted_dispatched"))
+        source = str(p.get("source") or "window_overlay").strip() or "window_overlay"
+
+        if not conversation_id or not binding_id:
+            raise RuntimeErrorResponse(400, "conversation_id and binding_id are required")
+        if decision not in ("allow_for_binding", "keep_paused", "stop_unbind"):
+            raise RuntimeErrorResponse(400, "invalid collaboration decision")
+        if account_id and session.user_id and str(session.user_id).strip() != account_id:
+            return {
+                "ok": False,
+                "error_code": "account_mismatch",
+                "error": "当前登录账号与该窗口绑定的会话账号不一致，已拒绝同步。",
+            }
+
+        k_conv_bytes = self._resolve_kconv_for_conv(session, conversation_id)
+        k_agent_bytes = self._resolve_kagent_for_conv(session, conversation_id)
+        return self.client_remote.submit_computer_use_collaboration_decision(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=conversation_id,
+            binding_id=binding_id,
+            decision=decision,
+            interrupted_dispatched=interrupted_dispatched,
+            source=source,
+            k_conv_bytes=k_conv_bytes,
+            k_agent_bytes=k_agent_bytes,
+        )
+
     def get_conversation_kconv(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """「复制诊断资料」导出用：返回某对话 K_conv 的原始字节（base64）。桌面端 K_conv 只在
         Core 缓存，renderer 的 localStorage 里没有——此方法让 renderer 能取到用于生成诊断 blob。
@@ -11047,10 +11088,135 @@ class RuntimeService:
                     "key",
                     "modifiers",
                     "timeout_ms",
+                    "observe_after_ms",
+                    "observe_include_screenshot",
+                    "observe_include_ui_tree",
                 ):
                     if a.get(opt_key) is not None:
                         act_payload[opt_key] = a.get(opt_key)
-                return _invoke("window_action", act_payload, timeout=15.0)
+                try:
+                    raw_act_timeout_ms = float(a.get("timeout_ms")) if a.get("timeout_ms") is not None else 6000.0
+                except (TypeError, ValueError):
+                    raw_act_timeout_ms = 6000.0
+                try:
+                    raw_obs_delay_ms = (
+                        float(a.get("observe_after_ms"))
+                        if a.get("observe_after_ms") is not None
+                        else 500.0
+                    )
+                except (TypeError, ValueError):
+                    raw_obs_delay_ms = 500.0
+                raw_obs_delay_ms = max(0.0, min(5000.0, raw_obs_delay_ms))
+                # Cover action execution + post-action delay + passive glance observe + headroom
+                bridge_timeout_s = max(
+                    15.0,
+                    min(30.0, (max(1000.0, raw_act_timeout_ms) + raw_obs_delay_ms + 7000.0) / 1000.0),
+                )
+                res = _invoke("window_action", act_payload, timeout=bridge_timeout_s)
+                if not isinstance(res, dict):
+                    return res
+                shot = res.get("screenshot")
+                if isinstance(shot, dict) and shot.get("ok") and shot.get("base64"):
+                    if tid and self._is_task_cancelled(tid):
+                        safe_res = {k: v for k, v in res.items() if k != "screenshot"}
+                        po = dict(safe_res.get("post_observe") or {}) if isinstance(safe_res.get("post_observe"), dict) else {}
+                        po.update({
+                            "ok": False,
+                            "status": "interrupted",
+                            "error_code": "cancelled",
+                            "error": "Post-action observation cancelled before screenshot upload; action was already dispatched.",
+                            "action_already_dispatched": bool(safe_res.get("dispatched")),
+                        })
+                        safe_res["post_observe"] = po
+                        safe_res["screenshot"] = {"ok": False, "error_code": "cancelled", "error": po["error"]}
+                        if safe_res.get("dispatched"):
+                            safe_res["retry_safe"] = False
+                        return safe_res
+                    import inspect
+                    import tempfile
+
+                    tmp_path = None
+                    try:
+                        data = base64.b64decode(shot["base64"])
+                        fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-window-act-shot-")
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(data)
+                        tmp_path = Path(tmp_name)
+                        vision_fn = self._read_image_for_agent_vision
+                        try:
+                            sig = inspect.signature(vision_fn)
+                            has_kw = ("task_id" in sig.parameters) or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                            )
+                        except (TypeError, ValueError):
+                            has_kw = False
+                        if has_kw:
+                            vision = vision_fn(
+                                tmp_path,
+                                task_id=tid or None,
+                                upload_timeout_seconds=15.0,
+                            )
+                        else:
+                            vision = vision_fn(tmp_path)
+                        if isinstance(vision, dict) and vision.get("ok"):
+                            uploaded_shot = dict(vision)
+                            uploaded_shot["coordinate_space"] = shot.get("coordinate_space") or "window_logical"
+                            uploaded_shot["logical_width"] = shot.get("logical_width")
+                            uploaded_shot["logical_height"] = shot.get("logical_height")
+                            uploaded_shot["image_width"] = vision.get("width") or shot.get("image_width")
+                            uploaded_shot["image_height"] = vision.get("height") or shot.get("image_height")
+                            uploaded_shot["scale_factor"] = shot.get("scale_factor")
+                            out = dict(res)
+                            out["screenshot"] = uploaded_shot
+                            return out
+                        # Action already succeeded/dispatched: NEVER flip ok=False or trigger retry; report upload error separately!
+                        safe_res = {k: v for k, v in res.items() if k != "screenshot"}
+                        err_msg = (
+                            vision.get("error")
+                            if isinstance(vision, dict) and vision.get("error")
+                            else "post-action screenshot vision upload failed"
+                        )
+                        err_code = (
+                            vision.get("error_code")
+                            if isinstance(vision, dict) and vision.get("error_code")
+                            else ("cancelled" if isinstance(vision, dict) and vision.get("cancelled") else "vision_upload_failed")
+                        )
+                        po = dict(safe_res.get("post_observe") or {}) if isinstance(safe_res.get("post_observe"), dict) else {}
+                        po.update({
+                            "ok": False,
+                            "status": "interrupted" if err_code == "cancelled" else "upload_failed",
+                            "error_code": err_code,
+                            "error": err_msg,
+                            "action_already_dispatched": bool(safe_res.get("dispatched")),
+                        })
+                        safe_res["post_observe"] = po
+                        safe_res["screenshot"] = {"ok": False, "error_code": err_code, "error": err_msg}
+                        if safe_res.get("dispatched"):
+                            safe_res["retry_safe"] = False
+                        return safe_res
+                    except Exception as e:  # noqa: BLE001
+                        safe_res = {k: v for k, v in res.items() if k != "screenshot"}
+                        err_msg = f"post-action screenshot save/upload failed: {e}"
+                        po = dict(safe_res.get("post_observe") or {}) if isinstance(safe_res.get("post_observe"), dict) else {}
+                        po.update({
+                            "ok": False,
+                            "status": "upload_failed",
+                            "error_code": "vision_upload_failed",
+                            "error": err_msg,
+                            "action_already_dispatched": bool(safe_res.get("dispatched")),
+                        })
+                        safe_res["post_observe"] = po
+                        safe_res["screenshot"] = {"ok": False, "error_code": "vision_upload_failed", "error": err_msg}
+                        if safe_res.get("dispatched"):
+                            safe_res["retry_safe"] = False
+                        return safe_res
+                    finally:
+                        if tmp_path is not None:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                return res
 
             if tool_name == "local_computer_screenshot":
                 res = _invoke("screenshot", {"display_id": a.get("display_id")}, timeout=30.0)

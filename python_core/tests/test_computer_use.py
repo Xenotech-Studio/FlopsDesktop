@@ -895,3 +895,198 @@ def test_window_observe_forwards_collaboration_and_preserves_state_in_merged_vis
     assert res["requires_user_choice"] is False
     assert res["human_released"] is True
     assert res["previous_interrupted_dispatched"] is True
+
+
+def test_window_action_post_observe_passthrough_timeout_and_vision_upload():
+    seen_calls: List[Dict[str, Any]] = []
+    fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\npostact").decode("ascii")
+    uploaded_paths: List[Path] = []
+    fail_upload = {"flag": False}
+
+    def fake_call(
+        command: str,
+        args: Dict[str, Any],
+        timeout: float = 30.0,
+        task_id: str = "",
+        conversation_id: str = "",
+        user_id: str = "",
+        run_id: str = "",
+        computer_use_visual_id: str = "",
+    ) -> Dict[str, Any]:
+        seen_calls.append({"command": command, "args": dict(args), "timeout": timeout})
+        return {
+            "ok": True,
+            "dispatched": True,
+            "outcome_state": "dispatched_coord",
+            "binding_id": args["binding_id"],
+            "session_frame_generation": "s1:b1:5",
+            "post_observe": {"ok": True, "status": "observed", "delay_ms": args.get("observe_after_ms", 500)},
+            "screenshot": {
+                "ok": True,
+                "base64": fake_png,
+                "logical_width": 640,
+                "logical_height": 480,
+                "image_width": 1280,
+                "image_height": 960,
+                "scale_factor": 2,
+                "coordinate_space": "window_logical",
+            },
+        }
+
+    class FakeService:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
+
+        def _is_task_cancelled(self, tid: str) -> bool:
+            return tid in self._cancelled_tool_task_ids
+
+        def _read_image_for_agent_vision(
+            self,
+            target_path: Path,
+            *,
+            task_id: Optional[str] = None,
+            upload_timeout_seconds: Optional[float] = None,
+        ) -> Dict[str, Any]:
+            uploaded_paths.append(target_path)
+            assert target_path.exists()
+            if fail_upload["flag"]:
+                return {"ok": False, "error": "cos upload timeout", "error_code": "upload_timeout"}
+            return {
+                "ok": True,
+                "kind": "image",
+                "url": "https://example.invalid/post-action-shot.png",
+                "width": 1280,
+                "height": 960,
+            }
+
+    svc = FakeService()
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={"computer_use_bridge_available": lambda: True, "call_computer_use": fake_call},
+    )
+
+    # 1. Custom observe_after_ms=3000 expands bridge timeout and injects uploaded screenshot without raw base64
+    res = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b_act_1",
+            "expected_session_frame_generation": "s1:b1:4",
+            "action": "click",
+            "x": 100,
+            "y": 120,
+            "timeout_ms": 5000,
+            "observe_after_ms": 3000,
+            "observe_include_screenshot": True,
+            "observe_include_ui_tree": False,
+        },
+        task_id="t-act-1",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert seen_calls[0]["command"] == "window_action"
+    assert seen_calls[0]["args"]["observe_after_ms"] == 3000
+    assert seen_calls[0]["args"]["observe_include_screenshot"] is True
+    assert seen_calls[0]["args"]["observe_include_ui_tree"] is False
+    assert seen_calls[0]["timeout"] >= 15.0
+    assert res["ok"] is True
+    assert res["dispatched"] is True
+    assert res["screenshot"]["url"] == "https://example.invalid/post-action-shot.png"
+    assert res["screenshot"]["logical_width"] == 640
+    assert res["screenshot"]["coordinate_space"] == "window_logical"
+    assert "base64" not in res["screenshot"]
+    assert not uploaded_paths[-1].exists(), "Temp PNG file must be deleted after upload"
+
+    # 2. Upload failure after dispatch MUST keep ok=True, dispatched=True, retry_safe=False and report separately
+    fail_upload["flag"] = True
+    res_fail = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b_act_1",
+            "expected_session_frame_generation": "s1:b1:5",
+            "action": "click",
+            "x": 110,
+            "y": 130,
+            "observe_after_ms": 500,
+        },
+        task_id="t-act-2",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert res_fail["ok"] is True
+    assert res_fail["dispatched"] is True
+    assert res_fail["retry_safe"] is False
+    assert res_fail["post_observe"]["ok"] is False
+    assert res_fail["post_observe"]["status"] == "upload_failed"
+    assert res_fail["post_observe"]["action_already_dispatched"] is True
+    assert "base64" not in res_fail["screenshot"]
+
+
+def test_submit_computer_use_collaboration_decision_cross_device_kconv_and_account_check():
+    remote_calls: List[Dict[str, Any]] = []
+
+    class FakeSession:
+        server_base_url = "https://api.example.invalid"
+        access_token = "tok_123"
+        device_id = "dev_mac_1"
+        user_id = "acct_1"
+
+    class FakeRemote:
+        def submit_computer_use_collaboration_decision(self, **kwargs: Any) -> Dict[str, Any]:
+            remote_calls.append(kwargs)
+            return {"ok": True, "state": "resumed", "resumed": True}
+
+    class FakeService:
+        def __init__(self) -> None:
+            self.client_remote = FakeRemote()
+
+        def _load_session_or_raise(self) -> Any:
+            return FakeSession()
+
+        def _resolve_kconv_for_conv(self, session: Any, conversation_id: str) -> Optional[bytes]:
+            assert conversation_id == "conv_web_99"
+            return b"k_conv_32_bytes_0000000000000000"
+
+        def _resolve_kagent_for_conv(self, session: Any, conversation_id: str) -> Optional[bytes]:
+            return b"k_agent_32_bytes_000000000000000"
+
+    methods = _load_runtime_methods(["submit_computer_use_collaboration_decision"], extra_scope={})
+    svc = FakeService()
+
+    # Account mismatch is refused locally before network
+    mismatch = methods["submit_computer_use_collaboration_decision"](
+        svc,
+        {
+            "conversation_id": "conv_web_99",
+            "account_id": "acct_other",
+            "binding_id": "b1",
+            "decision": "allow_for_binding",
+        },
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["error_code"] == "account_mismatch"
+    assert remote_calls == []
+
+    # Matching account resolves K_conv & K_agent (even for cross-device conv) and posts decision
+    ok_res = methods["submit_computer_use_collaboration_decision"](
+        svc,
+        {
+            "conversation_id": "conv_web_99",
+            "account_id": "acct_1",
+            "binding_id": "b1",
+            "decision": "allow_for_binding",
+            "interrupted_dispatched": True,
+            "source": "window_overlay",
+        },
+    )
+    assert ok_res["ok"] is True
+    assert len(remote_calls) == 1
+    assert remote_calls[0]["conversation_id"] == "conv_web_99"
+    assert remote_calls[0]["binding_id"] == "b1"
+    assert remote_calls[0]["interrupted_dispatched"] is True
+    assert remote_calls[0]["k_conv_bytes"] == b"k_conv_32_bytes_0000000000000000"
+    assert remote_calls[0]["k_agent_bytes"] == b"k_agent_32_bytes_000000000000000"

@@ -4716,6 +4716,710 @@ test("Focus vs physical input separation, paused border preserved across visual-
   }
 });
 
+test("False yellow border fix: other-app/sibling/HUD/empty-desktop clicks and corroborated other-window keyboard NEVER pause bound window; real same-window input still pauses", async () => {
+  const fs = require("fs");
+  const { createComputerUseController } = require("../main/computerUse");
+
+  // 1. Static source contracts on macos.mm
+  const macSrc = fs.readFileSync(path.resolve(__dirname, "../native/computer-use/macos.mm"), "utf8");
+  assert.ok(macSrc.includes("gInteractiveOverlayWindowIds"), "macos.mm must track interactive overlay window IDs (stop/paused bar)");
+  assert.ok(macSrc.includes("SetOverlayWindowIdsApi"), "macos.mm must expose setOverlayWindowIds");
+  assert.ok(macSrc.includes("onEmptyDesktop"), "HitTestPointerWindowAtPoint must distinguish empty desktop wallpaper from unknown failure");
+  assert.ok(macSrc.includes("keyboardFocusStable"), "DrainRawTakeoverSignalsLocked must corroborate stable keyboard focus via atomic focus seq");
+  assert.ok(macSrc.includes("fgPidAtEvent"), "PushCriticalTakeoverSignalFromTap must snapshot fgPid lock-free at event time");
+  assert.ok(macSrc.includes("focusSeqAtEvent"), "PushCriticalTakeoverSignalFromTap must snapshot focusChangeSeq lock-free at event time");
+  assert.ok(macSrc.includes("layer > 0 && layer <= 101"), "HitTestPointerWindowAtPoint must match visible floating layers (Menu Bar/Dock/popovers) instead of drilling through");
+
+  const createLocalMockEnv = () => {
+    let nextHandle = 50001;
+    const instances = [];
+    class LocalMockWin extends EventEmitter {
+      constructor(opts = {}) {
+        super();
+        this.opts = opts;
+        this.title = opts.title || "";
+        this._handle = nextHandle++;
+        this._visible = false;
+        this._destroyed = false;
+        this.showInactiveCalls = 0;
+        this.showCalls = 0;
+        this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+        this.sent = [];
+        this.webContents = new EventEmitter();
+        this.webContents.id = this._handle;
+        this.webContents.isDestroyed = () => this._destroyed;
+        this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+        instances.push(this);
+      }
+      getNativeWindowHandle() {
+        const b = Buffer.alloc(8);
+        b.writeBigUInt64LE(BigInt(this._handle), 0);
+        return b;
+      }
+      loadFile() {
+        setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+        return Promise.resolve();
+      }
+      setIgnoreMouseEvents() {}
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setBounds(b) { this.bounds = { ...b }; }
+      getBounds() { return { ...this.bounds }; }
+      showInactive() { this._visible = true; this.showInactiveCalls += 1; }
+      show() { this._visible = true; this.showCalls += 1; }
+      hide() { this._visible = false; }
+      isVisible() { return this._visible; }
+      isDestroyed() { return this._destroyed; }
+      destroy() {
+        if (this._destroyed) return;
+        this._destroyed = true;
+        this._visible = false;
+        this.emit("closed");
+      }
+    }
+    let enabled = true;
+    const settings = {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (patch) => { if (patch && "computerUseEnabled" in patch) enabled = Boolean(patch.computerUseEnabled); },
+    };
+    return { BrowserWindow: LocalMockWin, instances, screen: makeFakeScreen(), settings };
+  };
+  const { BrowserWindow, instances, screen, settings } = createLocalMockEnv();
+  const monitorGen = 1;
+  let nextSigSeq = 0;
+  const queuedSignals = [];
+  let eventCb = null;
+  let lastOverlayIds = null;
+  let fgWindowNow = { pid: 9999, window_id: 99901, app_name: "FlopsDesktop" };
+
+  const targetA = {
+    pid: 7001, window_id: 7101, app_name: "TargetAppA", bundle_id: "com.example.a",
+    title: "Window A", is_on_screen: true, bounds: { x: 80, y: 80, width: 500, height: 360 },
+  };
+  const targetB = {
+    pid: 7002, window_id: 7201, app_name: "TargetAppB", bundle_id: "com.example.b",
+    title: "Window B", is_on_screen: true, bounds: { x: 640, y: 80, width: 500, height: 360 },
+  };
+  const overlayBackend = ({ onEvent }) => {
+    eventCb = onEvent;
+    return {
+      hasNativeHelper: () => true,
+      supportsWindowDirectUi: () => true,
+      startMonitor: async () => ({ ok: true }),
+      stopMonitor: async () => ({ ok: true }),
+      setOverlayWindowIds: (ids) => { lastOverlayIds = ids; },
+      setClickThroughOverlayWindowIds: () => {},
+      getStatus: () => ({
+        ok: true, nativeAvailable: true, accessibilityGranted: true, screenRecordingGranted: true,
+        listenerHealthy: true, faultListenerLost: false, cooldownRemainingMs: 0, controlEpoch: 1,
+        foregroundWindow: fgWindowNow,
+      }),
+      getForegroundWindow: async () => fgWindowNow,
+      listWindows: async () => ({ ok: true, axTrusted: true, screenRecordingGranted: true, windows: [targetA, targetB] }),
+      queryWindowsVisibility: async ({ targets }) => ({
+        ok: true,
+        windows: targets.map((t) => ({
+          pid: t.pid, window_id: t.windowId, exists: true, visible_on_screen: true, visibility_reason: "visible",
+          bounds: t.windowId === 7101 ? targetA.bounds : targetB.bounds,
+          visible_edge_segments: [], glow_edge_segments: [], occluder_rects: [],
+        })),
+      }),
+      observeWindowTree: async () => ({
+        ok: true, direct_ui_capable: true,
+        nodes: [{ element_ref: "btn_1", role: "AXButton", title: "Go", supported_actions: ["press"] }],
+      }),
+      captureWindow: async () => ({
+        ok: true, base64: Buffer.from("png").toString("base64"),
+        logical_width: 500, logical_height: 360, image_width: 1000, image_height: 720, scale_factor: 2,
+      }),
+      performScopedAxAction: async () => ({ ok: true, dispatched: true, changed: true, outcomeState: "dispatched_ok" }),
+      cancelScopedDirectUi: () => ({ ok: true }),
+      drainTakeoverSignals: ({ afterSeq = 0 } = {}) => ({
+        ok: true, monitorGen, nextSeq: nextSigSeq, latestSeq: nextSigSeq,
+        signals: queuedSignals.filter((s) => s.seq > afterSeq),
+      }),
+      destroy: () => {},
+    };
+  };
+
+  const ctrl = createComputerUseController({
+    BrowserWindow, screen, settings, platform: "darwin",
+    backendOverride: overlayBackend,
+    windowFrameTrackIntervalMs: 0,
+    humanReleaseIdleMs: 50,
+    defaultPostActionObserveAfterMs: 0,
+  });
+
+  try {
+    const ownerA = { account_id: "acct_fyb", conversation_id: "conv_fyb_a" };
+    const ownerB = { account_id: "acct_fyb", conversation_id: "conv_fyb_b" };
+    const bA = await ctrl.execCommand("bind_window", { pid: 7001, window_id: 7101 }, { sessionOwner: ownerA });
+    const bB = await ctrl.execCommand("bind_window", { pid: 7002, window_id: 7201 }, { sessionOwner: ownerB });
+    assert.equal(bA.ok, true);
+    assert.equal(bB.ok, true);
+
+    // Verify setOverlayWindowIds synced BOTH click-through AND interactive stop window IDs
+    assert.ok(lastOverlayIds && Array.isArray(lastOverlayIds.clickThroughIds) && Array.isArray(lastOverlayIds.interactiveIds));
+    assert.ok(lastOverlayIds.interactiveIds.length >= 1, "HUD interactive stop window handle must be synced to native backend");
+
+    const emitTakeover = (sig) => {
+      nextSigSeq += 1;
+      queuedSignals.push({ monitorGen, seq: nextSigSeq, ...sig });
+      eventCb({ event: "user_preempted", preemptKind: sig.kind, controlEpoch: nextSigSeq + 1 });
+    };
+
+    // Case 1: Click in another app (e.g. Flops chat window pid=9999)
+    emitTakeover({
+      kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: 9999, window_id: 99901, valid: true },
+      fgWindow: { pid: 9999, window_id: 99901, valid: true },
+    });
+    // Case 2: Click on Flops HUD interactive overlay (own pid, overlay window_id)
+    emitTakeover({
+      kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: process.pid, window_id: lastOverlayIds.interactiveIds[0], valid: true },
+      fgWindow: { pid: 9999, window_id: 99901, valid: true },
+    });
+    // Case 3: Click on empty desktop wallpaper (onEmptyDesktop=true)
+    emitTakeover({
+      kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: 0, window_id: 0, valid: true, onEmptyDesktop: true },
+      fgWindow: { pid: 9999, window_id: 99901, valid: true },
+    });
+    // Case 4: Typing in Flops chat (other app, corroborated stable focus!)
+    emitTakeover({
+      kind: "keyboard", eventTimeTargetProven: false, keyboardFocusStable: true,
+      hitWindow: { pid: 0, window_id: 0, valid: false },
+      fgWindow: { pid: 9999, window_id: 99901, valid: true },
+    });
+    // Case 5: Clicking AND typing in a DIFFERENT sibling window of the SAME PID (7001:7199 != 7001:7101)
+    fgWindowNow = { pid: 7001, window_id: 7199, app_name: "TargetAppA" };
+    emitTakeover({
+      kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: 7001, window_id: 7199, valid: true },
+      fgWindow: { pid: 7001, window_id: 7199, valid: true },
+    });
+    emitTakeover({
+      kind: "keyboard", eventTimeTargetProven: false, keyboardFocusStable: true,
+      hitWindow: { pid: 0, window_id: 0, valid: false },
+      fgWindow: { pid: 7001, window_id: 7199, valid: true },
+    });
+    // Case 6: Uncertain focus-transition keyboard while idle (fgWindow resolves to Flops chat pid=9999 -> NOT bound window!)
+    fgWindowNow = { pid: 9999, window_id: 99901, app_name: "FlopsDesktop" };
+    emitTakeover({
+      kind: "keyboard", eventTimeTargetProven: false, keyboardFocusStable: false,
+      hitWindow: { pid: 0, window_id: 0, valid: false },
+      fgWindow: { pid: 0, window_id: 0, valid: false },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // NEITHER A NOR B may have turned yellow / paused_for_human!
+    const obsA1 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    const obsB1 = await ctrl.execCommand("window_observe", { binding_id: bB.binding_id }, { sessionOwner: ownerB });
+    assert.equal(obsA1.human_control_state, "active", "Other-window/HUD/empty-desktop/sibling input MUST NOT pause bound window A");
+    assert.equal(obsB1.human_control_state, "active", "Other-window/HUD/empty-desktop/sibling input MUST NOT pause bound window B");
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 0, "No paused bar may be created on unrelated interaction");
+
+    // Case 7: Real physical click ON bound window A STILL pauses ONLY A and leaves B active!
+    emitTakeover({
+      kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: 7001, window_id: 7101, valid: true },
+      fgWindow: { pid: 7001, window_id: 7101, valid: true },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const obsA2 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    const obsB2 = await ctrl.execCommand("window_observe", { binding_id: bB.binding_id }, { sessionOwner: ownerB });
+    assert.equal(obsA2.human_control_state, "paused_for_human", `Real click on bound window A MUST pause A (got ${JSON.stringify({ obsA2: obsA2.human_control_state, nextSigSeq, queuedLen: queuedSignals.length })})`);
+    assert.equal(obsB2.human_control_state, "active", "Real click on A MUST NOT pause B");
+    assert.ok(instances.length > 0);
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Clickable paused window border bar: non-focus-stealing, strict IPC sender, fail-closed offline, single-flight dedup, allow/keep_paused/stop_unbind closed loop", async () => {
+  const fs = require("fs");
+  const { createComputerUseController } = require("../main/computerUse");
+
+  // 1. Static HTML/preload CSP & isTrusted contracts
+  const barHtml = fs.readFileSync(path.resolve(__dirname, "../bridge/computer-use-paused-bar.html"), "utf8");
+  const barPreload = fs.readFileSync(path.resolve(__dirname, "../bridge/computerUsePausedBarPreload.js"), "utf8");
+  assert.ok(barHtml.includes("Content-Security-Policy") && barHtml.includes("default-src 'none'"), "Paused bar HTML must enforce strict CSP");
+  assert.ok(barHtml.includes("允许 AI 继续协作") && barHtml.includes("保持暂停") && barHtml.includes("停止"), "Paused bar must expose all 3 explicit collaboration actions");
+  assert.ok(barPreload.includes("event.isTrusted"), "Paused bar preload click handlers must enforce event.isTrusted");
+  assert.ok(barPreload.includes("computer-use:window-collab:decision"), "Preload must expose only the scoped decision IPC channel");
+
+  let nextHandle2 = 60001;
+  const instances = [];
+  class BarMockWin extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      this.opts = opts;
+      this.title = opts.title || "";
+      this._handle = nextHandle2++;
+      this._visible = false;
+      this._destroyed = false;
+      this.showInactiveCalls = 0;
+      this.showCalls = 0;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.sent = [];
+      this.webContents = new EventEmitter();
+      this.webContents.id = this._handle;
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = (ch, payload) => { this.sent.push({ ch, payload }); };
+      instances.push(this);
+    }
+    getNativeWindowHandle() {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(BigInt(this._handle), 0);
+      return b;
+    }
+    loadFile() {
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() { this._visible = true; this.showInactiveCalls += 1; }
+    show() { this._visible = true; this.showCalls += 1; }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this._visible = false;
+      this.emit("closed");
+    }
+  }
+  const BrowserWindow = BarMockWin;
+  const screen = makeFakeScreen();
+  let barEnabled = true;
+  const settings = {
+    readWindowCloseSetting: () => ({ computerUseEnabled: barEnabled }),
+    writeWindowCloseSetting: (patch) => { if (patch && "computerUseEnabled" in patch) barEnabled = Boolean(patch.computerUseEnabled); },
+  };
+  const monitorGen = 1;
+  let nextSigSeq = 0;
+  const queuedSignals = [];
+  let eventCb = null;
+
+  const serverCalls = [];
+  let serverResponder = async () => ({ ok: true, resumed: true, state: "resumed", matched_pending_ask: true });
+
+  const targetA = {
+    pid: 8001, window_id: 8101, app_name: "EditorA", bundle_id: "com.example.edA",
+    title: "DocA", is_on_screen: true, bounds: { x: 100, y: 120, width: 620, height: 420 },
+  };
+  const targetB = {
+    pid: 8002, window_id: 8201, app_name: "EditorB", bundle_id: "com.example.edB",
+    title: "DocB", is_on_screen: true, bounds: { x: 760, y: 120, width: 620, height: 420 },
+  };
+  const mockBackend = ({ onEvent }) => {
+    eventCb = onEvent;
+    return {
+      hasNativeHelper: () => true,
+      supportsWindowDirectUi: () => true,
+      startMonitor: async () => ({ ok: true }),
+      stopMonitor: async () => ({ ok: true }),
+      setOverlayWindowIds: () => {},
+      setClickThroughOverlayWindowIds: () => {},
+      getStatus: () => ({
+        ok: true, nativeAvailable: true, accessibilityGranted: true, screenRecordingGranted: true,
+        listenerHealthy: true, faultListenerLost: false, cooldownRemainingMs: 0, controlEpoch: 1,
+      }),
+      getForegroundWindow: async () => ({ pid: 9999, window_id: 99999 }),
+      listWindows: async () => ({ ok: true, axTrusted: true, screenRecordingGranted: true, windows: [targetA, targetB] }),
+      queryWindowsVisibility: async ({ targets }) => ({
+        ok: true,
+        windows: targets.map((t) => ({
+          pid: t.pid, window_id: t.windowId, exists: true, visible_on_screen: true, visibility_reason: "visible",
+          bounds: t.windowId === 8101 ? targetA.bounds : targetB.bounds,
+          visible_edge_segments: [], glow_edge_segments: [], occluder_rects: [],
+        })),
+      }),
+      observeWindowTree: async () => ({
+        ok: true, direct_ui_capable: true,
+        nodes: [{ element_ref: "btn_ok", role: "AXButton", title: "OK", supported_actions: ["press"] }],
+      }),
+      captureWindow: async () => ({
+        ok: true, base64: Buffer.from("png").toString("base64"),
+        logical_width: 620, logical_height: 420, image_width: 1240, image_height: 840, scale_factor: 2,
+      }),
+      performScopedAxAction: async () => ({ ok: true, dispatched: true, changed: true, outcomeState: "dispatched_ok" }),
+      cancelScopedDirectUi: () => ({ ok: true }),
+      drainTakeoverSignals: ({ afterSeq = 0 } = {}) => ({
+        ok: true, monitorGen, nextSeq: nextSigSeq, latestSeq: nextSigSeq,
+        signals: queuedSignals.filter((s) => s.seq > afterSeq),
+      }),
+      destroy: () => {},
+    };
+  };
+
+  const ipcHandlers = new Map();
+  const fakeIpcMain = { handle: (ch, fn) => ipcHandlers.set(ch, fn) };
+
+  const ctrl = createComputerUseController({
+    BrowserWindow, screen, settings, platform: "darwin",
+    backendOverride: mockBackend,
+    windowFrameTrackIntervalMs: 0,
+    humanReleaseIdleMs: 30,
+    defaultPostActionObserveAfterMs: 0,
+    onWindowCollaborationDecision: async (req) => {
+      serverCalls.push(req);
+      return serverResponder(req);
+    },
+  });
+  ctrl.registerIpcHandlers(fakeIpcMain, { trustedAppPage: () => true });
+
+  try {
+    const ownerA = { account_id: "acct_bar", conversation_id: "conv_bar_a" };
+    const ownerB = { account_id: "acct_bar", conversation_id: "conv_bar_b" };
+    const bA = await ctrl.execCommand("bind_window", { pid: 8001, window_id: 8101 }, { sessionOwner: ownerA });
+    const bB = await ctrl.execCommand("bind_window", { pid: 8002, window_id: 8201 }, { sessionOwner: ownerB });
+    assert.equal(bA.ok, true);
+    assert.equal(bB.ok, true);
+
+    // Pause ONLY window A via real physical click on A
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen, seq: nextSigSeq, kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: 8001, window_id: 8101, valid: true },
+      fgWindow: { pid: 8001, window_id: 8101, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 2 });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Paused bar created ONLY for A, non-focusable, acceptFirstMouse, showInactive, skipTransformProcessType!
+    const barsSnap = ctrl.getPausedBarSnapshotInternal();
+    assert.equal(barsSnap.length, 1);
+    assert.equal(barsSnap[0].binding_id, bA.binding_id);
+    const barWin = instances.find((w) => String(w.opts?.title || "").includes("窗口暂停控制"));
+    assert.ok(barWin, "Paused bar BrowserWindow must exist");
+    assert.equal(barWin.opts.focusable, false, "Paused bar MUST NOT steal focus");
+    assert.equal(barWin.opts.acceptFirstMouse, true, "Paused bar must accept first click without activating app");
+    assert.ok(barWin.showInactiveCalls >= 1 && barWin.showCalls === 0, "Paused bar must showInactive (never show)");
+
+    // IPC sender enforcement: spoofed sender or wrong bindingId is strictly forbidden!
+    const decisionIpc = ipcHandlers.get("computer-use:window-collab:decision");
+    assert.equal(typeof decisionIpc, "function");
+    const spoofed = await decisionIpc({ sender: { id: 999999 } }, { bindingId: bA.binding_id, decision: "allow_for_binding" });
+    assert.equal(spoofed.ok, false);
+    assert.equal(spoofed.errorCode, "forbidden");
+    assert.equal(serverCalls.length, 0);
+
+    // Offline / server error on allow_for_binding -> MUST fail closed (binding stays paused_for_human, bar stays open!)
+    serverResponder = async () => ({ ok: false, error_code: "network_offline", error: "连接断开" });
+    const offlineRes = await decisionIpc({ sender: barWin.webContents }, { bindingId: bA.binding_id, decision: "allow_for_binding" });
+    assert.equal(offlineRes.ok, false);
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 1, "Paused bar must stay open on offline error");
+    const obsAfterOffline = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(obsAfterOffline.human_control_state, "paused_for_human", "Offline failure MUST NOT unlock pause");
+
+    // keep_paused keeps binding paused & syncs server
+    serverResponder = async () => ({ ok: true, state: "resumed", matched_pending_ask: true, resumed: true });
+    const keepRes = await decisionIpc({ sender: barWin.webContents }, { bindingId: bA.binding_id, decision: "keep_paused" });
+    assert.equal(keepRes.ok, true);
+    assert.equal(keepRes.paused, true);
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 1);
+
+    // Single-flight dedup + online success on allow_for_binding!
+    let releaseServer;
+    serverResponder = () => new Promise((resolve) => {
+      releaseServer = () => resolve({ ok: true, state: "resumed", matched_pending_ask: true, resumed: true, already_resolved: false });
+    });
+    const callsBefore = serverCalls.length;
+    const p1 = decisionIpc({ sender: barWin.webContents }, { bindingId: bA.binding_id, decision: "allow_for_binding" });
+    const p2 = decisionIpc({ sender: barWin.webContents }, { bindingId: bA.binding_id, decision: "allow_for_binding" });
+    const dupRes = await p2;
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.errorCode, "decision_in_flight");
+    releaseServer();
+    const allowRes = await p1;
+    assert.equal(allowRes.ok, true);
+    assert.equal(allowRes.human_control_state, "collaborating");
+    assert.equal(allowRes.collaboration_active, true);
+    assert.equal(allowRes.resumed, true);
+    assert.equal(serverCalls.length - callsBefore, 1, "Single-flight lock must issue only ONE server call");
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 0, "Paused bar must close after entering collaborating");
+
+    // Pause B and click Stop while server is OFFLINE -> MUST immediately unbind B locally without affecting A!
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen, seq: nextSigSeq, kind: "mouse_button", eventTimeTargetProven: true,
+      hitWindow: { pid: 8002, window_id: 8201, valid: true },
+      fgWindow: { pid: 8002, window_id: 8201, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 3 });
+    await new Promise((r) => setTimeout(r, 25));
+    const barWinB = instances.filter((w) => String(w.opts?.title || "").includes("窗口暂停控制")).pop();
+    serverResponder = async () => { throw new Error("server_unreachable"); };
+    const stopRes = await decisionIpc({ sender: barWinB.webContents }, { bindingId: bB.binding_id, decision: "stop_unbind" });
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.unbound, true);
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 0);
+    // A must remain bound and collaborating!
+    const obsAStill = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(obsAStill.ok, true);
+    assert.equal(obsAStill.human_control_state, "collaborating");
+  } finally {
+    ctrl.destroy();
+  }
+});
+
+test("Post-interaction passive glance auto-observe: default 500ms, custom delay, 0 disabled, skipped on reject, interruptible wait, and separate failure reporting without replay", async () => {
+  const { createComputerUseController } = require("../main/computerUse");
+  const { normalizeWindowActionArgs } = require("../main/computerUseProtocol");
+
+  // 1. Protocol validation for observe_after_ms
+  const defParsed = normalizeWindowActionArgs({
+    binding_id: "b1", expected_session_frame_generation: "g1", action: "click", x: 10, y: 20,
+  });
+  assert.equal(defParsed.ok, true);
+  assert.equal(defParsed.observe_after_ms, 500);
+  assert.equal(defParsed.observe_after_ms_explicit, false);
+  assert.equal(defParsed.observe_include_screenshot, true);
+  assert.equal(defParsed.observe_include_ui_tree, true);
+
+  const customParsed = normalizeWindowActionArgs({
+    binding_id: "b1", expected_session_frame_generation: "g1", action: "click", x: 10, y: 20, observe_after_ms: 1000,
+  });
+  assert.equal(customParsed.ok, true);
+  assert.equal(customParsed.observe_after_ms, 1000);
+  assert.equal(customParsed.observe_after_ms_explicit, true);
+
+  const zeroParsed = normalizeWindowActionArgs({
+    binding_id: "b1", expected_session_frame_generation: "g1", action: "click", x: 10, y: 20, observe_after_ms: 0,
+  });
+  assert.equal(zeroParsed.ok, true);
+  assert.equal(zeroParsed.observe_after_ms, 0);
+
+  assert.equal(normalizeWindowActionArgs({
+    binding_id: "b1", expected_session_frame_generation: "g1", action: "click", x: 10, y: 20, observe_after_ms: -1,
+  }).ok, false);
+  assert.equal(normalizeWindowActionArgs({
+    binding_id: "b1", expected_session_frame_generation: "g1", action: "click", x: 10, y: 20, observe_after_ms: 5001,
+  }).ok, false);
+
+  const BrowserWindow = MockHudWindow;
+  const screen = makeFakeScreen();
+  let obsEnabled = true;
+  const settings = {
+    readWindowCloseSetting: () => ({ computerUseEnabled: obsEnabled }),
+    writeWindowCloseSetting: (patch) => { if (patch && "computerUseEnabled" in patch) obsEnabled = Boolean(patch.computerUseEnabled); },
+  };
+  const makeValidZeroMovePointerObs = () => ({
+    valid: true,
+    startX: 400, startY: 300, endX: 400, endY: 300,
+    maxDistancePx: 0, netDistancePx: 0, movedDuringAction: false, invalidReasons: [],
+  });
+  let captureCount = 0;
+  let treeCount = 0;
+  let coordActionCount = 0;
+  let failNextCapture = false;
+  let eventCb = null;
+  let nextSigSeq = 0;
+  const queuedSignals = [];
+
+  const targetA = {
+    pid: 9001, window_id: 9101, app_name: "CanvasApp", bundle_id: "com.example.canvas",
+    title: "Board", is_on_screen: true, bounds: { x: 40, y: 40, width: 600, height: 400 },
+  };
+  const mockBackend = ({ onEvent }) => {
+    eventCb = onEvent;
+    return {
+      hasNativeHelper: () => true,
+      supportsWindowDirectUi: () => true,
+      startMonitor: async () => ({ ok: true }),
+      stopMonitor: async () => ({ ok: true }),
+      setOverlayWindowIds: () => {},
+      setClickThroughOverlayWindowIds: () => {},
+      getStatus: () => ({
+        ok: true, nativeAvailable: true, accessibilityGranted: true, screenRecordingGranted: true,
+        listenerHealthy: true, faultListenerLost: false, cooldownRemainingMs: 0, controlEpoch: 1,
+      }),
+      getForegroundWindow: async () => ({ pid: 9999, window_id: 99999 }),
+      listWindows: async () => ({ ok: true, axTrusted: true, screenRecordingGranted: true, windows: [targetA] }),
+      queryWindowsVisibility: async () => ({
+        ok: true,
+        windows: [{
+          pid: 9001, window_id: 9101, exists: true, visible_on_screen: true, visibility_reason: "visible",
+          bounds: targetA.bounds, visible_edge_segments: [], glow_edge_segments: [], occluder_rects: [],
+        }],
+      }),
+      observeWindowTree: async () => {
+        treeCount += 1;
+        return {
+          ok: true, direct_ui_capable: true,
+          nodes: [{ element_ref: `el_${treeCount}`, role: "AXButton", title: "Submit", supported_actions: ["press"] }],
+        };
+      },
+      captureWindow: async () => {
+        captureCount += 1;
+        if (failNextCapture) {
+          failNextCapture = false;
+          return { ok: false, errorCode: "capture_failed", error: "simulated capture failure" };
+        }
+        return {
+          ok: true, base64: Buffer.from(`png_${captureCount}`).toString("base64"),
+          logical_width: 600, logical_height: 400, image_width: 1200, image_height: 800, scale_factor: 2,
+          coordinate_space: "window_logical",
+        };
+      },
+      performScopedAxAction: async () => ({
+        ok: true, dispatched: true, changed: true, outcomeState: "dispatched_ok",
+        pointerObservation: makeValidZeroMovePointerObs(),
+      }),
+      performScopedWindowCoordAction: async () => {
+        coordActionCount += 1;
+        return {
+          ok: true, dispatched: true, outcomeState: "dispatched_coord",
+          pointerObservation: makeValidZeroMovePointerObs(),
+        };
+      },
+      cancelScopedDirectUi: () => ({ ok: true }),
+      drainTakeoverSignals: ({ afterSeq = 0 } = {}) => ({
+        ok: true, monitorGen: 1, nextSeq: nextSigSeq, latestSeq: nextSigSeq,
+        signals: queuedSignals.filter((s) => s.seq > afterSeq),
+      }),
+      destroy: () => {},
+    };
+  };
+
+  // Real default 500ms delay!
+  const ctrl = createComputerUseController({
+    BrowserWindow, screen, settings, platform: "darwin",
+    backendOverride: mockBackend,
+    windowFrameTrackIntervalMs: 0,
+  });
+
+  try {
+    const owner = { account_id: "acct_obs", conversation_id: "conv_obs" };
+    const b = await ctrl.execCommand("bind_window", { pid: 9001, window_id: 9101 }, { sessionOwner: owner });
+    assert.equal(b.ok, true);
+    const obs0 = await ctrl.execCommand("window_observe", { binding_id: b.binding_id }, { sessionOwner: owner });
+    assert.equal(obs0.ok, true);
+
+    // 2. Default observe_after_ms=500 -> waits ~500ms and returns screenshot + fresh frame generation!
+    const capBeforeDefault = captureCount;
+    const t0 = Date.now();
+    const actDefault = await ctrl.execCommand("window_action", {
+      binding_id: b.binding_id,
+      expected_session_frame_generation: obs0.session_frame_generation,
+      action: "click", x: 100, y: 100,
+    }, { sessionOwner: owner });
+    const elapsedDefault = Date.now() - t0;
+    assert.equal(actDefault.ok, true, `actDefault failed: ${JSON.stringify(actDefault)}`);
+    assert.equal(actDefault.dispatched, true);
+    assert.ok(elapsedDefault >= 450, `Default observe_after_ms=500 should wait ~500ms (got ${elapsedDefault}ms)`);
+    assert.equal(captureCount, capBeforeDefault + 1, "Auto-observe must capture once after delay");
+    assert.equal(actDefault.post_observe.ok, true);
+    assert.equal(actDefault.post_observe.status, "observed");
+    assert.equal(actDefault.post_observe.delay_ms, 500);
+    assert.equal(actDefault.post_observe.passive_glance, true);
+    assert.equal(actDefault.post_observe.business_success_asserted, false);
+    assert.equal(actDefault.screenshot.ok, true);
+    assert.notEqual(actDefault.session_frame_generation, obs0.session_frame_generation, "Auto-observe must advance session_frame_generation");
+
+    // 3. observe_after_ms=0 disables auto-observe completely
+    const capBeforeZero = captureCount;
+    const actZero = await ctrl.execCommand("window_action", {
+      binding_id: b.binding_id,
+      expected_session_frame_generation: actDefault.session_frame_generation,
+      action: "click", x: 120, y: 120,
+      observe_after_ms: 0,
+    }, { sessionOwner: owner });
+    assert.equal(actZero.ok, true);
+    assert.equal(captureCount, capBeforeZero, "observe_after_ms=0 must NOT run post-action capture");
+    assert.equal(actZero.post_observe.status, "disabled");
+    assert.equal(actZero.screenshot, undefined);
+
+    // 4. Rejected action (stale frame generation) skips auto-observe completely
+    const capBeforeRej = captureCount;
+    const rejRes = await ctrl.execCommand("window_action", {
+      binding_id: b.binding_id,
+      expected_session_frame_generation: "stale-gen",
+      action: "click", x: 120, y: 120,
+      observe_after_ms: 1000,
+    }, { sessionOwner: owner });
+    assert.equal(rejRes.ok, false);
+    assert.equal(captureCount, capBeforeRej);
+
+    // 5. Post-observe capture failure after dispatch: action stays ok=true, dispatched=true, retry_safe=false, NO replay!
+    failNextCapture = true;
+    const actCountBeforeFail = coordActionCount;
+    const obsFailRes = await ctrl.execCommand("window_action", {
+      binding_id: b.binding_id,
+      expected_session_frame_generation: actZero.session_frame_generation,
+      action: "click", x: 130, y: 130,
+      observe_after_ms: 20,
+      observe_include_ui_tree: false,
+    }, { sessionOwner: owner });
+    assert.equal(obsFailRes.ok, true, "Already-dispatched action MUST remain ok=true when post-observe fails");
+    assert.equal(obsFailRes.dispatched, true);
+    assert.equal(obsFailRes.retry_safe, false, "Already-dispatched action MUST set retry_safe=false");
+    assert.equal(coordActionCount, actCountBeforeFail + 1, "Must NEVER replay action on observe failure");
+    assert.equal(obsFailRes.post_observe.ok, false);
+    assert.equal(obsFailRes.post_observe.status, "failed");
+    assert.equal(obsFailRes.post_observe.action_already_dispatched, true);
+
+    // 6. Interruptible wait: cancelling mid-wait aborts immediately (does NOT sleep full 4000ms) and reports separately!
+    const tCancel = Date.now();
+    const cancelActP = ctrl.execCommand("window_action", {
+      binding_id: b.binding_id,
+      expected_session_frame_generation: obsFailRes.session_frame_generation,
+      action: "click", x: 140, y: 140,
+      observe_after_ms: 4000,
+    }, { sessionOwner: owner, taskId: "task_cancel_post_wait" });
+    setTimeout(() => {
+      void ctrl.cancelScopedDirectUiSession({ sessionOwner: owner, taskId: "task_cancel_post_wait", reason: "cancelled" });
+    }, 40);
+    const cancelActRes = await cancelActP;
+    const elapsedCancel = Date.now() - tCancel;
+    assert.ok(elapsedCancel < 1000, `Cancel must interrupt 4000ms post-observe wait immediately (got ${elapsedCancel}ms)`);
+    assert.equal(cancelActRes.ok, true);
+    assert.equal(cancelActRes.dispatched, true);
+    assert.equal(cancelActRes.retry_safe, false);
+    assert.equal(cancelActRes.post_observe.ok, false);
+    assert.equal(cancelActRes.post_observe.status, "interrupted");
+    assert.equal(cancelActRes.post_observe.action_already_dispatched, true);
+
+    // 7. Human takeover during post-observe delay aborts wait immediately, preserves action dispatch truth, and pauses window!
+    const tHuman = Date.now();
+    const humanActP = ctrl.execCommand("window_action", {
+      binding_id: b.binding_id,
+      expected_session_frame_generation: cancelActRes.session_frame_generation,
+      action: "click", x: 150, y: 150,
+      observe_after_ms: 4000,
+    }, { sessionOwner: owner });
+    setTimeout(() => {
+      nextSigSeq += 1;
+      queuedSignals.push({
+        monitorGen: 1, seq: nextSigSeq, kind: "mouse_button", eventTimeTargetProven: true,
+        hitWindow: { pid: 9001, window_id: 9101, valid: true },
+        fgWindow: { pid: 9001, window_id: 9101, valid: true },
+      });
+      eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 9 });
+    }, 40);
+    const humanActRes = await humanActP;
+    const elapsedHuman = Date.now() - tHuman;
+    assert.ok(elapsedHuman < 1000, `Human takeover must interrupt post-observe wait immediately (got ${elapsedHuman}ms)`);
+    assert.equal(humanActRes.ok, true);
+    assert.equal(humanActRes.dispatched, true);
+    assert.equal(humanActRes.retry_safe, false);
+    assert.equal(humanActRes.post_observe.ok, false);
+    assert.equal(humanActRes.post_observe.status, "interrupted");
+    assert.equal(humanActRes.post_observe.error_code, "human_window_priority");
+  } finally {
+    ctrl.destroy();
+  }
+});
+
 
 
 

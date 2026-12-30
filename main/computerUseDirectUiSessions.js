@@ -170,6 +170,9 @@ function classifyHumanWindowCollision(pinnedTarget, observedWin) {
   if (observedWin.valid === false || observedWin.ambiguous === true) {
     return "unknown";
   }
+  if (observedWin.onEmptyDesktop === true) {
+    return "distinct";
+  }
   const obsPid = Number(observedWin.pid);
   if (!Number.isInteger(obsPid) || obsPid <= 0) {
     return "unknown";
@@ -232,10 +235,11 @@ function backendSupportsConcurrentDirectUi(backend) {
   );
 }
 
-function isValidObservedWindow(win, requireValidFlag = false) {
+function isValidObservedWindow(win, requireValidFlag = false, allowEmptyDesktop = false) {
   if (!win || typeof win !== "object" || Array.isArray(win)) return false;
   if (requireValidFlag ? win.valid !== true : win.valid === false) return false;
   if (win.ambiguous === true) return false;
+  if (allowEmptyDesktop && win.onEmptyDesktop === true) return true;
   const pid = Number(win.pid);
   return Number.isInteger(pid) && pid > 0;
 }
@@ -270,9 +274,13 @@ function createDirectUiSessionManager(deps = {}) {
     onWindowFrameClear = null,
     onLastScopedOpPreempted = () => {},
     humanReleaseIdleMs = 1500,
+    defaultPostActionObserveAfterMs = 500,
     now = () => Date.now(),
   } = deps;
   const effectiveHumanReleaseIdleMs = Math.max(20, Math.min(10000, Math.round(Number(humanReleaseIdleMs) || 1500)));
+  const effectiveDefaultPostActionObserveAfterMs = Number.isFinite(Number(defaultPostActionObserveAfterMs))
+    ? Math.max(0, Math.min(5000, Math.round(Number(defaultPostActionObserveAfterMs))))
+    : 500;
 
   const sessionsByBindingId = new Map(); // bindingId -> sessionRecord
   const invalidatedBindingReasons = new Map(); // recent bindingId -> reason (bounded)
@@ -1020,17 +1028,51 @@ function createDirectUiSessionManager(deps = {}) {
       const isPointerSig = POINTER_SIGNAL_KINDS.has(sig.kind);
       const isKeyboardSig = KEYBOARD_SIGNAL_KINDS.has(sig.kind);
       if (isKeyboardSig) {
-        // Audit 34/35: Keyboard/modifier events without synchronous event-time target proof (e.g. macOS HID tap,
-        // or Windows RawInput fallback) CANNOT prove absence of late focus switch or A->C->A bounce;
-        // MUST conservatively pause ALL active scoped Direct-UI operations (never clear via resolve-time 3rd window C!).
+        // Distinguish:
+        // 1. Proven event-time keyboard target (Windows / eventTimeTargetProven=true)
+        // 2. macOS stable atomic focus across keystroke (keyboardFocusStable=true & valid fgWindow) ->
+        //    for product_window, accurately attribute to fgWindow so typing in Flops chat / another app /
+        //    sibling window of same PID NEVER falsely pauses THIS bound window!
+        //    (Internal dual-checkbox acceptance keeps strict Audit 34/35 conservative pause when eventTimeTargetProven!=true.)
+        // 3. Truly uncertain keyboard (focus switched mid-keystroke or fg unavailable) ->
+        //    conservatively abort active ops (safe yield), WITHOUT falsely turning an idle bound window
+        //    yellow if resolved fgWindow is provably a distinct app/window!
+        const hasStableProductFg = Boolean(sig.keyboardFocusStable === true && isValidObservedWindow(sig.fgWindow, true));
         if (sig.eventTimeTargetProven !== true) {
-          if (activeOpsByOpId.size > 0) {
+          const hasAnyUncertainOp = [...activeOpsByOpId.values()].some((op) => (
+            !op.cancelled && (isInternalAcceptanceOp(op) || !hasStableProductFg)
+          ));
+          if (hasAnyUncertainOp) {
             conservativePauseCode = "human_keyboard_conservative_pause";
           }
           for (const op of activeOpsByOpId.values()) {
+            if (op.cancelled) continue;
             const opSess = sessionsByBindingId.get(op.bindingId);
-            if (opSess && opSess.kind === "product_window") {
-              recordBindingHumanHitOnce(opSess, "human_keyboard_conservative_pause");
+            const isProduct = Boolean(opSess && opSess.kind === "product_window");
+            if (isProduct && hasStableProductFg) {
+              const fgCol = classifyHumanWindowCollision(op.pinnedTarget, sig.fgWindow);
+              if (fgCol === "same_window" || fgCol === "ambiguous_same_pid" || fgCol === "unknown") {
+                recordBindingHumanHitOnce(opSess, "human_window_priority");
+                markOpAbort(op, "human_window_priority", sigEv, {
+                  stage: "js_signal_keyboard_stable_fg",
+                  trigger_source: "physical_keyboard",
+                  collision: fgCol,
+                  signal_kind: String(sig.kind || ""),
+                  target_is_frontmost_pid: Number(sig.fgWindow?.pid) === op.pinnedTarget.pid,
+                  fg_window_id_known: hasPositiveObsWinId(sig.fgWindow),
+                });
+              }
+              continue;
+            }
+            // Truly uncertain keyboard (or internal_acceptance): abort active op conservatively,
+            // and ONLY transition product_window binding to paused_for_human if resolved fgWindow is NOT provably distinct!
+            if (isProduct) {
+              const resolvedFgCol = isValidObservedWindow(sig.fgWindow, false)
+                ? classifyHumanWindowCollision(op.pinnedTarget, sig.fgWindow)
+                : "unknown";
+              if (resolvedFgCol !== "distinct") {
+                recordBindingHumanHitOnce(opSess, "human_keyboard_conservative_pause");
+              }
             }
             markOpAbort(op, "human_keyboard_conservative_pause", sigEv, {
               stage: "js_signal_keyboard_unproven",
@@ -1041,9 +1083,7 @@ function createDirectUiSessionManager(deps = {}) {
               fg_window_id_known: false,
             });
           }
-          // For idle product bindings (no active op in-flight): ONLY treat as human interaction on THIS binding
-          // if resolved foreground window matches this binding (so typing in another app like Flops chat never
-          // falsely pauses an idle background bound window!).
+          // Idle product bindings (no active op): ONLY pause when keyboard targets THIS bound window!
           if (isValidObservedWindow(sig.fgWindow, false)) {
             for (const sess of sessionsByBindingId.values()) {
               if (sess.disposed || sess.kind !== "product_window") continue;
@@ -1092,7 +1132,7 @@ function createDirectUiSessionManager(deps = {}) {
       if (hasActiveInternalAcceptanceOps() && !isValidObservedWindow(sig.fgWindow, false)) {
         return failWith("foreground_window_unavailable", "js_signal_fg_pointer");
       }
-      if (isPointerSig && !isValidObservedWindow(sig.hitWindow, true)) {
+      if (isPointerSig && !isValidObservedWindow(sig.hitWindow, true, !hasActiveInternalAcceptanceOps())) {
         return failWith("pointer_target_window_unknown");
       }
       for (const op of activeOpsByOpId.values()) {
@@ -3735,7 +3775,7 @@ function createDirectUiSessionManager(deps = {}) {
       }
     }
 
-    return {
+    const actionResult = {
       ok,
       mode: "independent_window",
       binding_id: sess.bindingId,
@@ -3784,6 +3824,149 @@ function createDirectUiSessionManager(deps = {}) {
       session_frame_generation: makeSessionFrameGeneration(sess),
       targetDisplay: targetDisp,
     };
+
+    // Post-interaction passive glance ("交互后被动看一眼"):
+    // ONLY runs after a successfully dispatched action (ok === true && dispatched === true) when observe_after_ms > 0.
+    // Non-blocking, interruptible wait; NEVER replays the already-dispatched action if observation fails/interrupts!
+    const effectiveObserveAfterMs = parsed.observe_after_ms_explicit
+      ? Number(parsed.observe_after_ms)
+      : effectiveDefaultPostActionObserveAfterMs;
+    if (ok && dispatched && !invalidatedDuringRun) {
+      if (effectiveObserveAfterMs <= 0) {
+        actionResult.post_observe = {
+          ok: false,
+          status: "disabled",
+          delay_ms: 0,
+        };
+      } else {
+        const delayOutcome = await new Promise((resolve) => {
+          let settled = false;
+          let delayTimer = null;
+          const delayObsId = `wpost_${crypto.randomBytes(6).toString("hex")}`;
+          const finish = (res) => {
+            if (settled) return;
+            settled = true;
+            if (delayTimer) { clearTimeout(delayTimer); delayTimer = null; }
+            sess.humanReleaseWaiters.delete(waiter);
+            activeObserveOps.delete(delayObsId);
+            resolve(res);
+          };
+          const waiter = {
+            onHumanInput: () => {
+              finish({ interrupted: true, errorCode: "human_window_priority", reason: "真人在此期间操作了本窗口，已中断自动观察。" });
+            },
+            onAbort: (reason) => {
+              finish({ interrupted: true, errorCode: !isEnabled() ? "computer_use_not_enabled" : (reason === "unbound" ? "session_binding_invalidated" : "cancelled"), reason: `自动观察等待被中止 (${reason || "cancelled"})。` });
+            },
+          };
+          activeObserveOps.set(delayObsId, {
+            observeId: delayObsId,
+            bindingId: sess.bindingId,
+            sessionKey: sess.owner.session_key,
+            taskId: tid,
+            aborted: false,
+            abortReason: "",
+            abort: (reason = "cancelled") => {
+              finish({
+                interrupted: true,
+                errorCode: !isEnabled() ? "computer_use_not_enabled" : (reason === "unbound" ? "session_binding_invalidated" : "cancelled"),
+                reason: `自动观察等待被中止 (${reason || "cancelled"})。`,
+              });
+            },
+          });
+          sess.humanReleaseWaiters.add(waiter);
+          delayTimer = setTimeout(() => {
+            delayTimer = null;
+            finish({ completed: true });
+          }, effectiveObserveAfterMs);
+        });
+
+        const abortedAfterDelay = Boolean(
+          delayOutcome.interrupted ||
+          isDestroyed() ||
+          !isEnabled() ||
+          sess.disposed ||
+          globalEmergencySeq !== startGlobalEmergencySeq ||
+          sess.cancelSeq !== startSessionCancelSeq ||
+          (tid && sess.cancelledTaskIds.has(tid)) ||
+          sess.humanControlState === "paused_for_human" ||
+          sessionsByBindingId.get(sess.bindingId) !== sess,
+        );
+        if (abortedAfterDelay) {
+          const abortCode = delayOutcome.errorCode || (
+            sess.humanControlState === "paused_for_human"
+              ? "human_window_priority"
+              : (!isEnabled() ? "computer_use_not_enabled" : (sess.disposed ? "session_binding_invalidated" : "cancelled"))
+          );
+          actionResult.human_control_state = sess.humanControlState;
+          actionResult.collaboration_active = sess.humanControlState === "collaborating";
+          actionResult.session_frame_generation = makeSessionFrameGeneration(sess);
+          actionResult.retry_safe = false;
+          actionResult.post_observe = {
+            ok: false,
+            status: "interrupted",
+            delay_ms: effectiveObserveAfterMs,
+            passive_glance: true,
+            business_success_asserted: false,
+            error_code: abortCode,
+            error: delayOutcome.reason || "交互已派发，但延迟自动观察被取消/接管/解绑中断；请勿盲目重试，需时请显式调用 local_computer_window_observe。",
+            action_already_dispatched: true,
+          };
+        } else {
+          const postObs = await observeBoundWindow({
+            sessionOwner: sess.owner,
+            bindingId: sess.bindingId,
+            taskId: tid,
+            includeScreenshot: parsed.observe_include_screenshot !== false,
+            includeUiTree: parsed.observe_include_ui_tree !== false,
+            timeoutMs: 2500,
+          });
+          if (postObs && postObs.ok) {
+            actionResult.session_frame_generation = postObs.session_frame_generation;
+            actionResult.human_control_state = postObs.human_control_state;
+            actionResult.collaboration_active = postObs.collaboration_active;
+            if (postObs.window) actionResult.window = postObs.window;
+            if (postObs.screenshot) actionResult.screenshot = postObs.screenshot;
+            if (postObs.ui_tree) actionResult.ui_tree = postObs.ui_tree;
+            if (postObs.window_border) actionResult.window_border = postObs.window_border;
+            actionResult.post_observe = {
+              ok: true,
+              status: "observed",
+              delay_ms: effectiveObserveAfterMs,
+              passive_glance: true,
+              business_success_asserted: false,
+              session_frame_generation: postObs.session_frame_generation,
+              human_control_state: postObs.human_control_state,
+              collaboration_active: postObs.collaboration_active,
+            };
+          } else {
+            actionResult.human_control_state = sess.humanControlState;
+            actionResult.collaboration_active = sess.humanControlState === "collaborating";
+            actionResult.session_frame_generation = makeSessionFrameGeneration(sess);
+            actionResult.retry_safe = false;
+            actionResult.post_observe = {
+              ok: false,
+              status: "failed",
+              delay_ms: effectiveObserveAfterMs,
+              passive_glance: true,
+              business_success_asserted: false,
+              error_code: postObs?.errorCode || "window_observe_failed",
+              error: postObs?.error || "交互已派发，但后续自动观察失败；请勿盲目重试，请显式调用 local_computer_window_observe 核对状态。",
+              action_already_dispatched: true,
+            };
+          }
+        }
+      }
+    } else if (ok && !dispatched) {
+      actionResult.post_observe = {
+        ok: false,
+        status: "skipped",
+        reason: "not_dispatched",
+        delay_ms: effectiveObserveAfterMs,
+      };
+    }
+
+    return actionResult;
   }
 
   function listActiveProductBindingsInternal() {
@@ -3869,6 +4052,83 @@ function createDirectUiSessionManager(deps = {}) {
     });
   }
 
+  function getBindingMetadataInternal(bindingId) {
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    if (!bid) return null;
+    const sess = sessionsByBindingId.get(bid);
+    if (!sess || sess.disposed || sess.kind !== "product_window") return null;
+    return {
+      bindingId: sess.bindingId,
+      owner: {
+        account_id: sess.owner.account_id,
+        conversation_id: sess.owner.conversation_id,
+      },
+      humanControlState: sess.humanControlState || "active",
+      pausedInfo: sess.pausedInfo || null,
+      lastInterruptedDispatched: Boolean(sess.lastInterruptedDispatched),
+      appName: sess.appName || "",
+      pid: sess.pinnedTarget.pid,
+      windowId: sess.pinnedTarget.window_id,
+    };
+  }
+
+  async function applyOverlayCollaborationDecision({ bindingId, decision } = {}) {
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    const dec = typeof decision === "string" ? decision.trim() : "";
+    if (!bid || !["allow_for_binding", "keep_paused", "stop_unbind"].includes(dec)) {
+      return { ok: false, errorCode: "invalid_arguments", error: "Invalid overlay collaboration decision." };
+    }
+    const sess = sessionsByBindingId.get(bid);
+    if (!sess || sess.disposed || sess.kind !== "product_window") {
+      return { ok: false, errorCode: "session_binding_not_found", error: "Binding is no longer active." };
+    }
+    if (dec === "stop_unbind") {
+      const unbindRes = await unbindWindowSession({
+        sessionOwner: sess.owner,
+        bindingId: bid,
+        reason: "user_window_stop",
+      });
+      return {
+        ...unbindRes,
+        decision: "stop_unbind",
+        human_control_state: "revoked",
+      };
+    }
+    if (dec === "keep_paused") {
+      sess.humanControlState = "paused_for_human";
+      sess.activeVisualPhase = "paused";
+      sess.activeActionName = null;
+      const border = pushProductWindowFrameState(sess, { phaseOverride: "paused", actionNameOverride: null });
+      return {
+        ok: true,
+        decision: "keep_paused",
+        binding_id: bid,
+        human_control_state: "paused_for_human",
+        collaboration_active: false,
+        window_border: border,
+      };
+    }
+    // allow_for_binding: strictly scoped to THIS binding_id lifecycle; user explicitly clicked our overlay button.
+    sess.humanControlState = "collaborating";
+    sess.pausedInfo = null;
+    sess.humanYieldUntilMs = 0;
+    sess.frameSeq += 1;
+    sess.elementRefs?.clear?.();
+    sess.activeVisualPhase = "bound";
+    sess.activeActionName = null;
+    const border = pushProductWindowFrameState(sess, { phaseOverride: "bound", actionNameOverride: null });
+    return {
+      ok: true,
+      decision: "allow_for_binding",
+      binding_id: bid,
+      human_control_state: "collaborating",
+      collaboration_active: true,
+      interrupted_dispatched: Boolean(sess.lastInterruptedDispatched),
+      session_frame_generation: makeSessionFrameGeneration(sess),
+      window_border: border,
+    };
+  }
+
   function getBindingHumanControlState(bindingId) {
     const bid = typeof bindingId === "string" ? bindingId.trim() : "";
     if (!bid) return null;
@@ -3898,6 +4158,8 @@ function createDirectUiSessionManager(deps = {}) {
     hasActiveBindings: () => sessionsByBindingId.size > 0,
     hasActiveProductBindings,
     getBindingHumanControlState,
+    getBindingMetadataInternal,
+    applyOverlayCollaborationDecision,
     listActiveProductBindingsInternal,
     updateProductBindingGeometryInternal,
     getSnapshotInternal,

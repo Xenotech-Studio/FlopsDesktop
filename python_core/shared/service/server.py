@@ -739,6 +739,9 @@ def build_handler(
                     print("CORE_SERVER_DISPATCH_ASK_ANSWER", file=sys.stderr, flush=True)
                     _json_response(self, 200, service.submit_ask_answer(payload))
                     return
+                if path == "/core/chat/computer_use/collaboration_decision":
+                    _json_response(self, 200, service.submit_computer_use_collaboration_decision(payload))
+                    return
                 if path == "/core/chat/kconv":
                     _json_response(self, 200, service.get_conversation_kconv(payload))
                     return

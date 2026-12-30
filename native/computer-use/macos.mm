@@ -155,11 +155,14 @@ struct RawTakeoverSignal {
   bool hasPoint = false;
   double x = 0.0;
   double y = 0.0;
+  int32_t fgPidAtEvent = 0;
+  uint64_t focusSeqAtEvent = 0;
 };
 
 struct PointerHitResult {
   bool valid = false;
   bool ambiguous = false;
+  bool onEmptyDesktop = false;
   int32_t pid = 0;
   int64_t windowId = 0;
 };
@@ -177,9 +180,11 @@ struct ResolvedTakeoverSignal {
   uint64_t eventUptimeRawNs = 0;
   int32_t kind = 0;
   bool eventTimeTargetProven = false;
+  bool keyboardFocusStable = false;
   bool hasPointerHit = false;
   bool hitValid = false;
   bool hitAmbiguous = false;
+  bool hitOnEmptyDesktop = false;
   int32_t hitPid = 0;
   int64_t hitWindowId = 0;
   bool fgValid = false;
@@ -215,6 +220,12 @@ std::atomic<int> gSignalWakeWriteFd{-1};
 std::thread gSignalResolverThread;
 
 FocusedWindowIdResult QueryFocusedWindowIdsThreadSafe(int64_t deadlineMs);
+int32_t ReadTrackedFrontmostPidAtomic();
+uint64_t ReadTrackedFocusChangeSeqAtomic();
+
+std::mutex gOverlayWindowIdsMutex;
+std::unordered_set<int64_t> gClickThroughOverlayWindowIds;
+std::unordered_set<int64_t> gInteractiveOverlayWindowIds;
 
 uint64_t PackGenSeq(uint64_t gen, uint64_t seq) {
   return ((gen & 0xFFFFFFFFULL) << 32) | (seq & 0xFFFFFFFFULL);
@@ -234,6 +245,14 @@ PointerHitResult HitTestPointerWindowAtPoint(double x, double y) {
     res.ambiguous = true;
     return res;
   }
+  std::unordered_set<int64_t> clickThroughIds;
+  std::unordered_set<int64_t> interactiveIds;
+  {
+    std::lock_guard<std::mutex> olk(gOverlayWindowIdsMutex);
+    clickThroughIds = gClickThroughOverlayWindowIds;
+    interactiveIds = gInteractiveOverlayWindowIds;
+  }
+  const int32_t ownPid = static_cast<int32_t>(getpid());
   CFArrayRef winList = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID);
@@ -241,16 +260,11 @@ PointerHitResult HitTestPointerWindowAtPoint(double x, double y) {
     res.ambiguous = true;
     return res;
   }
+  bool matched = false;
   const CFIndex count = CFArrayGetCount(winList);
   for (CFIndex i = 0; i < count; ++i) {
     CFDictionaryRef w = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(winList, i));
     if (!w || CFGetTypeID(w) != CFDictionaryGetTypeID()) continue;
-    CFNumberRef layerNum = static_cast<CFNumberRef>(CFDictionaryGetValue(w, kCGWindowLayer));
-    int32_t layer = 0;
-    if (layerNum && CFGetTypeID(layerNum) == CFNumberGetTypeID()) {
-      CFNumberGetValue(layerNum, kCFNumberSInt32Type, &layer);
-    }
-    if (layer != 0) continue;
     CFDictionaryRef boundsDict = static_cast<CFDictionaryRef>(CFDictionaryGetValue(w, kCGWindowBounds));
     CGRect rect = CGRectZero;
     if (!boundsDict || CFGetTypeID(boundsDict) != CFDictionaryGetTypeID() ||
@@ -258,22 +272,68 @@ PointerHitResult HitTestPointerWindowAtPoint(double x, double y) {
       continue;
     }
     if (!CGRectContainsPoint(rect, CGPointMake(x, y))) continue;
+
     CFNumberRef pidNum = static_cast<CFNumberRef>(CFDictionaryGetValue(w, kCGWindowOwnerPID));
     CFNumberRef widNum = static_cast<CFNumberRef>(CFDictionaryGetValue(w, kCGWindowNumber));
+    CFNumberRef layerNum = static_cast<CFNumberRef>(CFDictionaryGetValue(w, kCGWindowLayer));
+    CFNumberRef alphaNum = static_cast<CFNumberRef>(CFDictionaryGetValue(w, kCGWindowAlpha));
     int32_t wpid = 0;
     int64_t wnum = 0;
+    int32_t layer = 0;
+    double alpha = 1.0;
     if (pidNum && CFGetTypeID(pidNum) == CFNumberGetTypeID()) CFNumberGetValue(pidNum, kCFNumberSInt32Type, &wpid);
     if (widNum && CFGetTypeID(widNum) == CFNumberGetTypeID()) CFNumberGetValue(widNum, kCFNumberSInt64Type, &wnum);
-    if (wpid > 0 && wnum > 0) {
+    if (layerNum && CFGetTypeID(layerNum) == CFNumberGetTypeID()) CFNumberGetValue(layerNum, kCFNumberSInt32Type, &layer);
+    if (alphaNum && CFGetTypeID(alphaNum) == CFNumberGetTypeID()) CFNumberGetValue(alphaNum, kCFNumberDoubleType, &alpha);
+
+    // 1. Always skip our own click-through border/cursor overlay windows (clicks pass through to underlying windows).
+    if (wnum > 0 && clickThroughIds.count(wnum) > 0) continue;
+    // 2. Always match our own clickable HUD windows (Emergency Stop / Paused Action Bar) so clicking HUD
+    //    NEVER drills down to a bound target window underneath!
+    if (wnum > 0 && interactiveIds.count(wnum) > 0) {
       res.valid = true;
-      res.pid = wpid;
+      res.pid = ownPid;
       res.windowId = wnum;
-    } else {
-      res.ambiguous = true;
+      matched = true;
+      break;
     }
-    break;
+    // 3. Skip invisible / unregistered own floating overlays
+    if (alpha <= 0.01) continue;
+    if (wpid == ownPid && layer > 0) continue;
+
+    if (layer == 0) {
+      if (wpid > 0 && wnum > 0) {
+        res.valid = true;
+        res.pid = wpid;
+        res.windowId = wnum;
+      } else {
+        res.ambiguous = true;
+      }
+      matched = true;
+      break;
+    }
+    // 4. Visible floating/popup/menu/Dock/MenuBar windows (layer 1..101) of OTHER apps:
+    //    match them instead of drilling through to a bound window underneath (skip full-screen system backdrops).
+    if (layer > 0 && layer <= 101 && wpid > 0 && wnum > 0 &&
+        rect.size.width > 1.0 && rect.size.height > 1.0) {
+      const bool looksLikeFullscreenSystemLayer = (rect.size.width >= 1000.0 && rect.size.height >= 700.0 && layer >= 20);
+      if (!looksLikeFullscreenSystemLayer) {
+        res.valid = true;
+        res.pid = wpid;
+        res.windowId = wnum;
+        matched = true;
+        break;
+      }
+    }
   }
   CFRelease(winList);
+  if (!matched && !res.ambiguous) {
+    // CGWindowList succeeded and NO application window covers (x, y) (e.g. empty desktop wallpaper).
+    res.valid = true;
+    res.onEmptyDesktop = true;
+    res.pid = 0;
+    res.windowId = 0;
+  }
   return res;
 }
 
@@ -319,6 +379,7 @@ void DrainRawTakeoverSignalsLocked() {
         const PointerHitResult hit = HitTestPointerWindowAtPoint(raw.x, raw.y);
         rs.hitValid = hit.valid && !hit.ambiguous;
         rs.hitAmbiguous = hit.ambiguous;
+        rs.hitOnEmptyDesktop = hit.onEmptyDesktop;
         rs.hitPid = hit.pid;
         rs.hitWindowId = hit.windowId;
         rs.eventTimeTargetProven = rs.hitValid;
@@ -334,16 +395,27 @@ void DrainRawTakeoverSignalsLocked() {
       rs.fgWindowId = fg.windowId;
       rs.fgDiagCode = fg.diagCode;
     } else {
-      // macOS HID CGEventTap limitation (Audit 34/35):
-      // HID keyboard/modifier events carry NO event-time target window; async background AX focus
-      // cannot rule out late focus switches or A->C->A bounce. Mark target unproven so ALL active
-      // scoped Direct-UI ops conservatively pause on keyboard/modifier input (zero keycodes/text read!).
+      // macOS HID keyboard/modifier attribution:
+      // - Keep eventTimeTargetProven=false for Audit 34/35 strict internal_acceptance conservative pause.
+      // - Additionally corroborate event-time atomic gFocusTracker (frontmostPid + monotonic focusChangeSeq)
+      //   against post-event focused window: if focusChangeSeq is UNCHANGED and fg.pid == raw.fgPidAtEvent,
+      //   zero focus switch / A->C->A bounce occurred -> mark keyboardFocusStable=true so product_window
+      //   sessions can accurately distinguish typing in another app vs typing in THIS bound window!
       rs.hasPointerHit = false;
       rs.eventTimeTargetProven = false;
-      rs.fgValid = false;
-      rs.fgAmbiguous = true;
-      rs.fgPid = 0;
-      rs.fgWindowId = 0;
+      const FocusedWindowIdResult fg = QueryFocusedWindowIdsThreadSafe(NowMs() + 120);
+      const uint64_t postFocusSeq = ReadTrackedFocusChangeSeqAtomic();
+      rs.fgValid = fg.valid && fg.pid > 0;
+      rs.fgAmbiguous = !rs.fgValid;
+      rs.fgPid = fg.pid;
+      rs.fgWindowId = fg.windowId;
+      rs.fgDiagCode = fg.diagCode;
+      rs.keyboardFocusStable = (
+          raw.fgPidAtEvent > 0 &&
+          raw.focusSeqAtEvent > 0 &&
+          postFocusSeq == raw.focusSeqAtEvent &&
+          rs.fgValid &&
+          fg.pid == raw.fgPidAtEvent);
     }
 
     gResolvedSignals.push_back(rs);
@@ -396,6 +468,8 @@ void PushCriticalTakeoverSignalFromTap(int32_t kind, bool hasPoint, double x, do
   slot.hasPoint = hasPoint;
   slot.x = x;
   slot.y = y;
+  slot.fgPidAtEvent = ReadTrackedFrontmostPidAtomic();
+  slot.focusSeqAtEvent = ReadTrackedFocusChangeSeqAtomic();
   gRawRingTail.store(tail + 1, std::memory_order_release);
   // Publish gProducerState AFTER slot & gRawRingTail so readers never observe seq before the slot is readable!
   gProducerState.store(PackGenSeq(wg, seq), std::memory_order_release);
@@ -560,6 +634,15 @@ struct MainThreadFocusTracker {
 };
 
 MainThreadFocusTracker gFocusTracker;
+
+int32_t ReadTrackedFrontmostPidAtomic() {
+  if (!gFocusTracker.frontmostValid.load(std::memory_order_acquire)) return 0;
+  return gFocusTracker.frontmostPid.load(std::memory_order_acquire);
+}
+
+uint64_t ReadTrackedFocusChangeSeqAtomic() {
+  return gFocusTracker.focusChangeSeq.load(std::memory_order_acquire);
+}
 
 // Accessed strictly on the macOS AppKit main thread only.
 __strong id gWsActivateObserver = nil;
@@ -2710,6 +2793,7 @@ napi_value DrainTakeoverSignalsApi(napi_env env, napi_callback_info info) {
     SetPropInt64(env, item, "monitorGen", static_cast<int64_t>(s.monitorGen));
     SetPropString(env, item, "kind", PreemptKindToString(s.kind));
     SetPropBool(env, item, "eventTimeTargetProven", s.eventTimeTargetProven);
+    SetPropBool(env, item, "keyboardFocusStable", s.keyboardFocusStable);
     SetPropString(env, item, "clockSource", "darwin_clock_uptime_raw_ns");
     SetPropString(env, item, "eventTimeNs", std::to_string(s.eventUptimeRawNs));
     if (s.hasPointerHit) {
@@ -2717,6 +2801,7 @@ napi_value DrainTakeoverSignalsApi(napi_env env, napi_callback_info info) {
       napi_create_object(env, &hw);
       SetPropBool(env, hw, "valid", s.hitValid);
       SetPropBool(env, hw, "ambiguous", s.hitAmbiguous);
+      SetPropBool(env, hw, "onEmptyDesktop", s.hitOnEmptyDesktop);
       SetPropInt32(env, hw, "pid", s.hitPid);
       SetPropInt64(env, hw, "window_id", s.hitWindowId);
       napi_set_named_property(env, item, "hitWindow", hw);
@@ -4229,8 +4314,17 @@ ScopedSignalCheckOutcome CheckUnconsumedTakeoverSignalsForScopedOp(
     }
     expectedNext += 1;
     maxChecked = s.seq;
-    // macOS HID CGEventTap has no reliable event-time keyboard target window -> conservatively pause ALL active scoped ops!
     if (s.kind == 4 || s.kind == 5) {
+      if (!strictForegroundOnPointerHit && s.keyboardFocusStable && s.fgValid && !s.fgAmbiguous && s.fgPid > 0) {
+        if (DoesSignalWindowCollideTarget(targetPid, targetWinId, s.fgPid, s.fgWindowId)) {
+          out.errorCode = "human_window_priority";
+          out.error = "Physical keyboard/modifier input targeted this bound window prior to dispatch.";
+          out.diagStage = "native_signal_keyboard_fg";
+          out.diagAxError = (targetWinId > 0 && s.fgWindowId > 0) ? "same_window" : "ambiguous_same_pid";
+          return out;
+        }
+        continue;
+      }
       out.errorCode = "human_keyboard_conservative_pause";
       out.error = "macOS HID keyboard/modifier input has no reliable event-time target window; conservatively paused before AX dispatch.";
       return out;
@@ -4241,6 +4335,9 @@ ScopedSignalCheckOutcome CheckUnconsumedTakeoverSignalsForScopedOp(
       return out;
     }
     if (s.hasPointerHit) {
+      if (!strictForegroundOnPointerHit && s.hitValid && !s.hitAmbiguous && s.hitOnEmptyDesktop) {
+        continue;
+      }
       if (!s.hitValid || s.hitAmbiguous || s.hitPid <= 0) {
         out.errorCode = "pointer_target_window_unknown";
         out.error = "Unconsumed physical pointer signal had unknown/ambiguous target window prior to macOS AX dispatch.";
@@ -10690,6 +10787,45 @@ napi_value PerformScopedWindowKeyboardActionApi(napi_env env, napi_callback_info
       ScopedWindowKeyboardResultToJs);
 }
 
+napi_value SetOverlayWindowIdsApi(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  std::unordered_set<int64_t> clickThrough;
+  std::unordered_set<int64_t> interactive;
+  auto readIdArray = [&](napi_value obj, const char* key, std::unordered_set<int64_t>* dst) {
+    napi_value arr = nullptr;
+    bool isArr = false;
+    if (napi_get_named_property(env, obj, key, &arr) == napi_ok && arr &&
+        napi_is_array(env, arr, &isArr) == napi_ok && isArr) {
+      uint32_t len = 0;
+      napi_get_array_length(env, arr, &len);
+      const uint32_t capped = std::min<uint32_t>(len, 64);
+      for (uint32_t i = 0; i < capped; ++i) {
+        napi_value elem = nullptr;
+        int64_t wid = 0;
+        if (napi_get_element(env, arr, i, &elem) == napi_ok && elem &&
+            napi_get_value_int64(env, elem, &wid) == napi_ok && wid > 0) {
+          dst->insert(wid);
+        }
+      }
+    }
+  };
+  if (argc >= 1) {
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, argv[0], &vt) == napi_ok && vt == napi_object) {
+      readIdArray(argv[0], "clickThroughIds", &clickThrough);
+      readIdArray(argv[0], "interactiveIds", &interactive);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> olk(gOverlayWindowIdsMutex);
+    gClickThroughOverlayWindowIds = std::move(clickThrough);
+    gInteractiveOverlayWindowIds = std::move(interactive);
+  }
+  return MakeOkResult(env);
+}
+
 void CleanupAtExit(void* /*arg*/) {
   {
     std::lock_guard<std::mutex> plk(gCheckboxPhaseMutex);
@@ -10752,6 +10888,7 @@ napi_value Init(napi_env env, napi_value exports) {
       {"performScopedAxAction", nullptr, PerformScopedAxActionApi, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"performScopedWindowCoordAction", nullptr, PerformScopedWindowCoordActionApi, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"performScopedWindowKeyboardAction", nullptr, PerformScopedWindowKeyboardActionApi, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setOverlayWindowIds", nullptr, SetOverlayWindowIdsApi, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;

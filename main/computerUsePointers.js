@@ -436,6 +436,242 @@ function createSessionPointerOverlayManager(deps = {}) {
   const pointerByBindingId = new Map(); // bindingId -> pointerState
   const frameByBindingId = new Map(); // bindingId -> windowFrameState
   const overlayByDisplayId = new Map(); // displayId -> { win, boundsKey, targetDisplay, loaded, visible, clickThroughOk, lastPayload }
+  const pausedBarByBindingId = new Map(); // bindingId -> { win, boundsKey, loaded, visible, lastPayload, displayId, slotNumber, bounds }
+  const PAUSED_BAR_WIDTH = 356;
+  const PAUSED_BAR_HEIGHT = 54;
+
+  function computePausedBarBounds(targetDisplay, anchorLocal = null, slotNumber = 1) {
+    if (!targetDisplay || typeof targetDisplay !== "object") return null;
+    const dx = Math.round(Number(targetDisplay.origin_x) || 0);
+    const dy = Math.round(Number(targetDisplay.origin_y) || 0);
+    const dw = Math.max(200, Math.round(Number(targetDisplay.logical_width) || 1280));
+    const dh = Math.max(120, Math.round(Number(targetDisplay.logical_height) || 800));
+    const wa = targetDisplay.work_area || { x: dx, y: dy, width: dw, height: dh };
+    const waX = Math.round(Number(wa.x) || dx);
+    const waY = Math.round(Number(wa.y) || dy);
+    const waW = Math.max(200, Math.round(Number(wa.width) || dw));
+    const waH = Math.max(100, Math.round(Number(wa.height) || dh));
+    const w = Math.min(PAUSED_BAR_WIDTH, Math.max(220, waW - 16));
+    const h = PAUSED_BAR_HEIGHT;
+    let gx;
+    let gy;
+    if (anchorLocal && Number.isFinite(Number(anchorLocal.x)) && Number.isFinite(Number(anchorLocal.y))) {
+      gx = dx + Math.round(Number(anchorLocal.x));
+      gy = dy + Math.round(Number(anchorLocal.y));
+    } else {
+      gx = waX + 108;
+      gy = waY + waH - h - 10 - (Math.max(0, slotNumber - 1) * (h + 6));
+    }
+    const x = Math.min(waX + waW - w - 6, Math.max(waX + 6, gx));
+    const y = Math.min(waY + waH - h - 6, Math.max(waY + 6, gy));
+    return { x, y, width: w, height: h };
+  }
+
+  function destroyPausedBar(bindingId) {
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    if (!bid) return;
+    const entry = pausedBarByBindingId.get(bid);
+    if (!entry) return;
+    pausedBarByBindingId.delete(bid);
+    if (entry.win && !entry.win.isDestroyed?.()) {
+      try {
+        entry.win.destroy();
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+    notifyOverlayWindowsChanged();
+  }
+
+  function syncPausedBarForBinding(bindingId, {
+    slotNumber,
+    phase,
+    targetDisplay,
+    anchorLocal = null,
+    statusText = undefined,
+    errorText = undefined,
+    busy = undefined,
+  } = {}) {
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    if (!bid) return;
+    if (phase !== "paused" || isDestroyed() || !isEnabled() || typeof BrowserWindow !== "function" || !targetDisplay) {
+      destroyPausedBar(bid);
+      return;
+    }
+    const bounds = computePausedBarBounds(targetDisplay, anchorLocal, slotNumber);
+    if (!bounds) {
+      destroyPausedBar(bid);
+      return;
+    }
+    const dispId = String(targetDisplay.display_id ?? "primary");
+    const boundsKey = `${dispId}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
+    let entry = pausedBarByBindingId.get(bid);
+    const prevPayload = entry?.lastPayload || {};
+    const nextPayload = {
+      bindingId: bid,
+      slotNumber,
+      busy: busy !== undefined ? Boolean(busy) : Boolean(prevPayload.busy),
+      statusText: statusText !== undefined ? String(statusText || "") : String(prevPayload.statusText || ""),
+      errorText: errorText !== undefined ? String(errorText || "") : String(prevPayload.errorText || ""),
+    };
+
+    if (!entry || !entry.win || entry.win.isDestroyed?.()) {
+      const win = new BrowserWindow({
+        ...bounds,
+        frame: false,
+        transparent: true,
+        backgroundColor: "#00000000",
+        resizable: false,
+        movable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        closable: false,
+        focusable: false,
+        acceptFirstMouse: true,
+        alwaysOnTop: true,
+        skipTaskbar: true,
+        hasShadow: false,
+        show: false,
+        title: `Flops AI #${slotNumber} 窗口暂停控制`,
+        webPreferences: {
+          preload: path.join(appRoot, "bridge", "computerUsePausedBarPreload.js"),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+      try {
+        win.setAlwaysOnTop?.(true, "screen-saver", 1);
+      } catch (_e) {
+        try { win.setAlwaysOnTop?.(true, "screen-saver"); } catch (_e2) {}
+      }
+      try {
+        win.setVisibleOnAllWorkspaces?.(
+          true,
+          platform === "darwin"
+            ? { visibleOnFullScreen: true, skipTransformProcessType: true }
+            : { visibleOnFullScreen: true },
+        );
+      } catch (_e) {
+        /* ignore */
+      }
+      entry = {
+        win,
+        boundsKey,
+        loaded: false,
+        visible: false,
+        lastPayload: nextPayload,
+        displayId: dispId,
+        slotNumber,
+        bounds,
+      };
+      pausedBarByBindingId.set(bid, entry);
+      win.on?.("closed", () => {
+        if (pausedBarByBindingId.get(bid) === entry) {
+          pausedBarByBindingId.delete(bid);
+          notifyOverlayWindowsChanged();
+        }
+      });
+      win.webContents?.once?.("did-finish-load", () => {
+        if (pausedBarByBindingId.get(bid) !== entry || isDestroyed() || !isEnabled()) return;
+        entry.loaded = true;
+        if (entry.visible && !win.isDestroyed?.() && win.webContents && !win.webContents.isDestroyed?.()) {
+          try {
+            win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+          } catch (_e) {
+            /* ignore */
+          }
+        }
+      });
+      try {
+        win.loadFile?.(path.join(appRoot, "bridge", "computer-use-paused-bar.html"));
+      } catch (_e) {
+        destroyPausedBar(bid);
+        return;
+      }
+      notifyOverlayWindowsChanged();
+    } else {
+      entry.displayId = dispId;
+      entry.slotNumber = slotNumber;
+      entry.bounds = bounds;
+      entry.lastPayload = nextPayload;
+      if (entry.boundsKey !== boundsKey) {
+        entry.boundsKey = boundsKey;
+        try {
+          entry.win.setBounds?.(bounds);
+        } catch (_e) {
+          /* ignore */
+        }
+      }
+    }
+
+    try {
+      if (entry.loaded && entry.win.webContents && !entry.win.webContents.isDestroyed?.()) {
+        entry.win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+      }
+      if (!entry.visible) {
+        if (typeof entry.win.showInactive === "function") {
+          entry.win.showInactive();
+        } else {
+          entry.win.show?.();
+        }
+        entry.visible = true;
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
+  function updatePausedBarStatus(bindingId, { busy, statusText, errorText, status, error } = {}) {
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    const entry = pausedBarByBindingId.get(bid);
+    if (!entry || !entry.win || entry.win.isDestroyed?.()) return false;
+    const effStatus = statusText !== undefined ? statusText : status;
+    const effError = errorText !== undefined ? errorText : error;
+    entry.lastPayload = {
+      ...entry.lastPayload,
+      ...(busy !== undefined ? { busy: Boolean(busy) } : {}),
+      ...(effStatus !== undefined ? { statusText: String(effStatus || "") } : {}),
+      ...(effError !== undefined ? { errorText: String(effError || "") } : {}),
+    };
+    if (entry.loaded && entry.win.webContents && !entry.win.webContents.isDestroyed?.()) {
+      try {
+        entry.win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+    return true;
+  }
+
+  function isPausedBarWebContents(bindingId, webContents) {
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    if (!bid || !webContents) return false;
+    const entry = pausedBarByBindingId.get(bid);
+    return Boolean(entry && entry.win && !entry.win.isDestroyed?.() && entry.win.webContents === webContents);
+  }
+
+  function getInteractiveOverlayWindowIds() {
+    const ids = [];
+    for (const entry of pausedBarByBindingId.values()) {
+      const id = extractNativeWindowId(entry.win);
+      if (id > 0 && !ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  }
+
+  function getPausedBarSnapshotInternal() {
+    return [...pausedBarByBindingId.entries()].map(([bid, entry]) => Object.freeze({
+      binding_id: bid,
+      slot_number: entry.slotNumber,
+      display_id: entry.displayId,
+      visible: Boolean(entry.visible),
+      bounds: entry.bounds ? Object.freeze({ ...entry.bounds }) : null,
+      payload: entry.lastPayload ? Object.freeze({ ...entry.lastPayload }) : null,
+    }));
+  }
 
   function allocateSlot(bindingId) {
     if (slotByBindingId.has(bindingId)) return slotByBindingId.get(bindingId);
@@ -919,6 +1155,20 @@ function createSessionPointerOverlayManager(deps = {}) {
           else lastFailReason = res.reason || "overlay_unavailable";
         }
       }
+      if (normPhase === "paused" && anyVisible) {
+        const firstDispId = displayIds[0];
+        const firstDisp = dispById.get(firstDispId) || preferredDisplay || null;
+        const firstPerDisp = clippedByDisplayId.get(firstDispId);
+        const anchorLocal = firstPerDisp?.badgeAnchor || (firstPerDisp?.rect ? { x: firstPerDisp.rect.x + 8, y: firstPerDisp.rect.y + 8 } : null);
+        syncPausedBarForBinding(bid, {
+          slotNumber,
+          phase: "paused",
+          targetDisplay: firstDisp,
+          anchorLocal,
+        });
+      } else {
+        destroyPausedBar(bid);
+      }
       if (!anyVisible) {
         const rec = frameByBindingId.get(bid);
         if (rec) {
@@ -995,6 +1245,16 @@ function createSessionPointerOverlayManager(deps = {}) {
     for (const dId of affectedDisplays) {
       syncDisplayOverlay(dId, dispById.get(dId) || null);
     }
+    if (normPhase === "paused" && statusDisp) {
+      syncPausedBarForBinding(bid, {
+        slotNumber,
+        phase: "paused",
+        targetDisplay: statusDisp,
+        anchorLocal: null,
+      });
+    } else {
+      destroyPausedBar(bid);
+    }
 
     return {
       mode: "window_scoped",
@@ -1012,6 +1272,7 @@ function createSessionPointerOverlayManager(deps = {}) {
   function clearSessionWindowFrame(bindingId) {
     const bid = typeof bindingId === "string" ? bindingId.trim() : "";
     if (!bid) return false;
+    destroyPausedBar(bid);
     const prev = frameByBindingId.get(bid);
     if (!prev) return false;
     const affected = new Set();
@@ -1209,6 +1470,9 @@ function createSessionPointerOverlayManager(deps = {}) {
     }
     pointerByBindingId.clear();
     frameByBindingId.clear();
+    for (const bid of [...pausedBarByBindingId.keys()]) {
+      destroyPausedBar(bid);
+    }
     for (const dispId of affectedDisplays) {
       hideOverlayEntry(dispId);
     }
@@ -1298,6 +1562,9 @@ function createSessionPointerOverlayManager(deps = {}) {
     frameByBindingId.clear();
     slotByBindingId.clear();
     usedSlots.clear();
+    for (const bid of [...pausedBarByBindingId.keys()]) {
+      destroyPausedBar(bid);
+    }
     for (const dispId of [...overlayByDisplayId.keys()]) {
       destroyOverlayEntry(dispId);
     }
@@ -1312,6 +1579,10 @@ function createSessionPointerOverlayManager(deps = {}) {
     clearAllPointers,
     getActiveFrameDisplays,
     getClickThroughOverlayWindowIds,
+    getInteractiveOverlayWindowIds,
+    isPausedBarWebContents,
+    updatePausedBarStatus,
+    getPausedBarSnapshotInternal,
     getWindowFramesSnapshotInternal,
     getSnapshotInternal,
     destroy,

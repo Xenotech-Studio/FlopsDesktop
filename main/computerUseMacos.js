@@ -2085,6 +2085,25 @@ function createMacosComputerUseBackend(deps = {}) {
       });
   }
 
+  function setOverlayWindowIds({ clickThroughIds = [], interactiveIds = [] } = {}) {
+    if (destroyed) return { ok: false };
+    const loaded = ensureAddon();
+    if (!loaded.ok || typeof loaded.addon.setOverlayWindowIds !== "function") {
+      return { ok: false };
+    }
+    try {
+      const ct = Array.isArray(clickThroughIds)
+        ? clickThroughIds.map((n) => Number(n)).filter((n) => Number.isSafeInteger(n) && n > 0)
+        : [];
+      const ia = Array.isArray(interactiveIds)
+        ? interactiveIds.map((n) => Number(n)).filter((n) => Number.isSafeInteger(n) && n > 0)
+        : [];
+      return loaded.addon.setOverlayWindowIds({ clickThroughIds: ct, interactiveIds: ia });
+    } catch (_e) {
+      return { ok: false };
+    }
+  }
+
   return {
     platform: "darwin",
     getStatus: readPermissionsReadOnly,
@@ -2094,6 +2113,7 @@ function createMacosComputerUseBackend(deps = {}) {
     getPointerTargetWindow,
     drainTakeoverSignals,
     setScopedTakeoverWatch,
+    setOverlayWindowIds,
     cancelActive,
     emergencyRelease,
     captureDisplay,

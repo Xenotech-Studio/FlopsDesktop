@@ -1379,6 +1379,47 @@ class ClientRemote:
         )
         return res
 
+    def submit_computer_use_collaboration_decision(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        binding_id: str,
+        decision: str,
+        interrupted_dispatched: bool = False,
+        source: str = "window_overlay",
+        k_conv_bytes: Optional[bytes] = None,
+        k_agent_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "device_id": device_id,
+            "binding_id": binding_id,
+            "decision": decision,
+            "interrupted_dispatched": bool(interrupted_dispatched),
+            "source": source or "window_overlay",
+        }
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            from .srp_client import (
+                fetch_transport_pubkey,
+                wrap_kconv_for_wire,
+                wrap_kagent_for_wire,
+            )
+            pem = fetch_transport_pubkey(base_url, device_id)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/computer_use/collaboration_decision",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_device_bg_tasks(
         self, *, base_url: str, access_token: str, device_id: str, target_device_id: str, running_only: bool = False
     ) -> Dict[str, Any]:

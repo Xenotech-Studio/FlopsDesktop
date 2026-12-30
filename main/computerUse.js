@@ -231,6 +231,8 @@ function createComputerUseController(deps = {}) {
     windowDirectUiEnabled = (platform === "darwin"),
     requireExplicitSharedHardwareMode = true,
     humanReleaseIdleMs = 1500,
+    defaultPostActionObserveAfterMs = 500,
+    onWindowCollaborationDecision = null,
     now = () => Date.now(),
   } = deps;
 
@@ -588,30 +590,51 @@ function createComputerUseController(deps = {}) {
   }
 
   function syncClickThroughOverlayHwnds() {
-    if (destroyed || !backend || typeof backend.setClickThroughOverlayWindowIds !== "function") return;
-    const ids = [];
-    const collectFromHud = (h) => {
-      const hIds = typeof h?.getClickThroughOverlayWindowIds === "function"
-        ? h.getClickThroughOverlayWindowIds()
-        : [];
-      for (const id of hIds) {
-        if (Number.isSafeInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
+    if (destroyed || !backend) return;
+    const hasSetOverlay = typeof backend.setOverlayWindowIds === "function";
+    const hasLegacySet = typeof backend.setClickThroughOverlayWindowIds === "function";
+    if (!hasSetOverlay && !hasLegacySet) return;
+    const clickThroughIds = [];
+    const interactiveIds = [];
+    const pushUnique = (target, arr) => {
+      for (const id of Array.isArray(arr) ? arr : []) {
+        if (Number.isSafeInteger(id) && id > 0 && !target.includes(id)) target.push(id);
       }
+    };
+    const collectFromHud = (h) => {
+      pushUnique(
+        clickThroughIds,
+        typeof h?.getClickThroughOverlayWindowIds === "function" ? h.getClickThroughOverlayWindowIds() : [],
+      );
+      pushUnique(
+        interactiveIds,
+        typeof h?.getInteractiveOverlayWindowIds === "function" ? h.getInteractiveOverlayWindowIds() : [],
+      );
     };
     collectFromHud(hud);
     for (const secHud of secondaryHudsByDisplayId.values()) {
       collectFromHud(secHud);
     }
-    const ptrIds = typeof sessionPointers?.getClickThroughOverlayWindowIds === "function"
-      ? sessionPointers.getClickThroughOverlayWindowIds()
-      : [];
-    for (const id of ptrIds) {
-      if (Number.isSafeInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
-    }
+    pushUnique(
+      clickThroughIds,
+      typeof sessionPointers?.getClickThroughOverlayWindowIds === "function"
+        ? sessionPointers.getClickThroughOverlayWindowIds()
+        : [],
+    );
+    pushUnique(
+      interactiveIds,
+      typeof sessionPointers?.getInteractiveOverlayWindowIds === "function"
+        ? sessionPointers.getInteractiveOverlayWindowIds()
+        : [],
+    );
     const cursorId = extractClickThroughHandle(cursorWindow);
-    if (cursorId > 0 && !ids.includes(cursorId)) ids.push(cursorId);
+    if (cursorId > 0 && !clickThroughIds.includes(cursorId)) clickThroughIds.push(cursorId);
     try {
-      backend.setClickThroughOverlayWindowIds(ids);
+      if (hasSetOverlay) {
+        backend.setOverlayWindowIds({ clickThroughIds, interactiveIds });
+      } else {
+        backend.setClickThroughOverlayWindowIds(clickThroughIds);
+      }
     } catch (_e) {
       /* ignore */
     }
@@ -659,10 +682,13 @@ function createComputerUseController(deps = {}) {
       }
     };
     addFrom(hud?.getClickThroughOverlayWindowIds?.());
+    addFrom(hud?.getInteractiveOverlayWindowIds?.());
     for (const sec of secondaryHudsByDisplayId.values()) {
       addFrom(sec?.getClickThroughOverlayWindowIds?.());
+      addFrom(sec?.getInteractiveOverlayWindowIds?.());
     }
     addFrom(sessionPointers?.getClickThroughOverlayWindowIds?.());
+    addFrom(sessionPointers?.getInteractiveOverlayWindowIds?.());
     const cursorId = extractClickThroughHandle(cursorWindow);
     if (cursorId > 0 && !ids.includes(cursorId)) ids.push(cursorId);
     return ids;
@@ -3273,6 +3299,7 @@ function createComputerUseController(deps = {}) {
     multiSessionDirectUiEnabled: Boolean(multiSessionDirectUiEnabled),
     windowDirectUiEnabled: Boolean(windowDirectUiEnabled),
     humanReleaseIdleMs,
+    defaultPostActionObserveAfterMs,
     isEnabled: () => !destroyed && supported && readEnabledSetting(),
     isDestroyed: () => destroyed,
     isSharedV2Active: () => Boolean(activeInputTask),
@@ -3625,6 +3652,205 @@ function createComputerUseController(deps = {}) {
     bridgeInfo = null;
   }
 
+  const collabOverlayInFlightByBindingId = new Set();
+
+  async function handleWindowCollaborationOverlayDecision({ bindingId, decision } = {}) {
+    if (destroyed) {
+      return { ok: false, errorCode: "controller_destroyed", error: "桌面控制模块已关闭。" };
+    }
+    const bid = typeof bindingId === "string" ? bindingId.trim() : "";
+    const dec = typeof decision === "string" ? decision.trim() : "";
+    if (!bid || (dec !== "allow_for_binding" && dec !== "keep_paused" && dec !== "stop_unbind")) {
+      return { ok: false, errorCode: "invalid_arguments", error: "无效的协作决策参数。" };
+    }
+    const meta = directUiSessions?.getBindingMetadataInternal?.(bid);
+    if (!meta) {
+      sessionPointers?.clearSessionWindowFrame?.(bid);
+      return { ok: false, errorCode: "binding_not_found", error: "该窗口绑定已不存在或已解除。" };
+    }
+    if (collabOverlayInFlightByBindingId.has(bid)) {
+      return { ok: false, errorCode: "decision_in_flight", error: "正在同步上一次操作，请稍候。" };
+    }
+    collabOverlayInFlightByBindingId.add(bid);
+    const busyText = dec === "allow_for_binding"
+      ? "正在通知对话恢复协作…"
+      : (dec === "stop_unbind" ? "正在停止并解绑…" : "正在确认保持暂停…");
+    sessionPointers?.updatePausedBarStatus?.(bid, { busy: true, status: busyText, error: "" });
+    try {
+      const owner = meta.owner || meta.sessionOwner || null;
+      const interruptedDisp = Boolean(meta.lastInterruptedDispatched || meta.interruptedDispatched);
+      if (dec === "stop_unbind") {
+        // Always revoke local binding immediately so the user can stop AI even while offline.
+        const unbindRes = await directUiSessions.unbindWindowSession({
+          sessionOwner: owner,
+          bindingId: bid,
+          reason: "user_stopped_from_overlay",
+        });
+        clearVisualHoldsForBinding(bid, "user_stopped_from_overlay");
+        syncStopOnlyHudsForIndependentSessions("user_stopped_from_overlay");
+        if ((directUiSessions?.listActiveProductBindingsInternal?.().length || 0) === 0) {
+          stopWindowFrameTracker();
+        }
+        let serverSync = null;
+        if (typeof onWindowCollaborationDecision === "function" && owner?.conversation_id) {
+          try {
+            serverSync = await onWindowCollaborationDecision({
+              conversationId: owner.conversation_id,
+              accountId: owner.account_id || "",
+              bindingId: bid,
+              decision: "stop_unbind",
+              interruptedDispatched: interruptedDisp,
+              source: "window_overlay",
+            });
+          } catch (err) {
+            serverSync = { ok: false, error: err?.message || String(err) };
+          }
+        }
+        return {
+          ok: Boolean(unbindRes?.ok !== false),
+          decision: "stop_unbind",
+          binding_id: bid,
+          unbound: true,
+          server_sync: serverSync,
+        };
+      }
+
+      if (dec === "keep_paused") {
+        let serverSync = null;
+        if (typeof onWindowCollaborationDecision === "function" && owner?.conversation_id) {
+          try {
+            serverSync = await onWindowCollaborationDecision({
+              conversationId: owner.conversation_id,
+              accountId: owner.account_id || "",
+              bindingId: bid,
+              decision: "keep_paused",
+              interruptedDispatched: interruptedDisp,
+              source: "window_overlay",
+            });
+          } catch (err) {
+            serverSync = { ok: false, error: err?.message || String(err) };
+          }
+        }
+        const okSync = !serverSync || serverSync.ok !== false;
+        sessionPointers?.updatePausedBarStatus?.(bid, {
+          busy: false,
+          status: okSync ? "已保持暂停 · 你可继续操作，随时点击恢复协作" : "",
+          error: okSync ? "" : `保持暂停，但同步对话失败：${serverSync.error || "网络不可用"}`,
+        });
+        return {
+          ok: true,
+          decision: "keep_paused",
+          binding_id: bid,
+          paused: true,
+          server_sync: serverSync,
+        };
+      }
+
+      // dec === "allow_for_binding": NEVER fake a resume when disconnected or unverified!
+      if (!readEnabledSetting()) {
+        sessionPointers?.updatePausedBarStatus?.(bid, {
+          busy: false,
+          error: "桌面控制开关已关闭，无法恢复协作。",
+        });
+        return { ok: false, errorCode: "computer_use_not_enabled", error: "桌面控制开关已关闭，无法恢复协作。" };
+      }
+      if (typeof onWindowCollaborationDecision !== "function" || !owner?.conversation_id) {
+        sessionPointers?.updatePausedBarStatus?.(bid, {
+          busy: false,
+          error: "当前未连接对话服务，请在聊天窗口中确认恢复。",
+        });
+        return {
+          ok: false,
+          errorCode: "collaboration_bridge_unavailable",
+          error: "当前未连接对话服务，请在聊天窗口中确认恢复。",
+        };
+      }
+
+      let serverSync;
+      try {
+        serverSync = await onWindowCollaborationDecision({
+          conversationId: owner.conversation_id,
+          accountId: owner.account_id || "",
+          bindingId: bid,
+          decision: "allow_for_binding",
+          interruptedDispatched: interruptedDisp,
+          source: "window_overlay",
+        });
+      } catch (err) {
+        const msg = err?.message || String(err);
+        sessionPointers?.updatePausedBarStatus?.(bid, {
+          busy: false,
+          error: `同步对话失败（未恢复）：${msg}`,
+        });
+        return { ok: false, errorCode: "server_sync_failed", error: msg };
+      }
+
+      if (!serverSync || serverSync.ok !== true) {
+        const msg = serverSync?.error || "服务端未能确认协作恢复";
+        sessionPointers?.updatePausedBarStatus?.(bid, {
+          busy: false,
+          error: `恢复失败：${msg}`,
+        });
+        return {
+          ok: false,
+          errorCode: serverSync?.error_code || "server_sync_failed",
+          error: msg,
+          server_sync: serverSync || null,
+        };
+      }
+
+      // Guard against concurrent chat decision (e.g. user clicked Stop or Keep Paused in chat first)
+      if (serverSync.already_resolved && serverSync.resolved_decision && serverSync.resolved_decision !== "allow_for_binding") {
+        if (serverSync.resolved_decision === "stop_unbind") {
+          await directUiSessions.unbindWindowSession({
+            sessionOwner: owner,
+            bindingId: bid,
+            reason: "already_stopped_in_chat",
+          });
+          clearVisualHoldsForBinding(bid, "already_stopped_in_chat");
+          syncStopOnlyHudsForIndependentSessions("already_stopped_in_chat");
+        } else {
+          sessionPointers?.updatePausedBarStatus?.(bid, {
+            busy: false,
+            status: "已在对话中选择保持暂停",
+            error: "",
+          });
+        }
+        return {
+          ok: true,
+          decision: serverSync.resolved_decision,
+          already_resolved: true,
+          binding_id: bid,
+          server_sync: serverSync,
+        };
+      }
+
+      // Re-check binding still exists after await before unlocking local collaboration state
+      if (destroyed || !readEnabledSetting()) {
+        return { ok: false, errorCode: "computer_use_not_enabled", error: "桌面控制已停用。" };
+      }
+      const localRes = await directUiSessions.applyOverlayCollaborationDecision({
+        bindingId: bid,
+        decision: "allow_for_binding",
+      });
+      if (!localRes?.ok) {
+        return { ...localRes, server_sync: serverSync };
+      }
+      return {
+        ok: true,
+        decision: "allow_for_binding",
+        binding_id: bid,
+        human_control_state: localRes.human_control_state,
+        collaboration_active: Boolean(localRes.collaboration_active),
+        resumed: Boolean(serverSync.resumed),
+        already_resolved: Boolean(serverSync.already_resolved),
+        server_sync: serverSync,
+      };
+    } finally {
+      collabOverlayInFlightByBindingId.delete(bid);
+    }
+  }
+
   function registerIpcHandlers(ipcMain, { trustedAppPage = () => true } = {}) {
     ipcMain.handle("computer-use:get-state", (event) => {
       if (!trustedAppPage(event)) return { ok: false, error: "forbidden" };
@@ -3656,6 +3882,17 @@ function createComputerUseController(deps = {}) {
       if (!authorized) return { ok: false, error: "forbidden" };
       writeEnabledSetting(false);
       return { ok: true, enabled: false };
+    });
+
+    ipcMain.handle("computer-use:window-collab:decision", async (event, payload) => {
+      const bid = typeof payload?.bindingId === "string" ? payload.bindingId.trim() : "";
+      if (!bid || !sessionPointers?.isPausedBarWebContents?.(bid, event?.sender)) {
+        return { ok: false, errorCode: "forbidden", error: "forbidden" };
+      }
+      return handleWindowCollaborationOverlayDecision({
+        bindingId: bid,
+        decision: payload?.decision,
+      });
     });
   }
 
@@ -3703,6 +3940,8 @@ function createComputerUseController(deps = {}) {
     getHudObservationInternal,
     getSessionPointersSnapshotInternal: () => sessionPointers.getSnapshotInternal(),
     getWindowFramesSnapshotInternal: () => sessionPointers.getWindowFramesSnapshotInternal(),
+    getPausedBarSnapshotInternal: () => sessionPointers.getPausedBarSnapshotInternal(),
+    handleWindowCollaborationOverlayDecision,
     getActiveHudDisplaysInternal: () => {
       const list = [];
       if (hud.getMode() !== "hidden" && hud.getActiveDisplayId()) {

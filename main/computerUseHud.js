@@ -752,6 +752,11 @@ function createComputerUseHud(deps = {}) {
       stopBoundsKey = nextStopKey;
       stopScaleFactor = nextScaleFactor;
       configureTopMost(win);
+      try {
+        onClickThroughOverlayWindowsChanged?.();
+      } catch (_e) {
+        /* ignore */
+      }
 
       win.on?.("show", () => {
         if (stopWindow !== win || !isWindowAlive(win)) return;
@@ -768,6 +773,11 @@ function createComputerUseHud(deps = {}) {
           stopContentLoaded = false;
           activeDisplayId = null;
           notifyStopLoadWaiters();
+          try {
+            onClickThroughOverlayWindowsChanged?.();
+          } catch (_e) {
+            /* ignore */
+          }
           // Never leave an active fullscreen border without a clickable emergency-stop surface.
           if (hudMode !== "hidden") {
             hudGen += 1;
@@ -1479,6 +1489,10 @@ function createComputerUseHud(deps = {}) {
     getObservationInternal,
     getClickThroughOverlayWindowIds: () => {
       const id = extractNativeWindowId(borderWindow);
+      return id > 0 ? [id] : [];
+    },
+    getInteractiveOverlayWindowIds: () => {
+      const id = extractNativeWindowId(stopWindow);
       return id > 0 ? [id] : [];
     },
     destroy,
