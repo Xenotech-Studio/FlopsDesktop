@@ -53,9 +53,11 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
               ? '当前尚未激活可编辑的代理方案，请先到代理设置激活或新建方案。'
               : '';
   const applyFailureReason = applyFailed
-    ? (proxy.blockedByRequestGate
-        ? '代理配置下发失败，已通过请求拦截阻断未安全生效的流量；请到代理设置重试或恢复。'
-        : '代理配置下发失败，已进入阻断保护状态；请到代理设置重试或恢复。')
+    ? (proxy.applyError === 'proxy_apply_timeout_request_blocked'
+        ? '代理配置下发超时（旧原生配置尚未结束），已阻断该会话流量以防错路由；请等待恢复，或新建无痕会话 / 重启应用。'
+        : proxy.blockedByRequestGate
+          ? '代理配置下发失败，已通过请求拦截阻断未安全生效的流量；请到代理设置重试或恢复。'
+          : '代理配置下发失败，已进入阻断保护状态；请到代理设置重试或恢复。')
     : '';
   const unavailableReason = applyFailureReason && baseUnavailableReason && effectiveAuto.kind !== 'online_active'
     ? `${baseUnavailableReason} ${applyFailureReason}`

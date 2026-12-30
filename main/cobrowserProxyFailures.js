@@ -572,13 +572,21 @@ function createFailureTracker(onChange) {
             }
           }
 
-          if (isAbortError(details.error)) {
+          // Post-2xx/3xx fetch body abort (AbortSignal.timeout, AbortController.abort, or document navigation)
+          // surfaces in Chromium as net::ERR_FAILED. Apply the exact same proven-navigation filter as ERR_ABORTED
+          // so committed navigations never produce false positives while unclassifiable aborts stay honestly reported.
+          const isPost2xxFetchAbort = Boolean(
+            req?.responseStarted && statusCode > 0 && statusCode < 400 && isErrFailed(details.error)
+          );
+          if (isAbortError(details.error) || isPost2xxFetchAbort) {
             // 1. Proven committed main-frame or subframe navigation superseded the request's document.
             if (req && req.docEpoch !== page.docEpoch) return;
             if (req && req.frameKey && req.frameEpoch !== (page.frameEpochs.get(req.frameKey) || 0)) return;
-            const abortDetail = hasHttpError
-              ? { kind: 'http_aborted', statusCode, code: 'ERR_ABORTED' }
-              : { kind: 'aborted', code: 'ERR_ABORTED' };
+            const abortDetail = isPost2xxFetchAbort
+              ? { kind: 'aborted', code: 'ERR_FAILED' }
+              : hasHttpError
+                ? { kind: 'http_aborted', statusCode, code: 'ERR_ABORTED' }
+                : { kind: 'aborted', code: 'ERR_ABORTED' };
             // 2. Unblocked main-frame or subframe navigation is currently in flight (passed onBeforeRequest):
             //    defer until did-navigate / did-frame-navigate commits (discard) or fails/stops without commit (record).
             if (page.pendingMainNav && (!req || req.docEpoch === page.pendingMainNav.fromEpoch)) {
@@ -592,17 +600,9 @@ function createFailureTracker(onChange) {
                 return;
               }
             }
-            // Otherwise: unclassifiable abort (pre-response OR post-200 XHR timeout / script abort).
+            // Otherwise: unclassifiable abort (pre-response OR post-200 XHR/fetch timeout / script abort).
             // Never assume post-2xx abort is normal cancellation; retain honestly with raw code.
             record(page.tabId, details.url, abortDetail);
-            return;
-          }
-
-          // Post-2xx/3xx fetch body abort (AbortSignal.timeout or AbortController.abort / reader.cancel)
-          // surfaces in Chromium as net::ERR_FAILED. Since timeout vs normal abort cannot be distinguished
-          // at the webRequest layer, retain honestly with raw code instead of silently dropping.
-          if (req?.responseStarted && statusCode > 0 && statusCode < 400 && isErrFailed(details.error)) {
-            record(page.tabId, details.url, { kind: 'aborted', code: 'ERR_FAILED' });
             return;
           }
 

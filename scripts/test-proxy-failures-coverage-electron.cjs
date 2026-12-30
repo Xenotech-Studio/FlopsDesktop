@@ -42,7 +42,9 @@ const HOSTS = [
   '*.main-cut.test',
   '*.download-cut.test',
   '*.blocked-stay.test',
+  '*.stream-blocked-stay.test',
   '*.nav-cancel.test',
+  '*.stream-nav-cancel.test',
   '*.sub-cancel.test',
   '*.stop-res.test',
   '*.sw-backend.test',
@@ -190,7 +192,7 @@ app.whenReady().then(async () => {
       res.end('download error');
       return;
     }
-    if (host.endsWith('body-timeout.test') || host.endsWith('fetch-timeout.test') || host.endsWith('fetch-abort.test')) {
+    if (host.endsWith('body-timeout.test') || host.endsWith('fetch-timeout.test') || host.endsWith('fetch-abort.test') || host.endsWith('stream-nav-cancel.test') || host.endsWith('stream-blocked-stay.test')) {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff', ...cors });
       res.write('chunk'.repeat(1024));
       heldResponses.add(res);
@@ -329,19 +331,30 @@ app.whenReady().then(async () => {
   const { default: CobrowserProxyFailures, failureEntryLabel } = loadJsx('src/components/CobrowserProxyFailures.jsx');
   assert.equal(failureEntryLabel(abortedState.failures), '4 个资源已中止（待确认）');
 
-  // --- 2. Blocked navigation (will-navigate preventDefault) must NOT suppress current-page aborts ---
-  await wcA.executeJavaScript(`(() => { const x = new XMLHttpRequest(); x.open('GET', 'http://sdk.blocked-stay.test:${port}/s'); x.timeout = 300; x.send(); })()`);
-  await until(() => hits.some(h => h.startsWith('sdk.blocked-stay.test')), 'blocked-stay hit');
+  // --- 2. Blocked navigation (will-navigate preventDefault) must NOT suppress current-page aborts (pre-response OR post-200 fetch) ---
+  await wcA.executeJavaScript(`(() => {
+    const x = new XMLHttpRequest(); x.open('GET', 'http://sdk.blocked-stay.test:${port}/s'); x.timeout = 300; x.send();
+    (async () => { const r = await fetch('http://stream.stream-blocked-stay.test:${port}/sse', { signal: AbortSignal.timeout(300) }); await r.text().catch(() => null); })();
+  })()`);
+  await until(() => hits.some(h => h.startsWith('sdk.blocked-stay.test')) && hits.some(h => h.startsWith('stream.stream-blocked-stay.test')), 'blocked-stay hits');
   wcA.once('will-navigate', e => e.preventDefault());
   await wcA.executeJavaScript(`location.href = '/blocked-nav'; void 0`);
-  await until(() => proxy.publicState(tabA.id).failures.some(r => r.domain === 'blocked-stay.test'), 'blocked-stay retained after prevented nav');
+  await until(() => {
+    const f = proxy.publicState(tabA.id).failures;
+    return f.some(r => r.domain === 'blocked-stay.test') && f.some(r => r.domain === 'stream-blocked-stay.test');
+  }, 'blocked-stay & post-200 stream abort retained after prevented nav');
 
-  // --- 3. Genuine committed main-frame & subframe navigation cancellations MUST be filtered ---
-  await wcA.executeJavaScript(`fetch('http://pending.nav-cancel.test:${port}/slow').catch(() => null); void 0`);
-  await until(() => hits.some(h => h.startsWith('pending.nav-cancel.test')), 'nav-cancel hit');
+  // --- 3. Genuine committed main-frame & subframe navigation cancellations MUST be filtered (including post-200 streaming fetch!) ---
+  await wcA.executeJavaScript(`(() => {
+    fetch('http://pending.nav-cancel.test:${port}/slow').catch(() => null);
+    fetch('http://stream.stream-nav-cancel.test:${port}/sse').then(r => r.text()).catch(() => null);
+  })()`);
+  await until(() => hits.some(h => h.startsWith('pending.nav-cancel.test')) && hits.some(h => h.startsWith('stream.stream-nav-cancel.test')), 'nav-cancel & stream-nav-cancel hits');
+  await wait(120);
   await wcA.loadURL(`http://app.example.test:${port}/after-nav`);
   await wait(300);
   assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'nav-cancel.test'), false, 'committed main nav cancel ignored');
+  assert.equal(proxy.publicState(tabA.id).failures.some(r => r.domain === 'stream-nav-cancel.test'), false, 'committed main nav cancel of post-200 streaming fetch MUST be ignored (zero false positive)');
 
   await wcA.executeJavaScript(`(() => { const f = document.createElement('iframe'); f.id = 'sub'; f.src = '/iframe1'; document.body.append(f); })()`);
   await until(() => hits.some(h => h.endsWith('/iframe1')), 'iframe1 load');

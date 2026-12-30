@@ -210,6 +210,34 @@ assert.equal(tracker.list('STOP').some(r => r.domain === 'stop-explicit.test'), 
 stopPage.emit('destroyed');
 assert.equal(stopPage.stop, origPageStop, 'wc.stop must be restored on destroyed');
 
+// 6b. Post-200 streaming fetch net::ERR_FAILED cancelled by committed navigation MUST be filtered,
+//     while same-document or blocked-navigation post-200 fetch ERR_FAILED MUST stay honestly reported.
+const streamNavBeforeCommit = startReq('https://stream-nav-before.test/sse', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: streamNavBeforeCommit, webContentsId: 42, url: 'https://stream-nav-before.test/sse', statusCode: 200 });
+const streamNavAfterCommit = startReq('https://stream-nav-after.test/sse', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: streamNavAfterCommit, webContentsId: 42, url: 'https://stream-nav-after.test/sse', statusCode: 200 });
+startReq('https://next-page.test/', { resourceType: 'mainFrame' });
+// Case 1: stream dies during pending mainFrame nav BEFORE did-navigate commits -> deferred then discarded on commit
+ses.hooks.errorOccurred({ id: streamNavBeforeCommit, webContentsId: 42, resourceType: 'xhr', url: 'https://stream-nav-before.test/sse', statusCode: 200, error: 'net::ERR_FAILED' });
+page.emit('did-navigate', {}, 'https://next-page.test/');
+// Case 2: stream dies AFTER did-navigate already committed (docEpoch mismatch) -> filtered immediately
+ses.hooks.errorOccurred({ id: streamNavAfterCommit, webContentsId: 42, resourceType: 'xhr', url: 'https://stream-nav-after.test/sse', statusCode: 200, error: 'net::ERR_FAILED' });
+assert.equal(list().some(r => r.domain === 'stream-nav-before.test'), false, 'committed nav cancels post-200 fetch (before commit) MUST be filtered');
+assert.equal(list().some(r => r.domain === 'stream-nav-after.test'), false, 'committed nav cancels post-200 fetch (after commit) MUST be filtered');
+// Case 3: failed mainFrame nav MUST flush deferred post-200 fetch ERR_FAILED honestly
+const streamNavFailedId = startReq('https://stream-nav-failed.test/sse', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: streamNavFailedId, webContentsId: 42, url: 'https://stream-nav-failed.test/sse', statusCode: 200 });
+const badMainId = startReq('https://bad-nav-target.test/', { resourceType: 'mainFrame' });
+ses.hooks.errorOccurred({ id: streamNavFailedId, webContentsId: 42, resourceType: 'xhr', url: 'https://stream-nav-failed.test/sse', statusCode: 200, error: 'net::ERR_FAILED' });
+ses.hooks.errorOccurred({ id: badMainId, webContentsId: 42, resourceType: 'mainFrame', url: 'https://bad-nav-target.test/', error: 'net::ERR_CONNECTION_REFUSED' });
+assert.ok(list().some(r => r.domain === 'stream-nav-failed.test' && r.summary.includes('ERR_FAILED')), 'failed mainFrame nav must flush deferred post-200 fetch abort');
+// Case 4: blocked navigation (did-start-navigation without onBeforeRequest) MUST NOT suppress post-200 fetch ERR_FAILED
+const streamBlockedNavId = startReq('https://stream-blocked-nav.test/sse', { resourceType: 'xhr' });
+ses.hooks.responseStarted({ id: streamBlockedNavId, webContentsId: 42, url: 'https://stream-blocked-nav.test/sse', statusCode: 200 });
+page.emit('did-start-navigation', {}, 'https://blocked-target.test/', false, true);
+ses.hooks.errorOccurred({ id: streamBlockedNavId, webContentsId: 42, resourceType: 'xhr', url: 'https://stream-blocked-nav.test/sse', statusCode: 200, error: 'net::ERR_FAILED' });
+assert.ok(list().some(r => r.domain === 'stream-blocked-nav.test' && r.summary.includes('ERR_FAILED')), 'blocked nav must NOT suppress post-200 fetch abort');
+
 // 7. Observable HTTP errors (4xx including favicon 404, 5xx) & counts/labels wording accuracy
 complete('https://ok-site.test/ok', 200);
 complete('https://ok-site.test/cached', 304);

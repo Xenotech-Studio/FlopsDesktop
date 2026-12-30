@@ -28,7 +28,7 @@ app.commandLine.appendSwitch(
 );
 Object.defineProperty(app, 'isPackaged', { value: true });
 app.on('window-all-closed', () => {});
-setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 75000).unref();
+setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 110000).unref();
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn, label, tries = 200) {
@@ -631,7 +631,8 @@ app.whenReady().then(async () => {
   assert.equal((await proxy.syncOnline()).ok, true);
   assert.equal(await proxy.setMode('auto'), true);
 
-  // 2j. Bounded setProxy timeout: hung native setProxy MUST timeout fail-closed & unblock queue (never hang forever!)
+  // 2j. Bounded setProxy timeout: hung native setProxy MUST timeout fail-closed & unblock queue (never hang forever!),
+  //     keeping the tainted session blocked until the overdue native call settles, then converging to latest state + clearing stale syncError.
   proxy.__test__.setProxyTimeoutMs(250);
   let releaseHungOrd = null;
   let hungOrdEntered = false;
@@ -656,56 +657,159 @@ app.whenReady().then(async () => {
   assert.equal(hungRevokeRes.ok, false, 'hung setProxy MUST report ok=false');
   assert.equal(hungRevokeRes.applyError, 'proxy_apply_timeout_request_blocked', `expected timeout applyError, got: ${JSON.stringify(hungRevokeRes)}`);
   assert.ok(hungElapsed < 2000, `hung setProxy MUST unblock queue in bounded time, took ${hungElapsed}ms`);
-  assert.equal(queuedModeOk, true, 'queued setMode(direct) MUST complete once hung head times out');
+  assert.equal(queuedModeOk, false, 'queued setMode(direct) MUST return honest false while overdue native setProxy is still pending');
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'ordinary session MUST stay blocked while overdue call is in-flight');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-ord-while-hung'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-ord-while-hung'), [], 'ZERO ordinary packets escape while overdue call is pending');
   assert.equal((await fetchText(wcA, P, '/ping-after-hung-timeout'))[0], 'ERR');
   assert.deepEqual(wireFor('/ping-after-hung-timeout'), [], 'ZERO packets escape on revoked private route after timeout');
-  // Now release the late hung ordinary call -> wait for its native setProxy + late reconciliation -> MUST restore ordinary to DIRECT!
+  // Now release the late hung ordinary call -> wait for its native setProxy + late reconciliation -> MUST restore ordinary to DIRECT and clear stale online.syncError!
   const hungDoneWait = new Promise(r => { hungOrdNativeDone = r; });
   releaseHungOrd();
   await hungDoneWait;
-  await sleep(120);
   ordinary.setProxy = origRawOrd;
-  await until(async () => (await rpc(ordinary, U)) === 'DIRECT', 'ordinary reconciled back to DIRECT after late hung revoke settled');
-  assert.equal((await fetchText(ordWin.webContents, U, '/ping-ord-after-late-hung-revoke'))[1], 'DIRECT', 'ordinary stays DIRECT after late hung revoke finishes');
+  await until(async () => proxy.publicState().blockedByRequestGate === false && (await rpc(ordinary, U)) === 'DIRECT', 'ordinary reconciled to DIRECT after late hung revoke settled');
+  assert.equal(proxy.publicState().online.syncError, '', 'stale local apply syncError MUST be cleared after late reconciliation recovers all sessions');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-ord-after-late-hung-revoke'))[1], 'DIRECT', 'ordinary routes DIRECT after late hung revoke finishes');
   prefStatus = 'active';
   assert.equal((await proxy.syncOnline()).ok, true);
 
-  // 2k. LATE SETPROXY COMPLETION OVERWRITE PROTECTION (ordinary + private + revoke + concurrent registration + retire)
-  // 2k-1. Ordinary session: PROXY-A times out -> PROXY-B succeeds -> delayed PROXY-A completes late -> MUST stay on PROXY-B!
+  // Helper: hammer zero-delay real wire fetches concurrently while releasing a delayed native setProxy
+  async function hammerDuringRelease(ses, host, prefix, releaseFn) {
+    let stop = false;
+    let seq = 0;
+    const workers = Array.from({ length: 4 }, async () => {
+      while (!stop) {
+        const id = ++seq;
+        await ses.fetch(url(host, `${prefix}-${id}`)).then(r => r.text()).catch(() => 'ERR');
+      }
+    });
+    await sleep(25);
+    releaseFn();
+    await sleep(90);
+    stop = true;
+    await Promise.all(workers);
+  }
+
+  // 2k. STRICT SINGLE-SESSION GATE & LATE SETPROXY DRAIN (covering ALL independent audit counterexamples A2a-d, A3b-e, A4a-d)
+  // 2k-1 (A2b): Ordinary PROXY-A times out -> switch to PROXY-B stays strictly blocked while PROXY-A is in-flight -> zero leaks during release -> converges to PROXY-B!
   assert.equal(await proxy.setManualSource('src_a'), true);
   let releaseLateOrdA = null;
   holdOrdinarySetProxy = () => new Promise(r => { releaseLateOrdA = r; });
   assert.equal(await proxy.setMode('proxy'), false, 'ordinary PROXY-A timed out -> honest false');
   assert.equal(proxy.publicState().blockedByRequestGate, true);
-  assert.equal(await proxy.setManualSource('src_b'), true);
-  assert.equal(await proxy.setMode('proxy'), true, 'subsequent ordinary PROXY-B succeeds');
-  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-before'))[1], 'PROXY-B');
-  releaseLateOrdA(); // Delayed PROXY-A now executes native rawOrdSetProxy(PROXY-A) AFTER PROXY-B succeeded!
-  await sleep(160);
-  await until(async () => (await rpc(ordinary, U)) === `PROXY 127.0.0.1:${portB}`, 'ordinary reconciled back to PROXY-B');
-  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-after'))[1], 'PROXY-B', 'ordinary MUST route to PROXY-B after delayed PROXY-A finishes');
-  assert.equal(wireFor('/ping-late-ord-after').some(w => w.via === 'PROXY-A'), false, 'ZERO packets to stale PROXY-A');
+  assert.equal(await proxy.setManualSource('src_b'), false, 'setManualSource while overdue PROXY-A pending returns honest false');
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'gate MUST remain armed for usable PROXY-B while PROXY-A is pending');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-blocked'))[0], 'ERR');
+  assert.deepEqual(wireFor('/ping-late-ord-blocked'), [], 'ZERO packets escape before PROXY-A drains');
+  await hammerDuringRelease(ordinary, U, '/ping-a2b-burst', () => releaseLateOrdA());
+  await until(async () => proxy.publicState().blockedByRequestGate === false && (await rpc(ordinary, U)) === `PROXY 127.0.0.1:${portB}`, 'ordinary reconciled cleanly to PROXY-B after PROXY-A drained');
+  assert.equal(wireFor('/ping-a2b-burst').some(w => w.via === 'PROXY-A' || w.via === 'DIRECT'), false, 'ZERO packets to stale PROXY-A or DIRECT during A2b drain');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-after'))[1], 'PROXY-B', 'ordinary routes cleanly to PROXY-B after drain');
 
-  // 2k-2. Ordinary session: PROXY-A times out -> REVOCATION (FAIL_CLOSED) succeeds -> delayed PROXY-A completes late -> ZERO leak!
+  // 2k-2 (A3b + A3c): Ordinary PROXY-A times out -> switch to direct + revoke (and fallback fault) -> ZERO leaks to PROXY-A!
   assert.equal(await proxy.setMode('direct'), true);
   assert.equal(await proxy.setManualSource('src_a'), true);
   let releaseLateOrdRevA = null;
   holdOrdinarySetProxy = () => new Promise(r => { releaseLateOrdRevA = r; });
   assert.equal(await proxy.setMode('proxy'), false, 'ordinary PROXY-A timed out');
-  assert.equal(await proxy.setMode('auto'), true);
+  assert.equal(proxy.publicState().blockedByRequestGate, true);
+  // Attempt switch to direct (A3c) while PROXY-A is still in-flight -> MUST keep blockedGate armed!
+  assert.equal(await proxy.setMode('direct'), false, 'A3c setMode(direct) while PROXY-A pending MUST return honest false');
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'A3c blockedGate MUST stay armed on direct switch while PROXY-A pending');
+  // Switch back to auto & revoke with primary fault injected (A3b) -> MUST keep blockedGate armed!
+  assert.equal(await proxy.setMode('auto'), false);
+  ordinarySetProxyFaults = 1;
   prefStatus = 'revoked';
-  assert.equal((await proxy.syncOnline()).ok, true, 'ordinary revocation succeeds while old PROXY-A still in-flight');
-  assert.equal(proxy.publicState().blockedByRequestGate, true, 'fail-closed gate MUST remain armed while timed-out PROXY-A is still in-flight');
-  releaseLateOrdRevA(); // Late PROXY-A fires native setProxy(PROXY-A) while revoked!
+  const a3bRevoke = await proxy.syncOnline();
+  assert.equal(a3bRevoke.ok, false, 'A3b revoke while PROXY-A pending MUST report honest false');
+  assert.equal(a3bRevoke.applyError, 'proxy_apply_timeout_request_blocked');
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'A3b gate MUST remain armed while timed-out PROXY-A is in-flight');
+  ordinarySetProxyFaults = 0; // Let final late reconcile succeed cleanly once PROXY-A drains
+  await hammerDuringRelease(ordinary, U, '/ping-a3b-burst', () => releaseLateOrdRevA());
   await until(() => proxy.publicState().blockedByRequestGate === false, 'reconcile completes and releases gate after late PROXY-A drains');
+  assert.equal(proxy.publicState().online.syncError, '', 'stale online.syncError cleared after A3b late reconcile');
   assert.equal(await rpc(ordinary, U), 'PROXY 127.0.0.1:1', 'ordinary MUST remain fail-closed after late PROXY-A completes');
-  assert.equal((await fetchText(ordWin.webContents, U, '/ping-late-ord-rev'))[0], 'ERR');
-  assert.deepEqual(wireFor('/ping-late-ord-rev'), [], 'ZERO packets escape to revoked PROXY-A');
+  assert.deepEqual(wireFor('/ping-a3b-burst'), [], 'ZERO packets escape to revoked PROXY-A during A3b/A3c burst');
   prefStatus = 'active';
   assert.equal((await proxy.syncOnline()).ok, true);
+
+  // 2k-2b (A3e): Ordinary auto partial source revocation (src_a removed, src_b retained) while src_a PAC timed out -> ZERO leaks to removed PROXY-A or DIRECT!
+  assert.equal(await proxy.setMode('direct'), true);
+  let releaseA3e = null;
+  holdOrdinarySetProxy = () => new Promise(r => { releaseA3e = r; });
+  preference = {
+    ...preference,
+    revision: preference.revision + 1,
+    default_route: 'src_b',
+    rules: [
+      { type: 'host', pattern: '*.a3e-removed.test', target: 'src_a' },
+      { type: 'host', pattern: '*.a3e-kept.test', target: 'src_b' },
+    ],
+  };
+  assert.equal(await proxy.setMode('auto'), false, 'A3e auto PAC with src_a timed out');
+  assert.equal(proxy.publicState().blockedByRequestGate, true);
+  const fullSources = preference.sources;
+  preference = {
+    ...preference,
+    revision: preference.revision + 1,
+    default_route: 'src_b',
+    sources: fullSources.filter(s => s.id === 'src_b'),
+    rules: [
+      { type: 'host', pattern: '*.a3e-kept.test', target: 'src_b' },
+    ],
+  };
+  const a3eSync = await proxy.syncOnline();
+  assert.equal(a3eSync.ok, false);
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'A3e partial source removal MUST keep blockedGate armed while old PAC pending');
+  await hammerDuringRelease(ordinary, 'a3e-removed.test', '/ping-a3e-burst', () => releaseA3e());
+  await until(async () => proxy.publicState().blockedByRequestGate === false && (await rpc(ordinary, 'a3e-kept.test')) === `PROXY 127.0.0.1:${portB}`, 'A3e reconciled to src_b-only PAC');
+  assert.equal(wireFor('/ping-a3e-burst').some(w => w.via === 'PROXY-A' || w.via === 'origin'), false, 'ZERO packets to removed PROXY-A or plaintext origin during A3e partial source revocation');
+  assert.equal(await rpc(ordinary, 'a3e-removed.test'), `PROXY 127.0.0.1:${portB}`, 'removed source host converges cleanly to retained src_b after drain');
+  assert.equal((await fetchText(ordWin.webContents, 'a3e-kept.test', '/ping-a3e-kept'))[1], 'PROXY-B', 'retained source works cleanly after drain');
+  preference = { ...preference, revision: preference.revision + 1, default_route: 'direct', sources: fullSources, rules: [] };
+  assert.equal((await proxy.syncOnline()).ok, true);
+
+  // 2k-2c (A2d): Cross-account switch while Account-1 PROXY-A is timed out -> ZERO Account-2 packets to Account-1 PROXY-A!
+  assert.equal(await proxy.setMode('direct'), true);
+  assert.equal(await proxy.setManualSource('src_a'), true);
+  let releaseA2d = null;
+  holdOrdinarySetProxy = () => new Promise(r => { releaseA2d = r; });
+  assert.equal(await proxy.setMode('proxy'), false, 'Account 1 PROXY-A timed out');
+  assert.equal(proxy.publicState().blockedByRequestGate, true);
+  // Switch to Account 2 whose only source is PROXY-B
+  const savedPref = preference;
+  preference = {
+    ...preference,
+    id: 'pxp_acct2',
+    owner_user_id: 'u-acct2',
+    revision: 1,
+    sources: fullSources.filter(s => s.id === 'src_b'),
+    rules: [],
+  };
+  const acct2Auth = await proxy.setAuth({
+    userId: 'u-acct2',
+    serverBaseUrl: `http://127.0.0.1:${originPort}`,
+    accessToken: 'tok-acct2',
+    deviceId: 'dev-acct2',
+  });
+  assert.equal(acct2Auth.ok, false, 'A2d setAuth while Account-1 PROXY-A pending returns honest false');
+  assert.equal(proxy.publicState().blockedByRequestGate, true, 'A2d MUST keep blockedGate armed across account switch while Account-1 call pending');
+  await hammerDuringRelease(ordinary, U, '/ping-a2d-burst', () => releaseA2d());
+  await until(async () => proxy.publicState().blockedByRequestGate === false && (await rpc(ordinary, U)) === `PROXY 127.0.0.1:${portB}`, 'Account 2 reconciled cleanly to PROXY-B after Account-1 PROXY-A drained');
+  assert.equal(wireFor('/ping-a2d-burst').some(w => w.via === 'PROXY-A' || w.via === 'DIRECT'), false, 'ZERO cross-account packets to Account-1 PROXY-A or DIRECT');
+  assert.equal((await fetchText(ordWin.webContents, U, '/ping-a2d-after'))[1], 'PROXY-B');
+  // Restore Account 1 cleanly
+  preference = savedPref;
+  assert.equal((await proxy.setAuth({
+    userId: 'u-private',
+    serverBaseUrl: `http://127.0.0.1:${originPort}`,
+    accessToken: 'tok-private',
+    deviceId: 'dev-private',
+  })).ok, true);
   assert.equal(await proxy.setMode('direct'), true);
 
-  // 2k-3. Private session: rule PROXY-A times out -> rule PROXY-B succeeds -> delayed PROXY-A completes late -> MUST stay on PROXY-B!
+  // 2k-3 (A2c): Private session rule PROXY-A times out -> rule PROXY-B rejected while pending -> drains cleanly -> PROXY-B succeeds!
   const L = 'priv-late-overwrite.test';
   await fetchText(wcA, L, '/fail-late');
   await until(() => privRows(tabA).some(r => r.domain === L), 'L failed');
@@ -715,36 +819,40 @@ app.whenReady().then(async () => {
   assert.equal(latePrivTxA.ok, false);
   assert.equal(latePrivTxA.reason, 'proxy_apply_timeout_request_blocked');
   assert.equal(latestPriv().proxy.blockedByRequestGate, true);
-  assert.equal((await proxy.syncOnline()).ok, true);
+  const latePrivTxBWhilePending = await privCmd('applyProxyFailures', { id: tabA, domains: [L], target: 'src_b' });
+  assert.equal(latePrivTxBWhilePending.ok, false, 'private rule update while overdue call pending MUST return honest false');
+  assert.equal(latePrivTxBWhilePending.reason, 'proxy_apply_timeout_request_blocked');
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true);
+  await hammerDuringRelease(privateSession, L, '/ping-a2c-burst', () => releaseLatePrivA());
+  await until(() => latestPriv().proxy.blockedByRequestGate === false, 'private session recovered cleanly after late PROXY-A drained');
+  assert.equal(wireFor('/ping-a2c-burst').some(w => w.via === 'PROXY-A'), false, 'ZERO private packets to stale PROXY-A during drain');
   const latePrivTxB = await privCmd('applyProxyFailures', { id: tabA, domains: [L], target: 'src_b' });
   assert.equal(latePrivTxB.ok, true);
   await until(() => !wcA.isLoading(), 'wcA settled after txB reload');
-  assert.equal((await fetchText(wcA, L, '/ping-late-priv-before'))[1], 'PROXY-B');
-  releaseLatePrivA(); // Delayed PAC(L->PROXY-A) now runs AFTER PAC(L->PROXY-B) succeeded!
-  await sleep(160);
-  await until(async () => (await rpc(privateSession, L)) === `PROXY 127.0.0.1:${portB}`, 'private session reconciled back to PROXY-B');
-  assert.equal((await fetchText(wcA, L, '/ping-late-priv-after'))[1], 'PROXY-B', 'private MUST route L to PROXY-B after delayed PROXY-A finishes');
-  assert.equal(wireFor('/ping-late-priv-after').some(w => w.via === 'PROXY-A'), false, 'ZERO packets to stale PROXY-A');
+  assert.equal((await fetchText(wcA, L, '/ping-late-priv-after'))[1], 'PROXY-B', 'private routes L to PROXY-B cleanly after drain');
 
-  // 2k-4. Private session: active PROXY-A sync times out -> REVOCATION succeeds -> delayed PROXY-A completes late -> ZERO leak!
-  preference = { ...preference, revision: preference.revision + 1, default_route: 'src_a' };
+  // 2k-4 (A3d): Private session in direct mode: rule PROXY-A times out -> REVOCATION -> late PROXY-A completes -> ZERO leak!
+  const L2 = 'priv-a3d-revoke.test';
+  await fetchText(wcA, L2, '/fail-a3d');
+  await until(() => privRows(tabA).some(r => r.domain === L2), 'L2 failed');
   let releaseLatePrivRevA = null;
   holdBeforeSetProxy = () => new Promise(r => { releaseLatePrivRevA = r; });
-  assert.equal(await proxy.setMode('auto'), false, 'private auto PROXY-A timed out');
+  const a3dTx = await privCmd('applyProxyFailures', { id: tabA, domains: [L2], target: 'src_a' });
+  assert.equal(a3dTx.ok, false);
   assert.equal(latestPriv().proxy.blockedByRequestGate, true);
   prefStatus = 'revoked';
-  assert.equal((await proxy.syncOnline()).ok, true, 'revocation succeeds while private PROXY-A still in-flight');
-  assert.equal(latestPriv().proxy.blockedByRequestGate, true, 'private fail-closed gate MUST stay armed while timed-out PROXY-A is in-flight');
-  releaseLatePrivRevA(); // Late PROXY-A fires native setProxy(PROXY-A) while revoked!
+  const a3dRevoke = await proxy.syncOnline();
+  assert.equal(a3dRevoke.ok, false, 'A3d revoke reports honest false while private PROXY-A is still in-flight');
+  assert.equal(latestPriv().proxy.blockedByRequestGate, true, 'A3d private gate MUST stay armed while timed-out PROXY-A is in-flight');
+  await hammerDuringRelease(privateSession, L2, '/ping-a3d-burst', () => releaseLatePrivRevA());
   await until(() => latestPriv().proxy.blockedByRequestGate === false, 'private reconcile completes after late PROXY-A drains');
-  assert.equal(await rpc(privateSession, U), 'PROXY 127.0.0.1:1', 'private MUST remain fail-closed after late PROXY-A completes');
-  assert.equal((await fetchText(wcA, U, '/ping-late-priv-rev'))[0], 'ERR');
-  assert.deepEqual(wireFor('/ping-late-priv-rev'), [], 'ZERO private packets escape to revoked PROXY-A');
-  preference = { ...preference, revision: preference.revision + 1, default_route: 'direct' };
+  assert.equal(proxy.publicState().online.syncError, '', 'stale online.syncError cleared after private late reconcile');
+  assert.equal(wireFor('/ping-a3d-burst').some(w => w.via === 'PROXY-A'), false, 'ZERO private packets escape to revoked PROXY-A during A3d burst');
   prefStatus = 'active';
   assert.equal((await proxy.syncOnline()).ok, true);
+  assert.equal(await proxy.setMode('auto'), true);
 
-  // 2k-5. Concurrent private registration timeout + late completion -> aborted session MUST reconcile to FAIL_CLOSED (ZERO leak!)
+  // 2k-5 (A4d): Concurrent private registration timeout + late completion -> aborted session MUST reconcile to FAIL_CLOSED and detach cleanly!
   preference = { ...preference, revision: preference.revision + 1, default_route: 'src_a' };
   assert.equal((await proxy.syncOnline()).ok, true);
   assert.equal((await privCmdFor('late-reg-conv', 'late-reg-owner', 'bind')).ok, true);
@@ -756,11 +864,34 @@ app.whenReady().then(async () => {
   assert.notEqual(abortedRegEv.s, privateSession);
   const abortedBefore = await abortedRegEv.s.fetch(url(U, '/ping-aborted-before')).then(r => r.text()).catch(e => 'ERR:' + e.message);
   assert.ok(abortedBefore.startsWith('ERR:'));
-  releaseLateRegA(); // Late initial PROXY-A executes on aborted session!
-  await until(async () => (await rpc(abortedRegEv.s, U)) === 'PROXY 127.0.0.1:1', 'aborted session reconciled to FAIL_CLOSED after late init setProxy');
-  const abortedAfter = await abortedRegEv.s.fetch(url(U, '/ping-aborted-after')).then(r => r.text()).catch(e => 'ERR:' + e.message);
-  assert.ok(abortedAfter.startsWith('ERR:'));
-  assert.deepEqual(wireFor('/ping-aborted-'), [], 'ZERO packets from timed-out aborted registration session');
+  await hammerDuringRelease(abortedRegEv.s, U, '/ping-a4d-burst', () => releaseLateRegA());
+  await until(
+    async () => (await rpc(abortedRegEv.s, U)) === 'PROXY 127.0.0.1:1' && abortedRegEv.registrations.filter(x => x[0] === 'onBeforeRequest').map(x => x[1]).join(',') === 'attach,detach',
+    'aborted session reconciled to FAIL_CLOSED and detached gate cleanly after late init setProxy',
+  );
+  assert.deepEqual(wireFor('/ping-a4d-burst'), [], 'ZERO packets from timed-out aborted registration session');
+
+  // 2k-6 (A4c never-returning isolation): A permanently hung private session stays blocked forever WITHOUT blocking a brand-new independent private session!
+  assert.equal((await privCmdFor('wedged-conv', 'wedged-owner', 'bind')).ok, true);
+  holdBeforeSetProxy = () => new Promise(() => {}); // Never resolves!
+  const wedgedRes = await privCmdFor('wedged-conv', 'wedged-owner', 'new');
+  assert.equal(wedgedRes.ok, false);
+  const wedgedEv = [...partitions.values()].at(-1);
+  const wedgedPing = await wedgedEv.s.fetch(url(U, '/ping-never-returns')).then(r => r.text()).catch(e => 'ERR:' + e.message);
+  assert.ok(wedgedPing.startsWith('ERR:'));
+  assert.deepEqual(wireFor('/ping-never-returns'), [], 'permanently wedged session stays fail-closed');
+  // Fresh independent private session works cleanly immediately!
+  assert.equal((await privCmdFor('fresh-iso-conv', 'fresh-iso-owner', 'bind')).ok, true);
+  assert.equal((await privCmdFor('fresh-iso-conv', 'fresh-iso-owner', 'new')).ok, true);
+  const freshIsoEv = [...partitions.values()].at(-1);
+  assert.notEqual(freshIsoEv.s, wedgedEv.s);
+  const freshIsoTab = privateStates.filter(s => s.conversationId === 'fresh-iso-conv').at(-1)?.active;
+  assert.equal((await privCmdFor('fresh-iso-conv', 'fresh-iso-owner', 'navigate', { id: freshIsoTab, url: url('home.review.test', '/fresh-iso') })).ok, true);
+  const freshIsoWc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === url('home.review.test', '/fresh-iso') && !w.isLoading()), 'freshIsoWc');
+  assert.equal((await fetchText(freshIsoWc, U, '/ping-fresh-iso'))[1], 'PROXY-A', 'fresh private session is completely unaffected by another permanently wedged session');
+  assert.equal((await privCmdFor('fresh-iso-conv', 'fresh-iso-owner', 'close', { id: freshIsoTab })).ok, true);
+  await until(() => freshIsoEv.cleanup.includes('clearStorageData'), 'fresh-iso retired cleanly');
+
   preference = { ...preference, revision: preference.revision + 1, default_route: 'direct' };
   assert.equal((await proxy.syncOnline()).ok, true);
   assert.equal(await proxy.setManualSource('src_b'), true);
@@ -1103,7 +1234,7 @@ app.whenReady().then(async () => {
   );
 
   // --- Privacy disk & API scan: ZERO private domain leaks ---
-  const sentinels = [D, P, U, B, E, L];
+  const sentinels = [D, P, U, B, E, L, L2];
   assert.equal(network.some(x => x.path.startsWith('/api/') && sentinels.some(d => JSON.stringify(x).includes(d))), false, 'ZERO private domains in any API call');
   assert.equal(sentinels.some(d => JSON.stringify(proxy.publicState()).includes(d)), false);
 
