@@ -175,12 +175,14 @@ window.addEventListener("DOMContentLoaded", () => {
       const color = (typeof item.accentColor === "string" && /^#[0-9a-fA-F]{6}$/.test(item.accentColor))
         ? item.accentColor
         : "#0ea5e9";
-      const phase = item.phase === "operating"
-        ? "operating"
-        : (item.phase === "observing" ? "observing" : "bound");
-      const strokeW = phase === "operating" ? 3.5 : (phase === "observing" ? 3 : 2.5);
-      const glowBand = phase === "operating" ? 10 : (phase === "observing" ? 8 : 6);
-      const glowOpacity = phase === "operating" ? "0.34" : (phase === "observing" ? "0.26" : "0.18");
+      const phase = item.phase === "paused"
+        ? "paused"
+        : (item.phase === "operating"
+          ? "operating"
+          : (item.phase === "observing" ? "observing" : "bound"));
+      const strokeW = phase === "operating" ? 3.5 : (phase === "paused" ? 3 : (phase === "observing" ? 3 : 2.5));
+      const glowBand = phase === "operating" ? 10 : (phase === "paused" ? 8 : (phase === "observing" ? 8 : 6));
+      const glowOpacity = phase === "operating" ? "0.34" : (phase === "paused" ? "0.24" : (phase === "observing" ? "0.26" : "0.18"));
       const strokeColor = phase === "bound" ? hexToRgba(color, 0.92) : color;
 
       for (const oldSeg of node.segmentNodes) {

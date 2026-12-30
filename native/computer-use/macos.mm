@@ -4185,7 +4185,8 @@ ScopedSignalCheckOutcome CheckUnconsumedTakeoverSignalsForScopedOp(
     int32_t targetPid,
     int64_t targetWinId,
     uint64_t baselineSignalSeq,
-    uint64_t baselineMonitorGen) {
+    uint64_t baselineMonitorGen,
+    bool strictForegroundOnPointerHit = true) {
   ScopedSignalCheckOutcome out;
   std::lock_guard<std::mutex> rlk(gTakeoverResolveMutex);
   DrainRawTakeoverSignalsLocked();
@@ -4251,6 +4252,9 @@ ScopedSignalCheckOutcome CheckUnconsumedTakeoverSignalsForScopedOp(
         out.diagStage = "native_signal_pointer_hit";
         out.diagAxError = (targetWinId > 0 && s.hitWindowId > 0) ? "same_window" : "ambiguous_same_pid";
         return out;
+      }
+      if (!strictForegroundOnPointerHit) {
+        continue;
       }
     }
     if (!s.fgValid || s.fgAmbiguous || s.fgPid <= 0) {
@@ -7480,6 +7484,8 @@ struct ScopedAxActionResult {
   std::string dispatchErrorCode;
   std::string diagnosticStage;
   std::string diagnosticAxError;
+  bool windowWasFrontmost = false;
+  bool focusStolenByTarget = false;
   std::string action;
   std::string matchedRole;
   std::string matchedIdentifier;
@@ -7854,43 +7860,28 @@ ScopedAxActionResult RunScopedAxActionWorker(const ScopedAxActionArgs& op) {
 
   if (checkPreAbort(&abortRes)) return abortRes;
 
-  // 4. Verify unconsumed critical takeover signals & corroborated human window priority
+  // 4. Verify unconsumed critical takeover signals (real physical input ONLY; passive focus/viewing is NOT takeover)
   const ScopedSignalCheckOutcome sigCheck = CheckUnconsumedTakeoverSignalsForScopedOp(
-      op.pid, winMatch.resolvedWindowId, op.baselineSignalSeq, op.baselineMonitorGen);
+      op.pid, winMatch.resolvedWindowId, op.baselineSignalSeq, op.baselineMonitorGen, false);
   if (!sigCheck.ok) {
     return MakeScopedActionPreError(sigCheck.errorCode, sigCheck.error, op.action, sigCheck.diagStage, sigCheck.diagAxError);
   }
 
+  // Observational pre-dispatch focus snapshot: used ONLY to report windowWasFrontmost & honest focusStolenByTarget.
+  // Simply viewing this window or target self-activation from a prior AXPress must NOT trigger human_window_priority.
   const ThreadSafeFocusedWindowInfo fgInfo = QueryFocusedWindowThreadSafe(
-      deadlineMs, winMatch.appEl.ref, op.pid, winMatch.winEl.ref);
-  if (!fgInfo.valid || fgInfo.pid <= 0) {
-    return MakeScopedActionPreError(
-        "foreground_window_unavailable",
-        "Unable to verify live focused window before independent Direct-UI dispatch.",
-        op.action,
-        "native_worker_focused_app",
-        fgInfo.diagCode);
-  }
-  if (fgInfo.pid == op.pid) {
+      std::min<int64_t>(deadlineMs, NowMs() + 120), winMatch.appEl.ref, op.pid, winMatch.winEl.ref);
+  bool windowWasFrontmost = false;
+  if (fgInfo.valid && fgInfo.pid == op.pid) {
     const bool provablyDifferent =
         (fgInfo.focusedWin && !CFEqual(fgInfo.focusedWin.ref, winMatch.winEl.ref)) ||
         (winMatch.resolvedWindowId > 0 && fgInfo.windowId > 0 && winMatch.resolvedWindowId != fgInfo.windowId);
-    if (!provablyDifferent) {
-      const std::string focusDiag = !fgInfo.diagCode.empty()
-          ? fgInfo.diagCode
-          : ((winMatch.resolvedWindowId > 0 && fgInfo.windowId > 0) ? "same_window" : "ambiguous_same_pid");
-      return MakeScopedActionPreError(
-          "human_window_priority",
-          "Human currently focuses this exact target window; yielding to human priority.",
-          op.action,
-          "native_worker_focused_app",
-          focusDiag);
-    }
+    windowWasFrontmost = !provablyDifferent;
   }
 
   // Re-check takeover signals immediately before atomic commit (close pre-dispatch race window!)
   const ScopedSignalCheckOutcome finalSigCheck = CheckUnconsumedTakeoverSignalsForScopedOp(
-      op.pid, winMatch.resolvedWindowId, sigCheck.checkedSeq, op.baselineMonitorGen);
+      op.pid, winMatch.resolvedWindowId, sigCheck.checkedSeq, op.baselineMonitorGen, false);
   if (!finalSigCheck.ok) {
     return MakeScopedActionPreError(finalSigCheck.errorCode, finalSigCheck.error, op.action, finalSigCheck.diagStage, finalSigCheck.diagAxError);
   }
@@ -8150,6 +8141,25 @@ ScopedAxActionResult RunScopedAxActionWorker(const ScopedAxActionArgs& op) {
     }
   }
 
+  // Honest post-dispatch focus check: AX actions (e.g., AXPress opening a menu/sheet) can cause the target
+  // app to self-activate even though we never activated it. Report focusStolenByTarget honestly without
+  // misclassifying the resulting frontmost window as human takeover.
+  r.windowWasFrontmost = windowWasFrontmost;
+  if (!windowWasFrontmost && fgInfo.valid && fgInfo.pid > 0 && fgInfo.pid != op.pid &&
+      (deadlineMs - NowMs()) > 20 &&
+      !scopedState->cancelRequested.load(std::memory_order_acquire) &&
+      gGlobalEmergencySeq.load(std::memory_order_acquire) == expectedEmergencySeq) {
+    if (r.ok && (deadlineMs - NowMs()) > 40) {
+      usleep(15000);
+    }
+    const int64_t fgCheckDeadline = std::min(deadlineMs, NowMs() + 120);
+    const ThreadSafeFocusedWindowInfo postFg = QueryFocusedWindowThreadSafe(
+        fgCheckDeadline, winMatch.appEl.ref, op.pid, winMatch.winEl.ref);
+    if (postFg.valid && postFg.pid == op.pid) {
+      r.focusStolenByTarget = true;
+    }
+  }
+
   // Pointer observation post-snapshot
   const bool obsPostAxTrusted = AXIsProcessTrusted();
   const bool obsPostFault = gFaultListenerLost.load(std::memory_order_acquire);
@@ -8212,6 +8222,8 @@ napi_value ScopedAxActionResultToJs(napi_env env, const ScopedAxActionResult& r)
   if (!r.dispatchErrorCode.empty()) SetPropString(env, obj, "dispatchErrorCode", r.dispatchErrorCode);
   if (!r.diagnosticStage.empty()) SetPropString(env, obj, "diagnosticStage", r.diagnosticStage);
   if (!r.diagnosticAxError.empty()) SetPropString(env, obj, "diagnosticAxError", r.diagnosticAxError);
+  SetPropBool(env, obj, "windowWasFrontmost", r.windowWasFrontmost);
+  SetPropBool(env, obj, "focusStolenByTarget", r.focusStolenByTarget);
   if (!r.action.empty()) SetPropString(env, obj, "action", r.action);
   if (r.hasReadbackBool) SetPropBool(env, obj, "actualChecked", r.readbackBool);
   if (r.hasReadbackNumber) SetPropDouble(env, obj, "actualValue", r.readbackNumber);
@@ -8523,6 +8535,7 @@ struct ScopedWindowCoordResult {
   std::string coordDeliveryProfile;
   std::string diagnosticStage;
   std::string diagnosticAxError;
+  bool windowWasFrontmost = false;
   bool focusStolenByTarget = false;
   int32_t stepsCompleted = 0;
   bool dragInterrupted = false;
@@ -8780,42 +8793,25 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
   ScopedWindowCoordResult abortRes;
   if (checkPreAbort(&abortRes)) return abortRes;
 
-  // 2. Verify unconsumed critical takeover signals & corroborated live focused window
+  // 2. Verify unconsumed critical takeover signals (real physical input ONLY; passive focus/viewing is NOT takeover)
   const ScopedSignalCheckOutcome sigCheck = CheckUnconsumedTakeoverSignalsForScopedOp(
-      op.pid, op.windowNumber, op.baselineSignalSeq, op.baselineMonitorGen);
+      op.pid, op.windowNumber, op.baselineSignalSeq, op.baselineMonitorGen, false);
   if (!sigCheck.ok) {
     return MakeScopedCoordPreError(sigCheck.errorCode, sigCheck.error, op.action, sigCheck.diagStage, sigCheck.diagAxError);
   }
 
   ScopedCFRef<AXUIElementRef> targetAppEl(AXUIElementCreateApplication(static_cast<pid_t>(op.pid)));
   const ThreadSafeFocusedWindowInfo fgInfo = QueryFocusedWindowThreadSafe(
-      deadlineMs, targetAppEl.ref, op.pid, nullptr);
-  if (!fgInfo.valid || fgInfo.pid <= 0) {
-    return MakeScopedCoordPreError(
-        "foreground_window_unavailable",
-        "Unable to verify live focused window before independent coordinate dispatch.",
-        op.action,
-        "native_worker_focused_app",
-        fgInfo.diagCode);
-  }
-  if (fgInfo.pid == op.pid) {
+      std::min<int64_t>(deadlineMs, NowMs() + 120), targetAppEl.ref, op.pid, nullptr);
+  bool windowWasFrontmost = false;
+  if (fgInfo.valid && fgInfo.pid == op.pid) {
     const bool provablyDifferent = (fgInfo.windowId > 0 && fgInfo.windowId != op.windowNumber);
-    if (!provablyDifferent) {
-      const std::string focusDiag = !fgInfo.diagCode.empty()
-          ? fgInfo.diagCode
-          : (fgInfo.windowId > 0 ? "same_window" : "ambiguous_same_pid");
-      return MakeScopedCoordPreError(
-          "human_window_priority",
-          "Human currently focuses this exact target window; yielding to human priority.",
-          op.action,
-          "native_worker_focused_app",
-          focusDiag);
-    }
+    windowWasFrontmost = !provablyDifferent;
   }
 
   // Re-check takeover signals right before atomic commit
   const ScopedSignalCheckOutcome finalSigCheck = CheckUnconsumedTakeoverSignalsForScopedOp(
-      op.pid, op.windowNumber, sigCheck.checkedSeq, op.baselineMonitorGen);
+      op.pid, op.windowNumber, sigCheck.checkedSeq, op.baselineMonitorGen, false);
   if (!finalSigCheck.ok) {
     return MakeScopedCoordPreError(finalSigCheck.errorCode, finalSigCheck.error, op.action, finalSigCheck.diagStage, finalSigCheck.diagAxError);
   }
@@ -8897,7 +8893,7 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
       return true;
     }
     const ScopedSignalCheckOutcome midSig = CheckUnconsumedTakeoverSignalsForScopedOp(
-        op.pid, op.windowNumber, midCheckedSeq, op.baselineMonitorGen);
+        op.pid, op.windowNumber, midCheckedSeq, op.baselineMonitorGen, false);
     if (!midSig.ok) {
       midAbortCode = midSig.errorCode;
       midAbortError = midSig.error;
@@ -8979,11 +8975,11 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
     usleep(15000);
   }
   bool focusStolenByTarget = false;
-  if ((deadlineMs - NowMs()) > 20) {
+  if (!windowWasFrontmost && fgInfo.valid && fgInfo.pid > 0 && fgInfo.pid != op.pid && (deadlineMs - NowMs()) > 20) {
     const int64_t fgCheckDeadline = std::min(deadlineMs, NowMs() + 120);
     const ThreadSafeFocusedWindowInfo postFg = QueryFocusedWindowThreadSafe(
         fgCheckDeadline, targetAppEl.ref, op.pid, nullptr);
-    if (postFg.valid && postFg.pid == op.pid && fgInfo.pid != op.pid) {
+    if (postFg.valid && postFg.pid == op.pid) {
       focusStolenByTarget = true;
     }
   }
@@ -8995,6 +8991,7 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
   r.deliveryChannel = "macos_nsevent_post_to_pid";
   r.action = op.action;
   r.coordDeliveryProfile = op.coordDeliveryProfile;
+  r.windowWasFrontmost = windowWasFrontmost;
   r.focusStolenByTarget = focusStolenByTarget;
   r.stepsCompleted = stepsCompleted;
   r.dragInterrupted = abortedMidDispatch && (op.action == "drag");
@@ -9084,6 +9081,7 @@ napi_value ScopedWindowCoordResultToJs(napi_env env, const ScopedWindowCoordResu
   if (!r.coordDeliveryProfile.empty()) SetPropString(env, obj, "coordDeliveryProfile", r.coordDeliveryProfile);
   if (!r.diagnosticStage.empty()) SetPropString(env, obj, "diagnosticStage", r.diagnosticStage);
   if (!r.diagnosticAxError.empty()) SetPropString(env, obj, "diagnosticAxError", r.diagnosticAxError);
+  SetPropBool(env, obj, "windowWasFrontmost", r.windowWasFrontmost);
   SetPropBool(env, obj, "focusStolenByTarget", r.focusStolenByTarget);
   SetPropInt32(env, obj, "stepsCompleted", r.stepsCompleted);
   SetPropBool(env, obj, "dragInterrupted", r.dragInterrupted);
@@ -9429,6 +9427,7 @@ struct ScopedWindowKeyboardResult {
   std::string shortcutBackgroundLimitation;
   std::string diagnosticStage;
   std::string diagnosticAxError;
+  bool windowWasFrontmost = false;
   bool focusStolenByTarget = false;
   int32_t charsDispatched = 0;
   bool keyboardInterrupted = false;
@@ -9770,9 +9769,9 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
   ScopedWindowKeyboardResult abortRes;
   if (checkPreAbort(&abortRes)) return abortRes;
 
-  // 2. Verify unconsumed critical takeover signals & corroborated live focused window
+  // 2. Verify unconsumed critical takeover signals (real physical input ONLY; passive viewing of THIS window is allowed)
   const ScopedSignalCheckOutcome sigCheck = CheckUnconsumedTakeoverSignalsForScopedOp(
-      op.pid, op.windowNumber, op.baselineSignalSeq, op.baselineMonitorGen);
+      op.pid, op.windowNumber, op.baselineSignalSeq, op.baselineMonitorGen, false);
   if (!sigCheck.ok) {
     return MakeScopedKeyboardPreError(sigCheck.errorCode, sigCheck.error, op.action, sigCheck.diagStage, sigCheck.diagAxError);
   }
@@ -9788,18 +9787,25 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
         "native_worker_focused_app",
         fgInfo.diagCode);
   }
-  // Because macOS AppKit routes CGEventPostToPid keyDown to the target PID's key/active window,
-  // if human currently focuses ANY window of op.pid, yield human_window_priority immediately!
+  // Because macOS AppKit routes CGEventPostToPid keyDown to the target PID's key/active window:
+  // - If THIS exact bound window is frontmost (passive viewing, 0 physical input), allow typing into it.
+  // - If a DIFFERENT (sibling) window of the same PID is focused, or window identity cannot be disambiguated,
+  //   refuse with same_pid_keyboard_window_ambiguous so keystrokes cannot leak to another window!
+  bool windowWasFrontmost = false;
   if (fgInfo.pid == op.pid) {
-    const std::string focusDiag = !fgInfo.diagCode.empty()
-        ? fgInfo.diagCode
-        : ((fgInfo.windowId > 0 && fgInfo.windowId == op.windowNumber) ? "same_window" : "same_pid_keyboard_focus");
-    return MakeScopedKeyboardPreError(
-        "human_window_priority",
-        "Human currently focuses this target application; yielding to human priority for keyboard input.",
-        op.action,
-        "native_worker_focused_app",
-        focusDiag);
+    if (fgInfo.windowId > 0 && fgInfo.windowId == op.windowNumber) {
+      windowWasFrontmost = true;
+    } else {
+      const std::string focusDiag = !fgInfo.diagCode.empty()
+          ? fgInfo.diagCode
+          : (fgInfo.windowId > 0 ? "sibling_window_focused" : "ambiguous_same_pid");
+      return MakeScopedKeyboardPreError(
+          "same_pid_keyboard_window_ambiguous",
+          "Another window of the same application is currently focused; refusing independent keyboard input to avoid cross-window keystroke routing.",
+          op.action,
+          "native_worker_focused_app",
+          focusDiag);
+    }
   }
 
   // 3. Background password / secure text field guard via AXFocusedUIElement (when no pre-click moves focus away)
@@ -9812,7 +9818,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
 
   // Re-check takeover signals right before atomic commit
   const ScopedSignalCheckOutcome finalSigCheck = CheckUnconsumedTakeoverSignalsForScopedOp(
-      op.pid, op.windowNumber, sigCheck.checkedSeq, op.baselineMonitorGen);
+      op.pid, op.windowNumber, sigCheck.checkedSeq, op.baselineMonitorGen, false);
   if (!finalSigCheck.ok) {
     return MakeScopedKeyboardPreError(finalSigCheck.errorCode, finalSigCheck.error, op.action, finalSigCheck.diagStage, finalSigCheck.diagAxError);
   }
@@ -9893,7 +9899,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
       return true;
     }
     const ScopedSignalCheckOutcome midSig = CheckUnconsumedTakeoverSignalsForScopedOp(
-        op.pid, op.windowNumber, midCheckedSeq, op.baselineMonitorGen);
+        op.pid, op.windowNumber, midCheckedSeq, op.baselineMonitorGen, false);
     if (!midSig.ok) {
       midAbortCode = midSig.errorCode;
       midAbortError = midSig.error;
@@ -10005,11 +10011,11 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
     usleep(15000);
   }
   bool focusStolenByTarget = false;
-  if ((deadlineMs - NowMs()) > 20) {
+  if (!windowWasFrontmost && fgInfo.valid && fgInfo.pid > 0 && fgInfo.pid != op.pid && (deadlineMs - NowMs()) > 20) {
     const int64_t fgCheckDeadline = std::min(deadlineMs, NowMs() + 120);
     const ThreadSafeFocusedWindowInfo postFg = QueryFocusedWindowThreadSafe(
         fgCheckDeadline, targetAppEl.ref, op.pid, nullptr);
-    if (postFg.valid && postFg.pid == op.pid && fgInfo.pid != op.pid) {
+    if (postFg.valid && postFg.pid == op.pid) {
       focusStolenByTarget = true;
     }
   }
@@ -10022,6 +10028,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
   r.action = op.action;
   r.shortcutRouting = op.shortcutRouting;
   r.shortcutBackgroundLimitation = op.shortcutBackgroundLimitation;
+  r.windowWasFrontmost = windowWasFrontmost;
   r.focusStolenByTarget = focusStolenByTarget;
   r.charsDispatched = charsDispatched;
   r.keyboardInterrupted = abortedMidDispatch;
@@ -10113,6 +10120,7 @@ napi_value ScopedWindowKeyboardResultToJs(napi_env env, const ScopedWindowKeyboa
   if (!r.shortcutBackgroundLimitation.empty()) SetPropString(env, obj, "shortcutBackgroundLimitation", r.shortcutBackgroundLimitation);
   if (!r.diagnosticStage.empty()) SetPropString(env, obj, "diagnosticStage", r.diagnosticStage);
   if (!r.diagnosticAxError.empty()) SetPropString(env, obj, "diagnosticAxError", r.diagnosticAxError);
+  SetPropBool(env, obj, "windowWasFrontmost", r.windowWasFrontmost);
   SetPropBool(env, obj, "focusStolenByTarget", r.focusStolenByTarget);
   SetPropInt32(env, obj, "charsDispatched", r.charsDispatched);
   SetPropBool(env, obj, "keyboardInterrupted", r.keyboardInterrupted);

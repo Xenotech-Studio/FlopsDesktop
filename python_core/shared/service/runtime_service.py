@@ -10895,6 +10895,21 @@ class RuntimeService:
                     obs_payload["max_depth"] = a.get("max_depth")
                 if a.get("max_nodes") is not None:
                     obs_payload["max_nodes"] = a.get("max_nodes")
+                if a.get("collaboration_decision") is not None:
+                    obs_payload["collaboration_decision"] = a.get("collaboration_decision")
+                wait_release_s = 0.0
+                if a.get("wait_for_human_release") is not None:
+                    wait_flag = bool(a.get("wait_for_human_release"))
+                    obs_payload["wait_for_human_release"] = wait_flag
+                    if wait_flag:
+                        raw_wait_ms = a.get("wait_timeout_ms")
+                        try:
+                            clamped_wait_ms = max(50, min(15000, int(raw_wait_ms))) if raw_wait_ms is not None else 8000
+                        except (TypeError, ValueError):
+                            clamped_wait_ms = 8000
+                        wait_release_s = clamped_wait_ms / 1000.0
+                if a.get("wait_timeout_ms") is not None:
+                    obs_payload["wait_timeout_ms"] = a.get("wait_timeout_ms")
                 req_timeout_ms = 2500
                 if a.get("timeout_ms") is not None:
                     obs_payload["timeout_ms"] = a.get("timeout_ms")
@@ -10902,7 +10917,7 @@ class RuntimeService:
                         req_timeout_ms = max(500, min(8000, int(a.get("timeout_ms"))))
                     except (TypeError, ValueError):
                         req_timeout_ms = 2500
-                bridge_timeout_s = max(4.0, min(15.0, (req_timeout_ms / 1000.0) + 4.0))
+                bridge_timeout_s = max(4.0, min(30.0, (req_timeout_ms / 1000.0) + wait_release_s + 4.0))
                 res = _invoke("window_observe", obs_payload, timeout=bridge_timeout_s)
                 if not res.get("ok"):
                     return res
@@ -10953,6 +10968,16 @@ class RuntimeService:
                             merged["image_width"] = vision.get("width") or shot.get("image_width")
                             merged["image_height"] = vision.get("height") or shot.get("image_height")
                             merged["scale_factor"] = shot.get("scale_factor")
+                            for collab_key in (
+                                "human_control_state",
+                                "collaboration_active",
+                                "requires_user_choice",
+                                "human_released",
+                                "human_yield_remaining_ms",
+                                "previous_interrupted_dispatched",
+                            ):
+                                if collab_key in res:
+                                    merged[collab_key] = res.get(collab_key)
                             if "ui_tree" in res:
                                 merged["ui_tree"] = res.get("ui_tree")
                             return merged

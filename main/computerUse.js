@@ -230,6 +230,7 @@ function createComputerUseController(deps = {}) {
     multiSessionDirectUiEnabled = false,
     windowDirectUiEnabled = (platform === "darwin"),
     requireExplicitSharedHardwareMode = true,
+    humanReleaseIdleMs = 1500,
     now = () => Date.now(),
   } = deps;
 
@@ -519,7 +520,13 @@ function createComputerUseController(deps = {}) {
 
     if (existed && deletedEntry?.bindingId) {
       sessionPointers?.clearSessionPointer?.(deletedEntry.bindingId);
-      sessionPointers?.clearSessionWindowFrame?.(deletedEntry.bindingId);
+      // When this bound window is paused awaiting user collaboration choice (e.g. ask_user_question suspended the run),
+      // keep the amber "paused" border visible so the user clearly sees which window is paused!
+      // Explicit unbind / emergency stop / disable / destroy always clears the border directly.
+      const humanState = directUiSessions?.getBindingHumanControlState?.(deletedEntry.bindingId);
+      if (humanState !== "paused_for_human") {
+        sessionPointers?.clearSessionWindowFrame?.(deletedEntry.bindingId);
+      }
       if (deletedDispId) {
         hideIdleSecondaryHudsForDisplay(deletedDispId, "visual_clear");
       }
@@ -833,7 +840,8 @@ function createComputerUseController(deps = {}) {
         if (!prevFrame) continue;
         sessionPointers?.updateSessionWindowFrame?.(b.bindingId, {
           bounds: liveBounds,
-          phase: prevFrame.phase || "bound",
+          phase: b.phase || prevFrame.phase || "bound",
+          collaborationActive: Boolean(b.collaborationActive),
           visibleOnScreen: Boolean(vis.visible_on_screen),
           visibilityReason: vis.visibility_reason || (vis.visible_on_screen ? "visible" : "window_minimized_or_offscreen"),
           occluderRects: liveOccluders,
@@ -874,6 +882,7 @@ function createComputerUseController(deps = {}) {
         bounds: b.bounds,
         phase: b.phase || "bound",
         actionName: b.actionName || null,
+        collaborationActive: Boolean(b.collaborationActive),
         visibleOnScreen: b.lastVisibleOnScreen !== false,
         visibilityReason: b.lastVisibilityReason || (b.lastVisibleOnScreen !== false ? "visible" : "window_minimized_or_offscreen"),
         occluderRects: Array.isArray(b.lastOccluderRects) ? b.lastOccluderRects : [],
@@ -1000,12 +1009,12 @@ function createComputerUseController(deps = {}) {
       const hasScopedInFlight = Boolean(directUiSessions?.hasInFlightOps?.());
       const hasIndepHolds = hasIndependentVisualHolds();
 
-      // ALWAYS drain the bounded native critical takeover ring when scoped ops are in-flight:
-      // - Pure casual mouse_move NEVER enters the native critical ring, so drain sees 0 signals & aborts 0 ops.
-      // - Click/scroll A followed rapidly by mouse_move C may arrive with preemptKind==="mouse_move" on TSFN,
-      //   yet the critical ring STILL holds the unconsumed click/scroll A and MUST be drained!
-      if (hasScopedInFlight) {
-        // Window-level human priority (pointer -> hit-tested window + foreground; keyboard -> event-time target
+      // ALWAYS drain the bounded native critical takeover ring when scoped ops are in-flight,
+      // OR when non-mouse_move physical input arrives while an independent product window is bound
+      // (pure casual mouse_move with no op in-flight stays 0-overhead / 0 IPC!).
+      const hasProductBindings = Boolean(directUiSessions?.hasActiveProductBindings?.());
+      if (hasScopedInFlight || (!isCasualMouseMove && hasProductBindings)) {
+        // Window-level human priority (pointer -> hit-tested window; keyboard -> event-time target
         // window when reliably attributable, or safe refusal when unattributable!).
         void directUiSessions.handlePhysicalInputForActiveOps(ev).catch(() => {});
       }
@@ -2241,6 +2250,9 @@ function createComputerUseController(deps = {}) {
         maxDepth: args.max_depth,
         maxNodes: args.max_nodes,
         timeoutMs: args.timeout_ms,
+        collaborationDecision: args.collaboration_decision,
+        waitForHumanRelease: Boolean(args.wait_for_human_release),
+        waitTimeoutMs: args.wait_timeout_ms,
       });
       if (!obsRes?.ok) return obsRes;
       const targetDisp = obsRes.targetDisplay || resolveDisplay(screen, obsRes.window?.display_id || null).display || null;
@@ -3255,6 +3267,7 @@ function createComputerUseController(deps = {}) {
     sessionNonce,
     multiSessionDirectUiEnabled: Boolean(multiSessionDirectUiEnabled),
     windowDirectUiEnabled: Boolean(windowDirectUiEnabled),
+    humanReleaseIdleMs,
     isEnabled: () => !destroyed && supported && readEnabledSetting(),
     isDestroyed: () => destroyed,
     isSharedV2Active: () => Boolean(activeInputTask),
@@ -3307,6 +3320,13 @@ function createComputerUseController(deps = {}) {
     },
     onScopedBindingPreempted: (bindingId, reason) => {
       sessionPointers?.clearSessionPointer?.(bindingId);
+      const humanState = directUiSessions?.getBindingHumanControlState?.(bindingId);
+      if (humanState === "paused_for_human" || humanState === "collaborating") {
+        // Product window stays bound and keeps its paused/collaborating border!
+        clearVisualHoldsForBinding(bindingId, reason);
+        syncStopOnlyHudsForIndependentSessions(reason || "preempted");
+        return;
+      }
       sessionPointers?.clearSessionWindowFrame?.(bindingId);
       clearVisualHoldsForBinding(bindingId, reason);
       syncStopOnlyHudsForIndependentSessions(reason || "preempted");

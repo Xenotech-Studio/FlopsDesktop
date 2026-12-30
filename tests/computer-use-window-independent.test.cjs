@@ -2173,8 +2173,15 @@ test("Window-scoped border live tracker: move, resize, cross-display migration, 
     const takeRes = await takeActP;
     assert.equal(takeRes.ok, false);
     assert.equal(takeRes.errorCode, "human_window_priority");
+    assert.equal(takeRes.binding_preserved, true);
+    assert.equal(takeRes.human_control_state, "paused_for_human");
+    assert.equal(takeRes.requires_user_choice, true);
     const afterTakeover = ctrl.getWindowFramesSnapshotInternal();
-    assert.equal(afterTakeover.frames.find((f) => f.binding_id === bA.binding_id), undefined, "Preempted A's border MUST clear");
+    const pausedFrameA = afterTakeover.frames.find((f) => f.binding_id === bA.binding_id);
+    assert.ok(pausedFrameA, "Preempted A MUST preserve binding and show paused border");
+    assert.equal(pausedFrameA.phase, "paused");
+    assert.equal(pausedFrameA.accent_color, "#f59e0b");
+    assert.equal(pausedFrameA.badge, "AI #1 · 已为你暂停");
     assert.ok(afterTakeover.frames.find((f) => f.binding_id === bB.binding_id), "Unaffected B's frame/chip MUST remain alive");
 
     // 8. Close Window B -> tracker detects window_closed and clears B's border/chip & Display 1 stop_only HUD immediately!
@@ -2182,15 +2189,16 @@ test("Window-scoped border live tracker: move, resize, cross-display migration, 
     liveState[5102].visible_on_screen = false;
     liveState[5102].visibility_reason = "window_closed";
     await new Promise((r) => setTimeout(r, 70));
-    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bB.binding_id), undefined);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 1, "Only A's paused border remains until A is unbound");
     assert.equal(ctrl.getActiveHudDisplaysInternal().includes("1"), false, "Display 1 stop_only HUD clears immediately on Window B close");
-    // Display 2 kept one-shot preempt_grace Emergency Stop for A's human takeover; after grace expires, all HUDs clear!
-    await new Promise((r) => setTimeout(r, 260));
-    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
 
-    // Unbind remaining session records -> tracker MUST stop completely (zero idle polling!)
+    // Unbind remaining session records -> clears A's paused border, HUDs, and tracker stops completely (zero idle polling!)
     await ctrl.execCommand("unbind_window", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
     await ctrl.execCommand("unbind_window", { binding_id: bB.binding_id }, { sessionOwner: ownerB });
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0);
+    await new Promise((r) => setTimeout(r, 260));
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
     const callsAfterUnbind = visQueryCalls;
     await new Promise((r) => setTimeout(r, 90));
     assert.equal(visQueryCalls, callsAfterUnbind, "Tracker MUST stop completely once 0 product bindings remain");
@@ -2667,39 +2675,22 @@ test("Native windows-key contract, simultaneous dual partially-overlapping borde
     const chFrameAfterTrack = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bCh.binding_id);
     assert.deepEqual(chFrameAfterTrack.bounds, { x: 520, y: 160, width: 700, height: 500 });
 
-    // 2. human_window_priority diagnostic — Case A: Chrome IS live foreground window (same_window, zero physical input!)
+    // 2. Passive foreground viewing (zero physical input!) MUST NOT trigger false human_window_priority
     const obsCh = await ctrl.execCommand("window_observe", { binding_id: bCh.binding_id }, { sessionOwner: ownerCh });
     assert.equal(obsCh.ok, true);
     currentFg = { pid: 9102, app_name: "SecretChromeApp", window_id: 6102, valid: true };
-    const rejSameWin = await ctrl.execCommand("window_action", {
+    const allowFrontmostView = await ctrl.execCommand("window_action", {
       binding_id: bCh.binding_id,
       expected_session_frame_generation: obsCh.session_frame_generation,
       element_ref: obsCh.ui_tree.nodes[0].element_ref,
       action: "press",
     }, { sessionOwner: ownerCh });
-    assert.equal(rejSameWin.ok, false);
-    assert.equal(rejSameWin.dispatched, false);
-    assert.equal(rejSameWin.errorCode, "human_window_priority");
-    assert.equal(rejSameWin.takeover_diagnostic.stage, "js_init_drain_live_fg");
-    assert.equal(rejSameWin.takeover_diagnostic.trigger_source, "live_foreground");
-    assert.equal(rejSameWin.takeover_diagnostic.collision, "same_window");
-    assert.equal(rejSameWin.takeover_diagnostic.target_is_frontmost_pid, true);
-    assert.equal(rejSameWin.takeover_diagnostic.fg_window_id_known, true);
+    assert.equal(allowFrontmostView.ok, true, "Merely viewing a frontmost bound window (0 physical input) must NOT fail with human_window_priority");
+    assert.equal(allowFrontmostView.dispatched, true);
 
-    // 3. human_window_priority diagnostic — Case B: Same PID Chrome foreground with unresolved window_id: 0 (ambiguous_same_pid)
-    currentFg = { pid: 9102, app_name: "SecretChromeApp", window_id: 0, valid: true };
-    const rejAmbig = await ctrl.execCommand("window_action", {
-      binding_id: bCh.binding_id,
-      expected_session_frame_generation: obsCh.session_frame_generation,
-      element_ref: obsCh.ui_tree.nodes[0].element_ref,
-      action: "press",
-    }, { sessionOwner: ownerCh });
-    assert.equal(rejAmbig.errorCode, "human_window_priority");
-    assert.equal(rejAmbig.takeover_diagnostic.collision, "ambiguous_same_pid");
-    assert.equal(rejAmbig.takeover_diagnostic.fg_window_id_known, false);
-
-    // 4. human_window_priority diagnostic — Case C: Native worker kAXErrorNoValue target_win_focused
-    currentFg = { pid: 9999, app_name: "FlopsDesktop", window_id: 9999, valid: true };
+    // 3. Real physical pointer hit on THIS bound window pauses binding with privacy-safe takeover_diagnostic
+    const obsCh2 = await ctrl.execCommand("window_observe", { binding_id: bCh.binding_id }, { sessionOwner: ownerCh });
+    assert.equal(obsCh2.ok, true);
     nativeActionOverride = () => ({
       ok: false,
       dispatched: false,
@@ -2707,23 +2698,29 @@ test("Native windows-key contract, simultaneous dual partially-overlapping borde
       sideEffectPossible: false,
       retrySafe: true,
       errorCode: "human_window_priority",
-      error: "Human currently focuses this exact target window; yielding to human priority.",
-      diagnosticStage: "native_worker_focused_app",
-      diagnosticAxError: "ax_novalue_target_win_focused",
+      error: "Unconsumed physical click/scroll hit this window prior to macOS AX dispatch.",
+      diagnosticStage: "native_signal_pointer_hit",
+      diagnosticAxError: "same_window",
     });
-    const rejNative = await ctrl.execCommand("window_action", {
+    const rejNativeHit = await ctrl.execCommand("window_action", {
       binding_id: bCh.binding_id,
-      expected_session_frame_generation: obsCh.session_frame_generation,
-      element_ref: obsCh.ui_tree.nodes[0].element_ref,
+      expected_session_frame_generation: obsCh2.session_frame_generation,
+      element_ref: obsCh2.ui_tree.nodes[0].element_ref,
       action: "press",
     }, { sessionOwner: ownerCh });
-    assert.equal(rejNative.errorCode, "human_window_priority");
-    assert.equal(rejNative.takeover_diagnostic.stage, "native_worker_focused_app");
-    assert.equal(rejNative.takeover_diagnostic.trigger_source, "native_focus_check");
-    assert.equal(rejNative.takeover_diagnostic.native_diag_code, "ax_novalue_target_win_focused");
+    assert.equal(rejNativeHit.ok, false);
+    assert.equal(rejNativeHit.dispatched, false);
+    assert.equal(rejNativeHit.errorCode, "human_window_priority");
+    assert.equal(rejNativeHit.binding_preserved, true);
+    assert.equal(rejNativeHit.human_control_state, "paused_for_human");
+    assert.equal(rejNativeHit.requires_user_choice, true);
+    assert.equal(rejNativeHit.takeover_diagnostic.stage, "native_signal_pointer_hit");
+    assert.equal(rejNativeHit.takeover_diagnostic.trigger_source, "physical_pointer_hit");
+    assert.equal(rejNativeHit.takeover_diagnostic.collision, "same_window");
+    assert.equal(rejNativeHit.takeover_diagnostic.native_diag_code, "same_window");
 
     // Verify ZERO sensitive strings leaked into takeover_diagnostic!
-    const diagStr = JSON.stringify([rejSameWin.takeover_diagnostic, rejAmbig.takeover_diagnostic, rejNative.takeover_diagnostic]);
+    const diagStr = JSON.stringify([rejNativeHit.takeover_diagnostic]);
     for (const secret of ["SecretChromeApp", "Private Chrome Tab", "9102", "acct_secret_ch"]) {
       assert.equal(diagStr.includes(secret), false, `takeover_diagnostic must NEVER leak '${secret}'`);
     }
@@ -4094,10 +4091,40 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
     assert.equal(intRes.modifiers_released, true);
     assert.equal(intRes.chars_dispatched, 3);
     assert.equal(intRes.retry_safe, false);
+    assert.equal(intRes.binding_preserved, true);
+    assert.equal(intRes.human_control_state, "paused_for_human");
+    assert.equal(intRes.interrupted_dispatched, true);
+    assert.equal(intRes.resume_policy, "verify_post_state_no_blind_retry");
     modeOverride = null;
 
-    // 6b. Verify primary+a shortcut_routing & Cmd+Z shortcut_background_limitation passthrough
-    const obsA2b = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    // 6b. Plain observe without user collaboration decision MUST still block window_action (system-enforced gate!)
+    const obsWhilePaused = await env.ctrl.execCommand("window_observe", { binding_id: bindA.binding_id, include_ui_tree: false }, { sessionOwner: ownerA });
+    assert.equal(obsWhilePaused.ok, true);
+    assert.equal(obsWhilePaused.human_control_state, "paused_for_human");
+    const blockedBeforeAllow = await env.ctrl.execCommand("window_action", {
+      binding_id: bindA.binding_id,
+      expected_session_frame_generation: obsWhilePaused.session_frame_generation,
+      action: "press_key",
+      key: "a",
+      modifiers: ["primary"],
+    }, { sessionOwner: ownerA });
+    assert.equal(blockedBeforeAllow.ok, false);
+    assert.equal(blockedBeforeAllow.dispatched, false);
+    assert.equal(blockedBeforeAllow.errorCode, "human_collaboration_required");
+
+    // Explicit user collaboration approval via window_observe unlocks binding & surfaces previous_interrupted_dispatched!
+    const obsA2b = await env.ctrl.execCommand("window_observe", {
+      binding_id: bindA.binding_id,
+      include_ui_tree: false,
+      collaboration_decision: "allow_for_binding",
+      wait_for_human_release: true,
+      wait_timeout_ms: 2500,
+    }, { sessionOwner: ownerA });
+    assert.equal(obsA2b.ok, true);
+    assert.equal(obsA2b.human_control_state, "collaborating");
+    assert.equal(obsA2b.collaboration_active, true);
+    assert.equal(obsA2b.human_released, true);
+    assert.equal(obsA2b.previous_interrupted_dispatched, true);
     const selectAllRes = await env.ctrl.execCommand("window_action", {
       binding_id: bindA.binding_id,
       expected_session_frame_generation: obsA2b.session_frame_generation,
@@ -4273,6 +4300,419 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
     assert.equal(badOnDrag.errorCode, "invalid_arguments");
   } finally {
     envCoord.ctrl.destroy();
+  }
+});
+
+test("Focus vs physical input separation, paused border preserved across visual-clear, binding-scoped collaboration, wait_for_human_release reset/cancel, and cross-window isolation", async () => {
+  const screen = makeFakeScreen();
+  const settings = {
+    readWindowCloseSetting: () => ({ computerUseEnabled: true }),
+    writeWindowCloseSetting: () => {},
+  };
+  const zeroPtrObs = () => ({
+    version: 1,
+    observationValid: true,
+    windowComplete: true,
+    invalidReasons: [],
+    observedExternalMouseEvents: 0,
+    observedOwnMouseEchoEvents: 0,
+    controlEpochDelta: 0,
+    netCursorDisplacement: 0,
+  });
+
+  let eventCb = null;
+  let watchActive = false;
+  let monitorGen = 0;
+  let nextSigSeq = 0;
+  const queuedSignals = [];
+  let currentFg = { pid: 9999, app_name: "FlopsDesktop", window_id: 9999, valid: true };
+  let simulateSelfActivateNext = false;
+
+  const ownerA = { account_id: "acct_collab", conversation_id: "conv_A" };
+  const ownerB = { account_id: "acct_collab", conversation_id: "conv_B" };
+
+  const backend = {
+    isAvailable: () => true,
+    getStatus: () => ({
+      nativeAvailable: true,
+      accessibility: { granted: true },
+      screenRecording: { granted: true },
+      listenerHealthy: true,
+      faultListenerLost: false,
+      sessionLocked: false,
+      secureInputActive: false,
+      cooldownRemainingMs: 0,
+      controlEpoch: 1,
+      foregroundWindow: currentFg,
+    }),
+    setEventCallback: (cb) => { eventCb = cb; },
+    startMonitor: () => ({ ok: true }),
+    stopMonitor: () => ({ ok: true }),
+    emergencyRelease: () => ({ ok: true }),
+    getForegroundWindow: () => currentFg,
+    supportsWindowDirectUi: () => true,
+    supportsConcurrentDirectUi: () => true,
+    setScopedTakeoverWatch: (active) => {
+      watchActive = Boolean(active);
+      return { ok: true, watchActive };
+    },
+    drainTakeoverSignals: ({ afterSeq = 0, expectedMonitorGen = 0, activateWatch = false } = {}) => {
+      if (activateWatch && !watchActive) {
+        watchActive = true;
+        monitorGen += 1;
+      }
+      if (expectedMonitorGen && expectedMonitorGen !== monitorGen) {
+        return { ok: true, monitorGenMismatch: true, monitorGen, latestSeq: nextSigSeq, signals: [] };
+      }
+      const out = queuedSignals.filter((s) => s.monitorGen === monitorGen && s.seq > afterSeq);
+      return { ok: true, watchActive, monitorGen, nextSeq: nextSigSeq, latestSeq: nextSigSeq, overflowed: false, monitorGenMismatch: false, signals: out };
+    },
+    listWindows: () => ({
+      ok: true,
+      windows: [
+        { pid: 7001, window_id: 7101, app_name: "DeviceHubMock", bundle_id: "com.test.dh", title: "Phone A", is_on_screen: true, bounds: { x: 80, y: 80, width: 520, height: 640 } },
+        { pid: 7002, window_id: 7102, app_name: "NotesMock", bundle_id: "com.test.notes", title: "Window B", is_on_screen: true, bounds: { x: 660, y: 80, width: 520, height: 640 } },
+      ],
+    }),
+    queryWindowsVisibility: ({ targets = [] } = {}) => ({
+      ok: true,
+      windows: targets.map((t) => ({
+        pid: t.pid,
+        window_id: t.windowId,
+        exists: true,
+        visible_on_screen: true,
+        visibility_reason: "visible",
+        bounds: t.windowId === 7101
+          ? { x: 80, y: 80, width: 520, height: 640 }
+          : { x: 660, y: 80, width: 520, height: 640 },
+        occluder_rects: [],
+      })),
+    }),
+    captureWindow: ({ windowNumber }) => ({
+      ok: true,
+      base64: Buffer.from(`png-${windowNumber}`).toString("base64"),
+      mime_type: "image/png",
+      origin_x: windowNumber === 7101 ? 80 : 660,
+      origin_y: 80,
+      logical_width: 520,
+      logical_height: 640,
+      image_width: 1040,
+      image_height: 1280,
+      scale_factor: 2,
+      coordinate_space: "window_logical",
+    }),
+    inspectWindowAxTree: ({ windowNumber }) => ({
+      ok: true,
+      direct_ui_capable: true,
+      window_title: windowNumber === 7101 ? "Phone A" : "Window B",
+      window_bounds: windowNumber === 7101
+        ? { x: 80, y: 80, width: 520, height: 640 }
+        : { x: 660, y: 80, width: 520, height: 640 },
+      window_visible_on_screen: true,
+      window_visibility_reason: "visible",
+      nodes: [
+        {
+          depth: 1,
+          path: [0],
+          role: "AXButton",
+          identifier: "more_actions",
+          title: "More Actions",
+          enabled: true,
+          focused: false,
+          secure: false,
+          supported_actions: ["press", "cancel"],
+          frame: { screen_x: 120, screen_y: 120, width: 80, height: 32, visible_on_screen: true, visibility_reason: "visible" },
+        },
+      ],
+    }),
+    performScopedAxAction: ({ pid, windowNumber, action }) => {
+      const wasFrontmost = currentFg.pid === pid && currentFg.window_id === windowNumber;
+      let focusStolen = false;
+      if (simulateSelfActivateNext && !wasFrontmost) {
+        simulateSelfActivateNext = false;
+        currentFg = { pid, app_name: "DeviceHubMock", window_id: windowNumber, valid: true };
+        focusStolen = true;
+      }
+      return {
+        ok: true,
+        dispatched: true,
+        changed: true,
+        sideEffectPossible: true,
+        retrySafe: false,
+        outcomeState: "dispatched_ok",
+        action,
+        windowWasFrontmost: wasFrontmost,
+        focusStolenByTarget: focusStolen,
+        pointerObservation: zeroPtrObs(),
+        pointerAnchor: { visibleOnScreen: true, visibilityReason: "visible", screenX: 160, screenY: 136 },
+      };
+    },
+    cancelScopedDirectUi: () => ({ ok: true }),
+    readMonotonicClock: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: String(BigInt(Date.now()) * 1000000n) }),
+  };
+
+  const ctrl = createComputerUseController({
+    BrowserWindow: MockHudWindow,
+    screen,
+    powerMonitor: new EventEmitter(),
+    settings,
+    platform: "darwin",
+    backendOverride: ({ onEvent }) => {
+      eventCb = onEvent;
+      return backend;
+    },
+    windowDirectUiEnabled: true,
+    windowFrameTrackIntervalMs: 0,
+    humanReleaseIdleMs: 90,
+  });
+
+  try {
+    const visualHoldA = {
+      session_owner: ownerA,
+      run_id: "run_collab_1",
+      computer_use_visual_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    const bA = await ctrl.execCommand("bind_window", { pid: 7001, window_id: 7101 }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    const bB = await ctrl.execCommand("bind_window", { pid: 7002, window_id: 7102 }, { sessionOwner: ownerB });
+    assert.equal(bA.ok, true);
+    assert.equal(bB.ok, true);
+    assert.equal(bA.human_control_state, "active");
+
+    // 1. AXPress causes target self-activation -> honestly reports focus_stolen_by_target=true;
+    //    immediate AXCancel while target is frontmost MUST SUCCEED (NOT false human_window_priority)!
+    const obsA1 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    simulateSelfActivateNext = true;
+    const pressRes = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA1.session_frame_generation,
+      element_ref: obsA1.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    assert.equal(pressRes.ok, true);
+    assert.equal(pressRes.focus_stolen_by_target, true);
+    assert.equal(pressRes.window_is_frontmost, false);
+
+    const obsA2 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    const cancelRes = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA2.session_frame_generation,
+      element_ref: obsA2.ui_tree.nodes[0].element_ref,
+      action: "cancel",
+    }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    assert.equal(cancelRes.ok, true, "Immediate AXCancel on self-activated frontmost window MUST NOT fail with human_window_priority");
+    assert.equal(cancelRes.window_is_frontmost, true);
+    assert.equal(cancelRes.focus_stolen_by_target, false);
+
+    // 2. Human clicks a DISTINCT window while A is still frontmost -> MUST NOT pause A!
+    const obsA3 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_button",
+      eventTimeTargetProven: true,
+      fgWindow: { pid: 7001, window_id: 7101, valid: true },
+      hitWindow: { pid: 9999, window_id: 9999, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 2 });
+    await new Promise((r) => setTimeout(r, 25));
+    const afterDistinctClick = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA3.session_frame_generation,
+      element_ref: obsA3.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    assert.equal(afterDistinctClick.ok, true, "Clicking a distinct window while A is frontmost must NOT pause A");
+
+    // 3. Human physically clicks THIS bound window A while idle between steps ->
+    //    pauses A (binding preserved, amber paused border), keeps paused border across POST /visual-clear (ask_user_question!),
+    //    hard-rejects window_action with human_collaboration_required, and leaves B 100% unaffected!
+    const obsA4 = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA, visualHold: visualHoldA });
+    const obsB1 = await ctrl.execCommand("window_observe", { binding_id: bB.binding_id }, { sessionOwner: ownerB });
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_button",
+      eventTimeTargetProven: true,
+      fgWindow: { pid: 7001, window_id: 7101, valid: true },
+      hitWindow: { pid: 7001, window_id: 7101, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 3 });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Simulate flops_runner sending POST /visual-clear when ask_user_question suspends the run
+    const clearRes = ctrl.clearVisualHold(visualHoldA);
+    assert.equal(clearRes.ok, true);
+    const frameSnapPaused = ctrl.getWindowFramesSnapshotInternal();
+    const pausedA = frameSnapPaused.frames.find((f) => f.binding_id === bA.binding_id);
+    assert.ok(pausedA, "Paused border MUST remain visible while ask_user_question awaits user choice");
+    assert.equal(pausedA.phase, "paused");
+    assert.equal(pausedA.badge, "AI #1 · 已为你暂停");
+
+    // System-enforced gate: window_action on A is HARD-REJECTED before explicit user choice
+    const gateReject = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsA4.session_frame_generation,
+      element_ref: obsA4.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA });
+    assert.equal(gateReject.ok, false);
+    assert.equal(gateReject.dispatched, false);
+    assert.equal(gateReject.errorCode, "human_collaboration_required");
+    assert.equal(gateReject.binding_preserved, true);
+    assert.equal(gateReject.requires_user_choice, true);
+
+    // Cross-window isolation: B continues operating normally!
+    const actB = await ctrl.execCommand("window_action", {
+      binding_id: bB.binding_id,
+      expected_session_frame_generation: obsB1.session_frame_generation,
+      element_ref: obsB1.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerB });
+    assert.equal(actB.ok, true, "Unaffected window B must continue normally while A is paused");
+
+    // Invalid collaboration_decision is rejected
+    const badDecision = await ctrl.execCommand("window_observe", {
+      binding_id: bA.binding_id,
+      collaboration_decision: "forever_ignore_human",
+    }, { sessionOwner: ownerA });
+    assert.equal(badDecision.ok, false);
+    assert.equal(badDecision.errorCode, "invalid_arguments");
+
+    // 4. User allows collaboration for THIS binding + mid-wait human click resets idle countdown cleanly!
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_button",
+      eventTimeTargetProven: true,
+      fgWindow: { pid: 7001, window_id: 7101, valid: true },
+      hitWindow: { pid: 7001, window_id: 7101, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 4 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const waitStart = Date.now();
+    const waitObsP = ctrl.execCommand("window_observe", {
+      binding_id: bA.binding_id,
+      collaboration_decision: "allow_for_binding",
+      wait_for_human_release: true,
+      wait_timeout_ms: 1000,
+    }, { sessionOwner: ownerA });
+
+    // Inject another physical click 45ms into the 90ms idle countdown -> must extend wait!
+    setTimeout(() => {
+      nextSigSeq += 1;
+      queuedSignals.push({
+        monitorGen,
+        seq: nextSigSeq,
+        kind: "mouse_button",
+        eventTimeTargetProven: true,
+        fgWindow: { pid: 7001, window_id: 7101, valid: true },
+        hitWindow: { pid: 7001, window_id: 7101, valid: true },
+      });
+      eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 5 });
+    }, 45);
+
+    const collabObs = await waitObsP;
+    const waitElapsed = Date.now() - waitStart;
+    assert.equal(collabObs.ok, true);
+    assert.equal(collabObs.human_control_state, "collaborating");
+    assert.equal(collabObs.collaboration_active, true);
+    assert.equal(collabObs.human_released, true);
+    assert.ok(waitElapsed >= 110, `Expected mid-wait click to extend release wait (got ${waitElapsed}ms)`);
+    assert.equal(collabObs.window_border.badge, "AI #1 · 协作中");
+
+    // 5. In collaborating mode, real-time human input yields WITHOUT re-asking (human_input_active_yield, requires_user_choice=false)
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_scroll",
+      eventTimeTargetProven: true,
+      fgWindow: { pid: 7001, window_id: 7101, valid: true },
+      hitWindow: { pid: 7001, window_id: 7101, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_scroll", controlEpoch: 6 });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const yieldRes = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: collabObs.session_frame_generation,
+      element_ref: collabObs.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA });
+    assert.equal(yieldRes.ok, false);
+    assert.equal(yieldRes.dispatched, false);
+    assert.equal(yieldRes.errorCode, "human_input_active_yield");
+    assert.equal(yieldRes.collaboration_active, true);
+    assert.equal(yieldRes.requires_user_choice, false, "Collaborating mode must yield cleanly without re-asking user");
+
+    // Wait for human release & re-observe -> action succeeds again!
+    const collabObs2 = await ctrl.execCommand("window_observe", {
+      binding_id: bA.binding_id,
+      wait_for_human_release: true,
+      wait_timeout_ms: 1000,
+    }, { sessionOwner: ownerA });
+    assert.equal(collabObs2.ok, true);
+    assert.equal(collabObs2.collaboration_active, true);
+    const actA2 = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: collabObs2.session_frame_generation,
+      element_ref: collabObs2.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA });
+    assert.equal(actA2.ok, true);
+    assert.equal(actA2.collaboration_active, true);
+
+    // 6. Explicit session cancel revokes collaboration AND aborts in-flight wait_for_human_release immediately!
+    nextSigSeq += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_button",
+      eventTimeTargetProven: true,
+      fgWindow: { pid: 7001, window_id: 7101, valid: true },
+      hitWindow: { pid: 7001, window_id: 7101, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch: 7 });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const cancelWaitStart = Date.now();
+    const abortWaitP = ctrl.execCommand("window_observe", {
+      binding_id: bA.binding_id,
+      wait_for_human_release: true,
+      wait_timeout_ms: 5000,
+    }, { sessionOwner: ownerA });
+    setTimeout(() => {
+      void ctrl.cancelScopedDirectUiSession({ sessionOwner: ownerA, bindingId: bA.binding_id });
+    }, 20);
+    const abortedWait = await abortWaitP;
+    assert.equal(abortedWait.ok, false);
+    assert.equal(abortedWait.errorCode, "cancelled");
+    assert.ok(Date.now() - cancelWaitStart < 1000, "Cancel must abort wait_for_human_release immediately");
+
+    // Verify collaboration was revoked by session cancel (back to 'active')!
+    const obsAfterCancel = await ctrl.execCommand("window_observe", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(obsAfterCancel.ok, true);
+    assert.equal(obsAfterCancel.human_control_state, "active");
+    assert.equal(obsAfterCancel.collaboration_active, false);
+
+    // 7. keep_paused keeps paused_for_human; unbind clears border cleanly
+    const keepPausedObs = await ctrl.execCommand("window_observe", {
+      binding_id: bA.binding_id,
+      collaboration_decision: "keep_paused",
+    }, { sessionOwner: ownerA });
+    assert.equal(keepPausedObs.ok, true);
+    assert.equal(keepPausedObs.human_control_state, "paused_for_human");
+    assert.equal(keepPausedObs.window_border.phase, "paused");
+
+    await ctrl.execCommand("unbind_window", { binding_id: bA.binding_id }, { sessionOwner: ownerA });
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === bA.binding_id), undefined);
+    await ctrl.execCommand("unbind_window", { binding_id: bB.binding_id }, { sessionOwner: ownerB });
+  } finally {
+    ctrl.destroy();
   }
 });
 

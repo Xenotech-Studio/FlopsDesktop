@@ -814,3 +814,84 @@ def test_window_observe_bounded_bridge_and_vision_upload_timeout_and_cancel():
     assert res["ok"] is False
     assert res["error_code"] == "upload_timeout"
     assert len(seen_tmp_paths) == 1 and not seen_tmp_paths[0].exists(), "Temp PNG must be cleaned up on upload failure"
+
+
+def test_window_observe_forwards_collaboration_and_preserves_state_in_merged_vision():
+    seen_calls: List[Dict[str, Any]] = []
+    fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\ncollabshot").decode("ascii")
+
+    def fake_call(command: str, args: Dict[str, Any], timeout: float = 30.0, **_kw: Any) -> Dict[str, Any]:
+        seen_calls.append({"command": command, "args": dict(args), "timeout": timeout})
+        return {
+            "ok": True,
+            "mode": "independent_window",
+            "binding_id": args["binding_id"],
+            "session_frame_generation": "s1:b1:12",
+            "human_control_state": "collaborating",
+            "collaboration_active": True,
+            "requires_user_choice": False,
+            "human_released": True,
+            "human_yield_remaining_ms": 0,
+            "previous_interrupted_dispatched": True,
+            "window": {"pid": 29481, "window_id": 8467, "app_name": "Device Hub"},
+            "screenshot": {
+                "ok": True,
+                "base64": fake_png,
+                "logical_width": 800,
+                "logical_height": 600,
+                "image_width": 1600,
+                "image_height": 1200,
+                "scale_factor": 2,
+                "coordinate_space": "window_logical",
+            },
+        }
+
+    class FakeService:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
+
+        def _read_image_for_agent_vision(
+            self,
+            target_path: Path,
+            *,
+            task_id: Optional[str] = None,
+            upload_timeout_seconds: Optional[float] = None,
+        ) -> Dict[str, Any]:
+            return {"ok": True, "url": "https://example.invalid/shot.png", "width": 1600, "height": 1200}
+
+    svc = FakeService()
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={"computer_use_bridge_available": lambda: True, "call_computer_use": fake_call},
+    )
+    res = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_observe",
+        {
+            "binding_id": "b_collab_1",
+            "include_screenshot": True,
+            "include_ui_tree": False,
+            "timeout_ms": 2000,
+            "collaboration_decision": "allow_for_binding",
+            "wait_for_human_release": True,
+            "wait_timeout_ms": 6000,
+        },
+        task_id="t-collab-1",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["command"] == "window_observe"
+    assert seen_calls[0]["args"]["collaboration_decision"] == "allow_for_binding"
+    assert seen_calls[0]["args"]["wait_for_human_release"] is True
+    assert seen_calls[0]["args"]["wait_timeout_ms"] == 6000
+    assert seen_calls[0]["timeout"] == 12.0
+    assert res["ok"] is True
+    assert res["human_control_state"] == "collaborating"
+    assert res["collaboration_active"] is True
+    assert res["requires_user_choice"] is False
+    assert res["human_released"] is True
+    assert res["previous_interrupted_dispatched"] is True

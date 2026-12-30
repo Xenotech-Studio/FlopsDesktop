@@ -33,6 +33,10 @@ function sanitizeActionBadge(slotNumber, actionPhase) {
   switch (actionPhase) {
     case "bound":
       return `${prefix} · 已绑定`;
+    case "paused":
+      return `${prefix} · 已为你暂停`;
+    case "collaborating":
+      return `${prefix} · 协作中`;
     case "observe":
     case "observing":
       return `${prefix} · 观察`;
@@ -59,17 +63,21 @@ function sanitizeActionBadge(slotNumber, actionPhase) {
   }
 }
 
-function sanitizeWindowFrameBadge(slotNumber, phase, actionName = null) {
+function sanitizeWindowFrameBadge(slotNumber, phase, actionName = null, collaborationActive = false) {
+  if (phase === "paused") {
+    return sanitizeActionBadge(slotNumber, "paused");
+  }
   if (phase === "operating") {
-    return sanitizeActionBadge(slotNumber, actionName || "operating");
+    const base = sanitizeActionBadge(slotNumber, actionName || "operating");
+    return collaborationActive ? `${base}（协作）` : base;
   }
   if (phase === "observing") {
-    return sanitizeActionBadge(slotNumber, "observing");
+    return collaborationActive ? sanitizeActionBadge(slotNumber, "collaborating") : sanitizeActionBadge(slotNumber, "observing");
   }
-  return sanitizeActionBadge(slotNumber, "bound");
+  return collaborationActive ? sanitizeActionBadge(slotNumber, "collaborating") : sanitizeActionBadge(slotNumber, "bound");
 }
 
-function sanitizeHiddenWindowStatusChip(slotNumber, phase, visibilityReason) {
+function sanitizeHiddenWindowStatusChip(slotNumber, phase, visibilityReason, collaborationActive = false) {
   const prefix = `AI #${slotNumber}`;
   const reasonTag = visibilityReason === "window_minimized_or_offscreen"
     ? "已最小化"
@@ -77,13 +85,16 @@ function sanitizeHiddenWindowStatusChip(slotNumber, phase, visibilityReason) {
       ? "已遮挡"
       : null);
   if (!reasonTag) return null;
+  if (phase === "paused") {
+    return `${prefix} 已暂停（等你决定·${reasonTag}）`;
+  }
   if (phase === "operating") {
-    return `${prefix} 后台运行中（${reasonTag}）`;
+    return `${prefix} ${collaborationActive ? "协作运行中" : "后台运行中"}（${reasonTag}）`;
   }
   if (phase === "observing") {
-    return `${prefix} 后台观察中（${reasonTag}）`;
+    return `${prefix} ${collaborationActive ? "协作观察中" : "后台观察中"}（${reasonTag}）`;
   }
-  return `${prefix} ${reasonTag}`;
+  return collaborationActive ? `${prefix} 协作中（${reasonTag}）` : `${prefix} ${reasonTag}`;
 }
 
 function normalizeWindowRect(bounds) {
@@ -753,6 +764,7 @@ function createSessionPointerOverlayManager(deps = {}) {
     bounds = null,
     phase = "bound",
     actionName = null,
+    collaborationActive = false,
     visibleOnScreen = true,
     visibilityReason = "visible",
     occluderRects = [],
@@ -774,8 +786,11 @@ function createSessionPointerOverlayManager(deps = {}) {
     }
 
     const slotNumber = allocateSlot(bid);
-    const accentColor = colorForSlot(slotNumber);
-    const normPhase = phase === "operating" ? "operating" : (phase === "observing" ? "observing" : "bound");
+    const normPhase = phase === "paused"
+      ? "paused"
+      : (phase === "operating" ? "operating" : (phase === "observing" ? "observing" : "bound"));
+    const accentColor = normPhase === "paused" ? "#f59e0b" : colorForSlot(slotNumber);
+    const isCollab = Boolean(collaborationActive) && normPhase !== "paused";
     const prev = frameByBindingId.get(bid) || null;
     const prevDisplays = new Set();
     if (prev?.clippedByDisplayId) {
@@ -821,7 +836,7 @@ function createSessionPointerOverlayManager(deps = {}) {
     const effectiveActionName = actionName !== undefined && actionName !== null
       ? actionName
       : (prev && prev.phase === normPhase ? prev.actionName : null);
-    const badge = sanitizeWindowFrameBadge(slotNumber, normPhase, effectiveActionName);
+    const badge = sanitizeWindowFrameBadge(slotNumber, normPhase, effectiveActionName, isCollab);
 
     const displayList = Array.isArray(displays) ? displays.filter((d) => d && typeof d === "object") : [];
     const dispById = new Map();
@@ -944,7 +959,7 @@ function createSessionPointerOverlayManager(deps = {}) {
     const effectiveReason = visibleOnScreen === true
       ? (!normBounds ? "bounds_unavailable" : (!hasExposedEdge ? "window_occluded" : "display_unavailable"))
       : safeReason;
-    const statusChip = sanitizeHiddenWindowStatusChip(slotNumber, normPhase, effectiveReason);
+    const statusChip = sanitizeHiddenWindowStatusChip(slotNumber, normPhase, effectiveReason, isCollab);
     const statusDisp = preferredDisplay || displayList.find((d) => d.is_primary) || displayList[0] || null;
     const statusDisplayId = (statusChip && statusDisp) ? String(statusDisp.display_id ?? "primary") : null;
 
