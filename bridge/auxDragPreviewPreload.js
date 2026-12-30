@@ -19,9 +19,9 @@ contextBridge.exposeInMainWorld("flopsDragPreview", {
   },
   onClear: (cb) => {
     if (typeof cb !== "function") return () => {};
-    const handler = () => {
+    const handler = (_e, data) => {
       try {
-        cb();
+        cb(data);
       } catch (_err) {}
     };
     ipcRenderer.on("aux-preview:clear", handler);

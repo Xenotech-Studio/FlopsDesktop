@@ -1543,6 +1543,8 @@ export default function ChatTab({
   const tabPreviewActive = !hidden && !workspaceActive && !overlayActive && !restoreError && !bootRestoring;
   /** 主对话面板区（.chat-panels-stack）此刻是否真正可见且可交互（未 hidden / 未被项目或 Docs 工作区 display:none / 未被 overlay inert / 未被 App 全屏弹窗遮挡） */
   const chatPanelsSurfaceVisible = tabPreviewActive && !appOverlayBlocked;
+  /** 项目 / Docs 工作区伴随对话卡（ProjectChatDock）此刻是否未被外层 hidden / overlayActive / appOverlayBlocked 遮挡 */
+  const workspaceDockSurfaceVisible = !hidden && !overlayActive && !restoreError && !bootRestoring && !appOverlayBlocked;
   const welcomeSlotVisible =
     chatPanelsSurfaceVisible &&
     welcomeSlotIsActive &&
@@ -2485,6 +2487,7 @@ export default function ChatTab({
                 panelStreamingById={panelStreamingById}
                 panelAwaitingUserById={panelAwaitingUserById}
                 panelProps={dockPanelProps}
+                surfaceVisible={workspaceDockSurfaceVisible}
               />
             ) : null}
           </div>
@@ -2522,6 +2525,7 @@ export default function ChatTab({
                 panelStreamingById={panelStreamingById}
                 panelAwaitingUserById={panelAwaitingUserById}
                 panelProps={dockPanelProps}
+                surfaceVisible={workspaceDockSurfaceVisible}
               />
             ) : null}
           </div>

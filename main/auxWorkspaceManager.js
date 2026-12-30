@@ -13,6 +13,7 @@ const {
   resolvePointerDragDropAction,
 } = require("./auxDragStateModel");
 const { createAuxDragPreviewController } = require("./auxDragPreview");
+const { createAuxWindowOcclusionChecker } = require("./auxWindowOcclusion");
 
 const AUX_ROUTE_HASH = "aux-workspace";
 const DEFAULT_DEV_SERVER_ORIGIN = "http://localhost:4000";
@@ -93,6 +94,8 @@ function createAuxWorkspaceManager() {
   let previewHandoffAuxId = "";
   let previewHandoffDragId = "";
   let mainChatSurface = null; // { conversationId, canAcceptRef, docVisible, clientRect }
+  let mainDocVisible = true;
+  let defaultOcclusionChecker = null;
   const tabStripClientRects = new Map(); // windowId -> clientRect
   let lastFeedbackWindowId = "";
   let lastFeedbackPhase = "";
@@ -357,6 +360,7 @@ function createAuxWorkspaceManager() {
   function buildScreenTabStrips() {
     const out = new Map();
     for (const [wid, clientRect] of tabStripClientRects.entries()) {
+      if (wid === MAIN_HOST_ID && mainDocVisible === false) continue;
       const cb = getWindowContentBounds(wid);
       const zoom = getWindowZoomFactor(wid);
       const sr = clientRectToScreenRect(cb, clientRect, zoom);
@@ -367,7 +371,7 @@ function createAuxWorkspaceManager() {
 
   function buildScreenMainChatArea() {
     if (!mainChatSurface || !mainChatSurface.clientRect) return null;
-    if (mainChatSurface.docVisible === false) return null;
+    if (mainDocVisible === false || mainChatSurface.docVisible === false) return null;
     const mw = getMainWindow();
     if (!mw || mw.isDestroyed() || !mw.isVisible?.() || mw.isMinimized?.()) return null;
     const cb = getWindowContentBounds(MAIN_HOST_ID);
@@ -410,6 +414,7 @@ function createAuxWorkspaceManager() {
     previewHandoffAuxId = "";
     previewHandoffDragId = "";
     clearPtrDragTimeout();
+    try { getActiveOcclusionChecker()?.onDragEnd?.(); } catch (_e) {}
     try {
       dragPreview?.hide({ clearImage: true });
     } catch (_e) {}
@@ -493,6 +498,71 @@ function createAuxWorkspaceManager() {
     return null;
   }
 
+  function getActiveOcclusionChecker() {
+    if (deps?.occlusionChecker && typeof deps.occlusionChecker.evaluateOcclusion === "function") {
+      return deps.occlusionChecker;
+    }
+    return defaultOcclusionChecker;
+  }
+
+  function isPointOccludedForPointerDrag(session, screenPoint, topHit, sourceTabStripRect) {
+    if (!topHit) return false;
+    const isCrossWindow = topHit.windowId !== session.sourceWindowId;
+
+    // 100% occluded mainWindow (document.visibilityState === "hidden") must NEVER accept
+    // cross-window chat drops, tab-strip merges, or top-54px reclaim fallback.
+    if (topHit.windowId === MAIN_HOST_ID && mainDocVisible === false) {
+      return true;
+    }
+
+    // Explicit test/host override hook (fail-closed on throw).
+    if (typeof deps?.isPointOccludedByExternalApp === "function") {
+      if (!isCrossWindow) return false;
+      try {
+        return deps.isPointOccludedByExternalApp(screenPoint, topHit.bw, topHit.windowId) === true;
+      } catch (_e) {
+        return true;
+      }
+    }
+
+    const checker = getActiveOcclusionChecker();
+    if (!checker) {
+      // Fail-closed for cross-window hits if no OS occlusion checker is wired.
+      return isCrossWindow;
+    }
+
+    // Never disrupt in-strip tab reordering inside the originating strip while still in TAB_STRIP.
+    const inSourceStripNow =
+      !isCrossWindow &&
+      session.phase === DRAG_PHASES.TAB_STRIP &&
+      sourceTabStripRect &&
+      pointInRect(screenPoint, sourceTabStripRect);
+    if (inSourceStripNow) return false;
+
+    let res;
+    try {
+      res = checker.evaluateOcclusion(screenPoint, topHit.bw, topHit.windowId);
+    } catch (_e) {
+      res = { occluded: true, authoritative: false, reason: "occlusion_eval_error" };
+    }
+
+    if (isCrossWindow) {
+      // Strict fail-closed for all cross-window drops: background chat/tab strip is eligible
+      // ONLY when OS hit-testing authoritatively proves the target window is on top at cursor!
+      return !res || res.occluded !== false;
+    }
+
+    // Same-window hit (outside source tab strip, e.g. dragging from main CoBrowser -> main Chat):
+    // - If OS hit-testing authoritatively detects an external app / another window on top, block it!
+    // - If OS hit-testing is unavailable/degraded (non-authoritative), allow same-window ONLY while
+    //   the source window still holds focus and is not document-hidden.
+    if (res && res.authoritative) {
+      return res.occluded !== false;
+    }
+    const bwFocused = typeof topHit.bw?.isFocused === "function" ? Boolean(topHit.bw.isFocused()) : true;
+    return !bwFocused;
+  }
+
   function evaluatePointerDragAtPoint(session, screenPoint) {
     const srcContentBounds = getWindowContentBounds(session.sourceWindowId);
     const srcZoom = getWindowZoomFactor(session.sourceWindowId);
@@ -502,16 +572,15 @@ function createAuxWorkspaceManager() {
       srcZoom,
     );
     let topHit = findTopWindowAtPoint(screenPoint);
-    // Optional platform occlusion check (fail-closed if target app window is known to be occluded by an external app).
-    if (topHit && topHit.windowId !== session.sourceWindowId && typeof deps?.isPointOccludedByExternalApp === "function") {
-      try {
-        if (deps.isPointOccludedByExternalApp(screenPoint, topHit.bw, topHit.windowId) === true) {
-          topHit = null;
-        }
-      } catch (_e) {}
+    if (topHit && isPointOccludedForPointerDrag(session, screenPoint, topHit, sourceTabStripRect)) {
+      // Mark explicitly occluded by an external / non-target window so neither source tab strip,
+      // chat surface, nor target tab strip / 3b fallback can hijack a drop over another app.
+      topHit = { windowId: "__external__" };
     }
     const mw = getMainWindow();
-    const mainVisibleNow = Boolean(mw && !mw.isDestroyed() && mw.isVisible?.() && !mw.isMinimized?.());
+    const mainVisibleNow = Boolean(
+      mainDocVisible !== false && mw && !mw.isDestroyed() && mw.isVisible?.() && !mw.isMinimized?.(),
+    );
     const mainWindowRect = mainVisibleNow ? getWindowContentBounds(MAIN_HOST_ID) : null;
     const mainChatArea = buildScreenMainChatArea();
     const targetTabStrips = buildScreenTabStrips();
@@ -672,6 +741,7 @@ function createAuxWorkspaceManager() {
     };
     activePtrDrag = session;
     armPtrDragTimeout(dragId);
+    try { getActiveOcclusionChecker()?.onDragStart?.(session.lastScreenPoint); } catch (_e) {}
 
     // Pre-warm preview window & grab in-memory live snapshot asynchronously (never persisted!).
     if (eligible && kind === "cobrowser" && itemId) {
@@ -719,6 +789,7 @@ function createAuxWorkspaceManager() {
       return { ok: true, phase: cur.phase, targetWindowId: cur.targetWindowId, targetConversationId: cur.targetConversationId };
     }
     armPtrDragTimeout(cur.dragId);
+    try { getActiveOcclusionChecker()?.onDragMove?.(pt); } catch (_e) {}
     const resolved = evaluatePointerDragAtPoint(cur, pt);
     return {
       ok: true,
@@ -731,17 +802,10 @@ function createAuxWorkspaceManager() {
     };
   }
 
-  function endPointerDrag(callerId, payload) {
-    const cur = activePtrDrag;
-    const reqDragId = String(payload?.dragId || "");
-    if (!cur || (reqDragId && cur.dragId !== reqDragId)) {
-      return { ok: true, action: "noop-no-session" };
+  function finalizeEndPointerDrag(cur, payload, pt) {
+    if (activePtrDrag !== cur) {
+      return { ok: true, action: "noop-cancelled" };
     }
-    if (cur.sourceWindowId !== callerId) {
-      return { ok: false, error: "forbidden" };
-    }
-
-    const pt = resolveScreenPoint(payload?.screenPoint) || cur.lastScreenPoint;
     if (pt) {
       evaluatePointerDragAtPoint(cur, pt);
     }
@@ -761,6 +825,7 @@ function createAuxWorkspaceManager() {
     activePtrDrag = null;
     clearPtrDragTimeout();
     clearAllPtrDragFeedback();
+    try { getActiveOcclusionChecker()?.onDragEnd?.(); } catch (_e) {}
 
     if (decision.action === "insert-chat-ref") {
       try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
@@ -869,6 +934,32 @@ function createAuxWorkspaceManager() {
 
     try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
     return { ok: true, action: "cancel", reason: decision.reason || "cancelled" };
+  }
+
+  function endPointerDrag(callerId, payload) {
+    const cur = activePtrDrag;
+    const reqDragId = String(payload?.dragId || "");
+    if (!cur || (reqDragId && cur.dragId !== reqDragId)) {
+      return { ok: true, action: "noop-no-session" };
+    }
+    if (cur.sourceWindowId !== callerId) {
+      return { ok: false, error: "forbidden" };
+    }
+
+    const nextStrip = normalizeRect(payload?.sourceTabStripRect);
+    if (nextStrip) {
+      cur.sourceTabStripClientRect = nextStrip;
+      tabStripClientRects.set(callerId, nextStrip);
+    }
+
+    const pt = resolveScreenPoint(payload?.screenPoint) || cur.lastScreenPoint;
+    const checker = typeof deps?.isPointOccludedByExternalApp === "function" ? null : getActiveOcclusionChecker();
+    if (pt && checker && typeof checker.needsAsyncFinalEvaluation === "function" && checker.needsAsyncFinalEvaluation()) {
+      return Promise.resolve(checker.prepareFinalEvaluation(pt))
+        .catch(() => {})
+        .then(() => finalizeEndPointerDrag(cur, payload, pt));
+    }
+    return finalizeEndPointerDrag(cur, payload, pt);
   }
 
   function isMainCaller(event) {
@@ -2158,6 +2249,20 @@ function createAuxWorkspaceManager() {
         deps.app.on("web-contents-created", (_event, wc) => hookEscapeOnWebContents(wc));
       } catch (_e) {}
     }
+    if (
+      typeof deps.isPointOccludedByExternalApp !== "function" &&
+      !deps.occlusionChecker &&
+      !defaultOcclusionChecker
+    ) {
+      defaultOcclusionChecker = createAuxWindowOcclusionChecker({
+        appRoot: deps.appRoot || path.resolve(__dirname, ".."),
+        resourcesPath: process.resourcesPath || "",
+        isPackaged: Boolean(deps.app?.isPackaged),
+        platform: deps.platform || process.platform,
+        screen: deps.screen || null,
+        getPreviewWindow: () => dragPreview?.getWindow?.() || null,
+      });
+    }
     getMainWindow();
   }
 
@@ -2565,10 +2670,16 @@ function createAuxWorkspaceManager() {
         if (norm) tabStripClientRects.set(callerId, norm);
         else tabStripClientRects.delete(callerId);
       }
+      if (isMain && payload && Object.prototype.hasOwnProperty.call(payload, "docVisible")) {
+        mainDocVisible = payload.docVisible !== false;
+      }
       if (isMain && payload && Object.prototype.hasOwnProperty.call(payload, "chatArea")) {
         const ca = payload.chatArea;
         const normRect = normalizeRect(ca?.rect);
         const cid = String(ca?.conversationId || "").trim();
+        if (ca && Object.prototype.hasOwnProperty.call(ca, "docVisible")) {
+          mainDocVisible = ca.docVisible !== false;
+        }
         if (ca && cid && normRect) {
           mainChatSurface = {
             conversationId: cid,
@@ -2766,7 +2877,12 @@ function createAuxWorkspaceManager() {
     activePtrDrag = null;
     previewHandoffAuxId = "";
     mainChatSurface = null;
+    mainDocVisible = true;
     tabStripClientRects.clear();
+    if (defaultOcclusionChecker) {
+      try { defaultOcclusionChecker.destroy(); } catch (_e) {}
+      defaultOcclusionChecker = null;
+    }
     if (dragPreview) {
       try { dragPreview.destroy(); } catch (_e) {}
       dragPreview = null;
@@ -2808,20 +2924,33 @@ function createAuxWorkspaceManager() {
     handleAccountScopeChanged,
     cancelAllDragsForSystemEvent,
     hookEscapeOnWebContents,
-    setDropSurfacesForTest: ({ windowId = MAIN_HOST_ID, tabStripRect, chatArea } = {}) => {
+    setDropSurfacesForTest: ({ windowId = MAIN_HOST_ID, tabStripRect, chatArea, docVisible } = {}) => {
       if (tabStripRect !== undefined) {
         const norm = normalizeRect(tabStripRect);
         if (norm) tabStripClientRects.set(windowId, norm);
         else tabStripClientRects.delete(windowId);
       }
+      if (windowId === MAIN_HOST_ID && docVisible !== undefined) {
+        mainDocVisible = docVisible !== false;
+      }
       if (windowId === MAIN_HOST_ID && chatArea !== undefined) {
         const norm = normalizeRect(chatArea?.rect);
         const cid = String(chatArea?.conversationId || "").trim();
+        if (chatArea && Object.prototype.hasOwnProperty.call(chatArea, "docVisible")) {
+          mainDocVisible = chatArea.docVisible !== false;
+        }
         mainChatSurface = chatArea && cid && norm
-          ? { conversationId: cid, canAcceptRef: Boolean(chatArea.canAcceptRef), clientRect: norm }
+          ? {
+              conversationId: cid,
+              canAcceptRef: Boolean(chatArea.canAcceptRef),
+              docVisible: chatArea.docVisible !== false,
+              clientRect: norm,
+            }
           : null;
       }
     },
+    hasProductionOcclusionChecker: () => Boolean(defaultOcclusionChecker),
+    getOcclusionChecker: () => getActiveOcclusionChecker(),
     getDragPreviewController: () => dragPreview,
     getGlobalSnapshot: () => state.getGlobalSnapshot(),
     getAuxWindowSnapshot: (auxId) => state.getAuxWindowSnapshot(auxId),

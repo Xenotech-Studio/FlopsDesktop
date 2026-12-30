@@ -2245,15 +2245,33 @@ function App() {
   // without showing any full-window "drop into me" reclaim overlay!).
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
-    if (!auxApi || typeof auxApi.onPtrDragCommitChatRef !== "function") return undefined;
-    return auxApi.onPtrDragCommitChatRef((payload) => {
-      if (!payload || !payload.targetConversationId || !payload.refDescriptor) return;
-      dispatchPointerChatRefDrop({
-        targetConversationId: payload.targetConversationId,
-        refDescriptor: payload.refDescriptor,
-        clientPoint: payload.clientPoint || null,
-      });
-    });
+    if (!auxApi) return undefined;
+    const unsubCommit =
+      typeof auxApi.onPtrDragCommitChatRef === "function"
+        ? auxApi.onPtrDragCommitChatRef((payload) => {
+            if (!payload || !payload.targetConversationId || !payload.refDescriptor) return;
+            dispatchPointerChatRefDrop({
+              targetConversationId: payload.targetConversationId,
+              refDescriptor: payload.refDescriptor,
+              clientPoint: payload.clientPoint || null,
+            });
+          })
+        : null;
+    const pushDocVis = () => {
+      if (typeof auxApi.updateDropSurfaces !== "function") return;
+      const docVisible = typeof document === "undefined" ? true : document.visibilityState === "visible";
+      void auxApi.updateDropSurfaces({ docVisible }).catch(() => {});
+    };
+    pushDocVis();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", pushDocVis);
+    }
+    return () => {
+      unsubCommit?.();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", pushDocVis);
+      }
+    };
   }, [coreApi]);
 
   // App-level CoBrowser webpage -> conversation APIs:

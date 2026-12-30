@@ -14,11 +14,21 @@ import {
   getChatDropSurface,
   dispatchPointerChatRefDrop,
   publishMainChatDropSurface,
+  isChatSurfaceDomBlocked,
+  observeChatDropBlockingOverlays,
 } from "../src/lib/chatDropSurfaceRegistry.js";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
+const { EventEmitter } = require("node:events");
+const { PassThrough } = require("node:stream");
+const vm = require("node:vm");
+const { JSDOM } = require("jsdom");
+const babel = require("@babel/core");
+const React = require("react");
+const { createRoot } = require("react-dom/client");
+const { act } = require("react");
 
 const {
   DRAG_PHASES,
@@ -32,6 +42,7 @@ const {
 
 const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager.js");
 const { createAuxDragPreviewController } = require("../main/auxDragPreview.js");
+const { createAuxWindowOcclusionChecker, extractNativeWindowId } = require("../main/auxWindowOcclusion.js");
 
 function makeFakeWindow() {
   const listeners = new Map();
@@ -599,4 +610,694 @@ test("P1-2 / P1-3 / P2-5 / P2-6 / P2-7: IPC security, production fail-closed cur
   assert.equal(mgr.getGlobalSnapshot().placements["cobrowser:w-rollback"], undefined, "state rolled back cleanly to main");
   assert.equal(mgr.getGlobalSnapshot().auxWindows.length, 0, "no orphaned empty aux record left behind");
   throwOnCreateAux = false;
+  mgr.destroyAll();
+});
+
+test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Windows daemon protocol, 100% mainDocVisible)", async () => {
+  // 1. Production wiring: configuring AuxWorkspaceManager WITHOUT passing isPointOccludedByExternalApp
+  //    MUST automatically wire the real OS occlusion checker!
+  const prodMgr = createAuxWorkspaceManager();
+  prodMgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: class {},
+    screen: {
+      getCursorScreenPoint: () => ({ x: 100, y: 100 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+    },
+    getMainWindow: () => null,
+    appRoot: ROOT,
+  });
+  assert.equal(prodMgr.hasProductionOcclusionChecker(), true, "production configure() wires real OS occlusion checker by default");
+  prodMgr.destroyAll();
+
+  // 2. Real macOS native addon smoke test (on darwin with compiled computer_use.node)
+  if (process.platform === "darwin") {
+    const realMacChecker = createAuxWindowOcclusionChecker({ appRoot: ROOT, platform: "darwin" });
+    const fakeNonExistentTarget = { isDestroyed: () => false, getMediaSourceId: () => "window:999999999:0" };
+    const r = realMacChecker.evaluateOcclusion({ x: 100, y: 100 }, fakeNonExistentTarget, "main");
+    assert.equal(r.occluded, true, "real macOS CGWindowList never falsely claims a nonexistent window is on top");
+    assert.equal(r.authoritative, true, "real macOS computer_use.node executes live authoritative hit-test");
+    realMacChecker.destroy();
+  }
+
+  // 3. macOS live fast path (monitorGen=0) + post-Computer-Use listWindows fallback (monitorGen>0, !monitorRunning)
+  const ownPid = 4242;
+  let macStatus = { ok: true, monitorGen: 0, monitorRunning: false, sessionLocked: false, onConsole: true };
+  let macPtrHit = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: ownPid, window_id: 7001 } };
+  let macWindows = [
+    { window_id: 9001, pid: 8888, bounds: { x: 0, y: 0, width: 600, height: 600 } }, // external Safari on top
+    { window_id: 7001, pid: ownPid, bounds: { x: 0, y: 0, width: 1200, height: 800 } },
+  ];
+  let macFilteredSensitive = 0;
+
+  const macChecker = createAuxWindowOcclusionChecker({
+    platform: "darwin",
+    ownPid,
+    getPreviewWindow: () => ({ isDestroyed: () => false, getMediaSourceId: () => "window:7099:0" }),
+    macosAddonOverride: {
+      getStatus: () => macStatus,
+      getPointerTargetWindow: () => macPtrHit,
+      listWindows: async () => ({ ok: true, filteredSensitiveCount: macFilteredSensitive, windows: macWindows }),
+    },
+  });
+  const targetMainBw = { isDestroyed: () => false, getMediaSourceId: () => "window:7001:0" };
+  assert.equal(extractNativeWindowId(targetMainBw, "darwin"), 7001);
+  assert.equal(macChecker.needsAsyncFinalEvaluation(), false, "live macOS fast path is synchronous");
+  assert.deepEqual(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main"), {
+    occluded: false,
+    authoritative: true,
+    reason: "macos_target_window_on_top",
+  });
+  macPtrHit = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: 9999, window_id: 1234 } };
+  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "external app pid marks occluded");
+  macPtrHit = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: ownPid, window_id: 7002 } };
+  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "other own window above target marks occluded");
+  macPtrHit = { ok: true, pointerWindow: { valid: false, ambiguous: true, pid: 0, window_id: 0 } };
+  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "ambiguous hit fails closed");
+  macStatus = { ok: true, monitorGen: 0, monitorRunning: false, sessionLocked: true, onConsole: false };
+  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "locked session fails closed");
+
+  // Post-Computer-Use fallback (monitorGen=2, monitorRunning=false) -> switches to listWindows Z-order snapshot
+  macStatus = { ok: true, monitorGen: 2, monitorRunning: false, sessionLocked: false, onConsole: true };
+  assert.equal(macChecker.needsAsyncFinalEvaluation(), true, "post-Computer-Use mode uses async Z-order snapshot");
+  assert.equal(macChecker.evaluateOcclusion({ x: 200, y: 200 }, targetMainBw, "main").occluded, true, "no snapshot yet -> fail closed");
+  await macChecker.prepareFinalEvaluation({ x: 200, y: 200 });
+  assert.equal(macChecker.evaluateOcclusion({ x: 200, y: 200 }, targetMainBw, "main").occluded, true, "external Safari above main at (200,200) -> occluded");
+  assert.equal(macChecker.evaluateOcclusion({ x: 800, y: 200 }, targetMainBw, "main").occluded, false, "unoccluded right side of main at (800,200) -> not occluded");
+  // Sensitive app filtered -> MUST fail closed!
+  macFilteredSensitive = 1;
+  await macChecker.prepareFinalEvaluation({ x: 800, y: 200 });
+  assert.equal(macChecker.evaluateOcclusion({ x: 800, y: 200 }, targetMainBw, "main").occluded, true, "filteredSensitiveCount > 0 fails closed");
+  macChecker.destroy();
+
+  // 4. Windows daemon protocol (hit-test-point <px> <py> <excludeHwnd>) with DIP->physical conversion
+  const hwndBuf = Buffer.alloc(8);
+  hwndBuf.writeBigUInt64LE(0x220044n, 0);
+  const previewHwndBuf = Buffer.alloc(8);
+  previewHwndBuf.writeBigUInt64LE(0x990011n, 0);
+  const winTargetBw = { isDestroyed: () => false, getNativeWindowHandle: () => hwndBuf };
+  const winPreviewBw = { isDestroyed: () => false, getNativeWindowHandle: () => previewHwndBuf };
+  assert.equal(extractNativeWindowId(winTargetBw, "win32"), 0x220044);
+
+  let winNextReply = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: ownPid, window_id: 0x220044 } };
+  const winCommandsReceived = [];
+  const fakeSpawn = () => {
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => { proc.killed = true; proc.emit("exit", 0); };
+    proc.stdin.on("data", (chunk) => {
+      const lines = String(chunk).split("\n").filter(Boolean);
+      for (const line of lines) {
+        const parts = line.split("\t");
+        winCommandsReceived.push(parts);
+        const [reqId, cmd] = parts;
+        if (cmd === "hit-test-point") {
+          proc.stdout.write(`${JSON.stringify({ id: reqId, result: winNextReply })}\n`);
+        } else if (cmd === "shutdown") {
+          proc.emit("exit", 0);
+        }
+      }
+    });
+    return proc;
+  };
+  const winChecker = createAuxWindowOcclusionChecker({
+    platform: "win32",
+    ownPid,
+    screen: { dipToScreenPoint: (p) => ({ x: Math.round(p.x * 1.5), y: Math.round(p.y * 1.5) }) },
+    getPreviewWindow: () => winPreviewBw,
+    resolveWindowsHelper: () => ({ exists: true, path: "C:\\fake\\computer-use.exe" }),
+    spawnImpl: fakeSpawn,
+  });
+  assert.equal(winChecker.needsAsyncFinalEvaluation(), true);
+  await winChecker.prepareFinalEvaluation({ x: 200, y: 100 });
+  assert.equal(winCommandsReceived[0][1], "hit-test-point");
+  assert.equal(winCommandsReceived[0][2], "300", "DIP x=200 scaled by 1.5 -> physical 300");
+  assert.equal(winCommandsReceived[0][3], "150", "DIP y=100 scaled by 1.5 -> physical 150");
+  assert.equal(winCommandsReceived[0][4], String(0x990011), "passes preview HWND as excludeHwnd");
+  assert.equal(winChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main").occluded, false, "Windows target HWND on top -> not occluded");
+  winNextReply = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: 7777, window_id: 0x550000 } };
+  await winChecker.prepareFinalEvaluation({ x: 200, y: 100 });
+  assert.equal(winChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main").occluded, true, "Windows external app on top -> occluded");
+  winChecker.destroy();
+
+  // Windows missing helper -> strict fail-closed!
+  const winMissingChecker = createAuxWindowOcclusionChecker({
+    platform: "win32",
+    ownPid,
+    resolveWindowsHelper: () => ({ exists: false, path: "" }),
+  });
+  assert.equal(winMissingChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main").occluded, true, "missing Windows helper fails closed");
+  winMissingChecker.destroy();
+
+  // 5. Integration in AuxWorkspaceManager:
+  //    (a) 100% occluded mainWindow (docVisible=false) blocks CHAT_REF, TARGET_TAB_STRIP(main), AND 3b top-54px fallback!
+  //    (b) Same-window partial occlusion by external app blocks main->main CHAT_REF!
+  //    (c) Degraded (non-authoritative) occlusion checker fails closed for cross-window aux->main, allows focused main->main!
+  let curPt = { x: 700, y: 200 };
+  let evalResult = { occluded: false, authoritative: true, reason: "ok" };
+  let mainFocused = true;
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => mainFocused,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1, send() {}, on() {} },
+  };
+  class FakeAux {
+    constructor(opts) {
+      this._b = { x: opts.x || 1300, y: opts.y || 100, width: opts.width || 600, height: opts.height || 500 };
+      this._destroyed = false;
+      this.webContents = { id: Math.floor(Math.random() * 10000) + 10, isDestroyed: () => this._destroyed, send() {}, on() {}, once() {}, setWindowOpenHandler() {} };
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return !this._destroyed; }
+    isMinimized() { return false; }
+    isFocused() { return true; }
+    getBounds() { return this._b; }
+    getContentBounds() { return this._b; }
+    setBounds(b) { this._b = b; }
+    show() {}
+    showInactive() {}
+    focus() {}
+    on() {}
+    once(ev, fn) { if (ev === "ready-to-show") queueMicrotask(fn); }
+    destroy() { this._destroyed = true; }
+    loadURL() { return Promise.resolve(); }
+    loadFile() { return Promise.resolve(); }
+  }
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: FakeAux,
+    appRoot: ROOT,
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    occlusionChecker: {
+      evaluateOcclusion: () => evalResult,
+      needsAsyncFinalEvaluation: () => false,
+    },
+    dragPreview: { warm() {}, show() {}, updateSnapshot() {}, move() {}, hide() {}, destroy() {}, isVisible: () => false, getCurrentDragId: () => "" },
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true }),
+      applyBounds() {},
+    },
+  });
+  mgr.setDropSurfacesForTest({
+    windowId: "main",
+    tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
+    chatArea: { conversationId: "c1", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  });
+
+  // (a) Same-window partial occlusion: third-party floating window sits over main's chat area
+  evalResult = { occluded: true, authoritative: true, reason: "macos_external_app_on_top" };
+  const dSameOccl = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-1", ownerConversationId: "c1" });
+  curPt = { x: 700, y: 200 };
+  const mvSameOccl = mgr.movePointerDrag("main", { dragId: dSameOccl.dragId });
+  assert.equal(mvSameOccl.phase, DRAG_PHASES.DETACHED_PREVIEW, "external app floating over main chat blocks same-window CHAT_REF");
+  mgr.cancelPointerDrag(dSameOccl.dragId, "test");
+
+  // (b) 100% occluded mainWindow (docVisible=false): aux drag over main tab strip AND top 54px chrome MUST NOT reclaim!
+  evalResult = { occluded: false, authoritative: true, reason: "ok" }; // even if checker hadn't tripped
+  const det1 = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-1", ownerConversationId: "c1" });
+  const det2 = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-2", ownerConversationId: "c1", targetAuxWindowId: det1.auxWindowId });
+  assert.equal(det2.ok, true);
+  mgr.setDropSurfacesForTest({ windowId: "main", docVisible: false, chatArea: null });
+  const d100 = mgr.startPointerDrag(det1.auxWindowId, { kind: "cobrowser", itemId: "w-1", ownerConversationId: "c1" });
+  curPt = { x: 100, y: 22 }; // right over main's tabStripRect & top 54px!
+  const mv100Strip = mgr.movePointerDrag(det1.auxWindowId, { dragId: d100.dragId });
+  assert.equal(mv100Strip.phase, DRAG_PHASES.DETACHED_PREVIEW, "100% occluded mainWindow NEVER hijacks drop via tabStripRect or top-54px fallback");
+  mgr.setDropSurfacesForTest({ windowId: "main", tabStripRect: null, docVisible: false });
+  const mv100Fallback = mgr.movePointerDrag(det1.auxWindowId, { dragId: d100.dragId });
+  assert.equal(mv100Fallback.phase, DRAG_PHASES.DETACHED_PREVIEW, "100% occluded mainWindow with closed CoBrowser NEVER triggers 3b reclaim");
+  const end100 = mgr.endPointerDrag(det1.auxWindowId, { dragId: d100.dragId });
+  assert.equal(end100.action, "tear-off-new-aux", "dropping over third-party app covering hidden main cleanly creates new aux window");
+
+  // (c) Degraded (non-authoritative) occlusion checker: cross-window fails closed, focused same-window works!
+  mgr.setDropSurfacesForTest({
+    windowId: "main",
+    docVisible: true,
+    tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
+    chatArea: { conversationId: "c1", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  });
+  evalResult = { occluded: true, authoritative: false, reason: "native_unavailable" };
+  const dCrossDeg = mgr.startPointerDrag(det1.auxWindowId, { kind: "cobrowser", itemId: "w-2", ownerConversationId: "c1" });
+  curPt = { x: 700, y: 200 };
+  assert.equal(mgr.movePointerDrag(det1.auxWindowId, { dragId: dCrossDeg.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW, "degraded mode fails closed for cross-window chat drop");
+  mgr.cancelPointerDrag(dCrossDeg.dragId, "test");
+
+  const dSameDeg = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-3", ownerConversationId: "c1" });
+  mainFocused = true;
+  assert.equal(mgr.movePointerDrag("main", { dragId: dSameDeg.dragId }).phase, DRAG_PHASES.CHAT_REF, "degraded mode preserves focused same-window main->main chat drop");
+  mainFocused = false;
+  assert.equal(mgr.movePointerDrag("main", { dragId: dSameDeg.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW, "degraded mode fails closed when main is unfocused");
+  mgr.cancelPointerDrag(dSameDeg.dragId, "test");
+  mgr.destroyAll();
+});
+
+test("P3-4: auxDragPreviewPreload forwards onClear payload (stale clear rejected) & endPointerDrag consumes latest sourceTabStripRect", () => {
+  // 1. Load REAL bridge/auxDragPreviewPreload.js + REAL bridge/aux-drag-preview.js in JSDOM!
+  const html = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.html"), "utf8");
+  const dom = new JSDOM(html, { url: "file:///preview.html" });
+  const ipcListeners = new Map();
+  const fakeIpcRenderer = {
+    on(ch, fn) {
+      if (!ipcListeners.has(ch)) ipcListeners.set(ch, new Set());
+      ipcListeners.get(ch).add(fn);
+    },
+    removeListener(ch, fn) {
+      ipcListeners.get(ch)?.delete(fn);
+    },
+    emit(ch, data) {
+      for (const fn of ipcListeners.get(ch) || []) fn({}, data);
+    },
+  };
+  let exposedApi = null;
+  const preloadCode = fs.readFileSync(path.join(ROOT, "bridge", "auxDragPreviewPreload.js"), "utf8");
+  vm.runInNewContext(preloadCode, {
+    require: (mod) => {
+      assert.equal(mod, "electron");
+      return {
+        contextBridge: { exposeInMainWorld: (name, api) => { if (name === "flopsDragPreview") exposedApi = api; } },
+        ipcRenderer: fakeIpcRenderer,
+      };
+    },
+  });
+  assert.ok(exposedApi && typeof exposedApi.onClear === "function");
+  dom.window.flopsDragPreview = exposedApi;
+  const previewScript = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.js"), "utf8");
+  vm.runInNewContext(previewScript, { window: dom.window, document: dom.window.document, URL: dom.window.URL });
+
+  const img = dom.window.document.getElementById("pv-snapshot");
+  fakeIpcRenderer.emit("aux-preview:update", {
+    dragId: "drag-2",
+    title: "Tab B",
+    url: "https://b.test",
+    snapshotDataUrl: "data:image/jpeg;base64,QkJC",
+  });
+  assert.equal(img.getAttribute("src"), "data:image/jpeg;base64,QkJC");
+
+  // Stale clear from drag-1 MUST be forwarded by preload and ignored by aux-drag-preview.js!
+  fakeIpcRenderer.emit("aux-preview:clear", { dragId: "drag-1" });
+  assert.equal(img.getAttribute("src"), "data:image/jpeg;base64,QkJC", "preload forwards { dragId } so stale clear from drag-1 never wipes drag-2");
+
+  // Matching clear for drag-2 wipes snapshot cleanly!
+  fakeIpcRenderer.emit("aux-preview:clear", { dragId: "drag-2" });
+  assert.equal(img.getAttribute("src"), null, "matching clear for drag-2 clears snapshot");
+
+  // 2. endPointerDrag consumes latest payload.sourceTabStripRect before final evaluation!
+  let curPt = { x: 100, y: 214 };
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1, send() {}, on() {} },
+  };
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: class {},
+    appRoot: ROOT,
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    isPointOccludedByExternalApp: () => false,
+    dragPreview: { warm() {}, show() {}, updateSnapshot() {}, move() {}, hide() {}, destroy() {}, isVisible: () => false, getCurrentDragId: () => "" },
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true }),
+      applyBounds() {},
+    },
+  });
+  const d = mgr.startPointerDrag("main", {
+    kind: "cobrowser",
+    itemId: "w-strip",
+    ownerConversationId: "c1",
+    sourceTabStripRect: { x: 20, y: 12, width: 300, height: 32 },
+  });
+  // Move outside initial strip
+  curPt = { x: 100, y: 214 };
+  assert.equal(mgr.movePointerDrag("main", { dragId: d.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW);
+  // On mouse-up, sourceTabStripRect shifted to y=200 (covering cursor at y=214!)
+  const ended = mgr.endPointerDrag("main", {
+    dragId: d.dragId,
+    sourceTabStripRect: { x: 20, y: 200, width: 300, height: 32 },
+    hasSourceReorderSlot: true,
+  });
+  assert.equal(ended.action, "commit-source-reorder", "endPointerDrag applies fresh payload.sourceTabStripRect before deciding");
+  mgr.destroyAll();
+});
+
+test("P2-2: real ProjectChatDock overlay propagation + dynamic aria-modal/inert MutationObserver + ChatTab wiring", async () => {
+  // 1. Verify ChatTab passes workspaceDockSurfaceVisible (incorporating hidden/overlayActive/appOverlayBlocked) to BOTH ProjectChatDock call sites
+  const chatTabSrc = fs.readFileSync(path.join(ROOT, "src", "components", "ChatTab.jsx"), "utf8");
+  assert.match(chatTabSrc, /const workspaceDockSurfaceVisible = !hidden && !overlayActive && !restoreError && !bootRestoring && !appOverlayBlocked;/);
+  const dockSurfacePropMatches = chatTabSrc.match(/surfaceVisible=\{workspaceDockSurfaceVisible\}/g) || [];
+  assert.equal(dockSurfacePropMatches.length, 2, "both Project and Docs ProjectChatDock hosts forward workspaceDockSurfaceVisible");
+
+  // 2. Mount REAL src/components/ProjectChatDock.jsx in JSDOM and verify outer surfaceVisible prop controls child ChatConversationPanel.surfaceVisible!
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://localhost/",
+    pretendToBeVisual: true,
+  });
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevMut = globalThis.MutationObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevNode = globalThis.Node;
+  const prevHtmlEl = globalThis.HTMLElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.MutationObserver = dom.window.MutationObserver;
+  globalThis.Node = dom.window.Node;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  try {
+    const dockSource = fs.readFileSync(path.join(ROOT, "src", "components", "ProjectChatDock.jsx"), "utf8");
+    const compiled = babel.transformSync(dockSource, {
+      filename: "ProjectChatDock.jsx",
+      presets: [["@babel/preset-react", { runtime: "automatic" }]],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+    });
+    const observedPanelProps = [];
+    const StubChatPanel = (props) => {
+      observedPanelProps.push({ panelId: props.panelId, isActive: props.isActive, surfaceVisible: props.surfaceVisible });
+      return React.createElement("div", { "data-testid": `panel-${props.panelId}`, "data-surface-visible": String(props.surfaceVisible) });
+    };
+    const fakeModule = { exports: {} };
+    const stubIcon = () => null;
+    const dockRequire = (id) => {
+      if (id === "react") return React;
+      if (id === "react/jsx-runtime") return require("react/jsx-runtime");
+      if (id === "lucide-react") {
+        return new Proxy({}, { get: () => stubIcon });
+      }
+      if (id.endsWith("ChatConversationPanel.jsx")) return { __esModule: true, default: StubChatPanel };
+      if (id.endsWith("localSettings.js")) {
+        return {
+          LS_KEYS: { projectChatDockWidth: "w", projectChatDockOpenConvsPrefix: "p:" },
+          lsGet: (_k, def) => def ?? null,
+          lsSet: () => {},
+          lsGetJSON: (k, def) =>
+            k === "test-open-convs"
+              ? { convs: [{ id: "conv-dock-1", title: "Dock Conv" }], activeId: "conv-dock-1" }
+              : (def ?? null),
+          lsSetJSON: () => {},
+        };
+      }
+      if (id.endsWith("agentDisplay.js")) {
+        return { formatAgentDisplayLabel: () => "", resolveNewConversationAgentId: () => "" };
+      }
+      if (id.endsWith("flowtaskCoreInit.js")) {
+        return { buildAuthHeaders: () => ({}), fetchUserProjects: async () => [] };
+      }
+      if (id.endsWith("convTitleDecrypt.js")) {
+        return { decryptConvListTitles: async (list) => list };
+      }
+      if (id.endsWith("userTime.js")) {
+        return { formatUserDateTime: () => "", userInstantEpoch: () => 0 };
+      }
+      if (id.endsWith(".css")) return {};
+      if (id.includes("escClaimRegistry")) return { useEscClaim: () => {} };
+      return {};
+    };
+    vm.runInNewContext(compiled.code, {
+      require: dockRequire,
+      module: fakeModule,
+      exports: fakeModule.exports,
+      window: dom.window,
+      document: dom.window.document,
+      console,
+      setTimeout,
+      clearTimeout,
+      localStorage: dom.window.localStorage,
+    });
+    const ProjectChatDock = fakeModule.exports.default;
+    const container = dom.window.document.getElementById("root");
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        React.createElement(ProjectChatDock, {
+          projectId: "proj-1",
+          projectName: "Alpha",
+          openConvsStorageKey: "test-open-convs",
+          session: { server_base_url: "http://127.0.0.1:1" },
+          coreApi: {},
+          panelProps: {},
+          surfaceVisible: true,
+        }),
+      );
+    });
+    assert.equal(observedPanelProps.at(-1)?.surfaceVisible, true, "ProjectChatDock forwards surfaceVisible=true when unobstructed");
+
+    await act(async () => {
+      root.render(
+        React.createElement(ProjectChatDock, {
+          projectId: "proj-1",
+          projectName: "Alpha",
+          openConvsStorageKey: "test-open-convs",
+          session: { server_base_url: "http://127.0.0.1:1" },
+          coreApi: {},
+          panelProps: {},
+          surfaceVisible: false,
+        }),
+      );
+    });
+    assert.equal(observedPanelProps.at(-1)?.surfaceVisible, false, "ProjectChatDock immediately blocks child ChatConversationPanel when outer overlayActive/appOverlayBlocked sets surfaceVisible=false");
+
+    await act(async () => { root.unmount(); });
+
+    // 3. Real dynamic aria-modal="true" & [inert] MutationObserver lifecycle!
+    const wrapper = dom.window.document.createElement("div");
+    const chatBodyMain = dom.window.document.createElement("div");
+    chatBodyMain.getBoundingClientRect = () => ({ left: 500, top: 20, width: 600, height: 640 });
+    wrapper.appendChild(chatBodyMain);
+    dom.window.document.body.appendChild(wrapper);
+
+    const surfaceUpdates = [];
+    const fakeAuxApi = {
+      updateDropSurfaces: async (payload) => { surfaceUpdates.push(payload); return { ok: true }; },
+    };
+    const owner = {};
+    const committed = [];
+    const pushBounds = () => {
+      if (isChatSurfaceDomBlocked(chatBodyMain)) {
+        publishMainChatDropSurface(fakeAuxApi, owner, null);
+        return;
+      }
+      publishMainChatDropSurface(fakeAuxApi, owner, {
+        conversationId: "conv-modal-test",
+        canAcceptRef: true,
+        docVisible: true,
+        rect: { x: 500, y: 20, width: 600, height: 640 },
+      });
+    };
+    const unreg = registerChatDropSurface("conv-modal-test", {
+      isActive: () => !isChatSurfaceDomBlocked(chatBodyMain),
+      commitRefDrop: (ref) => {
+        if (isChatSurfaceDomBlocked(chatBodyMain)) return false;
+        committed.push(ref);
+        return true;
+      },
+    });
+    const unobs = observeChatDropBlockingOverlays(chatBodyMain, pushBounds);
+    pushBounds();
+    assert.equal(surfaceUpdates.at(-1)?.chatArea?.conversationId, "conv-modal-test");
+
+    // Dynamically mount an aria-modal="true" dialog!
+    const modal = dom.window.document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    modal.getClientRects = () => [{ left: 100, top: 100, width: 400, height: 300 }];
+    dom.window.document.body.appendChild(modal);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(surfaceUpdates.at(-1)?.chatArea, null, "mounting aria-modal='true' dynamically clears mainChatSurface");
+    assert.equal(
+      dispatchPointerChatRefDrop({ targetConversationId: "conv-modal-test", refDescriptor: { kind: "browser_tab_full", windowId: "w1" } }),
+      false,
+      "commit-time re-check refuses drop while aria-modal='true' is visible",
+    );
+    assert.equal(committed.length, 0);
+
+    // Close/remove the aria-modal="true" dialog -> automatically restores chatArea!
+    modal.remove();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(surfaceUpdates.at(-1)?.chatArea?.conversationId, "conv-modal-test", "removing aria-modal='true' automatically restores mainChatSurface");
+    assert.equal(
+      dispatchPointerChatRefDrop({ targetConversationId: "conv-modal-test", refDescriptor: { kind: "browser_tab_full", windowId: "w1" } }),
+      true,
+      "drop succeeds again once modal closes",
+    );
+    assert.equal(committed.length, 1);
+
+    // Ancestor becomes [inert] -> clears mainChatSurface automatically!
+    wrapper.setAttribute("inert", "");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(surfaceUpdates.at(-1)?.chatArea, null, "ancestor [inert] attribute dynamically clears mainChatSurface");
+    assert.equal(
+      dispatchPointerChatRefDrop({ targetConversationId: "conv-modal-test", refDescriptor: { kind: "browser_tab_full", windowId: "w2" } }),
+      false,
+      "commit-time check blocks drop under [inert] ancestor",
+    );
+
+    unobs();
+    unreg();
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.MutationObserver = prevMut;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.Node = prevNode;
+    globalThis.HTMLElement = prevHtmlEl;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+test("P2-3: real IPC handler negative security tests (iframe sender, untrusted WebContentsView, aux privilege escalation)", async () => {
+  const handlers = new Map();
+  const mockIpcMain = {
+    handle(ch, fn) { handlers.set(ch, fn); },
+    on() {},
+  };
+  const mainFrameToken = { name: "mainFrame" };
+  const iframeToken = { name: "subframe" };
+  const mainWc = { id: 10, mainFrame: mainFrameToken, isDestroyed: () => false, getZoomFactor: () => 1, send() {}, on() {} };
+  const untrustedPageWc = { id: 99, mainFrame: { name: "pageMain" }, isDestroyed: () => false, send() {}, on() {} };
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    on() {},
+    webContents: mainWc,
+  };
+  let auxWc = null;
+  class FakeAux {
+    constructor() {
+      this._b = { x: 1300, y: 100, width: 600, height: 500 };
+      this._destroyed = false;
+      this.mainFrameToken = { name: "auxMainFrame" };
+      this.webContents = { id: 20, mainFrame: this.mainFrameToken, isDestroyed: () => this._destroyed, send() {}, on() {}, once() {}, setWindowOpenHandler() {} };
+      auxWc = this.webContents;
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return !this._destroyed; }
+    isMinimized() { return false; }
+    isFocused() { return true; }
+    getBounds() { return this._b; }
+    getContentBounds() { return this._b; }
+    setBounds(b) { this._b = b; }
+    show() {}
+    showInactive() {}
+    focus() {}
+    on() {}
+    once(ev, fn) { if (ev === "ready-to-show") queueMicrotask(fn); }
+    destroy() { this._destroyed = true; }
+    loadURL() { return Promise.resolve(); }
+    loadFile() { return Promise.resolve(); }
+  }
+
+  let curPt = { x: 700, y: 200 };
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: FakeAux,
+    appRoot: ROOT,
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    isPointOccludedByExternalApp: () => false,
+    dragPreview: { warm() {}, show() {}, updateSnapshot() {}, move() {}, hide() {}, destroy() {}, isVisible: () => false, getCurrentDragId: () => "" },
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true }),
+      applyBounds() {},
+    },
+  });
+  mgr.registerIpcHandlers(mockIpcMain);
+  const det = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-aux", ownerConversationId: "c1" });
+  assert.equal(det.ok, true);
+  assert.ok(auxWc);
+
+  const iframeEvent = { sender: mainWc, senderFrame: iframeToken };
+  const untrustedEvent = { sender: untrustedPageWc, senderFrame: untrustedPageWc.mainFrame };
+  const mainEvent = { sender: mainWc, senderFrame: mainFrameToken };
+  const auxEvent = { sender: auxWc, senderFrame: auxWc.mainFrame };
+
+  // 1. Non-mainFrame (iframe) sender rejected across ALL pointer-drag / drop-surface / account-reset channels!
+  for (const ch of [
+    "aux:ptr-drag-start",
+    "aux:ptr-drag-move",
+    "aux:ptr-drag-end",
+    "aux:ptr-drag-cancel",
+    "aux:update-drop-surfaces",
+    "aux:reset-for-account-change",
+  ]) {
+    const rIframe = await handlers.get(ch)(iframeEvent, {});
+    assert.equal(rIframe.ok, false, `${ch} rejects iframe sender`);
+    assert.equal(rIframe.error, "forbidden", `${ch} returns forbidden for iframe sender`);
+
+    const rUntrusted = await handlers.get(ch)(untrustedEvent, {});
+    assert.equal(rUntrusted.ok, false, `${ch} rejects untrusted webpage WebContentsView sender`);
+    assert.equal(rUntrusted.error, "forbidden", `${ch} returns forbidden for untrusted sender`);
+  }
+
+  // 2. Aux window CANNOT call aux:reset-for-account-change!
+  const auxResetRes = await handlers.get("aux:reset-for-account-change")(auxEvent, { reason: "spoof" });
+  assert.equal(auxResetRes.ok, false);
+  assert.equal(auxResetRes.error, "forbidden");
+  assert.equal(mgr.getGlobalSnapshot().auxWindows.length, 1, "aux window was not torn down by spoofed reset");
+
+  // 3. Aux window CANNOT inject or overwrite mainChatSurface via aux:update-drop-surfaces({ chatArea })!
+  await handlers.get("aux:update-drop-surfaces")(mainEvent, {
+    chatArea: { conversationId: "real-conv", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  });
+  await handlers.get("aux:update-drop-surfaces")(auxEvent, {
+    chatArea: { conversationId: "hijacked-conv", canAcceptRef: true, docVisible: true, rect: { x: 0, y: 0, width: 1200, height: 800 } },
+    docVisible: false,
+  });
+  const startMain = await handlers.get("aux:ptr-drag-start")(mainEvent, { kind: "cobrowser", itemId: "w-main", ownerConversationId: "c1" });
+  assert.equal(startMain.ok, true);
+  curPt = { x: 700, y: 200 };
+  const moveMain = await handlers.get("aux:ptr-drag-move")(mainEvent, { dragId: startMain.dragId });
+  assert.equal(moveMain.phase, DRAG_PHASES.CHAT_REF);
+  assert.equal(moveMain.targetConversationId, "real-conv", "aux updateDropSurfaces CANNOT hijack mainChatSurface or mainDocVisible");
+
+  // 4. Aux window CANNOT move, end, or cancel a drag owned by main!
+  assert.equal((await handlers.get("aux:ptr-drag-move")(auxEvent, { dragId: startMain.dragId })).error, "forbidden");
+  assert.equal((await handlers.get("aux:ptr-drag-end")(auxEvent, { dragId: startMain.dragId })).error, "forbidden");
+  assert.equal((await handlers.get("aux:ptr-drag-cancel")(auxEvent, { dragId: startMain.dragId })).error, "forbidden");
+
+  // Clean cancel by owner (main) succeeds
+  assert.equal((await handlers.get("aux:ptr-drag-cancel")(mainEvent, { dragId: startMain.dragId })).cancelled, true);
+  mgr.destroyAll();
 });

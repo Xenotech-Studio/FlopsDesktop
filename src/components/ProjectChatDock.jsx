@@ -161,6 +161,8 @@ export default function ProjectChatDock({
   onPanelStreamingChange,
   panelStreamingById = {},
   panelAwaitingUserById = {},
+  /** 外层宿主（ChatTab）传入的可见与遮挡状态；被 overlayActive / appOverlayBlocked / hidden 遮挡时为 false */
+  surfaceVisible = true,
 }) {
   const pid = String(projectId || "").trim();
   /** 无项目归属的宿主（Docs 页）：没有「项目内」这个范围可言，恒走全部、不渲染范围分段 */
@@ -551,7 +553,7 @@ export default function ProjectChatDock({
                   {...panelProps}
                   panelId={cid}
                   isActive={isActive}
-                  surfaceVisible={Boolean(isActive && !showPicker)}
+                  surfaceVisible={Boolean(surfaceVisible && isActive && !showPicker)}
                   session={session}
                   coreApi={coreApi}
                   onError={onError}

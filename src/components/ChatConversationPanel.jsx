@@ -286,7 +286,12 @@ import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import SendQueueItemMeta from "./SendQueueItemMeta.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
-import { registerChatDropSurface, publishMainChatDropSurface } from "../lib/chatDropSurfaceRegistry.js";
+import {
+  registerChatDropSurface,
+  publishMainChatDropSurface,
+  isChatSurfaceDomBlocked,
+  observeChatDropBlockingOverlays,
+} from "../lib/chatDropSurfaceRegistry.js";
 import { serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { truncateMentionTitle, formatMentionLineRange, describeRefChip } from "../utils/chatRefs.js";
@@ -7754,14 +7759,15 @@ function ChatConversationPanel({
   handleDropTabRefRef.current = handleDropTabRef;
 
   const isChatDropSurfaceLiveNow = useCallback(() => {
-    const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
+    const hostEl = chatBodyMainRef.current;
+    const rect = serializeClientRect(hostEl);
     return Boolean(
       isActiveRef.current &&
       surfaceVisibleRef.current &&
       !conversationDeletedForShowDocRef.current &&
       composerAccessRef.current?.act &&
-      docVisible &&
-      !hasVisibleAriaModal(),
+      rect &&
+      !isChatSurfaceDomBlocked(hostEl),
     );
   }, []);
 
@@ -7794,11 +7800,14 @@ function ChatConversationPanel({
     }
 
     const pushBounds = () => {
+      const hostEl = chatBodyMainRef.current;
       const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
-      const modalBlocked = hasVisibleAriaModal();
-      const rect = serializeClientRect(chatBodyMainRef.current);
-      if (!rect || !docVisible || modalBlocked) {
+      const domBlocked = isChatSurfaceDomBlocked(hostEl);
+      const rect = serializeClientRect(hostEl);
+      if (!rect || !docVisible || domBlocked) {
         publishMainChatDropSurface(auxApi, owner, null);
+        setWebTabChatRefHover((prev) => (prev ? null : prev));
+        composerRef.current?.clearPointerTabDropCaret?.();
         return;
       }
       publishMainChatDropSurface(auxApi, owner, {
@@ -7814,11 +7823,13 @@ function ChatConversationPanel({
     const el = chatBodyMainRef.current;
     const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(pushBounds) : null;
     if (ro && el) ro.observe(el);
+    const unobserveModals = observeChatDropBlockingOverlays(el, pushBounds);
     window.addEventListener("resize", pushBounds);
     document.addEventListener("visibilitychange", pushBounds);
     return () => {
       cancelAnimationFrame(rafId);
       ro?.disconnect();
+      unobserveModals?.();
       window.removeEventListener("resize", pushBounds);
       document.removeEventListener("visibilitychange", pushBounds);
       publishMainChatDropSurface(auxApi, owner, null);

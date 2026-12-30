@@ -1,16 +1,21 @@
 /**
- * Isolated Real Electron End-to-End Verification Harness:
+ * Isolated Real Electron End-to-End Verification Harness (MainHarness + Real Aux/Preview/WebContentsView):
  * Exercises REAL bundled React components (`CobrowserTabItem`, `AuxWorkspaceWindowRoot`,
- * `MiniSlateComposer`, `createCobrowserPointerTabDragController`, `chatDropSurfaceRegistry`)
- * across REAL `ipcRenderer.invoke` -> `ipcMain.handle` IPC channels, REAL `BrowserWindow`
- * preview & aux windows, and REAL `WebContentsView` live pages!
+ * `MiniSlateComposer`, `createCobrowserPointerTabDragController`, `chatDropSurfaceRegistry`
+ * + `observeChatDropBlockingOverlays`) across REAL `ipcRenderer.invoke` -> `ipcMain.handle`
+ * IPC channels, REAL `BrowserWindow` preview & aux windows, REAL `bridge/aux-workspace-window.js`
+ * static fallback shell, REAL macOS `createAuxWindowOcclusionChecker` (`computer_use.node`),
+ * and REAL `WebContentsView` live pages!
  *
- * Non-intrusive guarantees:
+ * Scope honesty:
+ * - Main window runs a minimal `MainHarness` shell (NOT full authenticated `App.jsx` / `ChatTab` /
+ *   `ChatConversationPanel`; `ProjectChatDock`/`ChatTab` overlay propagation is separately covered
+ *   by real React/JSDOM tests in `tests/cobrowser-chrome-tab-drag.test.mjs`).
  * - Isolated `--user-data-dir=/tmp/flops-probe-...` (never touches running FlopsDesktop or user profile)
  * - `app.dock.hide()` on macOS + unfocusable click-through windows
  * - Local 127.0.0.1 synthetic HTML pages only (zero private web pages)
- * - Uses `usePayloadScreenPoint: true` in test harness so user's physical mouse is never touched.
- *   (NOTE: Does NOT substitute for physical mouse / Windows verification!)
+ * - Uses `usePayloadScreenPoint: true` + injectable occlusion toggle in synthetic drag scenarios so
+ *   user's physical mouse is never touched. (Does NOT substitute for physical mouse / Windows tests!)
  */
 "use strict";
 
@@ -153,6 +158,8 @@ import {
   registerChatDropSurface,
   dispatchPointerChatRefDrop,
   publishMainChatDropSurface,
+  isChatSurfaceDomBlocked,
+  observeChatDropBlockingOverlays,
 } from ${JSON.stringify(path.join(ROOT, "src", "lib", "chatDropSurfaceRegistry.js"))};
 
 function MainHarness() {
@@ -215,26 +222,32 @@ function MainHarness() {
 
   useEffect(() => {
     return registerChatDropSurface("conv-B", {
-      isActive: () => Boolean(surfaceVisibleRef.current),
+      isActive: () => Boolean(surfaceVisibleRef.current && !isChatSurfaceDomBlocked(chatRef.current)),
       commitRefDrop: (refDesc, cp) => {
-        if (!surfaceVisibleRef.current) return false;
+        if (!surfaceVisibleRef.current || isChatSurfaceDomBlocked(chatRef.current)) return false;
         return Boolean(composerRef.current?.commitPointerTabDrop?.(refDesc, cp));
       },
     });
   }, []);
 
   useEffect(() => {
-    if (!surfaceVisible) {
-      publishMainChatDropSurface(aux, surfaceOwnerRef.current, null);
-      return;
-    }
-    const rect = serializeClientRect(chatRef.current);
-    publishMainChatDropSurface(aux, surfaceOwnerRef.current, rect ? {
-      conversationId: "conv-B",
-      canAcceptRef: true,
-      docVisible: true,
-      rect,
-    } : null);
+    const pushBounds = () => {
+      if (!surfaceVisible || isChatSurfaceDomBlocked(chatRef.current)) {
+        publishMainChatDropSurface(aux, surfaceOwnerRef.current, null);
+        setChatHover(null);
+        return;
+      }
+      const rect = serializeClientRect(chatRef.current);
+      publishMainChatDropSurface(aux, surfaceOwnerRef.current, rect ? {
+        conversationId: "conv-B",
+        canAcceptRef: true,
+        docVisible: true,
+        rect,
+      } : null);
+    };
+    pushBounds();
+    const unobs = observeChatDropBlockingOverlays(chatRef.current, pushBounds);
+    return () => { unobs(); };
   }, [aux, surfaceVisible]);
 
   useEffect(() => {
@@ -430,6 +443,7 @@ app.whenReady().then(async () => {
     ipcMain.on("scroll-perf:available", (e) => { e.returnValue = false; });
     ipcMain.on("browser:presentation-diagnostics-available", (e) => { e.returnValue = false; });
 
+    let syntheticExternalOcclusion = false;
     browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
     auxWorkspace.configure({
       app,
@@ -449,6 +463,7 @@ app.whenReady().then(async () => {
       appRoot: ROOT,
       devServerOrigin: shellSrv.origin,
       usePayloadScreenPoint: true,
+      isPointOccludedByExternalApp: () => syntheticExternalOcclusion,
       effectiveAppearanceIsDark: () => false,
     });
     auxWorkspace.registerIpcHandlers(ipcMain);
@@ -715,7 +730,8 @@ app.whenReady().then(async () => {
     await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dZoom.dragId)}, "test")`);
     mainWin.webContents.setZoomFactor(1);
 
-    // SCENARIO 10: Static fallback aux shell (`useStaticAuxShell: true`) uses pointer drag with zero #drop-overlay
+    // SCENARIO 10: Static fallback aux shell (`useStaticAuxShell: true`) actually performs
+    // REAL pointer drag (pointerdown -> pointermove -> pointerup) with zero #drop-overlay!
     auxWorkspace.configure({ useStaticAuxShell: true });
     const detStatic = auxWorkspace.detachOrMoveItem({ kind: "cobrowser", itemId: wid2, ownerConversationId: convA, activateWindow: false });
     assert.equal(detStatic.ok, true);
@@ -725,13 +741,103 @@ app.whenReady().then(async () => {
       8000,
       "static fallback aux shell rendered pointer-draggable tab",
     );
+    // Verify aux window CANNOT hijack mainChatSurface via updateDropSurfaces({ chatArea })!
+    await staticBw.webContents.executeJavaScript(
+      `window.flopsAuxWindow.updateDropSurfaces({ chatArea: { conversationId: "evil-hijack", canAcceptRef: true, rect: { x: 0, y: 0, width: 1200, height: 800 } } })`,
+    );
+    const staticContent = staticBw.getContentBounds();
+    // Execute a REAL DOM pointer drag on the static fallback shell tab!
+    await staticBw.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('.aux-inner-tab[draggable="false"]');
+        const r = tab.getBoundingClientRect();
+        const cx = Math.round(r.left + 20);
+        const cy = Math.round(r.top + 14);
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 11, clientX: cx, clientY: cy, screenX: ${staticContent.x} + cx, screenY: ${staticContent.y} + cy }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 11, clientX: 200, clientY: 260, screenX: ${staticContent.x} + 200, screenY: ${staticContent.y} + 260 }));
+      })();
+    `);
+    await until(() => previewCtrl.isVisible(), 5000, "static fallback aux shell pointer drag opens real preview window");
+    // Move static aux drag over main chat while syntheticExternalOcclusion = true -> MUST stay detached-preview (no silent write)!
+    syntheticExternalOcclusion = true;
+    await staticBw.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 11, clientX: 200, clientY: 260, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
+    `);
+    await wait(80);
+    assert.equal(previewCtrl.isVisible(), true, "external app occlusion keeps preview visible over occluded main chat");
+    syntheticExternalOcclusion = false;
+    // Release outside -> repositions single-tab static aux cleanly without error!
+    await staticBw.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, buttons: 0, pointerId: 11, clientX: 220, clientY: 280, screenX: ${staticContent.x} + 220, screenY: ${staticContent.y} + 280 }));
+    `);
+    await until(() => !previewCtrl.isVisible(), 4000, "static fallback aux shell pointerup closes preview cleanly");
+
+    // SCENARIO 11: Dynamic aria-modal="true" in real Chromium DOM clears/restores mainChatSurface via MutationObserver!
+    const refsBeforeModal = (await mainWin.webContents.executeJavaScript("window.__harness.getInsertedRefs()")).length;
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const m = document.createElement('div');
+        m.id = 'test-live-aria-modal';
+        m.setAttribute('aria-modal', 'true');
+        m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:9999;';
+        m.textContent = 'Modal Dialog';
+        document.body.appendChild(m);
+        return true;
+      })();
+    `);
+    await wait(120);
+    const dModal = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A", screenPoint: { x: ${mainContent.x + 100}, y: ${mainContent.y + 20} } })`,
+    );
+    const mvModal = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragMove({ dragId: ${JSON.stringify(dModal.dragId)}, screenPoint: { x: ${mainContent.x + 760}, y: ${mainContent.y + 120} } })`,
+    );
+    assert.equal(mvModal.phase, "detached-preview", "dynamic aria-modal='true' clears mainChatSurface so drag does not enter chat-ref or get swallowed");
+    await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dModal.dragId)}, "test")`);
+    // Remove modal -> chat drop surface automatically restores!
+    await mainWin.webContents.executeJavaScript(`document.getElementById('test-live-aria-modal')?.remove(); true;`);
+    await wait(120);
+    const dAfterModal = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A", screenPoint: { x: ${mainContent.x + 100}, y: ${mainContent.y + 20} } })`,
+    );
+    const mvAfterModal = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragMove({ dragId: ${JSON.stringify(dAfterModal.dragId)}, screenPoint: { x: ${mainContent.x + 760}, y: ${mainContent.y + 120} } })`,
+    );
+    assert.equal(mvAfterModal.phase, "chat-ref", "removing aria-modal='true' restores mainChatSurface automatically");
+    assert.equal(mvAfterModal.targetConversationId, "conv-B", "mainChatSurface was NOT hijacked by aux updateDropSurfaces");
+    await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dAfterModal.dragId)}, "test")`);
+    assert.equal((await mainWin.webContents.executeJavaScript("window.__harness.getInsertedRefs()")).length, refsBeforeModal);
+
+    // SCENARIO 12: Real production OS occlusion wiring & real macOS CGWindowNumber extraction inside Electron!
+    const { createAuxWindowOcclusionChecker, extractNativeWindowId } = require(path.join(ROOT, "main", "auxWindowOcclusion"));
+    const mainNativeId = extractNativeWindowId(mainWin, process.platform);
+    assert.ok(mainNativeId > 0, `real Electron BrowserWindow exposes positive OS window id (${mainNativeId})`);
+    const prodWiringMgr = createAuxWorkspaceManager();
+    prodWiringMgr.configure({
+      app,
+      BrowserWindow: NonIntrusiveAuxWindow,
+      screen,
+      getMainWindow: () => mainWin,
+      appRoot: ROOT,
+    });
+    assert.equal(prodWiringMgr.hasProductionOcclusionChecker(), true, "production configure() wires real OS occlusion checker automatically");
+    if (process.platform === "darwin") {
+      const macOcc = createAuxWindowOcclusionChecker({ appRoot: ROOT, platform: "darwin", screen });
+      const t0 = performance.now();
+      const occRes = macOcc.evaluateOcclusion(screen.getCursorScreenPoint(), mainWin, "main");
+      const dt = performance.now() - t0;
+      assert.equal(occRes.authoritative, true, `real macOS computer_use.node hit-test is authoritative (${occRes.reason}, ${dt.toFixed(2)}ms)`);
+      macOcc.destroy();
+    }
+    prodWiringMgr.destroyAll();
+
     // Reset for account change via real IPC reclaims static aux window cleanly!
     const resetRes = await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.resetForAccountChange("logout")`);
     assert.equal(resetRes.ok, true);
     assert.equal(resetRes.reclaimedCount, 1);
     assert.equal(auxWorkspace.getGlobalSnapshot().auxWindows.length, 0);
 
-    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (10/10 scenarios)");
+    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (12/12 MainHarness+RealAux scenarios)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();
