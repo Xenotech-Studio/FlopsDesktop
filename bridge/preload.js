@@ -305,7 +305,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.invoke("aux:select-inner-tab", { auxWindowId, itemKey }),
     dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),
     dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
-    dragCancel: (dragId) => ipcRenderer.invoke("aux:drag-cancel", { dragId }),
+    dragCancel: (dragId, opts) =>
+      ipcRenderer.invoke("aux:drag-cancel", { dragId, ...(opts && typeof opts === "object" ? opts : {}) }),
     acceptReclaimDrop: (payload) => ipcRenderer.invoke("aux:accept-reclaim-drop", payload || {}),
     acceptTearOffDrop: (payload) => ipcRenderer.invoke("aux:accept-tear-off-drop", payload || {}),
     onGlobalState: (cb) => {

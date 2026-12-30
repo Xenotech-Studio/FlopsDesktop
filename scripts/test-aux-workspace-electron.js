@@ -283,6 +283,7 @@ app.whenReady().then(async () => {
     browserView,
     appRoot: ROOT,
     effectiveAppearanceIsDark: () => false,
+    acceptedDropGraceMs: 250,
   });
   auxMgr.registerIpcHandlers(ipcMain);
 
@@ -450,6 +451,125 @@ app.whenReady().then(async () => {
   assert.equal(tabA2.win.view.webContents.id, tabA2.wcId);
   assert.equal(aux2Bw.isDestroyed(), true, "empty aux2 destroyed after reclaim drop");
 
+  // ── 3f. Cross-process IPC concurrency race tests (BOTH arrival orders + concurrent + grace cleanup) ─
+  // Order 1 (Main -> Aux): source mainWin sends dragCancel(accepted-drop) FIRST -> 40ms async delay -> target aux1 sends acceptExternalDrop!
+  const dsRace1 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsRace1.ok, true);
+  const cancelRace1 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dsRace1.dragSession.dragId)}, { reason: "accepted-drop" })`,
+  );
+  assert.equal(cancelRace1.ok, true);
+  assert.equal(cancelRace1.deferred, true, "Race Order 1: accepted-drop cancel must defer clearing dragSession");
+  await wait(45);
+  assert.equal(
+    auxMgr.__state.getDragSession()?.dragId,
+    dsRace1.dragSession.dragId,
+    "Race Order 1: dragSession must stay alive during grace window",
+  );
+  const acceptRace1 = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.acceptExternalDrop(${JSON.stringify(dsRace1.dragSession.dragId)})`,
+  );
+  assert.equal(acceptRace1.ok, true);
+  assert.equal(acceptRace1.action, "moved-to-existing-aux-drop", "Race Order 1: Main->Aux drop MUST succeed even when source dragend arrives first");
+  assert.equal(auxMgr.__state.getDragSession(), null, "Race Order 1: dragSession cleared cleanly after target accept");
+  assert.equal(tabA2.win.view.webContents.id, tabA2.wcId);
+
+  // Order 2 (Aux -> Main): source aux1 sends dragCancel(accepted-drop) FIRST -> 45ms async delay -> target mainWin sends acceptReclaimDrop!
+  const dsRace2 = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsRace2.ok, true);
+  const cancelRace2 = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.dragCancel(${JSON.stringify(dsRace2.dragSession.dragId)}, { reason: "accepted-drop" })`,
+  );
+  assert.equal(cancelRace2.ok, true);
+  assert.equal(cancelRace2.deferred, true, "Race Order 2: aux accepted-drop cancel must defer clearing dragSession");
+  await wait(45);
+  assert.equal(auxMgr.__state.getDragSession()?.dragId, dsRace2.dragSession.dragId);
+  const acceptRace2 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.acceptReclaimDrop({ dragId: ${JSON.stringify(dsRace2.dragSession.dragId)}, activateInMain: true })`,
+  );
+  assert.equal(acceptRace2.ok, true);
+  assert.equal(acceptRace2.action, "reclaimed-to-main-drop", "Race Order 2: Aux->Main drop MUST succeed even when aux dragend arrives first");
+  assert.equal(auxMgr.__state.getDragSession(), null);
+  await until(() => mainWin.contentView.children.includes(tabA2.win.view), 5000, "Race Order 2: tabA2 back in mainWin");
+
+  // Order 3 (Target accept FIRST, then late source dragCancel arrives AFTER):
+  const dsRace3 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsRace3.ok, true);
+  const acceptRace3 = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.acceptExternalDrop(${JSON.stringify(dsRace3.dragSession.dragId)})`,
+  );
+  assert.equal(acceptRace3.action, "moved-to-existing-aux-drop");
+  await wait(25);
+  const lateCancelRace3 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dsRace3.dragSession.dragId)}, { reason: "accepted-drop" })`,
+  );
+  assert.equal(lateCancelRace3.ok, true);
+  assert.equal(lateCancelRace3.deferred, false);
+  assert.equal(auxMgr.__state.getDragSession(), null);
+
+  // Order 4 (Simultaneous real cross-process Promise.all race: aux1 dragCancel + mainWin acceptReclaimDrop fired concurrently):
+  const dsRace4 = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsRace4.ok, true);
+  const [resRace4Cancel, resRace4Accept] = await Promise.all([
+    aux1Bw.webContents.executeJavaScript(
+      `window.flopsAuxWindow.dragCancel(${JSON.stringify(dsRace4.dragSession.dragId)}, { reason: "accepted-drop" })`,
+    ),
+    mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.acceptReclaimDrop({ dragId: ${JSON.stringify(dsRace4.dragSession.dragId)}, activateInMain: true })`,
+    ),
+  ]);
+  assert.equal(resRace4Cancel.ok, true);
+  assert.equal(resRace4Accept.ok, true);
+  assert.equal(resRace4Accept.action, "reclaimed-to-main-drop", "Race Order 4: concurrent cross-process drop + dragend MUST succeed");
+  assert.equal(auxMgr.__state.getDragSession(), null);
+  await until(() => mainWin.contentView.children.includes(tabA2.win.view), 5000, "Race Order 4: tabA2 back in mainWin");
+
+  // Order 5 (Third-party app accepted-drop with NO Flops target accept -> auto-cleans after grace timeout, 0 tear-off, 0 stuck overlay):
+  const dsThirdParty = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsThirdParty.ok, true);
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("drop-overlay").classList.contains("is-hidden")`),
+    3000,
+    "Order 5: aux1 drop-overlay shown during drag",
+  );
+  const cancelThirdParty = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dsThirdParty.dragSession.dragId)}, { reason: "accepted-drop" })`,
+  );
+  assert.equal(cancelThirdParty.deferred, true);
+  await until(() => auxMgr.__state.getDragSession() === null, 2000, "Order 5: third-party accepted-drop auto-clears after grace window");
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`document.getElementById("drop-overlay").classList.contains("is-hidden")`),
+    3000,
+    "Order 5: aux1 drop-overlay hides after grace timeout",
+  );
+  assert.equal(mainWin.contentView.children.includes(tabA2.win.view), true, "Order 5: third-party drop must NOT tear off tabA2");
+
+  // Order 6 (Immediate cancel via Escape/Composer -> clears immediately with 0ms grace and blocks any stale accept):
+  const dsImmediate = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsImmediate.ok, true);
+  const cancelImmediate = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dsImmediate.dragSession.dragId)}, { reason: "immediate" })`,
+  );
+  assert.equal(cancelImmediate.deferred, false);
+  assert.equal(auxMgr.__state.getDragSession(), null, "Order 6: immediate cancel clears dragSession synchronously");
+  const staleAccept = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.acceptExternalDrop(${JSON.stringify(dsImmediate.dragSession.dragId)})`,
+  );
+  assert.equal(staleAccept.action, "noop-no-session");
+  assert.equal(mainWin.contentView.children.includes(tabA2.win.view), true);
+
   // ── 4. M1 Least-Privilege IPC checks from inside aux1 renderer ──────────────
   const auxSyncUnheld = await aux1Bw.webContents.executeJavaScript(
     `window.flopsAuxWindow.syncConversation("conv-C")`,
@@ -542,8 +662,11 @@ app.whenReady().then(async () => {
   );
 
   // ── 9. B3 Real windowCloseShortcut + pageNavigationRelay Mod+W isolation ────
-  // Switch back to conv-A in aux1 so tabA1 is active, verify SSE still live, then send real Mod+W!
+  // Switch back to conv-A in aux1 and select tabA1, verify SSE still live, then send real Mod+W!
   await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-A")`);
+  await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.selectInnerTab(${JSON.stringify(`cobrowser:${tabA1.win.id}`)})`,
+  );
   await until(() => tabA1.win.view.getVisible(), 5000, "tabA1 visible before Mod+W");
   srv.pushSse("a1", "live-in-aux1");
   await until(
@@ -665,6 +788,12 @@ app.whenReady().then(async () => {
       r1MainNavKeyResumesAfterReclaim: true,
       r2TearOffDropZoneIpcDetached: true,
       r2AuxToMainReclaimDropIpcSucceeded: true,
+      crossProcessRaceSourceDragendBeforeTargetAcceptMainToAux: true,
+      crossProcessRaceSourceDragendBeforeTargetAcceptAuxToMain: true,
+      crossProcessRaceTargetAcceptBeforeSourceDragend: true,
+      crossProcessRaceSimultaneousPromiseAll: true,
+      crossProcessThirdPartyAcceptedDropGraceAutoCleanupNoTearOff: true,
+      crossProcessImmediateCancelClearsSynchronously: true,
       r3AuxSiteWaitControlSucceeded: waitCtrlRes.success === true,
       r4AuxHtmlFullscreenWithMainDestroyedSucceeded: true,
       r5AuxLocalhostPortNavAllowed: hostPortNav.ok === true,

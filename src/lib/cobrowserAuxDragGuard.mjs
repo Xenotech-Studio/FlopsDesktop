@@ -41,18 +41,19 @@ export function createCobrowserAuxDragGuard({
       startPromise: null,
       dragId: "",
       settledByTabSession: false,
+      acceptedByDropZone: false,
       cancelledByKey: false,
       handledByFinish: false,
       cancelDispatched: false,
       removeKeyListener: null,
     };
 
-    function dispatchCancelOnce(dragId) {
+    function dispatchCancelOnce(dragId, reason = "immediate") {
       if (!dragId || entry.cancelDispatched) return null;
       entry.cancelDispatched = true;
       const auxNow = typeof getAuxWorkspace === "function" ? getAuxWorkspace() : null;
       if (auxNow && typeof auxNow.dragCancel === "function") {
-        return Promise.resolve(auxNow.dragCancel(dragId)).catch(() => {});
+        return Promise.resolve(auxNow.dragCancel(dragId, { reason })).catch(() => {});
       }
       return null;
     }
@@ -102,6 +103,17 @@ export function createCobrowserAuxDragGuard({
     }
   }
 
+  /**
+   * Call when an explicit aux tear-off / cross-window HTML5 drop zone accepted
+   * the drag before `tabDragSession.cancelSession()` runs. Prevents `dragend`
+   * from sending an immediate `dragCancel` that could race with `accept*Drop`.
+   */
+  function markAcceptedByDropZone(token) {
+    if (active && (!token || active.token === token)) {
+      active.acceptedByDropZone = true;
+    }
+  }
+
   function cancelCurrent() {
     const prev = active;
     if (!prev) return;
@@ -140,12 +152,15 @@ export function createCobrowserAuxDragGuard({
     detachKeyListener(entry);
 
     const dropEffect = String(event?.dataTransfer?.dropEffect || "none").toLowerCase();
-    const shouldNotTearOff = Boolean(
+    const immediateCancel = Boolean(
       entry.cancelledByKey ||
-      entry.settledByTabSession ||
-      !tabSessionStillActive ||
-      dropEffect !== "none",
+      (entry.settledByTabSession && !entry.acceptedByDropZone) ||
+      (!tabSessionStillActive && !entry.acceptedByDropZone && dropEffect === "none"),
     );
+    const acceptedExternalDrop = Boolean(
+      !immediateCancel && (entry.acceptedByDropZone || dropEffect !== "none"),
+    );
+    const shouldNotTearOff = immediateCancel || acceptedExternalDrop;
 
     const screenPoint =
       event &&
@@ -163,10 +178,15 @@ export function createCobrowserAuxDragGuard({
     if (!dragId) return { ok: true, action: "noop-no-drag-id" };
 
     if (shouldNotTearOff) {
-      await entry.dispatchCancelOnce(dragId);
+      const cancelReason = immediateCancel ? "immediate" : "accepted-drop";
+      await entry.dispatchCancelOnce(dragId, cancelReason);
       return {
         ok: true,
-        action: entry.cancelledByKey ? "cancelled-by-escape" : "settled-or-accepted",
+        action: entry.cancelledByKey
+          ? "cancelled-by-escape"
+          : acceptedExternalDrop
+            ? "accepted-by-target-drop"
+            : "settled-in-source",
       };
     }
 
@@ -190,6 +210,7 @@ export function createCobrowserAuxDragGuard({
   return {
     start,
     markTabSessionEnded,
+    markAcceptedByDropZone,
     cancelCurrent,
     finishOnDragEnd,
   };

@@ -9,6 +9,7 @@ const DEFAULT_AUX_HEIGHT = 720;
 const MIN_AUX_WIDTH = 460;
 const MIN_AUX_HEIGHT = 360;
 const DRAG_STALE_TIMEOUT_MS = 30000;
+const DEFAULT_ACCEPTED_DROP_GRACE_MS = 600;
 
 function pointInRect(pt, rect) {
   if (!pt || !rect) return false;
@@ -64,6 +65,7 @@ function createAuxWorkspaceManager() {
   let shuttingDown = false;
   let nativeThemeHooked = false;
   let dragTimeoutHandle = null;
+  let acceptedDropGraceHandle = null;
 
   function expectedAuxShellPathname() {
     if (!deps?.appRoot) return "";
@@ -249,11 +251,19 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  function clearAcceptedDropGraceTimer() {
+    if (acceptedDropGraceHandle) {
+      clearTimeout(acceptedDropGraceHandle);
+      acceptedDropGraceHandle = null;
+    }
+  }
+
   function clearDragTimeout() {
     if (dragTimeoutHandle) {
       clearTimeout(dragTimeoutHandle);
       dragTimeoutHandle = null;
     }
+    clearAcceptedDropGraceTimer();
   }
 
   function armDragTimeout(dragId) {
@@ -265,6 +275,21 @@ function createAuxWorkspaceManager() {
       }
     }, DRAG_STALE_TIMEOUT_MS);
     if (dragTimeoutHandle.unref) dragTimeoutHandle.unref();
+  }
+
+  function armAcceptedDropGraceTimer(dragId) {
+    clearAcceptedDropGraceTimer();
+    const graceMs = Number.isFinite(Number(deps?.acceptedDropGraceMs)) && Number(deps.acceptedDropGraceMs) > 0
+      ? Number(deps.acceptedDropGraceMs)
+      : DEFAULT_ACCEPTED_DROP_GRACE_MS;
+    acceptedDropGraceHandle = setTimeout(() => {
+      acceptedDropGraceHandle = null;
+      const cur = state.getDragSession();
+      if (cur && cur.dragId === dragId && state.clearDragSession(dragId)) {
+        broadcastDragState();
+      }
+    }, graceMs);
+    if (acceptedDropGraceHandle.unref) acceptedDropGraceHandle.unref();
   }
 
   function broadcastDragState() {
@@ -1467,9 +1492,24 @@ function createAuxWorkspaceManager() {
       if (cur && cur.sourceWindowId !== callerId) {
         return { ok: false, error: "forbidden" };
       }
-      state.clearDragSession(payload?.dragId || "");
+      const dragId = String(payload?.dragId || "");
+      const reason = String(payload?.reason || "immediate");
+      if (reason === "accepted-drop") {
+        // Cross-process HTML5 `drop` (target renderer) and `dragend` (source renderer)
+        // have no cross-process FIFO ordering. Never clear `dragSession` immediately
+        // when `dropEffect !== 'none'`; hold a short grace window so the target window's
+        // `aux:accept-*-drop` succeeds regardless of arrival order, while drops accepted
+        // by third-party apps still auto-clean cleanly after the grace timeout.
+        if (cur && (!dragId || cur.dragId === dragId)) {
+          armAcceptedDropGraceTimer(cur.dragId);
+          return { ok: true, deferred: true, dragId: cur.dragId };
+        }
+        return { ok: true, deferred: false };
+      }
+      clearAcceptedDropGraceTimer();
+      state.clearDragSession(dragId);
       broadcastDragState();
-      return { ok: true };
+      return { ok: true, deferred: false };
     });
   }
 

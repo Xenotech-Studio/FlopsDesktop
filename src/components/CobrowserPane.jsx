@@ -303,7 +303,7 @@ function OrdinaryCobrowserPane({
   const auxActiveDragRef = useRef(null);
   auxActiveDragRef.current = auxActiveDrag;
   const auxReclaimActivateRef = useRef(null);
-  const [auxReclaimDropOver, setAuxReclaimDropOver] = useState(false);
+  const auxDragTokenRef = useRef(0);
   const [auxTearOffDropOver, setAuxTearOffDropOver] = useState(false);
   useEffect(() => {
     if (!auxWorkspace) return undefined;
@@ -339,7 +339,6 @@ function OrdinaryCobrowserPane({
       const next = d && d.dragId ? d : null;
       setAuxActiveDrag(next);
       if (!next) {
-        setAuxReclaimDropOver(false);
         setAuxTearOffDropOver(false);
       }
     });
@@ -348,7 +347,6 @@ function OrdinaryCobrowserPane({
       offGlobal?.();
       offDrag?.();
       setAuxActiveDrag(null);
-      setAuxReclaimDropOver(false);
       setAuxTearOffDropOver(false);
     };
   }, [auxWorkspace, myGroupKey]);
@@ -1747,6 +1745,7 @@ function OrdinaryCobrowserPane({
             blockedReason: auxDragInfo.blockedReason || "",
           })
         : 0;
+      auxDragTokenRef.current = auxDragToken;
       const sessionId = tabDragSession.startSession({
         sourceKind: "browser",
         mime: TAB_DRAG_MIME,
@@ -1852,7 +1851,6 @@ function OrdinaryCobrowserPane({
     if (incomingAux && incomingAux.sourceWindowId && incomingAux.sourceWindowId !== "main" && auxWorkspaceRef.current?.acceptReclaimDrop) {
       e.preventDefault();
       e.stopPropagation();
-      setAuxReclaimDropOver(false);
       void auxWorkspaceRef.current.acceptReclaimDrop({
         dragId: incomingAux.dragId,
         activateInMain: true,
@@ -5569,59 +5567,6 @@ function OrdinaryCobrowserPane({
       {!activeInternalTab && !isCross && webauthnWaiting?.active && (!webauthnWaiting.windowId || webauthnWaiting.windowId === activeTab?.id) &&
         <div className="cobrowser-navigation-notice" role="status">{webauthnWaiting.message || `正在等待本机本人确认通行密钥（${webauthnWaiting.relyingPartyId || ''}）…`} 请在可信本机确认窗口中操作，AI 与远端无法代批。</div>}
       <div className="cobrowser-viewport-wrap" ref={viewportWrapRef}>
-        {auxIncomingReclaimDrag ? (
-          <div
-            data-testid="cobrowser-aux-reclaim-drop-overlay"
-            onDragOver={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-              if (!auxReclaimDropOver) setAuxReclaimDropOver(true);
-            }}
-            onDragLeave={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget)) {
-                setAuxReclaimDropOver(false);
-              }
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setAuxReclaimDropOver(false);
-              void auxWorkspace?.acceptReclaimDrop?.({
-                dragId: auxActiveDrag?.dragId || "",
-                activateInMain: true,
-              });
-            }}
-            style={{
-              position: "absolute",
-              inset: 0,
-              zIndex: 60,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: 20,
-              background: auxReclaimDropOver ? "rgba(74, 144, 226, 0.22)" : "rgba(74, 144, 226, 0.12)",
-              border: `2px dashed ${auxReclaimDropOver ? "var(--color-accent, #4a90e2)" : "rgba(74, 144, 226, 0.6)"}`,
-              borderRadius: 10,
-              backdropFilter: "blur(2px)",
-            }}
-          >
-            <div
-              style={{
-                padding: "10px 18px",
-                borderRadius: 10,
-                background: "var(--color-surface, #ffffff)",
-                color: "var(--color-text, #1f2329)",
-                boxShadow: "0 8px 24px rgba(0, 0, 0, 0.16)",
-                fontSize: 13,
-                fontWeight: 500,
-                pointerEvents: "none",
-              }}
-            >
-              松开以将「{auxActiveDrag?.title || "标签页"}」收回主窗口（保留原对话归属）
-            </div>
-          </div>
-        ) : null}
         {auxMainTearOffDrag ? (
           <div
             data-testid="cobrowser-aux-tearoff-drop-zone"
@@ -5640,6 +5585,9 @@ function OrdinaryCobrowserPane({
               e.preventDefault();
               e.stopPropagation();
               setAuxTearOffDropOver(false);
+              // Mark accepted BEFORE cancelSession() so dragend sends `reason: "accepted-drop"`
+              // instead of an immediate cancel that could race with acceptTearOffDrop!
+              auxDragGuardRef.current?.markAcceptedByDropZone?.(auxDragTokenRef.current);
               const sid = tabDragSessionIdRef.current;
               if (sid != null) {
                 tabDragSession.cancelSession(sid);

@@ -18,7 +18,8 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.invoke("aux:browser-action", { itemId, action, args }),
   dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),
   dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
-  dragCancel: (dragId) => ipcRenderer.invoke("aux:drag-cancel", { dragId }),
+  dragCancel: (dragId, opts) =>
+    ipcRenderer.invoke("aux:drag-cancel", { dragId, ...(opts && typeof opts === "object" ? opts : {}) }),
   acceptExternalDrop: (dragId) => ipcRenderer.invoke("aux:accept-external-drop", { dragId }),
   windowMinimize: () => ipcRenderer.invoke("app:window:minimize"),
   windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),

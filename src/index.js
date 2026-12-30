@@ -44,6 +44,7 @@ import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import { TopBarWidgetsProvider, TopBarWidgets } from "./flops-chat-ui";
 import { useEscClaim } from "./lib/escClaimRegistry.js";
+import { useBrowserOcclusionClaim } from "./lib/browserOcclusionRegistry.js";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
@@ -2213,6 +2214,35 @@ function App() {
     return () => window.removeEventListener("focus", onWinFocus);
   }, []);
 
+  const standaloneBrowserOpenRef = useRef(standaloneBrowserOpen);
+  standaloneBrowserOpenRef.current = standaloneBrowserOpen;
+  const [auxIncomingReclaimDrag, setAuxIncomingReclaimDrag] = useState(null);
+  const [auxIncomingDropOver, setAuxIncomingDropOver] = useState(false);
+  // 辅窗拖回主窗时在 App 顶层认领原生浏览器遮挡（涵盖普通/独立/隐私浏览器），
+  // 确保无论 CoBrowser 面板是否打开或鼠标落在聊天区/文档区/项目区，整窗都能可靠接收 HTML5 drop。
+  useBrowserOcclusionClaim(Boolean(auxIncomingReclaimDrag));
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onDragState !== "function") return undefined;
+    const off = auxApi.onDragState((payload) => {
+      const d = payload && typeof payload === "object"
+        ? (payload.active && payload.drag && typeof payload.drag === "object" ? payload.drag : null)
+        : null;
+      if (d && d.dragId && d.sourceWindowId && d.sourceWindowId !== "main") {
+        setAuxIncomingReclaimDrag(d);
+      } else {
+        setAuxIncomingReclaimDrag(null);
+        setAuxIncomingDropOver(false);
+      }
+    });
+    return () => {
+      off?.();
+      setAuxIncomingReclaimDrag(null);
+      setAuxIncomingDropOver(false);
+    };
+  }, [coreApi]);
+
   // 主/辅窗口当前对话双向联动（接收端不抢焦点、未聚焦时不提前清未读、消费单调 seq 防乱序）。
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
@@ -2223,13 +2253,14 @@ function App() {
       if (seq > 0) lastAuxSyncSeqRef.current = seq;
       const nextId = String(ev?.conversationId || "").trim();
       if (!nextId) return;
+      const wasStandalone = Boolean(standaloneBrowserOpenRef.current);
       if (nextId === "__global__") {
         incomingAuxConvSyncRef.current = "__global__";
         setStandaloneBrowserOpen(true);
         return;
       }
-      setStandaloneBrowserOpen(false);
-      if (nextId === String(conversationIdRef.current || "").trim()) return;
+      const sameConv = nextId === String(conversationIdRef.current || "").trim();
+      if (sameConv && !wasStandalone) return;
       const unfocused = typeof document === "undefined" || !document.hasFocus();
       if (ev?.clearUnread === false && unfocused) {
         setPassiveAuxUnreadHoldId(nextId);
@@ -2238,6 +2269,10 @@ function App() {
       }
       passiveAuxSwitchRef.current = true;
       incomingAuxConvSyncRef.current = nextId;
+      if (wasStandalone) {
+        setStandaloneBrowserOpen(false);
+      }
+      if (sameConv) return;
       const isPinned = (conversationListRef.current || []).some((c) => c && c.id === nextId);
       if (isPinned) {
         setConversationId(nextId);
@@ -4335,6 +4370,58 @@ function App() {
         changelogByVersion={changelogByVersion}
       />
       <EncryptionReloginOverlay session={session} onLogout={handleLogout} />
+      {auxIncomingReclaimDrag ? (
+        <div
+          data-testid="app-aux-reclaim-drop-overlay"
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+            if (!auxIncomingDropOver) setAuxIncomingDropOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) {
+              setAuxIncomingDropOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setAuxIncomingDropOver(false);
+            void coreApi?.auxWorkspace?.acceptReclaimDrop?.({
+              dragId: auxIncomingReclaimDrag.dragId,
+              activateInMain: true,
+            });
+          }}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 9999,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            background: auxIncomingDropOver ? "rgba(74, 144, 226, 0.22)" : "rgba(74, 144, 226, 0.11)",
+            border: `2px dashed ${auxIncomingDropOver ? "var(--color-accent, #4a90e2)" : "rgba(74, 144, 226, 0.62)"}`,
+            backdropFilter: "blur(2px)",
+          }}
+        >
+          <div
+            style={{
+              padding: "12px 22px",
+              borderRadius: 12,
+              background: "var(--color-surface, #ffffff)",
+              color: "var(--color-text, #1f2329)",
+              boxShadow: "0 10px 28px rgba(0, 0, 0, 0.2)",
+              fontSize: 13.5,
+              fontWeight: 500,
+              pointerEvents: "none",
+            }}
+          >
+            松开以将「{auxIncomingReclaimDrag.title || "标签页"}」收回主窗口（保留原对话归属）
+          </div>
+        </div>
+      ) : null}
       {/* 档 B 对话访问授权 / 批量标题解密授权卡：已改真挂起 + 对话流内嵌（在 ChatConversationPanel
           消息流尾部渲染），不再挂 App 顶层全屏弹窗。 */}
     </div>

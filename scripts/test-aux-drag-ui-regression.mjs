@@ -36,8 +36,8 @@ function makeHarness({ dragStartDelayMs = 0 } = {}) {
       calls.complete.push(payload);
       return Promise.resolve({ ok: true, action: "torn-off-new-aux" });
     },
-    dragCancel(dragId) {
-      calls.cancel.push(dragId);
+    dragCancel(dragId, opts = {}) {
+      calls.cancel.push({ dragId, reason: opts?.reason || "immediate" });
       return Promise.resolve({ ok: true });
     },
   };
@@ -101,9 +101,9 @@ test("B1-1: dropping tab into chat Composer NEVER triggers aux tear-off", async 
   assert.ok(consumed, "composer must consume refDescriptor");
   // Real browser fires dragend AFTER drop -> consumeForComposer already cleaned up activeSession!
   const endRes = await h.simulateDragEnd({ dropEffect: "none", screenX: 600, screenY: 500 });
-  assert.equal(endRes.action, "settled-or-accepted");
+  assert.equal(endRes.action, "settled-in-source");
   assert.equal(h.calls.complete.length, 0, "dragComplete MUST NOT be called after Composer drop");
-  assert.equal(h.calls.cancel.length, 1, "dragCancel must clean up main-process dragSession");
+  assert.deepEqual(h.calls.cancel, [{ dragId: "drag-1", reason: "immediate" }], "Composer drop must immediately clean up dragSession");
 });
 
 test("B1-1: pressing Escape during drag NEVER triggers aux tear-off", async () => {
@@ -113,7 +113,7 @@ test("B1-1: pressing Escape during drag NEVER triggers aux tear-off", async () =
   const endRes = await h.simulateDragEnd({ dropEffect: "none", screenX: 1200, screenY: 300 });
   assert.equal(endRes.action, "cancelled-by-escape");
   assert.equal(h.calls.complete.length, 0, "dragComplete MUST NOT be called after Escape cancel");
-  assert.ok(h.calls.cancel.length >= 1, "dragCancel must clear dragSession");
+  assert.deepEqual(h.calls.cancel, [{ dragId: "drag-1", reason: "immediate" }], "Escape must immediately clear dragSession");
 });
 
 test("B1-1: committing tab reorder NEVER triggers aux tear-off", async () => {
@@ -122,9 +122,9 @@ test("B1-1: committing tab reorder NEVER triggers aux tear-off", async () => {
   h.tabSession.setReorderTarget(sid, { index: 2, left: 120 });
   assert.equal(h.tabSession.commitReorder(sid), true);
   const endRes = await h.simulateDragEnd({ dropEffect: "none", screenX: 300, screenY: 50 });
-  assert.equal(endRes.action, "settled-or-accepted");
+  assert.equal(endRes.action, "settled-in-source");
   assert.equal(h.calls.complete.length, 0, "dragComplete MUST NOT be called after reorder");
-  assert.equal(h.calls.cancel.length, 1);
+  assert.deepEqual(h.calls.cancel, [{ dragId: "drag-1", reason: "immediate" }]);
 });
 
 test("B1-3: fast drag ending before async dragStart resolves still cancels cleanly (no stuck banner)", async () => {
@@ -132,18 +132,33 @@ test("B1-3: fast drag ending before async dragStart resolves still cancels clean
   h.simulateDragStart();
   h.tabSession.cancelSession();
   const endRes = await h.simulateDragEnd({ dropEffect: "none" });
-  assert.equal(endRes.action, "settled-or-accepted");
+  assert.equal(endRes.action, "settled-in-source");
   assert.equal(h.calls.complete.length, 0);
-  assert.deepEqual(h.calls.cancel, ["drag-1"], "late-resolved dragId must be cancelled cleanly");
+  assert.deepEqual(h.calls.cancel, [{ dragId: "drag-1", reason: "immediate" }], "late-resolved dragId must be cancelled immediately");
 });
 
-test("B1-3: cross-window HTML5 drop accepted by target (dropEffect=move) does not double-complete", async () => {
+test("cross-window HTML5 drop accepted by target (dropEffect=move) sends deferred accepted-drop cancel (never immediate clear)", async () => {
   const h = makeHarness();
   h.simulateDragStart();
   const endRes = await h.simulateDragEnd({ dropEffect: "move", screenX: 1050, screenY: 200 });
-  assert.equal(endRes.action, "settled-or-accepted");
+  assert.equal(endRes.action, "accepted-by-target-drop");
   assert.equal(h.calls.complete.length, 0);
-  assert.equal(h.calls.cancel.length, 1);
+  assert.deepEqual(
+    h.calls.cancel,
+    [{ dragId: "drag-1", reason: "accepted-drop" }],
+    "dropEffect=move must NEVER send immediate cancel that could race with cross-process accept*Drop",
+  );
+});
+
+test("maximized tear-off drop zone markAcceptedByDropZone + cancelSession sends deferred accepted-drop cancel", async () => {
+  const h = makeHarness();
+  const { token, sid } = h.simulateDragStart();
+  h.guard.markAcceptedByDropZone(token);
+  h.tabSession.cancelSession(sid);
+  const endRes = await h.simulateDragEnd({ dropEffect: "move", screenX: 500, screenY: 120 });
+  assert.equal(endRes.action, "accepted-by-target-drop");
+  assert.equal(h.calls.complete.length, 0);
+  assert.deepEqual(h.calls.cancel, [{ dragId: "drag-1", reason: "accepted-drop" }]);
 });
 
 test("genuine tear-off outside main window calls dragComplete with screenPoint", async () => {

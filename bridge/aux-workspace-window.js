@@ -359,8 +359,12 @@
         void Promise.resolve(startPromise).then((res) => {
           const dragId = res?.dragSession?.dragId || knownId || "";
           if (!dragId) return;
-          if (cancelled || settled || dropEffect !== "none") {
-            void aux.dragCancel(dragId);
+          if (cancelled || settled) {
+            void aux.dragCancel(dragId, { reason: "immediate" });
+            return;
+          }
+          if (dropEffect !== "none") {
+            void aux.dragCancel(dragId, { reason: "accepted-drop" });
             return;
           }
           void aux.dragComplete({
