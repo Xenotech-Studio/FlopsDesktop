@@ -90,6 +90,7 @@ export default function ComputerUseSettings({ coreApi }) {
 
   const enabled = Boolean(state?.enabled);
   const perms = state?.permissions || {};
+  const winNativeMissing = Boolean(platform === "win32" && state && perms.nativeAvailable === false);
   const displaysCount = Array.isArray(state?.displays) ? state.displays.length : 0;
   const macPermsLoaded = Boolean(isDarwin && macPermsSnapshot);
   const macPermsReady = Boolean(isDarwin && macPermsSnapshot?.allGranted);
@@ -99,10 +100,15 @@ export default function ComputerUseSettings({ coreApi }) {
       <div className="settings-card-head">
         <div className="macos-cu-perms-title-wrap">
           <h2 className="settings-card-title">桌面控制（Computer Use）</h2>
-          <span className={`macos-cu-perms-pill ${enabled ? "is-granted" : "is-missing"}`}>
+          <span className={`macos-cu-perms-pill ${enabled && !winNativeMissing ? "is-granted" : "is-missing"}`}>
             <Monitor size={11} aria-hidden />
-            <span>{enabled ? "已开启" : "默认关闭"}</span>
+            <span>{winNativeMissing ? "不可用" : enabled ? "已开启" : "默认关闭"}</span>
           </span>
+          {winNativeMissing ? (
+            <span className="macos-cu-perms-pill is-missing">
+              <span>原生助手未就绪</span>
+            </span>
+          ) : null}
           {isDarwin && macPermsLoaded && !macPermsReady ? (
             <span className="macos-cu-perms-pill is-missing">
               <span>待系统授权</span>
@@ -150,10 +156,11 @@ export default function ComputerUseSettings({ coreApi }) {
             <button
               type="button"
               className={enabled ? "app-update-check-btn" : "app-update-check-btn macos-cu-perms-btn--primary"}
-              disabled={saving}
+              disabled={saving || (winNativeMissing && !enabled)}
+              title={winNativeMissing && !enabled ? (perms.nativeError || "Windows 原生输入助手未就绪") : undefined}
               onClick={() => void handleToggle()}
             >
-              {saving ? "保存中…" : enabled ? "立即关闭" : "开启授权"}
+              {saving ? "保存中…" : enabled ? "立即关闭" : winNativeMissing ? "暂不可用" : "开启授权"}
             </button>
           </div>
         </div>

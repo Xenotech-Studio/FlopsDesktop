@@ -4,30 +4,89 @@ const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const PE_MACHINE = Object.freeze({ x64: 0x8664, arm64: 0xaa64 });
+
+function readPeMachine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const dos = Buffer.alloc(64);
+    if (fs.readSync(fd, dos, 0, 64, 0) < 64) return null;
+    if (dos[0] !== 0x4d || dos[1] !== 0x5a) return null;
+    const peOffset = dos.readUInt32LE(0x3c);
+    const peHeader = Buffer.alloc(6);
+    if (fs.readSync(fd, peHeader, 0, 6, peOffset) < 6) return null;
+    if (peHeader[0] !== 0x50 || peHeader[1] !== 0x45 || peHeader[2] !== 0x00 || peHeader[3] !== 0x00) return null;
+    return peHeader.readUInt16LE(4);
+  } catch (_e) {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_e) { /* ignore */ }
+    }
+  }
+}
+
+function formatMissingHelperError(resolved, arch = process.arch) {
+  if (resolved && resolved.mismatch) {
+    const exp = resolved.expectedMachine ? `0x${resolved.expectedMachine.toString(16)}` : "unknown";
+    const got = resolved.actualMachine === null || resolved.actualMachine === undefined
+      ? "invalid-pe"
+      : `0x${resolved.actualMachine.toString(16)}`;
+    return (
+      `Windows Computer Use native helper PE architecture mismatch (${resolved.path}: ` +
+      `expected Windows ${arch} ${exp}, got ${got}). Rebuild with ` +
+      `'node scripts/build-windows-computer-use.cjs ${arch}'.`
+    );
+  }
+  return (
+    `Windows Computer Use native helper not found (${resolved?.path || ""}). ` +
+    `Install Visual Studio C++ Build Tools for Windows ${arch} and run ` +
+    `'node scripts/build-windows-computer-use.cjs ${arch}'.`
+  );
+}
+
 function resolveWindowsHelperPath({
   appRoot = path.resolve(__dirname, ".."),
   resourcesPath = process.resourcesPath || "",
   isPackaged = false,
   arch = process.arch,
+  platform = process.platform,
   fsImpl = fs,
+  verifyPe = fsImpl === fs && platform === "win32",
 } = {}) {
   const candidates = [];
   if (isPackaged && resourcesPath) {
     candidates.push(path.join(resourcesPath, "computer-use", "computer-use.exe"));
   }
   candidates.push(path.join(appRoot, "native", "computer-use", "bin", arch, "computer-use.exe"));
-  if (arch !== "x64") {
-    candidates.push(path.join(appRoot, "native", "computer-use", "bin", "x64", "computer-use.exe"));
-  }
+  const expectedMachine = PE_MACHINE[arch] || null;
+  let firstMismatch = null;
   for (const candidate of candidates) {
     try {
       if (fsImpl.existsSync(candidate)) {
+        if (verifyPe && expectedMachine) {
+          const actualMachine = readPeMachine(candidate);
+          if (actualMachine !== expectedMachine) {
+            if (!firstMismatch) {
+              firstMismatch = {
+                exists: false,
+                path: candidate,
+                mismatch: true,
+                actualMachine,
+                expectedMachine,
+              };
+            }
+            continue;
+          }
+        }
         return { exists: true, path: candidate };
       }
     } catch (_e) {
       /* try next */
     }
   }
+  if (firstMismatch) return firstMismatch;
   return { exists: false, path: candidates[0] || "" };
 }
 
@@ -38,7 +97,9 @@ function createWindowsComputerUseBackend(deps = {}) {
     resourcesPath = process.resourcesPath || "",
     isPackaged = false,
     arch = process.arch,
+    platform = process.platform,
     fsImpl = fs,
+    verifyPe = fsImpl === fs && platform === "win32",
     spawnImpl = spawn,
     useDaemon = typeof deps.runHelper !== "function",
     onDaemonEvent = null,
@@ -334,12 +395,12 @@ function createWindowsComputerUseBackend(deps = {}) {
       return daemonStartPromise;
     }
 
-    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, platform, fsImpl, verifyPe });
     if (!resolved.exists) {
       return Promise.resolve({
         ok: false,
         errorCode: "native_helper_missing",
-        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+        error: formatMissingHelperError(resolved, arch),
       });
     }
 
@@ -560,12 +621,12 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function invokeHelperSync(args, timeoutMs = 4000) {
-    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, platform, fsImpl, verifyPe });
     if (!resolved.exists) {
       return {
         ok: false,
         errorCode: "native_helper_missing",
-        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+        error: formatMissingHelperError(resolved, arch),
       };
     }
     try {
@@ -610,12 +671,12 @@ function createWindowsComputerUseBackend(deps = {}) {
         error: "Previous Windows UIA direct UI operation has not yet settled; refusing concurrent desktop input.",
       };
     }
-    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, platform, fsImpl, verifyPe });
     if (!resolved.exists) {
       return {
         ok: false,
         errorCode: "native_helper_missing",
-        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+        error: formatMissingHelperError(resolved, arch),
       };
     }
     if (useDaemon) {
@@ -957,12 +1018,12 @@ function createWindowsComputerUseBackend(deps = {}) {
         pointerObservation: makeInvalidWinObs("disconnected"),
       });
     }
-    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, fsImpl });
+    const resolved = resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, platform, fsImpl, verifyPe });
     if (!resolved.exists) {
       return Promise.resolve({
         ok: false,
         errorCode: "native_helper_missing",
-        error: `Windows Computer Use native helper not found (${resolved.path}). Run 'node scripts/build-windows-computer-use.cjs' on Windows x64.`,
+        error: formatMissingHelperError(resolved, arch),
         dispatched: false,
         sideEffectPossible: false,
         retrySafe: true,
@@ -1599,8 +1660,13 @@ function createWindowsComputerUseBackend(deps = {}) {
     stopMonitor();
   }
 
+  function hasNativeHelper() {
+    return resolveWindowsHelperPath({ appRoot, resourcesPath, isPackaged, arch, platform, fsImpl, verifyPe }).exists;
+  }
+
   return {
     platform: "win32",
+    hasNativeHelper,
     getStatus,
     startMonitor,
     stopMonitor,

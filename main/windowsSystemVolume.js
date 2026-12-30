@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 function createWindowsVolumeApi(executable) {
@@ -18,7 +19,47 @@ function createWindowsVolumeApi(executable) {
   };
 }
 
-function createWindowsVolumeController(executable, journal) {
+const PE_MACHINE = Object.freeze({ x64: 0x8664, arm64: 0xaa64 });
+
+function readPeMachine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const dos = Buffer.alloc(64);
+    if (fs.readSync(fd, dos, 0, 64, 0) < 64) return null;
+    if (dos[0] !== 0x4d || dos[1] !== 0x5a) return null;
+    const peOffset = dos.readUInt32LE(0x3c);
+    const peHeader = Buffer.alloc(6);
+    if (fs.readSync(fd, peHeader, 0, 6, peOffset) < 6) return null;
+    if (peHeader[0] !== 0x50 || peHeader[1] !== 0x45 || peHeader[2] !== 0x00 || peHeader[3] !== 0x00) return null;
+    return peHeader.readUInt16LE(4);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function createWindowsVolumeController(executable, journal, { platform = process.platform, arch = process.arch } = {}) {
+  if (!executable || !fs.existsSync(executable)) {
+    console.warn(`[system-volume] Windows helper unavailable (${executable || 'missing path'}); system-volume attenuation disabled.`);
+    return null;
+  }
+  const expectedMachine = PE_MACHINE[arch];
+  if (platform === 'win32' && expectedMachine) {
+    const actualMachine = readPeMachine(executable);
+    if (actualMachine !== expectedMachine) {
+      console.warn(
+        `[system-volume] Windows helper PE architecture mismatch at ${executable} ` +
+        `(expected ${arch} 0x${expectedMachine.toString(16)}, ` +
+        `got ${actualMachine === null ? 'invalid-pe' : '0x' + actualMachine.toString(16)}); ` +
+        'system-volume attenuation disabled.',
+      );
+      return null;
+    }
+  }
   const worker = new Worker(__filename, { workerData: { systemVolume: { executable, journal } } });
   const pending = new Map();
   let nextId = 0;

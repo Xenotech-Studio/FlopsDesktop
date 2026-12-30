@@ -1,19 +1,46 @@
-const { execFileSync } = require('node:child_process');
-const fs = require('node:fs');
+'use strict';
+
 const path = require('node:path');
-function buildWindowsSystemVolume(arch = process.arch) {
-  if (process.platform !== 'win32') return;
-  if (arch !== 'x64') throw Error('Unsupported Windows volume architecture');
-  const out = path.resolve(__dirname, '../native/system-volume/bin', arch);
-  fs.mkdirSync(out, { recursive: true });
-  if (!process.env.INCLUDE) {
-    const locator = path.join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio/Installer/vswhere.exe');
-    const install = execFileSync(locator, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], {encoding:'utf8'}).trim();
-    const setup = path.join(install, 'VC/Auxiliary/Build/vcvars64.bat');
-    const env = require('node:child_process').execSync('call "' + setup + '" >nul && set', {encoding:'utf8', shell:'cmd.exe'});
-    for (const line of env.split(/\r?\n/)) { const i=line.indexOf('='); if(i>0) process.env[line.slice(0,i)]=line.slice(i+1); }
-  }
-  execFileSync('cl.exe', ['/nologo', '/std:c++17', '/EHsc', '/MT', '/O2', path.resolve(__dirname, '../native/system-volume/windows.cc'), '/Fe:' + path.join(out, 'system-volume.exe'), '/Fo:' + path.join(out, 'volume.obj'), '/link', 'ole32.lib', '/SUBSYSTEM:CONSOLE'], { stdio: 'inherit', windowsHide: true });
+const {
+  PE_MACHINE,
+  WINDOWS_TOOLCHAIN_SPECS,
+  buildWindowsNativeExe,
+  parseWindowsEnvBlock,
+  readPeMachine,
+  resolveMsvcEnv,
+} = require('./windows-msvc-helper.cjs');
+
+function buildWindowsSystemVolume(arch = process.arch, options = {}) {
+  return buildWindowsNativeExe({
+    name: 'system-volume',
+    archLabel: 'volume',
+    arch,
+    outDir: options.outDir || path.resolve(__dirname, '../native/system-volume/bin', arch),
+    exeName: 'system-volume.exe',
+    objName: 'volume.obj',
+    sourceFile: options.sourceFile || path.resolve(__dirname, '../native/system-volume/windows.cc'),
+    compileFlags: ['/nologo', '/std:c++17', '/EHsc', '/MT', '/O2'],
+    linkLibs: ['ole32.lib'],
+    strictEnvVar: 'FLOPS_SYSTEM_VOLUME_STRICT',
+    degradedMessage:
+      'voice dictation and tab mute remain active, while Windows system-volume attenuation will be disabled ' +
+      'until Visual Studio ARM64 C++ Build Tools are installed.',
+    options,
+  });
 }
-module.exports = { buildWindowsSystemVolume };
-if (require.main === module) buildWindowsSystemVolume(process.argv[2]);
+
+module.exports = {
+  PE_MACHINE,
+  WINDOWS_TOOLCHAIN_SPECS,
+  buildWindowsSystemVolume,
+  parseWindowsEnvBlock,
+  readPeMachine,
+  resolveMsvcEnv,
+};
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const strict = args.includes('--strict');
+  const arch = args.find(arg => !arg.startsWith('-'));
+  buildWindowsSystemVolume(arch || process.arch, strict ? { strict: true } : {});
+}

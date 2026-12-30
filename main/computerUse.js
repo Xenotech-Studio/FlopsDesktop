@@ -1088,6 +1088,7 @@ function createComputerUseController(deps = {}) {
             resourcesPath: process.resourcesPath || "",
             isPackaged: Boolean(app?.isPackaged),
             arch,
+            platform,
             onDaemonEvent: handleBackendEvent,
             now,
           })
@@ -1207,6 +1208,10 @@ function createComputerUseController(deps = {}) {
   function writeEnabledSetting(enabled) {
     if (!supported) return false;
     const next = Boolean(enabled);
+    if (next && typeof backend?.hasNativeHelper === "function" && !backend.hasNativeHelper()) {
+      broadcastState();
+      return false;
+    }
     const myToggleGen = ++toggleGen;
     try {
       settings?.writeWindowCloseSetting?.({ computerUseEnabled: next });
@@ -1342,7 +1347,7 @@ function createComputerUseController(deps = {}) {
           cooldownRemainingMs === 0,
         );
       } else if (platform === "win32") {
-        readyForScreenshot = Boolean(!backendStatus.nativeAvailable || backendStatus.inputDesktopAccessible);
+        readyForScreenshot = Boolean(backendStatus.nativeAvailable && backendStatus.inputDesktopAccessible);
         readyForInput = Boolean(
           backendStatus.nativeAvailable &&
           backendStatus.inputDesktopAccessible &&
@@ -3436,6 +3441,23 @@ function createComputerUseController(deps = {}) {
       };
 
       if (req.method === "GET" && req.url === "/health") {
+        const helperPresent = typeof backend?.hasNativeHelper === "function"
+          ? Boolean(backend.hasNativeHelper())
+          : true;
+        if (!helperPresent) {
+          return send(200, {
+            ok: false,
+            supported: false,
+            native_available: false,
+            error_code: "native_helper_missing",
+            platform,
+            enabled: false,
+            ready: false,
+            control_state: "unavailable",
+            listener_healthy: false,
+            window_direct_ui_supported: false,
+          });
+        }
         const windowDirectUiSupported = Boolean(
           windowDirectUiEnabled &&
           typeof backend?.supportsWindowDirectUi === "function" &&
@@ -3447,6 +3469,7 @@ function createComputerUseController(deps = {}) {
           return send(200, {
             ok: true,
             supported,
+            native_available: true,
             platform,
             enabled: false,
             ready: false,
@@ -3459,6 +3482,7 @@ function createComputerUseController(deps = {}) {
         return send(200, {
           ok: true,
           supported: snap.supported,
+          native_available: Boolean(snap.permissions?.nativeAvailable),
           platform: snap.platform,
           enabled: snap.enabled,
           ready: snap.ready,
