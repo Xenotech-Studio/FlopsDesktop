@@ -3623,8 +3623,12 @@ function OrdinaryCobrowserPane({
     mainVisibleAllTabs.length +
     internalTabs.length +
     (hasPrivateTabs ? 1 : 0);
+  const localBrowserStateReady = Boolean(
+    isCross || !browser || stateReadyFor === `${conversationId}:${targetDeviceId}`,
+  );
   const auxAutoCollapseDataReady = Boolean(
     auxGlobalStateReady &&
+    localBrowserStateReady &&
     privateGroupReady &&
     (!canFetchSharedTabs || (sharedTabsFetchedFor === conversationId && serverFetchedAt > 0)),
   );
@@ -3638,13 +3642,13 @@ function OrdinaryCobrowserPane({
     if (auxCollapseVisitRef.current.key !== visitKey) {
       auxCollapseVisitRef.current = { key: visitKey, observedMainVisible: false };
     }
-    if (auxGlobalStateReady && mainVisibleTabCount > 0) {
+    if (auxGlobalStateReady && localBrowserStateReady && mainVisibleTabCount > 0) {
       auxCollapseVisitRef.current.observedMainVisible = true;
     }
     if (!allLocalTabsHiddenInAux) {
       auxCollapsedForConvRef.current = "";
     }
-  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, mainVisibleTabCount, conversationId, convEpoch]);
+  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, localBrowserStateReady, mainVisibleTabCount, conversationId, convEpoch]);
   useEffect(() => {
     if (isCross || hiddenAuxTabCount <= 0) return;
     const activeLegacyHidden = Boolean(activeId && isLocalIdAuxHidden(activeId));
