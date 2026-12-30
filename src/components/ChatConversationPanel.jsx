@@ -2661,6 +2661,8 @@ function ChatConversationPanel({
    *  currently hosted in auxiliary windows (never mutates server cowriter_layout). */
   const [cobrowserLocallyCollapsedConvId, setCobrowserLocallyCollapsedConvId] = useState("");
   const cobrowserLocallyCollapsed = Boolean(panelId && cobrowserLocallyCollapsedConvId === String(panelId));
+  const cobrowserLocallyCollapsedRef = useRef(cobrowserLocallyCollapsed);
+  cobrowserLocallyCollapsedRef.current = cobrowserLocallyCollapsed;
   const cobrowserLocalCollapseReturnRef = useRef(null);
   /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，进入 coplanner 时自动选中。
    *  仅当尚未打开任何项目时才回填，避免覆盖用户手动打开/切换的多项目状态。
@@ -3503,7 +3505,7 @@ function ChatConversationPanel({
     if (excludeMode !== "cowriter" && cowriterOpenDocIdsRef.current.length > 0) return "cowriter";
     if (excludeMode !== "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) return "coplanner";
     if (excludeMode !== "cocoder" && cocoderOpenProjectIdsRef.current.length > 0) return "cocoder";
-    if (excludeMode !== "cobrowser" && cobrowserOpenRef.current) return "cobrowser";
+    if (excludeMode !== "cobrowser" && cobrowserOpenRef.current && !cobrowserLocallyCollapsedRef.current) return "cobrowser";
     return "default";
   }, []);
   /** 模式切换器只显示「当前有打开项」的 mode：关掉某 mode 的最后一项后它从切换器消失，
@@ -4355,26 +4357,42 @@ function ChatConversationPanel({
       // 故点＋新开时旧标签还在）。这正是本 bug 的根因。
       const cobrowserBucketOpen =
         !!layout.cobrowser && typeof layout.cobrowser === "object" && layout.cobrowser.open !== false;
+      if (!cobrowserBucketOpen && cobrowserLocallyCollapsedRef.current) {
+        cobrowserLocallyCollapsedRef.current = false;
+        setCobrowserLocallyCollapsedConvId("");
+      }
+      const cobrowserAvailableInMain = cobrowserBucketOpen && !cobrowserLocallyCollapsedRef.current;
 
-      // 可见 mode：active_mode 对应的桶若为空则退回单列聊天。
+      // 可见 mode：active_mode 对应的桶若为空（或 cobrowser 仅因本机全员移出辅窗而在本地收起）则退回兜底。
       let effectiveMode = activeMode;
       if (effectiveMode === "cowriter" && !cwIds.length) effectiveMode = "default";
       if (effectiveMode === "coplanner" && !cpIds.length) effectiveMode = "default";
       if (effectiveMode === "cocoder" && !ccIds.length) effectiveMode = "default";
+      if (effectiveMode === "cobrowser" && !cobrowserAvailableInMain) effectiveMode = "default";
       // 兜底：active_mode=default（如关掉某桶时服务端死写的）但仍有其它桶存活 → 自动恢复一个可见 mode，
-      // 避免「关 cocoder 后 Cmd+R，还活着的 cowriter 也一起消失」。cobrowser 同理垫底。
+      // 避免「关 cocoder 后 Cmd+R，还活着的 cowriter 也一起消失」。cobrowser 同理垫底（本地收起时不抢占）。
       if (effectiveMode === "default") {
         if (cwIds.length) effectiveMode = "cowriter";
         else if (cpIds.length) effectiveMode = "coplanner";
         else if (ccIds.length) effectiveMode = "cocoder";
-        else if (cobrowserBucketOpen) effectiveMode = "cobrowser";
+        else if (cobrowserAvailableInMain) effectiveMode = "cobrowser";
       }
-      setChatLayoutMode(effectiveMode);
+      // 在途本端写入未落地前（SSE 先于 HTTP POST 回包），若当前本地 mode 仍然有效，尊重最后一次本地意图，
+      // 避免早到的 SSE 回声把本地刚切走或本地回退的 mode 拉回旧值或拉进已本地收起的 cobrowser。
+      const curLocalMode = chatLayoutModeRef.current;
+      const localModeStillValid =
+        (curLocalMode === "cowriter" && cwIds.length > 0) ||
+        (curLocalMode === "coplanner" && cpIds.length > 0) ||
+        (curLocalMode === "cocoder" && ccIds.length > 0) ||
+        (curLocalMode === "cobrowser" && cobrowserAvailableInMain) ||
+        (curLocalMode === "default" && effectiveMode === "default");
+      const appliedMode = keepLocalActive && localModeStillValid ? curLocalMode : effectiveMode;
+      setChatLayoutMode(appliedMode);
       // 与 mode 同步：cobrowserOpen 决定模式切换器里是否列出「浏览」这一项，由子桶是否存在决定（见上），
       // 刷新后即使当前 active 的是别的 mode，浏览项也保留、可切回。
       setCobrowserOpen(cobrowserBucketOpen);
 
-      if (effectiveMode === "cowriter" && cwIds.length) {
+      if (appliedMode === "cowriter" && cwIds.length) {
         // 这次远程精修「打算把 active 停在哪」。resolve 是一次网络往返，期间用户完全可能自己
         // 又切了 tab（⌘⇧←→ 连按最容易撞上）。回来时若 active 已经不是我们出发时定的那个，
         // 说明有更新的本地意图接管了，这份结果就过期了 —— 只补列表，不再把人拉回去。
@@ -5192,6 +5210,7 @@ function ChatConversationPanel({
   const handleOpenCobrowserFromComposer = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
+    cobrowserLocallyCollapsedRef.current = false;
     setCobrowserLocallyCollapsedConvId("");
     cobrowserLocalCollapseReturnRef.current = null;
     setWorkspaceMinimized(false);
@@ -5277,6 +5296,7 @@ function ChatConversationPanel({
       (previous === "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) ||
       (previous === "cocoder" && cocoderOpenProjectIdsRef.current.length > 0);
     const next = available ? previous : pickFallbackLayoutMode("cobrowser");
+    cobrowserLocallyCollapsedRef.current = false;
     setCobrowserLocallyCollapsedConvId("");
     cobrowserLocalCollapseReturnRef.current = null;
     setCobrowserOpen(false);
@@ -5298,6 +5318,7 @@ function ChatConversationPanel({
     ({ fallbackMode = null } = {}) => {
       const cid = String(panelId || "").trim();
       if (!cid) return;
+      cobrowserLocallyCollapsedRef.current = true;
       setCobrowserLocallyCollapsedConvId(cid);
       if (chatLayoutModeRef.current === "cobrowser") {
         const next = fallbackMode || pickFallbackLayoutMode("cobrowser");
@@ -5317,6 +5338,7 @@ function ChatConversationPanel({
       if (!cid) return;
       const autoReturn = cobrowserLocalCollapseReturnRef.current;
       cobrowserLocalCollapseReturnRef.current = null;
+      cobrowserLocallyCollapsedRef.current = false;
       setCobrowserLocallyCollapsedConvId((prev) => (prev === cid ? "" : prev));
       setCobrowserOpen(true);
       if (!isActiveRef.current) return;
@@ -5932,7 +5954,10 @@ function ChatConversationPanel({
       }
       if (next !== "cowriter" && next !== "coplanner" && next !== "cocoder" && next !== "cobrowser") return;
       cobrowserLocalCollapseReturnRef.current = null;
-      if (next === "cobrowser") setCobrowserLocallyCollapsedConvId("");
+      if (next === "cobrowser") {
+        cobrowserLocallyCollapsedRef.current = false;
+        setCobrowserLocallyCollapsedConvId("");
+      }
       setWorkspaceMinimized(false);
       setChatLayoutMode((prev) => (prev === next ? prev : next));
       const cid = String(panelId || "").trim();

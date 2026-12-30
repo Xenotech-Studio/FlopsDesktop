@@ -31,19 +31,36 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
   const bridge = window.cobrowserPrivate;
   const cid = String(conversationId || '__global__');
   const [state, setState] = useState(EMPTY), [error, setError] = useState('');
+  const [ready, setReady] = useState(() => !bridge);
   const hostRef = useRef(null), viewportRef = useRef(null), binding = useRef(null), sequence = useRef(0);
   const presence = useNativeViewportPresence(hostRef, { active: !!paneActive, refreshKey: `${state.selected}:${reflowSignal}` });
   const occluded = useIsBrowserOccluded();
   useEffect(() => {
-    if (!bridge) return undefined;
+    if (!bridge) {
+      setReady(true);
+      return undefined;
+    }
     let alive = true;
     // A new owner per mount/effect, including React StrictMode replays. Retired
     // owners cannot revive a view through an old queued resize / reveal message.
     const lease = { conversationId: cid, owner: crypto.randomUUID() };
-    const accept = data => { if (alive && data?.conversationId === cid) setState(old => (data.revision >= (old.revision || 0) ? data : old)); };
+    const accept = data => {
+      if (alive && data?.conversationId === cid) {
+        setReady(true);
+        setState(old => (data.revision >= (old.revision || 0) ? data : old));
+      }
+    };
+    setReady(false);
     setState(EMPTY); setError(''); sequence.current = 0;
     const off = bridge.onState(accept);
-    lease.ready = bridge.command({ ...lease, action: 'bind' }).then(result => { if (result?.state) accept(result.state); return result; });
+    lease.ready = bridge.command({ ...lease, action: 'bind' })
+      .then(result => {
+        if (result?.state) accept(result.state);
+        return result;
+      })
+      .finally(() => {
+        if (alive) setReady(true);
+      });
     binding.current = lease;
     return () => {
       alive = false; off();
@@ -91,7 +108,7 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
     window.addEventListener('resize', send); window.addEventListener('scroll', send, true);
     return () => { observer.disconnect(); window.removeEventListener('resize', send); window.removeEventListener('scroll', send, true); };
   }, [bridge, cid, paneActive, presence.onScreen, presence.occluded, presence.rectKey, occluded, state.selected, state.revision, reflowSignal]);
-  return { state, error, command, hostRef, viewportRef };
+  return { state, ready, error, command, hostRef, viewportRef };
 }
 
 export function PrivateGroupToggle({ available, selected, command }) {

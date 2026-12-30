@@ -261,7 +261,8 @@ export default function CobrowserPane(props) {
   return <div className="cobrowser-group-host" ref={hostRef}>
     <div className="cobrowser-ordinary-branch" style={{ display: state.selected ? 'none' : 'contents' }}>
       <OrdinaryCobrowserPane {...props} paneActive={props.paneActive !== false && !state.selected}
-        hasPrivateTabs={state.tabs.length > 0} ordinaryTabsPresentRef={ordinaryTabsPresentRef}
+        hasPrivateTabs={state.tabs.length > 0} privateGroupReady={group.ready !== false}
+        ordinaryTabsPresentRef={ordinaryTabsPresentRef}
         privacySwitcher={toggle} onNavStateChange={onNavStateChange} />
     </div>
     {state.selected && <CobrowserPrivatePane group={group} paneProps={props} toggle={toggle} />}
@@ -271,6 +272,7 @@ export default function CobrowserPane(props) {
 function OrdinaryCobrowserPane({
   privacySwitcher = null,
   hasPrivateTabs = false,
+  privateGroupReady = true,
   ordinaryTabsPresentRef = null,
   conversationId,
   layoutMode,
@@ -306,6 +308,7 @@ function OrdinaryCobrowserPane({
   const auxWorkspace = api && api.auxWorkspace ? api.auxWorkspace : null;
   const myGroupKey = groupKeyOf(conversationId);
   const [auxGlobalState, setAuxGlobalState] = useState({ placements: {}, auxWindows: [] });
+  const [auxGlobalStateReady, setAuxGlobalStateReady] = useState(() => !auxWorkspace);
   const [localMainSharedOverrideId, setLocalMainSharedOverrideId] = useState("");
   const [auxActiveDrag, setAuxActiveDrag] = useState(null);
   const auxActiveDragRef = useRef(null);
@@ -323,8 +326,12 @@ function OrdinaryCobrowserPane({
     setLocalMainSharedOverrideId("");
   }, [conversationId]);
   useEffect(() => {
-    if (!auxWorkspace) return undefined;
+    if (!auxWorkspace) {
+      setAuxGlobalStateReady(true);
+      return undefined;
+    }
     let alive = true;
+    setAuxGlobalStateReady(false);
     void auxWorkspace.getState?.().then((res) => {
       if (alive && res?.ok && res.state) {
         setAuxGlobalState({
@@ -332,13 +339,16 @@ function OrdinaryCobrowserPane({
           auxWindows: Array.isArray(res.state.auxWindows) ? res.state.auxWindows : [],
         });
       }
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      if (alive) setAuxGlobalStateReady(true);
+    });
     const offGlobal = auxWorkspace.onGlobalState?.((st) => {
       if (!alive || !st) return;
       setAuxGlobalState({
         placements: st.placements || {},
         auxWindows: Array.isArray(st.auxWindows) ? st.auxWindows : [],
       });
+      setAuxGlobalStateReady(true);
       if (st.activateInMain && Array.isArray(st.reclaimedItems) && st.reclaimedItems.length > 0) {
         const hit = st.reclaimedItems.find(
           (item) => item && item.kind === "cobrowser" && item.ownerConversationId === myGroupKey && item.itemId,
@@ -3581,22 +3591,39 @@ function OrdinaryCobrowserPane({
 
   // When the active tab in main window is moved out to an auxiliary window, seamlessly
   // switch local main presentation to a remaining main-visible tab (zero server mutation);
-  // when zero main-visible tabs remain, naturally collapse the empty pane locally without
-  // creating any "已移出" placeholder or mutating server layout.
+  // when zero main-visible tabs remain after an active drag-out transition, naturally collapse
+  // the empty pane locally without creating any "已移出" placeholder or mutating server layout.
+  // Never auto-collapse before remote/server tab metadata finishes loading, and never kick the
+  // user back out on a cold mount when they explicitly switched to Browser while main already had 0 pages.
   const auxCollapsedForConvRef = useRef("");
+  const auxCollapseVisitRef = useRef({ key: "", observedMainVisible: false });
+  const mainVisibleTabCount =
+    mainVisibleSharedTabs.length +
+    mainVisibleAllTabs.length +
+    internalTabs.length +
+    (hasPrivateTabs ? 1 : 0);
+  const auxAutoCollapseDataReady = Boolean(
+    auxGlobalStateReady &&
+    privateGroupReady &&
+    (!canFetchSharedTabs || (sharedTabsFetchedFor === conversationId && serverFetchedAt > 0)),
+  );
   const allLocalTabsHiddenInAux = Boolean(
     hiddenAuxTabCount > 0 &&
-    mainVisibleSharedTabs.length === 0 &&
-    mainVisibleAllTabs.length === 0 &&
-    internalTabs.length === 0 &&
-    !hasPrivateTabs &&
+    mainVisibleTabCount === 0 &&
     !openingPageRef.current,
   );
   useEffect(() => {
+    const visitKey = `${conversationId}:${convEpoch}`;
+    if (auxCollapseVisitRef.current.key !== visitKey) {
+      auxCollapseVisitRef.current = { key: visitKey, observedMainVisible: false };
+    }
+    if (auxGlobalStateReady && mainVisibleTabCount > 0) {
+      auxCollapseVisitRef.current.observedMainVisible = true;
+    }
     if (!allLocalTabsHiddenInAux) {
       auxCollapsedForConvRef.current = "";
     }
-  }, [allLocalTabsHiddenInAux, conversationId]);
+  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, mainVisibleTabCount, conversationId, convEpoch]);
   useEffect(() => {
     if (isCross || hiddenAuxTabCount <= 0) return;
     const activeLegacyHidden = Boolean(activeId && isLocalIdAuxHidden(activeId));
@@ -3645,8 +3672,9 @@ function OrdinaryCobrowserPane({
       }
     }
 
-    if (!paneActive || !allLocalTabsHiddenInAux) return;
+    if (!paneActive || !allLocalTabsHiddenInAux || !auxAutoCollapseDataReady) return;
     const collapseKey = `${conversationId}:${convEpoch}`;
+    if (auxCollapseVisitRef.current.key !== collapseKey || !auxCollapseVisitRef.current.observedMainVisible) return;
     if (auxCollapsedForConvRef.current === collapseKey) return;
     const decision = decideEmptyMainPaneAfterAuxMove({
       visibleSharedCount: mainVisibleSharedTabs.length,
@@ -3684,6 +3712,7 @@ function OrdinaryCobrowserPane({
     localDeviceId,
     paneActive,
     allLocalTabsHiddenInAux,
+    auxAutoCollapseDataReady,
     conversationId,
     convEpoch,
     hasPrivateTabs,
@@ -4192,7 +4221,7 @@ function OrdinaryCobrowserPane({
     legacyRestoring: Boolean(legacyRestoringId),
     activeInternalTab: Boolean(activeInternalTab),
   });
-  const wantLocalNativeVisible = presentingLocalNativeView && !yieldLocalViewport && !allLocalTabsHiddenInAux &&
+  const wantLocalNativeVisible = presentingLocalNativeView && !yieldLocalViewport && auxGlobalStateReady && !allLocalTabsHiddenInAux &&
     Boolean(selectedSharedLocalTab || mainVisibleActiveId);
   const localNativeVisibilityReason = presentingLocalNativeView && yieldLocalViewport ? `yield:${stillReason}` : "presence";
   useEffect(() => {

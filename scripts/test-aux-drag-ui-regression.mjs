@@ -6805,3 +6805,960 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
     globalThis.fetch = prevGlobals.fetch;
   }
 });
+
+test("REAL ChatConversationPanel: switching to Browser with aux-hidden tabs + early SSE echo / later hydrate / last-doc close NEVER kills collaborative editor area", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const ReactDOM = require("react-dom");
+  const { createRoot } = require("react-dom/client");
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const compileFile = (relPath) => {
+    const abs = path.resolve(repoRoot, relPath);
+    const src = fs.readFileSync(abs, "utf8");
+    return babel.transformSync(src, {
+      filename: abs,
+      presets: [
+        ["@babel/preset-react", { runtime: "classic" }],
+        ["@babel/preset-env", { targets: { node: "current" }, modules: "commonjs" }],
+      ],
+    }).code;
+  };
+
+  const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+    url: "http://localhost/",
+  });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Element = dom.window.Element;
+  globalThis.Node = dom.window.Node;
+  globalThis.Event = dom.window.Event;
+  globalThis.CustomEvent = dom.window.CustomEvent;
+  globalThis.getComputedStyle = dom.window.getComputedStyle;
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+  globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+  globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  const auxListeners = new Set();
+  const patchLayoutCalls = [];
+  let pendingPatchResolvers = [];
+  let deferPatchLayout = false;
+  let serverLayoutSeq = 1;
+  let currentServerLayout = {
+    active_mode: "cowriter",
+    cowriter: { doc_ids: ["doc1"], active_doc_id: "doc1" },
+    cobrowser: { open: true },
+  };
+
+  dom.window.flopsCore = {
+    runtimeBaseUrl: "",
+    getConversation: async () => ({
+      conversation: {
+        id: "conv-sse",
+        title: "Conv SSE",
+        messages: [],
+        cowriter_layout: currentServerLayout,
+        cowriter_layout_seq: serverLayoutSeq,
+      },
+    }),
+    getConversationMeta: async () => ({ id: "conv-sse", encrypted: false }),
+    patchCowriterLayout: (body) => {
+      patchLayoutCalls.push(body);
+      const nextSeq = ++serverLayoutSeq;
+      if (body?.layout_mode === "cobrowser" && body?.mode_only) {
+        currentServerLayout = { ...currentServerLayout, active_mode: "cobrowser", cobrowser: { open: true } };
+      } else if (body?.layout_mode === "cowriter" && Array.isArray(body?.doc_ids) && body.doc_ids.length === 0) {
+        currentServerLayout = { ...currentServerLayout, active_mode: "default", cowriter: { doc_ids: [], active_doc_id: null } };
+      } else if (body?.layout_mode && body?.mode_only) {
+        currentServerLayout = { ...currentServerLayout, active_mode: body.layout_mode };
+      }
+      const res = { ok: true, cowriter_layout_seq: nextSeq, cowriter_layout: currentServerLayout };
+      if (deferPatchLayout) {
+        return new Promise((resolve) => {
+          pendingPatchResolvers.push(() => resolve(res));
+        });
+      }
+      return Promise.resolve(res);
+    },
+    browser: {
+      command: async () => ({ ok: true }),
+      setVisible: async () => ({ ok: true }),
+    },
+    auxWorkspace: {
+      onGlobalState: (cb) => { auxListeners.add(cb); return () => auxListeners.delete(cb); },
+      getState: async () => ({ ok: true, state: { placements: {}, auxWindows: [] } }),
+    },
+  };
+
+  let latestCobrowserProps = null;
+  let latestCowriterProps = null;
+  let latestComposerProps = null;
+
+  const StubComp = () => null;
+  const PassThroughProvider = ({ children }) => React.createElement(React.Fragment, null, children);
+  const EmptyContext = React.createContext({});
+  const FakeComposer = React.forwardRef((props, ref) => {
+    React.useImperativeHandle(ref, () => ({
+      getRefKeys: () => [],
+      focus() {},
+      getText: () => "",
+      setText() {},
+      clear() {},
+      cancelPendingRefs() {},
+    }), []);
+    return null;
+  });
+  const MockComposerPill = (props) => {
+    latestComposerProps = props;
+    return React.createElement("div", { "data-testid": "composer-pill" });
+  };
+  const MockCobrowserPane = (props) => {
+    latestCobrowserProps = props;
+    React.useEffect(() => () => {
+      if (latestCobrowserProps === props) latestCobrowserProps = null;
+    }, [props]);
+    return React.createElement("div", { "data-testid": "real-panel-cobrowser" });
+  };
+  const MockCowriterPane = (props) => {
+    latestCowriterProps = props;
+    React.useEffect(() => () => {
+      if (latestCowriterProps === props) latestCowriterProps = null;
+    }, [props]);
+    return React.createElement("div", { "data-testid": "real-panel-cowriter" });
+  };
+
+  const showDocBridgeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))(
+    () => ({}),
+    showDocBridgeMod,
+    showDocBridgeMod.exports,
+  );
+  const useComposerRefsMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/useComposerReferences.js"))(
+    (id) => (id === "react" ? React : {}),
+    useComposerRefsMod,
+    useComposerRefsMod.exports,
+  );
+
+  const STABLE_EMPTY_ARR = [];
+  const STABLE_DEVICES = [{ deviceId: "dev1", name: "Mac", online: true }];
+  const STABLE_DEVICE_HOOK = { devices: STABLE_DEVICES, devicesLoaded: true, refresh: () => {} };
+  const STABLE_ATTACHMENTS_HOOK = {
+    pendingAttachments: STABLE_EMPTY_ARR,
+    attachmentInputRef: { current: null },
+    handleAttachmentSelected: () => {},
+    handleAttachmentFiles: () => {},
+    handleUpdateAnnotatedAttachment: () => {},
+    handleRemoveAttachment: () => {},
+    clearPendingAttachments: () => {},
+    replacePendingAttachments: () => {},
+    removePendingAttachmentsByIds: () => {},
+  };
+  const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
+  const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
+  const STABLE_DICTATION = { state: "idle", active: false };
+  const STABLE_REPLY_RECS = { items: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_TOP_WIDGETS = { widgets: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_SUBAGENT_HOOK = { mode: "off", setMode: () => {}, reset: () => {} };
+  const STABLE_EMPTY_OBJ = {};
+  const STABLE_USE_NOOP = () => STABLE_EMPTY_OBJ;
+  const noopFnProxy = new Proxy(function noop() { return () => {}; }, {
+    get(_t, p) { return p === "then" ? undefined : noopFnProxy; },
+  });
+  const genericExportProxy = new Proxy(
+    { __esModule: true, default: StubComp },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        if (typeof prop === "string" && prop.startsWith("use")) return STABLE_USE_NOOP;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Context")) return EmptyContext;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Provider")) return PassThroughProvider;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop)) return StubComp;
+        return noopFnProxy;
+      },
+    },
+  );
+
+  const panelMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatConversationPanel.jsx"))(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "react-dom") return ReactDOM;
+      if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
+      if (id.endsWith(".css")) return {};
+      if (id.endsWith("useComposerReferences.js")) return useComposerRefsMod.exports;
+      if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+      if (id.endsWith("CobrowserPane.jsx")) return { __esModule: true, default: MockCobrowserPane };
+      if (id.endsWith("CowriterDocPane.jsx")) return { __esModule: true, default: MockCowriterPane };
+      if (id.endsWith("DesktopChatComposerPill.jsx")) return { __esModule: true, default: MockComposerPill };
+      if (id.endsWith("MiniSlateComposer.jsx")) return { __esModule: true, default: FakeComposer };
+      if (id.endsWith("cocoderDevicesCache.js") || id.includes("useCocoderDevice")) return { useCocoderDeviceList: () => STABLE_DEVICE_HOOK };
+      if (id.endsWith("cowriterLayoutStorage.js") || id.endsWith("cowriterLayoutResolve.js") || id.endsWith("cowriterSubdocActivation.js") || id.endsWith("cowriterServerLayout.js")) {
+        return new Proxy(
+          {
+            readChatLayoutMap: () => ({}),
+            writeChatLayoutMap: () => {},
+            normalizeCowriterLayoutFromSaved: () => null,
+            resolveCowriterLayoutFromServerIds: async (ids, active) => ({
+              openDocIds: Array.isArray(ids) ? ids : [],
+              activeDocId: active || (Array.isArray(ids) ? ids[0] : null) || null,
+            }),
+            focusOptionsFromServerFocus: () => null,
+          },
+          { get: (t, p) => (p in t ? t[p] : () => 480) },
+        );
+      }
+      if (id.endsWith("storage.js") || id.endsWith("localSettings.js")) {
+        const store = new Map();
+        return {
+          LS_KEYS: new Proxy({}, { get: (_t, k) => `ls:${String(k)}` }),
+          lsGet: (k, d = null) => (store.has(k) ? store.get(k) : d),
+          lsSet: (k, v) => { if (v == null) store.delete(k); else store.set(k, v); },
+          lsSubscribe: () => () => {},
+        };
+      }
+      if (id.endsWith("appForeground.js")) return { subscribeAppForeground: () => () => {}, getForegroundEpoch: () => 1 };
+      if (id.endsWith("conversationResumeInbox.js")) return { resumeInboxEvidence: () => null, subscribeResumeInbox: () => () => {} };
+      if (id.endsWith("focusActiveComposer.mjs")) return { activeComposerFocusRegistry: { register: () => () => {} }, clearComposerPillFocusCue: () => {}, triggerComposerPillFocusCue: () => {} };
+      if (id.endsWith("externalUrlRouter.js")) return { registerActiveUrlOpener: () => () => {} };
+      if (id.endsWith("remoteMicStore.jsx")) return { useRemoteMicRegistry: () => STABLE_REMOTE_MIC };
+      if (id.endsWith("mergeCallDocumentBlocks.js")) return { mergeDocumentBlocks: () => STABLE_EMPTY_ARR };
+      if (id.endsWith("localDictationStore.jsx")) return { useLocalDictation: () => STABLE_DICTATION };
+      if (id.endsWith("useContextUsage.js")) return { useContextUsage: () => STABLE_CTX_USAGE };
+      if (id.endsWith("useThinkingStrength.js")) return { useThinkingStrength: () => ["medium", () => {}] };
+      if (id.endsWith("useSpeedPreference.js")) return { speedModesForModel: () => STABLE_EMPTY_ARR, useSpeedPreference: () => ["normal", () => {}] };
+      if (id.endsWith("useReplyRecommendations.js")) return { useReplyRecommendations: () => STABLE_REPLY_RECS };
+      if (id.endsWith("flops-chat-ui")) {
+        return new Proxy(
+          {
+            useTopBarWidgets: () => STABLE_TOP_WIDGETS,
+            useDirectSubagentComposer: () => STABLE_SUBAGENT_HOOK,
+            FlowDocItemMetaProvider: PassThroughProvider,
+            ChatScrollRootContext: EmptyContext,
+            ConversationAttachmentsContext: EmptyContext,
+            ConversationDefaultExecutorContext: EmptyContext,
+            CocoderRefContext: EmptyContext,
+            CocoderWorkspaceContext: EmptyContext,
+            ModelVisionContext: EmptyContext,
+          },
+          { get: (t, p) => (p in t ? t[p] : StubComp) },
+        );
+      }
+      if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) {
+        return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
+      }
+      if (id.includes("chatImageAttachments")) {
+        return {
+          useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK,
+          getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR,
+          getQueueableImageAttachments: () => STABLE_EMPTY_ARR,
+          buildChatOutboundMessage: (x) => x,
+        };
+      }
+      if (id.endsWith("inputPresentation.mjs")) {
+        return {
+          startInputPresentation: () => ({}),
+          projectInputPresentation: (msgs) => ({ messages: Array.isArray(msgs) ? msgs : [], queue: [], retries: [], pending: [] }),
+          reconcilePendingPresentation: () => ({}),
+        };
+      }
+      if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
+      if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
+      if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
+      if (id.endsWith("activeRunFollow.js")) return { chatStreamRunId: () => "", classifyActiveRun: () => ({ kind: "none" }), isRunAlreadyActiveError: () => false };
+      if (id.endsWith("injectionIdentity.mjs")) return { injectionBlocks: () => [], reconcileInjections: (m) => m || [], upsertTriggerTaskEventMessage: (m) => m || [] };
+      if (id.endsWith("messageTransform.js")) return { rawMessagesToLocal: () => [], truncateMessagesAfterLastUser: (x) => x || [], mapRawMessageIndexToLocalAssistantIndex: () => -1, resolveLocalAssistantIndexFromRawUsageIndex: () => -1 };
+      if (id.endsWith("bootWorkspaceLayoutHint.js")) return { resolveBootWorkspaceHint: () => null };
+      if (id.endsWith("DocTreeManager.js")) return { DocTreeManager: class { subscribe() { return () => {}; } destroy() {} } };
+      if (id.includes("cocoderTerminal")) {
+        return new Proxy(
+          {
+            splitTerminalKeysAndNames: () => ({ keys: STABLE_EMPTY_ARR, names: STABLE_EMPTY_OBJ }),
+            reconcileTerminalLayoutSync: () => ({ resolvedTerms: STABLE_EMPTY_ARR, resolvedNames: STABLE_EMPTY_OBJ, resolvedActiveTerm: null, nextPending: STABLE_EMPTY_OBJ, droppedPending: STABLE_EMPTY_ARR }),
+            pruneExitedTermKeys: () => STABLE_EMPTY_ARR,
+            pruneTermGoneInfo: () => STABLE_EMPTY_OBJ,
+          },
+          { get: (t, p) => (p in t ? t[p] : () => null) },
+        );
+      }
+      if (id.includes("cocoderLayoutPrefs")) return { splitCocoderPrefKeys: (arr) => ({ keys: Array.isArray(arr) ? arr : [], prefs: {} }), cocoderPrefKey: (k, v) => `pref:${k}=${v}` };
+      if (id.endsWith("cocoderIdentity.js")) {
+        const mod = { exports: {} };
+        new Function("require", "module", "exports", compileFile("src/cocoder-ui-core/lib/cocoderIdentity.js"))((s) => require(s), mod, mod.exports);
+        return mod.exports;
+      }
+      return genericExportProxy;
+    },
+    panelMod,
+    panelMod.exports,
+  );
+
+  const ChatConversationPanel = panelMod.exports.default;
+  const session = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1" };
+  const root = createRoot(dom.window.document.getElementById("root"));
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(ChatConversationPanel, {
+          panelId: "conv-sse",
+          isActive: true,
+          session,
+          coreApi: dom.window.flopsCore,
+          initialCowriterLayout: currentServerLayout,
+        }),
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    assert.ok(latestCowriterProps, "starts in CoWriter with doc1 open");
+    assert.deepEqual(latestCowriterProps.activeLayoutModes, ["cowriter", "cobrowser"]);
+
+    // 1. Primary bug chain: switch to Browser (in-flight POST), CobrowserPane locally collapses back to CoWriter,
+    //    AND early inbox SSE echo (`active_mode: "cobrowser"`) arrives BEFORE POST resolves!
+    deferPatchLayout = true;
+    patchLayoutCalls.length = 0;
+    await act(async () => {
+      latestCowriterProps.onSelectLayoutMode("cobrowser");
+    });
+    assert.ok(latestCobrowserProps, "switching to Browser mounts CobrowserPane");
+    assert.equal(pendingPatchResolvers.length, 1, "patchCowriterLayout(mode_only:cobrowser) is in-flight");
+
+    await act(async () => {
+      latestCobrowserProps.onLocalCollapseEmpty({ fallbackMode: "cowriter" });
+    });
+    assert.equal(latestCobrowserProps, null, "local collapse unmounts empty CobrowserPane");
+    assert.ok(latestCowriterProps, "local collapse falls back to CoWriter");
+
+    // Early SSE echo arrives BEFORE the in-flight HTTP POST returns!
+    await act(async () => {
+      dom.window.dispatchEvent(
+        new dom.window.CustomEvent("flopsInboxCowriterLayout", {
+          detail: {
+            conversationId: "conv-sse",
+            seq: 2,
+            layout: {
+              active_mode: "cobrowser",
+              cowriter: { doc_ids: ["doc1"], active_doc_id: "doc1" },
+              cobrowser: { open: true },
+            },
+          },
+        }),
+      );
+    });
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="real-panel-cowriter"]'),
+      "early SSE echo of active_mode=cobrowser MUST NOT close collaborative editor area into zombie state!",
+    );
+    assert.equal(dom.window.document.querySelector('[data-testid="real-panel-cobrowser"]'), null);
+
+    // Resolve the delayed POST response
+    await act(async () => {
+      while (pendingPatchResolvers.length) pendingPatchResolvers.shift()();
+    });
+    deferPatchLayout = false;
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="real-panel-cowriter"]'),
+      "CoWriter remains visible after delayed POST resolves",
+    );
+
+    // 2. Subsequent inbox SSE (no in-flight POST) with server active_mode="cobrowser" while cobrowserLocallyCollapsed=true
+    await act(async () => {
+      dom.window.dispatchEvent(
+        new dom.window.CustomEvent("flopsInboxCowriterLayout", {
+          detail: {
+            conversationId: "conv-sse",
+            seq: 3,
+            layout: {
+              active_mode: "cobrowser",
+              cowriter: { doc_ids: ["doc1"], active_doc_id: "doc1" },
+              cobrowser: { open: true },
+            },
+          },
+        }),
+      );
+    });
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="real-panel-cowriter"]'),
+      "later SSE with active_mode=cobrowser MUST respect cobrowserLocallyCollapsed and keep CoWriter visible!",
+    );
+
+    // 3. Explicit user switch to Browser via Composer (+) works & keeps other modes switchable
+    assert.ok(latestComposerProps && typeof latestComposerProps.onOpenCobrowser === "function");
+    await act(async () => {
+      latestComposerProps.onOpenCobrowser();
+    });
+    assert.ok(latestCobrowserProps, "explicit Composer Browser entry mounts CobrowserPane");
+    assert.deepEqual(
+      latestCobrowserProps.activeLayoutModes,
+      ["cowriter", "cobrowser"],
+      "CoWriter stays switchable from Browser mode",
+    );
+    await act(async () => {
+      latestCobrowserProps.onSelectLayoutMode("cowriter");
+    });
+    assert.ok(latestCowriterProps, "switching back from Browser to CoWriter succeeds");
+
+    // 4. Chain B: when CoBrowser is locally collapsed and user closes last CoWriter doc,
+    //    pickFallbackLayoutMode MUST NOT land on locally-collapsed cobrowser zombie state.
+    await act(async () => {
+      latestCowriterProps.onSelectLayoutMode("cobrowser");
+    });
+    await act(async () => {
+      latestCobrowserProps.onLocalCollapseEmpty({ fallbackMode: "cowriter" });
+    });
+    assert.ok(latestCowriterProps);
+    await act(async () => {
+      latestCowriterProps.onCloseDoc("doc1");
+    });
+    assert.equal(dom.window.document.querySelector('[data-testid="real-panel-cowriter"]'), null);
+    assert.equal(dom.window.document.querySelector('[data-testid="real-panel-cobrowser"]'), null);
+
+    // Reclaiming the aux tab later restores CoBrowser cleanly
+    await act(async () => {
+      for (const cb of auxListeners) {
+        cb({
+          activateInMain: true,
+          reclaimedItems: [{ kind: "cobrowser", itemId: "w1", ownerConversationId: "conv-sse" }],
+        });
+      }
+    });
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="real-panel-cobrowser"]'),
+      "reclaiming aux tab restores CoBrowser locally after solo exit",
+    );
+
+    await act(async () => { root.unmount(); });
+  } finally {
+    try { await act(async () => { root.unmount(); }); } catch {}
+    try { dom.window.close(); } catch {}
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.Event = prevGlobals.Event;
+    globalThis.CustomEvent = prevGlobals.CustomEvent;
+    globalThis.getComputedStyle = prevGlobals.getComputedStyle;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});
+
+test("REAL CobrowserPane: never prematurely collapses during remote shared-tab or private-tab loading, stays open on explicit Browser switch when all tabs are in aux, and still auto-collapses on active drag-out", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const ReactDOM = require("react-dom");
+  const { createRoot } = require("react-dom/client");
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const cache = new Map();
+  const loadRealModule = (relPath, customRequire) => {
+    const abs = path.resolve(repoRoot, relPath);
+    let code = cache.get(abs);
+    if (!code) {
+      const src = fs.readFileSync(abs, "utf8");
+      code = babel.transformSync(src, {
+        filename: abs,
+        presets: [
+          ["@babel/preset-react", { runtime: "classic" }],
+          ["@babel/preset-env", { targets: { node: "current" }, modules: "commonjs" }],
+        ],
+      }).code;
+      cache.set(abs, code);
+    }
+    const mod = { exports: {} };
+    new Function("require", "module", "exports", code)(customRequire, mod, mod.exports);
+    return mod.exports;
+  };
+
+  const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+    url: "http://localhost/",
+  });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Element = dom.window.Element;
+  globalThis.Node = dom.window.Node;
+  globalThis.Event = dom.window.Event;
+  globalThis.CustomEvent = dom.window.CustomEvent;
+  globalThis.getComputedStyle = dom.window.getComputedStyle;
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+  globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+  globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+
+  const StubComp = () => null;
+  const IconComp = () => React.createElement("span");
+  const noop = () => {};
+
+  // Wire real modules needed by CobrowserPane
+  const workspaceFlatTabs = loadRealModule("src/utils/workspaceFlatTabs.js", () => ({}));
+  const sidebarModes = loadRealModule("src/components/sidebarModes.js", (id) => {
+    if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.includes("workspaceFlatTabs")) return workspaceFlatTabs;
+    return {};
+  });
+  const SidebarModeSwitcher = loadRealModule("src/components/SidebarModeSwitcher.jsx", (id) => {
+    if (id === "react") return React;
+    if (id.includes("sidebarModes")) return sidebarModes;
+    return {};
+  });
+  const LeftPaneModeMenu = loadRealModule("src/components/LeftPaneModeMenu.jsx", (id) => {
+    if (id === "react") return React;
+    if (id === "react-dom") return ReactDOM;
+    if (id.includes("sidebarModes")) return sidebarModes;
+    if (id.includes("escClaimRegistry")) return { useEscClaim: noop };
+    if (id.includes("browserOcclusionRegistry")) return { useBrowserOcclusionClaim: noop };
+    if (id.includes("ModeSwitchIcon")) return { __esModule: true, default: IconComp };
+    return {};
+  });
+  const LeftPaneLeadControls = loadRealModule("src/components/LeftPaneLeadControls.jsx", (id) => {
+    if (id === "react") return React;
+    if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.includes("LeftPaneModeMenu")) return LeftPaneModeMenu;
+    if (id.includes("SidebarModeSwitcher")) return SidebarModeSwitcher;
+    return {};
+  });
+  const auxTabDisplayFilter = loadRealModule("src/components/auxTabDisplayFilter.mjs", () => ({}));
+  const sharedTabLogic = loadRealModule("src/components/sharedTabLogic.mjs", () => ({}));
+  const cobrowserRouting = loadRealModule("src/lib/cobrowserRouting.js", () => ({}));
+  const cobrowserTabSwitch = loadRealModule("src/utils/cobrowserTabSwitch.mjs", () => ({}));
+  const cobrowserLocalNewtabs = loadRealModule("src/lib/cobrowserLocalNewtabs.js", () => ({}));
+  const cobrowserNavProjection = loadRealModule("main/cobrowserNavigationProjection.js", () => ({}));
+  const cobrowserTabOrder = loadRealModule("main/cobrowserTabOrder.js", () => ({}));
+  const cobrowserSelectionRestore = loadRealModule("main/cobrowserSelectionRestore.js", () => ({}));
+  const cobrowserChromeShared = loadRealModule("src/components/CobrowserChromeShared.jsx", (id) => {
+    if (id === "react") return React;
+    if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.includes("CobrowserTabIcon")) return { __esModule: true, default: IconComp };
+    return {};
+  });
+  const useBrowserAddress = loadRealModule("src/lib/useBrowserAddress.js", (id) => {
+    if (id === "react") return React;
+    if (id.includes("cobrowserNavigationProjection")) return cobrowserNavProjection;
+    return {};
+  });
+  const cobrowserPrivateMod = loadRealModule("src/components/CobrowserPrivatePane.jsx", (id) => {
+    if (id === "react") return React;
+    if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.includes("nativeViewportVisibility")) return { useNativeViewportPresence: () => ({ onScreen: true, occluded: false, rectKey: "1" }) };
+    if (id.includes("browserOcclusionRegistry")) return { useIsBrowserOccluded: () => false };
+    if (id.includes("useBrowserAddress")) return useBrowserAddress;
+    if (id.includes("useBrowserTabEdgeFade")) return { __esModule: true, default: noop };
+    if (id.includes("LeftPaneLeadControls")) return LeftPaneLeadControls;
+    if (id.includes("MinimizeWorkspaceButton")) return { __esModule: true, default: () => React.createElement("button", { "data-testid": "min-btn" }) };
+    if (id.includes("CobrowserNavigationStatus")) return { __esModule: true, default: StubComp, hasNavigationStatus: () => false, CobrowserNavigationNotice: StubComp };
+    return { __esModule: true, default: StubComp };
+  });
+
+  const cobrowserMod = loadRealModule("src/components/CobrowserPane.jsx", (id) => {
+    if (id === "react") return React;
+    if (id === "react-dom") return ReactDOM;
+    if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.endsWith(".css")) return {};
+    if (id.includes("auxTabDisplayFilter")) return auxTabDisplayFilter;
+    if (id.includes("sharedTabLogic")) return sharedTabLogic;
+    if (id.includes("cobrowserRouting")) return cobrowserRouting;
+    if (id.includes("cobrowserTabSwitch")) return cobrowserTabSwitch;
+    if (id.includes("cobrowserLocalNewtabs")) return cobrowserLocalNewtabs;
+    if (id.includes("cobrowserNavigationProjection")) return cobrowserNavProjection;
+    if (id.includes("cobrowserTabOrder")) return cobrowserTabOrder;
+    if (id.includes("cobrowserSelectionRestore")) return cobrowserSelectionRestore;
+    if (id.includes("CobrowserChromeShared")) return cobrowserChromeShared;
+    if (id.includes("CobrowserPrivatePane")) return cobrowserPrivateMod;
+    if (id.includes("LeftPaneLeadControls")) return LeftPaneLeadControls;
+    if (id.includes("useBrowserAddress")) return useBrowserAddress;
+    if (id.includes("MinimizeWorkspaceButton")) return { __esModule: true, default: () => React.createElement("button", { "data-testid": "min-btn" }) };
+    if (id.includes("cobrowserZoom")) return { ZOOM_LADDER: [0.5, 1, 2], ZOOM_DEFAULT: 1, nextZoom: (z) => z, normalizeZoom: (z) => z || 1 };
+    if (id.includes("cobrowserDialogPresentation")) return { dialogForCard: () => null };
+    if (id.includes("CobrowserNavigationStatus")) return { __esModule: true, default: StubComp, hasNavigationStatus: () => false, CobrowserNavigationNotice: StubComp };
+    if (id.includes("cobrowserWebApiGrants")) return { webApiGranted: () => false, webApiGrantSelection: () => "once" };
+    if (id.includes("cobrowserSharedNavigation")) return { isSensitiveCallbackUrl: () => false };
+    if (id.includes("cobrowserReload")) return { dispatchCobrowserReload: async () => ({ ok: true }) };
+    if (id.includes("cobrowserInternalTabs")) return { closeInternalTab: () => ({ tabs: [], nextActiveId: null }), isSafeHttpUrl: () => true, openOrReuseInternalTab: () => ({ tab: null, tabs: [], activeId: null }), parseInternalTabUrl: () => null };
+    if (id.includes("CobrowserRelayStats")) return { __esModule: true, default: StubComp, createRelayStats: () => ({}), recordRelayFrame: noop, measureRelayRequest: async (fn) => fn() };
+    if (id.includes("cobrowserVideo")) return { supportsRelayVp9: () => false, createRelayVideoDecoder: () => null };
+    if (id.includes("cocoderFs")) return { cocoderListDevices: async () => [{ deviceId: "dev1", name: "Mac", online: true, capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"] }], cocoderStatFile: async () => ({ exists: false }), isPathWithinRoot: () => false, pathDirname: (p) => p };
+    if (id.includes("chatRefs")) return { truncateMentionTitle: (s) => String(s || "") };
+    if (id.includes("escClaimRegistry")) return { useEscClaim: noop };
+    if (id.includes("browserOcclusionRegistry")) return { useBrowserOcclusionClaim: noop, useIsBrowserOccluded: () => false, isBrowserOccluded: () => false };
+    if (id.includes("localSettings")) return { lsGet: () => null, lsSet: noop, LS_KEYS: {} };
+    if (id.includes("nativeViewportVisibility")) return { useNativeViewportPresence: () => ({ onScreen: true, occluded: false, rectKey: "1" }), useViewportSurfacePresence: () => ({ onScreen: true, rect: { x: 0, y: 0, width: 400, height: 300 } }), probeAnchor: () => ({ onScreen: true, rect: { x: 0, y: 0, width: 400, height: 300 } }), probeSurfaceVisible: () => ({ onScreen: true, rect: { x: 0, y: 0, width: 400, height: 300 } }) };
+    if (id.includes("CocoderPorts")) return { CocoderPortIndicator: StubComp, openPortForwardDialog: noop };
+    if (id.includes("flops-chat-ui")) return { TAB_DRAG_MIMES: { BROWSER: "application/x-flops-browser-tab" }, applyTabReorder: (x) => x, computeTabReorderSlot: () => null, tabDragSession: { startSession: () => 1, endSession: noop, cancelSession: noop, setReorderTarget: noop, getVisibleReorderTarget: () => null, commitReorder: noop } };
+    if (id.includes("cobrowserAuxDragGuard")) return { createCobrowserAuxDragGuard: () => ({ start: () => 1, markTabSessionEnded: noop, finishOnDragEnd: async () => ({ action: "noop" }), cancelCurrent: noop }) };
+    if (id.includes("useBrowserTabEdgeFade")) return { __esModule: true, default: noop };
+    return { __esModule: true, default: StubComp };
+  });
+
+  const CobrowserPane = cobrowserMod.default;
+  const session = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1" };
+
+  const mountPaneHarness = ({
+    conversationId,
+    initialPlacements = {},
+    deferAuxGetState = false,
+    deferSharedTabs = false,
+    sharedTabsPayload = [],
+    windowsPayload = [],
+    initialLiveTabs = [],
+    privateBridge = null,
+  }) => {
+    const auxStateListeners = new Set();
+    const browserStateListeners = new Set();
+    const visibleCalls = [];
+    const collapseCalls = [];
+    const modeSelectCalls = [];
+    let resolveAuxGetState = null;
+    let resolveSharedTabs = null;
+
+    dom.window.cobrowserPrivate = privateBridge;
+    dom.window.flopsCore = {
+      browser: {
+        command: async (cmd) => {
+          if (cmd === "get_state") return { ok: true, result: { ok: true, tabs: initialLiveTabs, activeId: initialLiveTabs[0]?.id || null } };
+          if (cmd === "bookmarks.list") return { ok: true, result: { bookmarks: [] } };
+          return { ok: true, result: { ok: true } };
+        },
+        setVisible: async (v, cid, owner, reason) => {
+          visibleCalls.push({ visible: v, cid, owner, reason });
+          return { ok: true };
+        },
+        setBounds: async () => ({ ok: true }),
+        identify: noop,
+        attachUI: noop,
+        detachUI: noop,
+        onState: (cb) => { browserStateListeners.add(cb); return () => browserStateListeners.delete(cb); },
+        onZoom: () => noop,
+        onActivity: () => noop,
+        onBookmarksChanged: () => noop,
+        onBookmarkOpened: () => noop,
+        onWebAuthnWaiting: () => noop,
+        getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+      },
+      auxWorkspace: {
+        getState: () => {
+          const payload = { ok: true, state: { placements: initialPlacements, auxWindows: [] } };
+          if (deferAuxGetState) {
+            return new Promise((resolve) => { resolveAuxGetState = () => resolve(payload); });
+          }
+          return Promise.resolve(payload);
+        },
+        onGlobalState: (cb) => { auxStateListeners.add(cb); return () => auxStateListeners.delete(cb); },
+        onDragState: () => noop,
+      },
+    };
+
+    globalThis.fetch = async (url) => {
+      const s = String(url || "");
+      if (s.includes("/api/cobrowser/shared_tabs")) {
+        const resObj = {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shared_tabs: sharedTabsPayload,
+            shared_selection: { shared_tab_id: sharedTabsPayload[0]?.shared_tab_id || "", revision: 1 },
+            shared_order_revision: 1,
+          }),
+        };
+        if (deferSharedTabs) {
+          return new Promise((resolve) => { resolveSharedTabs = () => resolve(resObj); });
+        }
+        return resObj;
+      }
+      if (s.includes("/api/cobrowser/windows")) {
+        return { ok: true, status: 200, json: async () => ({ windows: windowsPayload }) };
+      }
+      if (s.includes("/api/cobrowser/exec")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: { ok: true, tabs: initialLiveTabs, activeId: initialLiveTabs[0]?.id || null } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const root = createRoot(dom.window.document.getElementById("root"));
+    const mount = async () => {
+      await act(async () => {
+        root.render(
+          React.createElement(CobrowserPane, {
+            conversationId,
+            layoutMode: "cobrowser",
+            onSelectLayoutMode: (m) => modeSelectCalls.push(m),
+            onClosePane: noop,
+            onMinimizePane: noop,
+            activeLayoutModes: ["cowriter", "cobrowser"],
+            leadSwitcher: "capsule",
+            paneActive: true,
+            session,
+            onLocalCollapseEmpty: (arg) => collapseCalls.push(arg),
+          }),
+        );
+      });
+    };
+    const emitBrowserState = async (tabs, activeId = null) => {
+      await act(async () => {
+        for (const cb of browserStateListeners) {
+          cb({ groupKey: conversationId, tabs, activeId });
+        }
+      });
+    };
+    const emitAuxGlobalState = async (placements) => {
+      await act(async () => {
+        for (const cb of auxStateListeners) {
+          cb({ placements, auxWindows: Object.keys(placements).length ? [{ auxWindowId: "aux-1" }] : [] });
+        }
+      });
+    };
+    const flush = async (ms = 25) => {
+      await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+    };
+    const unmount = async () => {
+      await act(async () => { root.unmount(); });
+    };
+
+    return {
+      mount,
+      unmount,
+      flush,
+      emitBrowserState,
+      emitAuxGlobalState,
+      resolveAuxGetState: () => resolveAuxGetState?.(),
+      resolveSharedTabs: () => resolveSharedTabs?.(),
+      visibleCalls,
+      collapseCalls,
+      modeSelectCalls,
+    };
+  };
+
+  let activeHarness = null;
+  try {
+    // B1: Shared-page loading race — aux tab w1 arrives via local IPC BEFORE remote shared tab s2 returns via HTTP
+    {
+      const h = mountPaneHarness({
+        conversationId: "conv-b1-race",
+        initialPlacements: { "cobrowser:w1": { kind: "cobrowser", itemId: "w1", hostWindowId: "aux-1", ownerConversationId: "conv-b1-race" } },
+        deferSharedTabs: true,
+        sharedTabsPayload: [
+          { shared_tab_id: "s1", generation: 1, title: "Aux Local Tab", canonical_url: "https://aux.test", instances: [{ device_id: "dev1", instance_id: "i1" }] },
+          { shared_tab_id: "s2", generation: 1, title: "Remote Peer Shared Tab", canonical_url: "https://remote.test", instances: [{ device_id: "dev2", instance_id: "i2" }] },
+        ],
+        initialLiveTabs: [{ id: "w1", sharedTabId: "s1", url: "https://aux.test", title: "Aux Local Tab" }],
+      });
+      activeHarness = h;
+      await h.mount();
+      await h.emitBrowserState([{ id: "w1", sharedTabId: "s1", url: "https://aux.test", title: "Aux Local Tab" }], "w1");
+      await h.flush(30);
+      assert.equal(h.collapseCalls.length, 0, "B1: MUST NOT collapse while remote shared_tabs HTTP request is still in-flight!");
+
+      await act(async () => { h.resolveSharedTabs(); });
+      await h.flush(30);
+      assert.equal(h.collapseCalls.length, 0, "B1: remote shared tab keeps main CoBrowser open after fetch resolves");
+      const text = dom.window.document.body.textContent || "";
+      assert.ok(text.includes("Remote Peer Shared Tab"), "B1: remote shared tab renders in main tab strip");
+      assert.equal(text.includes("Aux Local Tab"), false, "B1: aux-hosted local tab stays hidden in main");
+      await h.unmount();
+      activeHarness = null;
+    }
+
+    // B2: Cold-mount explicit switch to Browser when ALL tabs are ALREADY in aux (even if browser.onState fires BEFORE auxWorkspace.getState!)
+    {
+      const h = mountPaneHarness({
+        conversationId: "conv-b2-cold",
+        initialPlacements: { "cobrowser:w1": { kind: "cobrowser", itemId: "w1", hostWindowId: "aux-1", ownerConversationId: "conv-b2-cold" } },
+        deferAuxGetState: true,
+        sharedTabsPayload: [
+          { shared_tab_id: "s1", generation: 1, title: "Aux Only Tab", canonical_url: "https://aux-only.test", instances: [{ device_id: "dev1", instance_id: "i1" }] },
+        ],
+        initialLiveTabs: [{ id: "w1", sharedTabId: "s1", url: "https://aux-only.test", title: "Aux Only Tab" }],
+      });
+      activeHarness = h;
+      await h.mount();
+      // browser.onState delivers w1 BEFORE auxWorkspace.getState() resolves!
+      await h.emitBrowserState([{ id: "w1", sharedTabId: "s1", url: "https://aux-only.test", title: "Aux Only Tab" }], "w1");
+      await h.flush(20);
+      await act(async () => { h.resolveAuxGetState(); });
+      await h.flush(40);
+      assert.equal(
+        h.collapseCalls.length,
+        0,
+        "B2: explicit cold-mount into Browser while all tabs are already in aux MUST NOT auto-collapse even when browser:state precedes auxWorkspace.getState!",
+      );
+      const cowriterModeBtn = dom.window.document.querySelector('[data-workspace-mode="cowriter"]');
+      assert.ok(cowriterModeBtn, "B2: mode switcher stays rendered so user can switch to other collaborative editors");
+      await act(async () => { cowriterModeBtn.click(); });
+      assert.deepEqual(h.modeSelectCalls, ["cowriter"], "B2: clicking CoWriter in mode switcher switches mode cleanly");
+      assert.ok(dom.window.document.querySelector(".browser-tab-new"), "B2: + new-tab button stays available");
+      assert.equal(
+        h.visibleCalls.some((c) => c.visible === true),
+        false,
+        "B2: aux-hosted tab's native WebContentsView is NEVER stolen back into main window",
+      );
+      await h.unmount();
+      activeHarness = null;
+    }
+
+    // B3: Active drag-out of the LAST visible main tab DOES cleanly auto-collapse to fallbackMode="cowriter"
+    {
+      const h = mountPaneHarness({
+        conversationId: "conv-b3-dragout",
+        initialPlacements: {},
+        sharedTabsPayload: [
+          { shared_tab_id: "s1", generation: 1, title: "Main Live Tab", canonical_url: "https://main.test", instances: [{ device_id: "dev1", instance_id: "i1" }] },
+        ],
+        initialLiveTabs: [{ id: "w1", sharedTabId: "s1", url: "https://main.test", title: "Main Live Tab" }],
+      });
+      activeHarness = h;
+      await h.mount();
+      await h.emitBrowserState([{ id: "w1", sharedTabId: "s1", url: "https://main.test", title: "Main Live Tab" }], "w1");
+      await h.flush(40);
+      assert.ok((dom.window.document.body.textContent || "").includes("Main Live Tab"), "B3: tab visibly rendered in main before drag-out");
+      assert.equal(h.collapseCalls.length, 0);
+
+      await h.emitAuxGlobalState({
+        "cobrowser:w1": { kind: "cobrowser", itemId: "w1", hostWindowId: "aux-1", ownerConversationId: "conv-b3-dragout" },
+      });
+      await h.flush(30);
+      assert.deepEqual(
+        h.collapseCalls,
+        [{ fallbackMode: "cowriter" }],
+        "B3: actively dragging the last main-visible tab to aux cleanly auto-collapses locally to CoWriter",
+      );
+      await h.unmount();
+      activeHarness = null;
+    }
+
+    // B4: Private-tab bind readiness race — dragging last ordinary tab while private group bind is still pending MUST NOT collapse when a private tab exists
+    {
+      let resolvePrivateBind = null;
+      const privateBridge = {
+        onState: () => noop,
+        command: (req) => {
+          if (req?.action === "bind") {
+            return new Promise((resolve) => {
+              resolvePrivateBind = () =>
+                resolve({
+                  ok: true,
+                  state: {
+                    conversationId: "conv-b4-priv",
+                    revision: 1,
+                    selected: false,
+                    tabs: [{ id: "priv-1", url: "https://private.test", title: "Private Tab" }],
+                    active: "priv-1",
+                    permissions: { requests: [], labels: {} },
+                  },
+                });
+            });
+          }
+          return Promise.resolve({ ok: true });
+        },
+      };
+      const h = mountPaneHarness({
+        conversationId: "conv-b4-priv",
+        initialPlacements: {},
+        sharedTabsPayload: [
+          { shared_tab_id: "s1", generation: 1, title: "Ordinary Tab", canonical_url: "https://ord.test", instances: [{ device_id: "dev1", instance_id: "i1" }] },
+        ],
+        initialLiveTabs: [{ id: "w1", sharedTabId: "s1", url: "https://ord.test", title: "Ordinary Tab" }],
+        privateBridge,
+      });
+      activeHarness = h;
+      await h.mount();
+      await h.emitBrowserState([{ id: "w1", sharedTabId: "s1", url: "https://ord.test", title: "Ordinary Tab" }], "w1");
+      await h.flush(30);
+      await h.emitAuxGlobalState({
+        "cobrowser:w1": { kind: "cobrowser", itemId: "w1", hostWindowId: "aux-1", ownerConversationId: "conv-b4-priv" },
+      });
+      await h.flush(30);
+      assert.equal(h.collapseCalls.length, 0, "B4: MUST NOT collapse while private group bind is still pending!");
+
+      await act(async () => { resolvePrivateBind(); });
+      await h.flush(30);
+      assert.equal(h.collapseCalls.length, 0, "B4: existing private tab keeps CoBrowser open after bind settles!");
+      await h.unmount();
+      activeHarness = null;
+    }
+  } finally {
+    if (activeHarness) {
+      try { await activeHarness.unmount(); } catch {}
+    }
+    try { dom.window.close(); } catch {}
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.Event = prevGlobals.Event;
+    globalThis.CustomEvent = prevGlobals.CustomEvent;
+    globalThis.getComputedStyle = prevGlobals.getComputedStyle;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});
