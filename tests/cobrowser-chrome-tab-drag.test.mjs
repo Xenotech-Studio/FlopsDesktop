@@ -1637,6 +1637,14 @@ test("Windows release exact-query timeout/crash NEVER falls back to stale move-t
     chk.destroy();
   }
 
+  // Windows helper header hygiene: NOMINMAX must precede <windows.h> so std::numeric_limits::min/max
+  // compiles cleanly under MSVC, and zero global input hooks / Raw Input APIs may ever be introduced!
+  const winCcSrc = fs.readFileSync(path.join(ROOT, "native", "window-hit-test", "windows.cc"), "utf8");
+  const nomIndex = winCcSrc.indexOf("#define NOMINMAX");
+  const winHIndex = winCcSrc.indexOf("#include <windows.h>");
+  assert.ok(nomIndex >= 0 && winHIndex > nomIndex, "native/window-hit-test/windows.cc defines NOMINMAX strictly before #include <windows.h>");
+  assert.equal(/\bSetWindowsHookEx[AW]?\b|\bRegisterRawInputDevices\b/.test(winCcSrc), false, "window-hit-test/windows.cc never installs keyboard/mouse hooks or Raw Input");
+
   mgr.destroyAll();
   winChecker.destroy();
 });
