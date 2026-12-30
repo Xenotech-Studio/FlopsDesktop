@@ -56,6 +56,7 @@ import {
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
 import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
+import { registerCobrowserShowDocHost } from "../lib/cobrowserShowDocBridge.js";
 
 let relayTimingSequence = 0;
 
@@ -4734,16 +4735,8 @@ function OrdinaryCobrowserPane({
     [onInsertRef],
   );
 
-  // 订阅主进程推来的选区引用（右键「引用选中文字给 AI」）。主进程按「正在看该窗口的对话」路由，
-  // 这里再按 conversationId 过滤，确保只落进本对话的 composer。
-  useEffect(() => {
-    if (!browser || typeof browser.onSelectionQuote !== "function") return undefined;
-    return browser.onSelectionQuote((payload) => {
-      if (!payload) return;
-      if (groupKeyOf(payload.conversationId) !== groupKeyOf(conversationId)) return;
-      insertSelectionRef(payload);
-    });
-  }, [browser, conversationId, insertSelectionRef]);
+  // 注：browser:selection-quote 已提升到 App 顶层（src/index.js）经 per-conversation composer 注册表直达，
+  // 不再依赖 CobrowserPane 挂载，确保主窗切 Cocoder/CoWriter/其他对话时辅窗右键引用也不丢失且不重复插入。
 
   const answerDialog = useCallback(async (accept, promptText, requestId) => {
     const result = await sendCmd("dialog.handle", { accept, promptText, requestId });
@@ -4759,10 +4752,11 @@ function OrdinaryCobrowserPane({
    *  两个"执行端"要分清：请求挂在**标签页所在**的那台（targetDeviceId，回执发回它）；路径解析在
    *  **用户选定**的那台（页面给了 deviceId 就默认它，否则默认与标签页同一台；卡上可改）。 */
   const showDocReq = useMemo(() => {
+    const isMainLocalTab = (x) => Boolean(x && x.pendingShowDocument && !auxPlacementForLocalId(x.id));
     const t =
-      (activeTab && activeTab.pendingShowDocument ? activeTab : tabs.find((x) => x && x.pendingShowDocument)) || null;
+      (activeTab && isMainLocalTab(activeTab) ? activeTab : tabs.find(isMainLocalTab)) || null;
     return t ? { tab: t, req: t.pendingShowDocument } : null;
-  }, [tabs, activeTab]);
+  }, [tabs, activeTab, auxPlacementForLocalId]);
   const showDocHandledRef = useRef("");
   const showDocRootsRef = useRef(cocoderRoots);
   showDocRootsRef.current = cocoderRoots;
@@ -4772,6 +4766,19 @@ function OrdinaryCobrowserPane({
   showDocDevicesRef.current = devices;
   const showDocTargetRef = useRef(targetDeviceId);
   showDocTargetRef.current = targetDeviceId;
+
+  // Register this conversation's onShowDocument host so aux-window approved showDocument requests
+  // can hand off cleanly to C1 while CobrowserPane is mounted.
+  useEffect(() => {
+    if (typeof onShowDocument !== "function") return undefined;
+    return registerCobrowserShowDocHost(myGroupKey, {
+      getRoots: () => showDocRootsRef.current || [],
+      getDevices: () => showDocDevicesRef.current || [],
+      getLocalDeviceId: () => localDeviceId,
+      resolvePath: (dev, p) => resolveShowDocPath(dev, p),
+      onShowDocument: (payload) => onShowDocumentRef.current?.(payload),
+    });
+  }, [myGroupKey, onShowDocument, localDeviceId]);
 
   /** showdoc.* 两条命令的出口：与其它命令一样先走中继（本机远端一视同仁）；**本机**且中继没成时退回
    *  Electron 直连 IPC（browser.command → 同一个 execCommand）。中继会没成的现实原因：本机执行端 python_core

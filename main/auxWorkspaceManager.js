@@ -70,6 +70,8 @@ function createAuxWorkspaceManager() {
   let nativeThemeHooked = false;
   let dragTimeoutHandle = null;
   let acceptedDropGraceHandle = null;
+  let relayRpcSeq = 0;
+  const pendingMainRelays = new Map(); // reqId -> { resolve, timer }
 
   function expectedStaticAuxShellPathname() {
     if (!deps?.appRoot) return "";
@@ -1215,6 +1217,48 @@ function createAuxWorkspaceManager() {
     if (restoredAny) deps?.browserView?.applyBounds?.();
   }
 
+  function requestMainWindowRelay(channel, payload, timeoutMs = 12000) {
+    const mw = getMainWindow();
+    if (!mw || mw.isDestroyed() || !mw.webContents || mw.webContents.isDestroyed()) {
+      return Promise.resolve({ success: false, reason: "unavailable" });
+    }
+    const reqId = `aux-rpc-${++relayRpcSeq}-${Date.now()}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingMainRelays.delete(reqId);
+        resolve({ success: false, reason: "unavailable" });
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      pendingMainRelays.set(reqId, { resolve, timer });
+      try {
+        mw.webContents.send(channel, { reqId, ...payload });
+      } catch (_e) {
+        clearTimeout(timer);
+        pendingMainRelays.delete(reqId);
+        resolve({ success: false, reason: "unavailable" });
+      }
+    });
+  }
+
+  function settleMainWindowRelay(reqId, result) {
+    const entry = pendingMainRelays.get(String(reqId || ""));
+    if (!entry) return false;
+    pendingMainRelays.delete(String(reqId || ""));
+    clearTimeout(entry.timer);
+    entry.resolve(result && typeof result === "object" ? result : { success: false, reason: "unavailable" });
+    return true;
+  }
+
+  function broadcastExternalWebApi(channel, byAuxMap) {
+    for (const [auxId, rec] of hostWindows.entries()) {
+      if (!rec.bw || rec.bw.isDestroyed() || !rec.ready) continue;
+      const list = byAuxMap instanceof Map ? byAuxMap.get(auxId) || [] : [];
+      try {
+        rec.bw.webContents.send(channel, list);
+      } catch (_e) {}
+    }
+  }
+
   const browserViewBridge = {
     getPresentation(wid) {
       const placement = state.getItemPlacement("cobrowser", wid);
@@ -1228,6 +1272,7 @@ function createAuxWorkspaceManager() {
         auxWindowId: auxId,
         hostWindow: rec.bw,
         bounds: rec.viewportBounds,
+        presented: Boolean(rec.visible && !rec.closing),
         visible: Boolean(rec.visible && rec.viewportBounds && !rec.closing),
         ownerConversationId: placement.ownerConversationId,
       };
@@ -1244,6 +1289,10 @@ function createAuxWorkspaceManager() {
     isTrustedHostWebContents(wc) {
       return isTrustedHostWebContents(wc);
     },
+    getAuxIdForWebContents(wc) {
+      return findAuxIdByWebContents(wc);
+    },
+    broadcastExternalWebApi,
     onAuxPopupCreated(openerWid, childWid, ownerConvId, { foreground = true } = {}) {
       const p = state.getItemPlacement("cobrowser", openerWid);
       if (!p) return;
@@ -1275,6 +1324,7 @@ function createAuxWorkspaceManager() {
             iconScopeEpoch: summary.iconScopeEpoch,
             iconDocSeq: summary.iconDocSeq,
             pendingDialog: summary.pendingDialog,
+            pendingShowDocument: summary.pendingShowDocument || null,
             navigationError: summary.navigationError || null,
             devtoolsOpen: summary.devtoolsOpen,
             live: true,
@@ -1668,6 +1718,134 @@ function createAuxWorkspaceManager() {
         broadcastDragState();
       }
       return { ok: true, deferred: false };
+    });
+
+    // Aux window -> main window authoritative external reference composer delivery.
+    // Never trusts renderer-supplied ref payloads: looks up the authoritative claimed ref in browserView.
+    ipcMain.handle("aux:deliver-external-reference", async (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { success: false, reason: "forbidden" };
+      const id = String(payload?.id || "").trim();
+      const conversationId = String(payload?.conversationId || "").trim();
+      if (!id || !conversationId) return { success: false, reason: "invalid_params" };
+      const pending = deps?.browserView?.getPendingExternalReference?.(id);
+      if (!pending || pending.conversationId !== conversationId) {
+        return { success: false, reason: "cancelled" };
+      }
+      const pres = browserViewBridge.getPresentation(pending.windowId);
+      if (!pres || !pres.presented || pres.auxWindowId !== auxId) {
+        return { success: false, reason: "forbidden" };
+      }
+      const ref = deps?.browserView?.getClaimedExternalReference?.(id, conversationId);
+      if (!ref) return { success: false, reason: "cancelled" };
+      return requestMainWindowRelay("aux:deliver-external-reference", {
+        conversationId,
+        windowId: pending.windowId,
+        ref,
+      });
+    });
+
+    ipcMain.on("aux:deliver-external-reference-result", (event, payload) => {
+      if (!isMainCaller(event)) return;
+      settleMainWindowRelay(payload?.reqId, payload?.result);
+    });
+
+    // Aux window showDocument prepare + decide (path resolution, grant check, and main-host execution).
+    ipcMain.handle("aux:showdoc-prepare", async (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const itemId = String(payload?.itemId || "").trim();
+      const placement = state.getItemPlacement("cobrowser", itemId);
+      if (!placement || placement.hostWindowId !== auxId) {
+        return { ok: false, error: "forbidden" };
+      }
+      const summary = deps?.browserView?.getAuxWindowSummary?.(itemId);
+      const req = summary?.pendingShowDocument || null;
+      if (!req || (payload?.requestId && req.requestId !== payload.requestId)) {
+        return { ok: false, error: "no_pending_showdoc" };
+      }
+      const granted = Boolean(deps?.browserView?.isWebApiGranted?.(req.origin, "showDocument"));
+      let resolved = null;
+      try {
+        resolved = await deps?.browserView?.execCommand?.(
+          "showdoc.resolve",
+          { path: req.path, roots: Array.isArray(payload?.roots) ? payload.roots : [] },
+          { origin: "user", conversationId: placement.ownerConversationId },
+        );
+      } catch (_e) {
+        resolved = null;
+      }
+      return {
+        ok: true,
+        granted,
+        req,
+        resolved,
+        ownerConversationId: placement.ownerConversationId,
+      };
+    });
+
+    ipcMain.handle("aux:showdoc-decide", async (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const itemId = String(payload?.itemId || "").trim();
+      const requestId = String(payload?.requestId || "").trim();
+      const placement = state.getItemPlacement("cobrowser", itemId);
+      if (!placement || placement.hostWindowId !== auxId || !requestId) {
+        return { ok: false, error: "forbidden" };
+      }
+      const summary = deps?.browserView?.getAuxWindowSummary?.(itemId);
+      const req = summary?.pendingShowDocument || null;
+      if (!req || req.requestId !== requestId) {
+        return { ok: false, error: "no_pending_showdoc" };
+      }
+      const accept = payload?.accept === true;
+      const alreadyGranted = Boolean(deps?.browserView?.isWebApiGranted?.(req.origin, "showDocument"));
+      const grantChoice = String(payload?.grant || "once");
+      if (!accept) {
+        await deps?.browserView?.execCommand?.(
+          "showdoc.answer",
+          { id: itemId, requestId, success: false, reason: "declined", expose: alreadyGranted },
+          { origin: "user", conversationId: placement.ownerConversationId },
+        );
+        sendAuxSnapshot(auxId);
+        return { ok: true, settled: true, success: false, reason: "declined" };
+      }
+      if (grantChoice === "showDocument" || grantChoice === "all-current") {
+        try {
+          deps?.browserView?.saveWebApiGrant?.(req.origin, grantChoice);
+        } catch (_e) {}
+      }
+      const expose = alreadyGranted || grantChoice === "showDocument" || grantChoice === "all-current";
+      const out = await requestMainWindowRelay(
+        "aux:deliver-showdoc",
+        {
+          conversationId: placement.ownerConversationId,
+          itemId,
+          requestId,
+          req,
+          expose,
+        },
+        15000,
+      );
+      await deps?.browserView?.execCommand?.(
+        "showdoc.answer",
+        {
+          id: itemId,
+          requestId,
+          success: out?.success === true,
+          reason: out?.reason || (out?.success ? "opened" : "unavailable"),
+          expose,
+          kind: out?.kind || null,
+        },
+        { origin: "user", conversationId: placement.ownerConversationId },
+      );
+      sendAuxSnapshot(auxId);
+      return { ok: true, settled: true, ...out };
+    });
+
+    ipcMain.on("aux:deliver-showdoc-result", (event, payload) => {
+      if (!isMainCaller(event)) return;
+      settleMainWindowRelay(payload?.reqId, payload?.result);
     });
   }
 

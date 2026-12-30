@@ -74,10 +74,24 @@ function createExternalReferenceRequests({ notify, grants, saveGrant, isCurrent,
     return { success: false, reason: 'forbidden' };
   }
   function abort(windowId, forget = false) {
-    for (const e of pending.values()) if (e.context.windowId === windowId) finish(e, { success: false, reason: 'cancelled' });
+    for (const e of [...pending.values()]) if (e.context.windowId === windowId) finish(e, { success: false, reason: 'cancelled' });
     for (const [key, e] of history) if (e.context.windowId === windowId) history.delete(key);
     if (forget) rates.delete(windowId);
   }
-  return { request, action, list, abort };
+  function cancelUnpresented() {
+    for (const e of [...pending.values()]) {
+      if (!isCurrent(e.context)) finish(e, { success: false, reason: 'cancelled' });
+    }
+  }
+  function getPendingById(id) {
+    const e = pending.get(id);
+    return e ? { ...e.public, claimed: Boolean(e.claimed) } : null;
+  }
+  function getClaimedRef(id, conversationId) {
+    const e = pending.get(id);
+    if (!e || !e.claimed || e.context.conversationId !== conversationId) return null;
+    return e.ref;
+  }
+  return { request, action, list, abort, cancelUnpresented, getPendingById, getClaimedRef };
 }
 module.exports = { createExternalReferenceRequests };

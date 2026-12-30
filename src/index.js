@@ -46,6 +46,10 @@ import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import { TopBarWidgetsProvider, TopBarWidgets } from "./flops-chat-ui";
 import { useEscClaim } from "./lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim } from "./lib/browserOcclusionRegistry.js";
+import { getComposerReferenceTarget } from "./flops-chat-ui/useComposerReferences.js";
+import { insertExternalReferenceIntoComposer } from "./utils/insertExternalReference.js";
+import { truncateMentionTitle } from "./utils/chatRefs.js";
+import { buildSelectionQuoteRef, getCobrowserShowDocHost } from "./lib/cobrowserShowDocBridge.js";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
@@ -2242,6 +2246,115 @@ function App() {
       setAuxIncomingReclaimDrag(null);
       setAuxIncomingDropOver(false);
     };
+  }, [coreApi]);
+
+  // App-level CoBrowser webpage -> conversation APIs:
+  // 1) Right-click "引用选中文字给 AI" (browser:selection-quote): routed strictly by payload.conversationId
+  //    via per-conversation composer registry, so it works even when CobrowserPane is unmounted (S4)
+  //    or main is on another conversation (S5), never leaking across conversations!
+  useEffect(() => {
+    const browserApi = coreApi?.browser;
+    if (!browserApi || typeof browserApi.onSelectionQuote !== "function") return undefined;
+    return browserApi.onSelectionQuote((payload) => {
+      const cid = String(payload?.conversationId || "").trim();
+      if (!cid || cid === "__global__") return;
+      const target = getComposerReferenceTarget(cid);
+      if (!target || typeof target.insertRef !== "function") return;
+      const ref = buildSelectionQuoteRef(payload, truncateMentionTitle);
+      if (ref) target.insertRef(ref);
+    });
+  }, [coreApi]);
+
+  // 2) Aux-window approved window.flops.insertReference delivery -> target conversation's composer
+  //    with full getConversationMeta encryption/lock verification (never touches active conversation if != owner!).
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onDeliverExternalReference !== "function") return undefined;
+    return auxApi.onDeliverExternalReference(async (payload) => {
+      const reqId = String(payload?.reqId || "").trim();
+      const cid = String(payload?.conversationId || "").trim();
+      const ref = payload?.ref;
+      if (!reqId) return;
+      const reply = (result) => auxApi.replyDeliverExternalReference?.(reqId, result);
+      if (!cid || cid === "__global__" || !ref) {
+        reply({ success: false, reason: "unavailable" });
+        return;
+      }
+      const target = getComposerReferenceTarget(cid);
+      if (!target) {
+        reply({ success: false, reason: "unavailable" });
+        return;
+      }
+      try {
+        const result = await insertExternalReferenceIntoComposer(ref, {
+          isCurrent: () => Boolean(getComposerReferenceTarget(cid)),
+          getConversation: () => coreApi.getConversationMeta(cid),
+          composer: target.composerRef,
+          records: target.recordsRef,
+          insertRef: target.insertRef,
+        });
+        reply(result);
+      } catch (_e) {
+        reply({ success: false, reason: "unavailable" });
+      }
+    });
+  }, [coreApi]);
+
+  // 3) Aux-window approved window.flops.showDocument delivery -> target conversation's registered host
+  //    (fails fast with unavailable instead of hanging 180s if target conversation's host is unmounted).
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onDeliverShowDocument !== "function") return undefined;
+    return auxApi.onDeliverShowDocument(async (payload) => {
+      const reqId = String(payload?.reqId || "").trim();
+      const cid = String(payload?.conversationId || "").trim();
+      const req = payload?.req;
+      if (!reqId) return;
+      const reply = (result) => auxApi.replyDeliverShowDocument?.(reqId, result);
+      if (!cid || cid === "__global__" || !req?.path) {
+        reply({ success: false, reason: "unavailable" });
+        return;
+      }
+      const host = getCobrowserShowDocHost(cid);
+      if (!host || typeof host.onShowDocument !== "function") {
+        reply({ success: false, reason: "unavailable" });
+        return;
+      }
+      try {
+        const localDev = host.getLocalDeviceId?.() || "";
+        const dev = req.deviceId || localDev;
+        const resolved = await host.resolvePath?.(dev, req.path);
+        if (!resolved || !resolved.exists) {
+          reply({ success: false, reason: "not-found" });
+          return;
+        }
+        if (resolved.kind !== "file" && resolved.kind !== "dir") {
+          reply({ success: false, reason: "unsupported-kind" });
+          return;
+        }
+        const inRoots = Boolean(resolved.matchedRoot);
+        const p = (inRoots ? resolved.openPath : "") || resolved.realPath || req.path;
+        const lastSlash = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+        const suggestDir = resolved.kind === "dir" ? p : lastSlash > 0 ? p.slice(0, lastSlash) : p;
+        const out = await host.onShowDocument({
+          deviceId: dev,
+          path: p,
+          realPath: resolved.realPath || "",
+          kind: resolved.kind,
+          selection: req.selection || null,
+          origin: req.origin,
+          inRoots,
+          suggestDir,
+        });
+        reply({
+          success: Boolean(out?.success),
+          reason: out?.reason || (out?.success ? "opened" : "declined"),
+          kind: out?.kind || resolved.kind,
+        });
+      } catch (_e) {
+        reply({ success: false, reason: "error" });
+      }
+    });
   }, [coreApi]);
 
   // 主/辅窗口当前对话双向联动（接收端不抢焦点、未聚焦时不提前清未读、消费单调 seq 防乱序）。

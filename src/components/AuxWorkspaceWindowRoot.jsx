@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { ArrowDownToLine, Code2 } from "lucide-react";
 import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
 import CobrowserDialog from "./CobrowserDialog.jsx";
+import ExternalReferenceCard from "./ExternalReferenceCard.jsx";
+import ExternalWaitCard from "./ExternalWaitCard.jsx";
 import "./AuxWorkspaceWindowRoot.css";
 
 function getInitialQueryParams() {
@@ -55,6 +57,20 @@ export default function AuxWorkspaceWindowRoot() {
   const [editingAddress, setEditingAddress] = useState(false);
   const [reloadPressed, setReloadPressed] = useState(false);
   const [draggingItemKey, setDraggingItemKey] = useState("");
+  const [externalRefBusy, setExternalRefBusy] = useState(false);
+  const [externalWaitBusy, setExternalWaitBusy] = useState(false);
+  const [showDocCard, setShowDocCard] = useState(null);
+  const showDocHandledRef = useRef("");
+
+  const auxWebApiBrowser = useMemo(() => {
+    if (!aux) return null;
+    return {
+      externalReferenceAction: (payload) => aux.externalReferenceAction?.(payload),
+      onExternalReferences: (cb) => aux.onExternalReferences?.(cb),
+      externalWaitAction: (payload) => aux.externalWaitAction?.(payload),
+      onExternalWaits: (cb) => aux.onExternalWaits?.(cb),
+    };
+  }, [aux]);
 
   const viewportRef = useRef(null);
   const noticeTimerRef = useRef(null);
@@ -193,6 +209,55 @@ export default function AuxWorkspaceWindowRoot() {
   const activeItem = useMemo(() => getActiveItem(auxState), [auxState]);
   const activeNavError = activeItem?.meta?.navigationError || null;
   const activeDialog = activeItem?.meta?.pendingDialog || null;
+  const activeShowDoc = activeItem?.meta?.pendingShowDocument || null;
+
+  // Orchestrate window.flops.showDocument right inside this aux window (never hides in main DOM!)
+  useEffect(() => {
+    if (!aux || !activeItem || !activeShowDoc?.requestId) {
+      showDocHandledRef.current = "";
+      setShowDocCard(null);
+      return;
+    }
+    const reqId = activeShowDoc.requestId;
+    if (showDocHandledRef.current === reqId) return;
+    showDocHandledRef.current = reqId;
+    let alive = true;
+    void (async () => {
+      const prep = await aux.prepareShowDocument?.({ itemId: activeItem.itemId, requestId: reqId }).catch(() => null);
+      if (!alive || !prep?.ok) return;
+      if (prep.granted) {
+        setShowDocCard({ itemId: activeItem.itemId, requestId: reqId, origin: prep.req.origin, path: prep.req.path, resolved: prep.resolved, phase: "host", grant: "granted" });
+        await aux.decideShowDocument?.({ itemId: activeItem.itemId, requestId: reqId, accept: true, grant: "granted" }).catch(() => null);
+        if (alive) setShowDocCard((c) => (c && c.requestId === reqId ? null : c));
+        return;
+      }
+      setShowDocCard({
+        itemId: activeItem.itemId,
+        requestId: reqId,
+        origin: prep.req.origin,
+        path: prep.req.path,
+        resolved: prep.resolved,
+        phase: "ask",
+        grant: "once",
+        busy: false,
+      });
+    })();
+    return () => { alive = false; };
+  }, [aux, activeItem?.itemId, activeShowDoc?.requestId]);
+
+  const handleAuxExternalRefInsert = useCallback(
+    async (_ref, isCurrent, req) => {
+      if (!aux || !req?.id || !req?.conversationId || !isCurrent()) {
+        return { success: false, reason: "cancelled" };
+      }
+      const res = await aux.deliverExternalReference?.({
+        id: req.id,
+        conversationId: req.conversationId,
+      });
+      return res && typeof res === "object" ? res : { success: false, reason: "unavailable" };
+    },
+    [aux],
+  );
 
   // Keep address bar synchronized when user is not editing
   useEffect(() => {
@@ -212,7 +277,8 @@ export default function AuxWorkspaceWindowRoot() {
     }
   }, [auxState, activeItem]);
 
-  // Sync native WebContentsView bounds — yields automatically during drop overlay, dialog, error, or empty state!
+  // Sync native WebContentsView bounds — yields automatically during drop overlay, dialog,
+  // external web API confirmation cards, error, or empty state!
   const syncViewportBounds = useCallback(() => {
     if (!aux || !auxState) return;
     const hasNativePage = Boolean(
@@ -221,7 +287,10 @@ export default function AuxWorkspaceWindowRoot() {
       activeItem.kind === "cobrowser" &&
       auxState.displayMode === "active" &&
       !activeDialog &&
-      !activeNavError,
+      !activeNavError &&
+      !externalRefBusy &&
+      !externalWaitBusy &&
+      !showDocCard,
     );
     if (!hasNativePage) {
       void aux.setViewportBounds?.(null);
@@ -240,7 +309,7 @@ export default function AuxWorkspaceWindowRoot() {
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     });
-  }, [aux, auxState, externalDrag, activeItem, activeDialog, activeNavError]);
+  }, [aux, auxState, externalDrag, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard]);
 
   useLayoutEffect(() => {
     syncViewportBounds();
@@ -692,6 +761,92 @@ export default function AuxWorkspaceWindowRoot() {
               onAnswer={handleDialogAnswer}
               active
             />
+          ) : null}
+
+          {auxWebApiBrowser ? (
+            <>
+              <ExternalReferenceCard
+                browser={auxWebApiBrowser}
+                conversationId={activeItem?.ownerConversationId || ""}
+                windowId={activeItem?.itemId || ""}
+                active={Boolean(activeItem && auxState?.displayMode === "active" && !externalDrag)}
+                blocked={Boolean(activeDialog || showDocCard)}
+                onInsert={handleAuxExternalRefInsert}
+                onBusy={setExternalRefBusy}
+              />
+              <ExternalWaitCard
+                browser={auxWebApiBrowser}
+                conversationId={activeItem?.ownerConversationId || ""}
+                windowId={activeItem?.itemId || ""}
+                active={Boolean(activeItem && auxState?.displayMode === "active" && !externalDrag)}
+                blocked={Boolean(activeDialog || showDocCard || externalRefBusy)}
+                onBusy={setExternalWaitBusy}
+              />
+            </>
+          ) : null}
+
+          {showDocCard && showDocCard.phase === "ask" ? (
+            <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true" aria-label="网页请求打开本地路径">
+              <div className="cobrowser-jsdialog-card cobrowser-showdoc-card" tabIndex={-1}>
+                <div className="cobrowser-jsdialog-title">网页请求在 Cocoder 中打开本地路径</div>
+                <p className="cobrowser-jsdialog-msg cobrowser-showdoc-path" title={showDocCard.path}>
+                  {showDocCard.path}
+                </p>
+                <p className="cobrowser-showdoc-status">
+                  {showDocCard.resolved?.exists
+                    ? `目标${showDocCard.resolved.kind === "dir" ? "目录" : "文件"}存在于本机`
+                    : "路径不存在或暂无法访问"}
+                </p>
+                <label className="cobrowser-showdoc-row">
+                  <span>授权</span>
+                  <select
+                    value={showDocCard.grant}
+                    disabled={Boolean(showDocCard.busy)}
+                    onChange={(e) => setShowDocCard((c) => (c ? { ...c, grant: e.target.value } : c))}
+                  >
+                    <option value="once">仅本次</option>
+                    <option value="showDocument">永远允许此站点打开本地路径</option>
+                    <option value="all-current">永远允许当前全部操作（打开路径、插入引用；不含未来新增）</option>
+                  </select>
+                </label>
+                <div className="cobrowser-jsdialog-actions">
+                  <button
+                    type="button"
+                    className="cobrowser-jsdialog-btn"
+                    disabled={Boolean(showDocCard.busy)}
+                    onClick={() => {
+                      const cur = showDocCard;
+                      setShowDocCard((c) => (c ? { ...c, busy: true } : c));
+                      void aux?.decideShowDocument?.({ itemId: cur.itemId, requestId: cur.requestId, accept: false }).finally(() => {
+                        setShowDocCard((c) => (c && c.requestId === cur.requestId ? null : c));
+                      });
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary"
+                    disabled={Boolean(showDocCard.busy || !showDocCard.resolved?.exists)}
+                    onClick={() => {
+                      const cur = showDocCard;
+                      setShowDocCard((c) => (c ? { ...c, busy: true, phase: "host" } : c));
+                      void aux?.decideShowDocument?.({
+                        itemId: cur.itemId,
+                        requestId: cur.requestId,
+                        accept: true,
+                        grant: cur.grant,
+                      }).finally(() => {
+                        setShowDocCard((c) => (c && c.requestId === cur.requestId ? null : c));
+                      });
+                    }}
+                  >
+                    打开
+                  </button>
+                </div>
+                <p className="cobrowser-jsdialog-hint">来自 {showDocCard.origin} 的请求</p>
+              </div>
+            </div>
           ) : null}
         </div>
       </aside>

@@ -64,7 +64,7 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
         return;
       }
       const result = isCurrent() && typeof live.current?.onInsert === 'function'
-        ? await live.current.onInsert(claimed.ref, isCurrent)
+        ? await live.current.onInsert(claimed.ref, isCurrent, req)
         : { success: false, reason: 'cancelled' };
       await act(req, 'complete', result);
     } catch (_) { await act(req, 'complete', { success: false, reason: 'unavailable' }); }

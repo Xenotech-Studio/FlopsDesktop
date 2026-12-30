@@ -400,10 +400,28 @@ function ensurePasswordManager() {
 }
 const { createExternalReferenceRequests } = require("./externalReferenceRequests");
 const { webApiGrantSelection } = require("./cobrowserWebApiGrants");
+function dispatchExternalWebApiLists(mainChannel, auxChannel, requests) {
+  const mainList = [];
+  const byAux = new Map();
+  for (const r of Array.isArray(requests) ? requests : []) {
+    if (!r) continue;
+    if (isAuxHosted(r.windowId)) {
+      const pres = getAuxPresentation(r.windowId);
+      if (pres && pres.presented && pres.auxWindowId) {
+        if (!byAux.has(pres.auxWindowId)) byAux.set(pres.auxWindowId, []);
+        byAux.get(pres.auxWindowId).push(r);
+      }
+    } else {
+      mainList.push(r);
+    }
+  }
+  const wc = getMainWindow()?.webContents;
+  try { if (wc && !wc.isDestroyed()) wc.send(mainChannel, mainList); } catch (_) {}
+  try { auxHostBridge?.broadcastExternalWebApi?.(auxChannel, byAux); } catch (_) {}
+}
 const externalRequests = createExternalReferenceRequests({
   notify: (requests) => {
-    const wc = getMainWindow()?.webContents;
-    try { if (wc && !wc.isDestroyed()) wc.send("browser:externalReferences", requests); } catch (_) {}
+    dispatchExternalWebApiLists("browser:externalReferences", "aux:external-references", requests);
   },
   grants: (origin) => settings.webApiGranted(settings.readWindowCloseSetting().cobrowserWebApiGrants, origin, "insertReference"),
   saveGrant: (origin) => settings.writeWindowCloseSetting({ cobrowserWebApiGrants: settings.normalizeWebApiGrants([
@@ -412,8 +430,16 @@ const externalRequests = createExternalReferenceRequests({
   ]) }),
   isCurrent: (context) => {
     const win = windows.get(context.windowId);
-    return !!win && !win.view.webContents.isDestroyed() && win._navSeq === context.documentId
+    const docOk = !!win && !win.view.webContents.isDestroyed() && win._navSeq === context.documentId
       && win.view.webContents.mainFrame.url === context.documentUrl;
+    if (!docOk) return false;
+    if (isAuxHosted(context.windowId)) {
+      const auxPres = getAuxPresentation(context.windowId);
+      if (!auxPres || !auxPres.presented) return false;
+      const ownerCid = groupKeyOf(auxPres.ownerConversationId || win.ownerConversationId);
+      return !!ownerCid && ownerCid !== GLOBAL_GROUP && ownerCid === context.conversationId;
+    }
+    return true;
   },
 });
 // Consent is per request. Follow-up IPC is independently bound to the approved document.
@@ -527,13 +553,13 @@ const externalWaits = createExternalWaitRequests({
     return 'encrypted-unavailable';
   },
   notify: (requests) => {
-    const wc = getMainWindow()?.webContents;
-    try { if (wc && !wc.isDestroyed()) wc.send("browser:externalWaits", requests); } catch (_) {}
+    dispatchExternalWebApiLists("browser:externalWaits", "aux:external-waits", requests);
   },
   isCurrent: context => {
     if (!isWaitDocumentCurrent(context)) return false;
-    const auxPres = getAuxPresentation(context.windowId);
-    if (auxPres && auxPres.visible) {
+    if (isAuxHosted(context.windowId)) {
+      const auxPres = getAuxPresentation(context.windowId);
+      if (!auxPres || !auxPres.presented) return false;
       const win = getWindow(context.windowId);
       const ownerCid = win ? groupKeyOf(auxPres.ownerConversationId || win.ownerConversationId) : null;
       return !!ownerCid && ownerCid !== GLOBAL_GROUP && ownerCid === context.conversationId;
@@ -965,6 +991,7 @@ function getAuxWindowSummary(rawWid) {
     iconScopeEpoch: win._iconScopeEpoch || 0,
     iconDocSeq: win._iconDocGen || 0,
     pendingDialog: win.pendingDialog || null,
+    pendingShowDocument: win.pendingShowDocument || null,
     navigationError: navError,
     devtoolsOpen: isWindowDevToolsOpen(win),
     live: true,
@@ -3627,7 +3654,7 @@ function presentingConvForWindow(wid) {
 }
 
 function releasePresentedPlayback(win) {
-  if (!presentingConvForWindow(win.id) && !win._frameStream) return;
+  if (!presentingConvForWindow(win.id) && !getAuxPresentation(win.id)?.presented && !win._frameStream) return;
   try {
     for (const frame of win.view.webContents.mainFrame.framesInSubtree) {
       void frame.executeJavaScript(RELEASE_PLAYBACK_JS).catch(() => {});
@@ -3647,14 +3674,15 @@ function presentingConvKeyForWindow(wid) {
 
 /**
  * Returns the conversation key that is actively presenting `wid` to the user —
- * either in `mainWindow` OR visibly presented in an auxiliary workspace window.
+ * either in `mainWindow` OR actively presented in a visible auxiliary workspace window
+ * (including while the aux window temporarily yields native view bounds for a confirmation card/dialog).
  * Keeps `presentingConvKeyForWindow` strictly main-window-only for main layout logic.
  */
 function activePresentedConvKeyForWindow(wid) {
   const mainCid = presentingConvKeyForWindow(wid);
   if (mainCid) return mainCid;
   const auxPres = getAuxPresentation(wid);
-  if (auxPres && auxPres.visible) {
+  if (auxPres && auxPres.presented) {
     const win = getWindow(wid);
     if (win) return groupKeyOf(auxPres.ownerConversationId || win.ownerConversationId);
   }
@@ -4758,6 +4786,7 @@ function observePresentationWindow() {
 function applyBounds() {
   observePresentationWindow();
   externalWaits.cancelUnpresented();
+  externalRequests.cancelUnpresented();
   if (passkeyManager && lastWebAuthnWaiting?.windowId && !presentingConvForWindow(lastWebAuthnWaiting.windowId) && !getAuxPresentation(lastWebAuthnWaiting.windowId)?.visible) {
     passkeyManager.cancelForWindowId(lastWebAuthnWaiting.windowId, "tab_switched");
   }
@@ -6510,7 +6539,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.ipc.on("browser:popupScripts", (event) => {
     const top = event.senderFrame === wc.mainFrame;
     const sources = [];
-    if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
+    if (!presentingConvForWindow(win.id) && !getAuxPresentation(win.id)?.presented && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
     // Discovery is public; method execution retains its own origin/scope checks.
     const webApi = top && !!originOfUrl(event.senderFrame.url);
     const zoomFactor = win._deviceEmulation
@@ -13201,17 +13230,56 @@ function registerIpcHandlers(ipcMain) {
   });
   ipcMain.handle("browser:heartbeatTask", (event, raw) => externalWaits.report("heartbeat", raw, waitIpcDocument(event)));
   ipcMain.handle("browser:finishTask", (event, raw) => externalWaits.report("complete", raw, waitIpcDocument(event)));
-  // Trusted desktop renderer only (the confirmation card).
+  // Trusted desktop renderer (mainWindow for main-hosted tabs; auxWindow STRICTLY for tabs presented in THAT aux window).
+  function authorizeExternalWebApiCaller(event, listFn, payload) {
+    if (!event?.sender || event.senderFrame !== event.sender.mainFrame) return { allowed: false };
+    const isMain = event.sender === getMainWindow()?.webContents;
+    if (isMain) {
+      if (payload?.action === "list") {
+        return { allowed: true, filterList: (items) => items.filter((r) => !isAuxHosted(r.windowId)) };
+      }
+      const target = listFn().find((r) => r.id === payload?.id);
+      if (target && isAuxHosted(target.windowId)) return { allowed: false };
+      return { allowed: true };
+    }
+    if (auxHostBridge?.isTrustedHostWebContents?.(event.sender)) {
+      const callerAuxId = auxHostBridge.getAuxIdForWebContents?.(event.sender) || "";
+      if (!callerAuxId) return { allowed: false };
+      const hostedHere = (wid) => {
+        const pres = getAuxPresentation(wid);
+        return Boolean(pres && pres.presented && pres.auxWindowId === callerAuxId);
+      };
+      if (payload?.action === "list") {
+        return { allowed: true, filterList: (items) => items.filter((r) => hostedHere(r.windowId)) };
+      }
+      const target = listFn().find((r) => r.id === payload?.id);
+      if (!target || !hostedHere(target.windowId)) return { allowed: false };
+      return { allowed: true };
+    }
+    return { allowed: false };
+  }
   ipcMain.handle("browser:externalWaitAction", (event, payload) => {
-    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { success: false, reason: "forbidden" };
-    try { return payload?.action === "list" ? externalWaits.list() : externalWaits.action(payload); }
-    catch (_) { return { success: false, reason: "unavailable" }; }
+    const auth = authorizeExternalWebApiCaller(event, () => externalWaits.list(), payload);
+    if (!auth.allowed) return { success: false, reason: "forbidden" };
+    try {
+      if (payload?.action === "list") {
+        const all = externalWaits.list();
+        return auth.filterList ? auth.filterList(all) : all;
+      }
+      return externalWaits.action(payload);
+    } catch (_) { return { success: false, reason: "unavailable" }; }
   });
   // Never expose host decisions through browser:command / executor relay / webpage preload.
   ipcMain.handle("browser:externalReferenceAction", (event, payload) => {
-    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { success: false, reason: "forbidden" };
-    try { return payload?.action === "list" ? externalRequests.list() : externalRequests.action(payload); }
-    catch (_) { return { success: false, reason: "unavailable" }; }
+    const auth = authorizeExternalWebApiCaller(event, () => externalRequests.list(), payload);
+    if (!auth.allowed) return { success: false, reason: "forbidden" };
+    try {
+      if (payload?.action === "list") {
+        const all = externalRequests.list();
+        return auth.filterList ? auth.filterList(all) : all;
+      }
+      return externalRequests.action(payload);
+    } catch (_) { return { success: false, reason: "unavailable" }; }
   });
   ipcMain.handle("browser:command", async (event, payload) => {
     const p = payload && typeof payload === "object" ? payload : {};
@@ -13614,5 +13682,18 @@ module.exports = {
   getAuxWindowSummary,
   isWindowAuxEligible,
   operateAuxWindow,
+  getClaimedExternalReference: (id, conversationId) => externalRequests.getClaimedRef(id, conversationId),
+  getPendingExternalReference: (id) => externalRequests.getPendingById(id),
+  getWebApiGrants: () => settings.readWindowCloseSetting().cobrowserWebApiGrants || [],
+  isWebApiGranted: (origin, scope) => settings.webApiGranted(settings.readWindowCloseSetting().cobrowserWebApiGrants, origin, scope),
+  saveWebApiGrant: (origin, scope) => {
+    const existing = settings.readWindowCloseSetting().cobrowserWebApiGrants || [];
+    const next = settings.normalizeWebApiGrants([
+      ...existing,
+      { origin, ...webApiGrantSelection(scope || "showDocument"), at: Date.now() },
+    ]);
+    settings.writeWindowCloseSetting({ cobrowserWebApiGrants: next });
+    return next;
+  },
   ...(memorySaverTestApi ? { __memorySaverTest: memorySaverTestApi } : {}),
 };

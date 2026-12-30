@@ -412,6 +412,8 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
       if (id === "lucide-react") return lucide;
       if (id.endsWith("CobrowserChromeShared.jsx")) return sharedMod.exports;
       if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
+      if (id.endsWith("ExternalReferenceCard.jsx")) return { __esModule: true, default: () => null };
+      if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith(".css")) return {};
       return require(id);
     },
@@ -471,5 +473,100 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
     globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+  }
+});
+
+test("useComposerReferences per-conversation registry isolates conv-A and conv-B without cross-conversation leak", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act, useRef } = React;
+  const { createRoot } = require("react-dom/client");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+
+  const abs = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/flops-chat-ui/useComposerReferences.js");
+  const code = babel.transformSync(fs.readFileSync(abs, "utf8"), {
+    filename: abs,
+    plugins: ["@babel/plugin-transform-modules-commonjs"],
+    babelrc: false,
+    configFile: false,
+  }).code;
+  const mod = { exports: {} };
+  new Function("require", "module", "exports", code)(
+    (id) => {
+      if (id === "react") return React;
+      if (id.endsWith("conversationReferences.js")) return {};
+      return require(id);
+    },
+    mod,
+    mod.exports,
+  );
+  const { useComposerReferences, getComposerReferenceTarget } = mod.exports;
+
+  const inserted = { "conv-A": [], "conv-B": [] };
+  function makePanel(cid) {
+    return function Panel() {
+      const recordsRef = useRef(new Map());
+      const composerRef = useRef({
+        beginRefPill(preview, hooks) {
+          return {
+            active: true,
+            resolve(full) {
+              hooks.onReady(full);
+              inserted[cid].push(full);
+              return true;
+            },
+            reject() {},
+          };
+        },
+        getRefKeys: () => [...recordsRef.current.keys()],
+        focus() {},
+      });
+      useComposerReferences({ composerRef, recordsRef, scope: cid, formatTitle: (s) => s });
+      return null;
+    };
+  }
+  const PanelA = makePanel("conv-A");
+  const PanelB = makePanel("conv-B");
+  const root = createRoot(dom.window.document.getElementById("root"));
+  try {
+    await act(async () => {
+      root.render(React.createElement(React.Fragment, null, React.createElement(PanelA), React.createElement(PanelB)));
+    });
+    const targetA = getComposerReferenceTarget("conv-A");
+    const targetB = getComposerReferenceTarget("conv-B");
+    assert.ok(targetA && targetB);
+    targetA.insertRef({ key: "ext:1", kind: "external_resource", title: "Spec A" });
+    assert.equal(inserted["conv-A"].length, 1);
+    assert.equal(inserted["conv-B"].length, 0, "conv-A insert must NEVER leak into conv-B");
+    assert.equal(targetA.recordsRef.current.has("ext:1"), true);
+    assert.equal(targetB.recordsRef.current.has("ext:1"), false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    assert.equal(getComposerReferenceTarget("conv-A"), null, "unmount cleans up registry cleanly");
+    assert.equal(getComposerReferenceTarget("conv-B"), null);
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
   }
 });

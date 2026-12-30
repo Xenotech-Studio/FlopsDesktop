@@ -17,6 +17,23 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   reclaimConversation: (conversationId, activateInMain = true) =>
     ipcRenderer.invoke("aux:reclaim-conversation", { conversationId, activateInMain }),
   iconAsset: (payload) => ipcRenderer.invoke("browser:iconAsset", payload),
+  externalWaitAction: (payload) => ipcRenderer.invoke("browser:externalWaitAction", payload),
+  onExternalWaits: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:external-waits", handler);
+    return () => ipcRenderer.removeListener("aux:external-waits", handler);
+  },
+  externalReferenceAction: (payload) => ipcRenderer.invoke("browser:externalReferenceAction", payload),
+  onExternalReferences: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:external-references", handler);
+    return () => ipcRenderer.removeListener("aux:external-references", handler);
+  },
+  deliverExternalReference: (payload) => ipcRenderer.invoke("aux:deliver-external-reference", payload),
+  prepareShowDocument: (payload) => ipcRenderer.invoke("aux:showdoc-prepare", payload),
+  decideShowDocument: (payload) => ipcRenderer.invoke("aux:showdoc-decide", payload),
   browserAction: (itemId, action, args = {}) =>
     ipcRenderer.invoke("aux:browser-action", { itemId, action, args }),
   dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),

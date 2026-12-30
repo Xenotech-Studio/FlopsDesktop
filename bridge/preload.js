@@ -339,6 +339,32 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.on("aux:drag-state", listener);
       return () => ipcRenderer.removeListener("aux:drag-state", listener);
     },
+    onDeliverExternalReference: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:deliver-external-reference", listener);
+      return () => ipcRenderer.removeListener("aux:deliver-external-reference", listener);
+    },
+    replyDeliverExternalReference: (reqId, result) => {
+      ipcRenderer.send("aux:deliver-external-reference-result", { reqId, result });
+    },
+    onDeliverShowDocument: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:deliver-showdoc", listener);
+      return () => ipcRenderer.removeListener("aux:deliver-showdoc", listener);
+    },
+    replyDeliverShowDocument: (reqId, result) => {
+      ipcRenderer.send("aux:deliver-showdoc-result", { reqId, result });
+    },
   },
   // Return the plain structured IPC result across contextBridge; throwing an Error
   // from an isolated preload strips custom properties such as err.loginDiagnostic.
