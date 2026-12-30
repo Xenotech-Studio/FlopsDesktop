@@ -30,9 +30,11 @@ export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) 
 /**
  * Workspace auto-expand defaults:
  *   - Show hanging expand capsule when visible content span is strictly < 60% of visible window row width.
- *   - Grow directory tree (if 3-col) proportionally within [minTree, maxTree] while splitting remaining
- *     content budget EQUALLY between visible doc/code/browser pane width and visible chat content width
- *     (`|paneWidth - chatContentMaxPx| <= 1px` whenever within existing hard caps/floors), stopping at:
+ *   - In 3-column mode, allocate visible widths to the absolute target ratio `1 : 2.5 : 2.5`
+ *     (tree : doc/code pane : chat content, i.e., tree = 1/6 = 40% of each main column, pane === chat within 1px)
+ *     independent of prior sidebar width so repeated expand/shrink cycles never accumulate tree bloat.
+ *   - In 2-column mode (no external tree, e.g., CoBrowser / narrow panes), split equally between pane and chat.
+ *   - Stops at:
  *       1) available window inner span (`layoutRowWidthPx - 16 - 19`), OR
  *       2) reasonable total visible width ceiling (`1800px`), OR
  *       3) existing per-region hard max-width caps (tree 600, doc pane 820/880/960 or row-capped flowbase/xwide, chat 1200).
@@ -42,6 +44,10 @@ export const WORKSPACE_EXPAND_MAX_TOTAL_WIDTH_PX = 1800;
 export const WORKSPACE_EXPAND_MIN_GAIN_PX = 4;
 export const WORKSPACE_EXPAND_HANGING_GAP_PX = 22;
 export const WORKSPACE_EXPAND_MIN_HANGING_SLOT_PX = 64;
+export const WORKSPACE_EXPAND_TREE_WEIGHT = 1;
+export const WORKSPACE_EXPAND_MAIN_WEIGHT = 2.5;
+export const WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM =
+  WORKSPACE_EXPAND_TREE_WEIGHT + 2 * WORKSPACE_EXPAND_MAIN_WEIGHT; // 6 (1 : 2.5 : 2.5)
 
 /**
  * Parse a persisted external tree width value from localSettings.
@@ -371,12 +377,15 @@ export function computeWorkspaceProportionalExpand({
   const paneCap = Math.max(minPane, Math.floor(sanitizePositive(maxPanePx, 960)));
   const chatCap = Math.max(minChat, Math.floor(sanitizePositive(maxChatContentPx, THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX)));
 
-  const totalScale = maxContentBudget / sumRegions;
   let nextTree = 0;
   if (wideTreeActive) {
     const maxTreeForPair = Math.max(minTree, maxContentBudget - (minPane + minChat));
-    const scaledTree = Math.floor(treeW * totalScale);
-    nextTree = Math.max(minTree, Math.min(treeCap, maxTreeForPair, Math.max(treeW, scaledTree)));
+    // Absolute 1 : 2.5 : 2.5 target ratio (tree = 1/6 of content budget, 40% of each main column):
+    // converges any over-wide or over-narrow sidebar to the same fixed ratio with zero drift on repeats.
+    const targetTree = Math.round(
+      (maxContentBudget * WORKSPACE_EXPAND_TREE_WEIGHT) / WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM,
+    );
+    nextTree = Math.max(minTree, Math.min(treeCap, maxTreeForPair, targetTree));
   }
 
   const pairBudget = maxContentBudget - nextTree;
