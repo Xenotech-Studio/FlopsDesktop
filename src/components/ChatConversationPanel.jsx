@@ -846,6 +846,9 @@ function ChatConversationPanel({
   /** 禁用左侧工作区分栏（Cowriter/Coplanner/Cocoder）：项目页对话卡里本面板自己就是 companion，
    *  再嵌一层分栏没有几何空间。仅影响本实例的渲染，不动会话已落库的 layout。 */
   disableLeftPane = false,
+  /** 面板所在主界面容器是否真实可见且可交互（非 display:none / 非 inert / 非 hidden）。
+   *  由 ChatTab 结合 !hidden && !workspaceActive && !overlayActive 显式透传；缺省时回退 isActive。 */
+  surfaceVisible = undefined,
   /**
    * 任务聚焦请求外包给宿主：`onHostFocusTask(taskId, projectId) → Promise<boolean>`。
    * 传了就取代内建的「进 coplanner 模式 + 在本面板分栏里聚焦」——项目页对话卡场景下任务图本就在
@@ -1340,6 +1343,8 @@ function ChatConversationPanel({
   /** isActive 的 ref 镜像：供全局 window 监听器（onAnswer 等）判断本面板是否当前激活，避免 stale closure。 */
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
+  const surfaceVisibleRef = useRef(surfaceVisible !== undefined ? Boolean(surfaceVisible) : Boolean(isActive));
+  surfaceVisibleRef.current = surfaceVisible !== undefined ? Boolean(surfaceVisible) : Boolean(isActive);
   /** 本次 boot 重跑是否由 inbox 实时触发：是则不截断已持久化消息（run2 是全新一轮，内容靠订阅回放追加，
    *  此刻 task_event 可能还没落库，按 last user 截会误删已完成的 run1）。开机/刷新续同一轮仍需截断。 */
   const inboxReloadRef = useRef(false);
@@ -6106,11 +6111,23 @@ function ChatConversationPanel({
   settleCocoderWorkspacePickRef.current = settleCocoderWorkspacePick;
   const showDocSessionRef = useRef(session);
   showDocSessionRef.current = session;
+  const conversationDeletedForShowDocRef = useRef(conversationDeleted);
+  conversationDeletedForShowDocRef.current = conversationDeleted;
+  const [showDocLayoutReady, setShowDocLayoutReady] = useState(false);
+  const showDocLayoutCommittedRef = useRef(false);
+  useEffect(() => {
+    showDocLayoutCommittedRef.current = Boolean(showDocLayoutReady && loadedRef.current);
+  }, [showDocLayoutReady, cocoderRoots, panelId]);
   useEffect(() => {
     const cid = String(panelId || "").trim();
     if (!cid || disableLeftPane) return undefined;
+    const isVisibleNow = () =>
+      Boolean(!conversationDeletedForShowDocRef.current && isActiveRef.current && surfaceVisibleRef.current);
     return registerCobrowserShowDocHost(cid, {
-      isActive: () => Boolean(isActiveRef.current),
+      isActive: isVisibleNow,
+      isVisibleAndInteractive: isVisibleNow,
+      isHydrated: () => Boolean(showDocLayoutCommittedRef.current),
+      isDeleted: () => Boolean(conversationDeletedForShowDocRef.current),
       getRoots: () => cocoderRootsRef.current || [],
       getDevices: () => cocoderDevicesForShowDocRef.current || [],
       getLocalDeviceId: () => String(showDocSessionRef.current?.device_id || "").trim(),
@@ -8050,6 +8067,8 @@ function ChatConversationPanel({
     setMessageWindowMeta(null);
     serverActiveChatV2RunIdRef.current = null;
     historyRequestGenRef.current += 1;
+    showDocLayoutCommittedRef.current = false;
+    setShowDocLayoutReady(false);
   }, [panelId]);
 
   useEffect(() => {
@@ -8068,6 +8087,7 @@ function ChatConversationPanel({
     if (assignedCidRef.current === panelId && assignedConversationAuthRef.current === authSessionFingerprint) {
       loadedRef.current = true;
       setBootLoading(false);
+      setShowDocLayoutReady(true);
       return () => {};
     }
 
@@ -8233,6 +8253,7 @@ function ChatConversationPanel({
           }
           setBootLoading(false);
           loadedRef.current = true;
+          setShowDocLayoutReady(true);
           // boot 期间吞掉的 inbox 续起信号：boot 的 GET 可能发出得比那个 run 起跑还早、拉不到它（此时
           // 面板闲着、服务端在跑、tab 转圈）。与本次拉到的 active run 不同才按真值再对账一次；相同则 boot
           // 自己的 setV2ResumeRunId 已接手。

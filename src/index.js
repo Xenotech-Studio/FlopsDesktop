@@ -49,7 +49,12 @@ import { useBrowserOcclusionClaim } from "./lib/browserOcclusionRegistry.js";
 import { getComposerReferenceTarget } from "./flops-chat-ui/useComposerReferences.js";
 import { insertExternalReferenceIntoComposer } from "./utils/insertExternalReference.js";
 import { truncateMentionTitle } from "./utils/chatRefs.js";
-import { buildSelectionQuoteRef, getCobrowserShowDocHost } from "./lib/cobrowserShowDocBridge.js";
+import {
+  buildSelectionQuoteRef,
+  getCobrowserShowDocHost,
+  handleAuxPrepareShowDocument,
+  handleAuxDeliverShowDocument,
+} from "./lib/cobrowserShowDocBridge.js";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
@@ -2204,6 +2209,13 @@ function App() {
   const chatVisible = activeTab === "chat" && !selectedProject && !docsOpen && !standaloneBrowserOpen;
   const chatVisibleRef = useRef(chatVisible);
   chatVisibleRef.current = chatVisible;
+  const sessionForShowDocRef = useRef(session);
+  sessionForShowDocRef.current = session;
+  const bootRestoringRef = useRef(bootRestoring);
+  bootRestoringRef.current = bootRestoring;
+  const chatRestoreErrorRef = useRef(chatRestoreError);
+  chatRestoreErrorRef.current = chatRestoreError;
+  const clearChatTabShowDocBlockersRef = useRef(null);
   const prevChatVisibleForUnreadRef = useRef(chatVisible);
   const [passiveAuxUnreadHoldId, setPassiveAuxUnreadHoldId] = useState("");
   const passiveAuxSwitchRef = useRef(false);
@@ -2303,110 +2315,66 @@ function App() {
     });
   }, [coreApi]);
 
-  // 3) Aux-window window.flops.showDocument prepare + delivery -> target conversation's registered host
-  //    (resolves against the target device & real cocoderRoots when host is mounted; fails fast
-  //    instead of hanging 180s or stranding an invisible modal when host is unmounted / inactive).
+  // 3) Aux-window window.flops.showDocument prepare + delivery -> target conversation's registered host.
+  //    - Prepare is strictly read-only (never switches tabs/workspaces or steals focus) and reports real
+  //      surface visibility (`hostActive`) from ChatTab -> ChatConversationPanel.
+  //    - Delivery (after user confirmation or explicit site grant) reveals the target conversation inside
+  //      the visible main ChatTab without stealing OS focus, verifies the real left-pane host is genuinely
+  //      visible & interactive, and fails truthfully if it cannot be revealed (no silent success or hidden modal).
+  const canRevealConversationForShowDoc = useCallback((cid) => {
+    const clean = String(cid || "").trim();
+    if (!clean || clean === "__global__") return false;
+    return Boolean(sessionForShowDocRef.current && !bootRestoringRef.current && !chatRestoreErrorRef.current);
+  }, []);
+
+  const revealConversationForShowDoc = useCallback((cid) => {
+    const clean = String(cid || "").trim();
+    if (!canRevealConversationForShowDoc(clean)) return false;
+    clearChatTabShowDocBlockersRef.current?.();
+    setStandaloneBrowserOpen(false);
+    setSelectedProject(null);
+    setDocsOpen(false);
+    setActiveTab("chat");
+    const unfocused = typeof document === "undefined" || !document.hasFocus();
+    if (unfocused) {
+      setPassiveAuxUnreadHoldId(clean);
+      passiveAuxSwitchRef.current = true;
+    }
+    if (typeof openOrSelectConversationRef.current === "function") {
+      openOrSelectConversationRef.current(clean);
+    } else {
+      setConversationId(clean);
+    }
+    return true;
+  }, [canRevealConversationForShowDoc]);
+
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi || typeof auxApi.onPrepareShowDocument !== "function") return undefined;
     return auxApi.onPrepareShowDocument(async (payload) => {
       const reqId = String(payload?.reqId || "").trim();
-      const cid = String(payload?.conversationId || "").trim();
-      const req = payload?.req;
       if (!reqId) return;
-      const reply = (result) => auxApi.replyPrepareShowDocument?.(reqId, result);
-      if (!cid || cid === "__global__" || !req?.path) {
-        reply({ ok: false, hostAvailable: false, hostActive: false });
-        return;
-      }
-      const host = getCobrowserShowDocHost(cid);
-      if (!host || typeof host.resolvePath !== "function") {
-        reply({ ok: true, hostAvailable: false, hostActive: cid === String(conversationIdRef.current || "").trim() });
-        return;
-      }
-      try {
-        const knownDevices = new Set((host.getDevices?.() || []).map((d) => d?.deviceId).filter(Boolean));
-        const localDev = host.getLocalDeviceId?.() || "";
-        const dev = req.deviceId && (knownDevices.has(req.deviceId) || req.deviceId === localDev)
-          ? req.deviceId
-          : localDev;
-        const resolved = await host.resolvePath(dev, req.path);
-        const hostActive = typeof host.isActive === "function"
-          ? Boolean(host.isActive())
-          : cid === String(conversationIdRef.current || "").trim();
-        reply({ ok: true, hostAvailable: true, hostActive, deviceId: dev, resolved });
-      } catch (_e) {
-        reply({ ok: false, hostAvailable: true, hostActive: cid === String(conversationIdRef.current || "").trim() });
-      }
+      const result = await handleAuxPrepareShowDocument({
+        payload,
+        canRevealConversation: canRevealConversationForShowDoc,
+      });
+      auxApi.replyPrepareShowDocument?.(reqId, result);
     });
-  }, [coreApi]);
+  }, [coreApi, canRevealConversationForShowDoc]);
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi || typeof auxApi.onDeliverShowDocument !== "function") return undefined;
     return auxApi.onDeliverShowDocument(async (payload) => {
       const reqId = String(payload?.reqId || "").trim();
-      const cid = String(payload?.conversationId || "").trim();
-      const req = payload?.req;
       if (!reqId) return;
-      const reply = (result) => auxApi.replyDeliverShowDocument?.(reqId, result);
-      if (!cid || cid === "__global__" || !req?.path) {
-        reply({ success: false, reason: "unavailable" });
-        return;
-      }
-      const host = getCobrowserShowDocHost(cid);
-      if (!host || typeof host.onShowDocument !== "function") {
-        reply({ success: false, reason: "unavailable" });
-        return;
-      }
-      try {
-        const knownDevices = new Set((host.getDevices?.() || []).map((d) => d?.deviceId).filter(Boolean));
-        const localDev = host.getLocalDeviceId?.() || "";
-        const dev = req.deviceId && (knownDevices.has(req.deviceId) || req.deviceId === localDev)
-          ? req.deviceId
-          : localDev;
-        const resolved = await host.resolvePath?.(dev, req.path);
-        if (!resolved || !resolved.exists) {
-          reply({ success: false, reason: "not-found" });
-          return;
-        }
-        if (resolved.kind !== "file" && resolved.kind !== "dir") {
-          reply({ success: false, reason: "unsupported-kind" });
-          return;
-        }
-        const inRoots = Boolean(resolved.matchedRoot);
-        const hostActive = typeof host.isActive === "function"
-          ? Boolean(host.isActive())
-          : cid === String(conversationIdRef.current || "").trim();
-        // Out-of-root paths require interactive CocoderAddRootModal inside the active conversation panel.
-        // Never strand an invisible orphan modal when main window is currently displaying another conversation (S5).
-        if (!inRoots && !hostActive) {
-          reply({ success: false, reason: "conversation-inactive" });
-          return;
-        }
-        const p = (inRoots ? resolved.openPath : "") || resolved.realPath || req.path;
-        const lastSlash = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
-        const suggestDir = resolved.kind === "dir" ? p : lastSlash > 0 ? p.slice(0, lastSlash) : p;
-        const out = await host.onShowDocument({
-          deviceId: dev,
-          path: p,
-          realPath: resolved.realPath || "",
-          kind: resolved.kind,
-          selection: req.selection || null,
-          origin: req.origin,
-          inRoots,
-          suggestDir,
-        });
-        reply({
-          success: Boolean(out?.success),
-          reason: out?.reason || (out?.success ? "opened" : "declined"),
-          kind: out?.kind || resolved.kind,
-        });
-      } catch (_e) {
-        reply({ success: false, reason: "error" });
-      }
+      const result = await handleAuxDeliverShowDocument({
+        payload,
+        revealConversation: revealConversationForShowDoc,
+      });
+      auxApi.replyDeliverShowDocument?.(reqId, result);
     });
-  }, [coreApi]);
+  }, [coreApi, revealConversationForShowDoc]);
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
@@ -4383,6 +4351,7 @@ function App() {
               onOpenExecutorSettings={handleGoToExecutorInSettings}
               onOpenModelSettings={() => handleOpenSettingsSection("models")}
               onReturnToChatTab={() => selectMainTab("chat")}
+              clearShowDocBlockersRef={clearChatTabShowDocBlockersRef}
               runtimeUp={runtimeUp}
               localDeviceId={runtimeInfo?.device?.device_id || session?.device_id || ""}
               onRefreshRuntimeInfo={stableRefreshRuntimeInfo}

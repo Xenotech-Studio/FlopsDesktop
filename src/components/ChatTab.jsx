@@ -185,6 +185,8 @@ export default function ChatTab({
   onClearWorkspace,
   /** 从非 Chat 主页签（如设置/CoBrowser）跳回 Chat 页签（供跨页签通话悬浮条返回原对话使用） */
   onReturnToChatTab,
+  /** 供 App 在用户确认 aux 网页 showDocument 打开时清除 ChatTab 内阻挡可见性的 overlay/pending 创建态 */
+  clearShowDocBlockersRef,
 }) {
   const selectedProjectId = selectedProject ? String(selectedProject.id) : null;
   /** 任一工作区（项目 / Docs）占据主区时，对话面板让位隐藏 */
@@ -1537,6 +1539,26 @@ export default function ChatTab({
 
   const swipeRootRef = useRef(null);
   const tabPreviewActive = !hidden && !workspaceActive && !overlayActive && !restoreError && !bootRestoring;
+  /** 主对话面板区（.chat-panels-stack）此刻是否真正可见且可交互（未 hidden / 未被项目或 Docs 工作区 display:none / 未被 overlay inert） */
+  const chatPanelsSurfaceVisible = tabPreviewActive;
+  const welcomeSlotVisible =
+    chatPanelsSurfaceVisible &&
+    welcomeSlotIsActive &&
+    (!welcomeAdoptedCid || welcomeAdoptedCid !== workspaceDockActiveConvId);
+
+  useEffect(() => {
+    if (!clearShowDocBlockersRef || typeof clearShowDocBlockersRef !== "object") return undefined;
+    const clear = () => {
+      setConversationInfoModalId("");
+      deactivatePendingProjectCreate();
+    };
+    clearShowDocBlockersRef.current = clear;
+    return () => {
+      if (clearShowDocBlockersRef.current === clear) {
+        clearShowDocBlockersRef.current = null;
+      }
+    };
+  }, [clearShowDocBlockersRef, deactivatePendingProjectCreate]);
   const readConversationTabs = (blockOnEscClaim = false) => {
     const root = swipeRootRef.current;
     if (!root || hasVisibleAriaModal() || (blockOnEscClaim && isEscClaimActive())) return null;
@@ -2282,6 +2304,7 @@ export default function ChatTab({
               conversationTitleById={conversationTitleById}
               onOpenConversation={openOrSelectConversation}
               isActive={welcomeSlotIsActive}
+              surfaceVisible={welcomeSlotVisible}
               session={session}
               coreApi={coreApi}
               onConversationMetaUpdate={updateConversationMeta}
@@ -2368,6 +2391,7 @@ export default function ChatTab({
               conversationTitleById={conversationTitleById}
               onOpenConversation={openOrSelectConversation}
                 isActive={isActive}
+                surfaceVisible={chatPanelsSurfaceVisible && isActive}
                 session={session}
                 coreApi={coreApi}
                 initialCowriterLayout={c.cowriter_layout !== undefined ? c.cowriter_layout : cowriterLayoutById?.[c.id]}

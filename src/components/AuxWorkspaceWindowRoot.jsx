@@ -851,9 +851,11 @@ export default function AuxWorkspaceWindowRoot() {
                     ? `网页请求在对话「${activeConversationTitle}」的 Cocoder 中打开路径`
                     : "网页请求在 Cocoder 中打开本地路径"}
                 </div>
-                {activeConversationTitle && !matchesMainConversation ? (
+                {activeConversationTitle && (!matchesMainConversation || !showDocCard.hostActive) ? (
                   <p className="cobrowser-jsdialog-hint" data-aux-target-diverged="true">
-                    目标对话：「{activeConversationTitle}」（与主窗口当前显示的对话不同）
+                    {!matchesMainConversation
+                      ? `目标对话：「${activeConversationTitle}」（与主窗口当前显示的对话不同，确认后将在主窗口切换至此对话）`
+                      : `目标对话：「${activeConversationTitle}」（主窗口当前不在对话视图，确认后将切换至该对话）`}
                   </p>
                 ) : null}
                 <p className="cobrowser-jsdialog-msg cobrowser-showdoc-path" title={showDocCard.path}>

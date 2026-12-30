@@ -32,6 +32,19 @@ export function registerCobrowserShowDocHost(conversationId, host) {
   };
 }
 
+export function isShowDocHostVisibleAndInteractive(host) {
+  if (!host) return false;
+  try {
+    if (typeof host.isVisibleAndInteractive === "function") {
+      return Boolean(host.isVisibleAndInteractive());
+    }
+    if (typeof host.isActive === "function") {
+      return Boolean(host.isActive());
+    }
+  } catch (_e) {}
+  return false;
+}
+
 export function getCobrowserShowDocHost(conversationId) {
   const key = cleanConvKey(conversationId);
   if (!key) return null;
@@ -40,13 +53,159 @@ export function getCobrowserShowDocHost(conversationId) {
   let fallback = null;
   for (const host of set) {
     fallback = host;
-    try {
-      if (typeof host.isActive === "function" && host.isActive()) {
-        return host;
-      }
-    } catch (_e) {}
+    if (isShowDocHostVisibleAndInteractive(host)) {
+      return host;
+    }
   }
   return fallback;
+}
+
+function pickShowDocDeviceId(host, req) {
+  const knownDevices = new Set((host?.getDevices?.() || []).map((d) => d?.deviceId).filter(Boolean));
+  const localDev = String(host?.getLocalDeviceId?.() || "").trim();
+  const reqDev = String(req?.deviceId || "").trim();
+  return reqDev && (knownDevices.has(reqDev) || reqDev === localDev) ? reqDev : localDev;
+}
+
+/**
+ * Pure read-only prepare handler for aux-window `showDocument` (runs BEFORE user approval).
+ * NEVER navigates, opens tabs, clears workspaces/overlays, or steals focus.
+ */
+export async function handleAuxPrepareShowDocument({
+  payload,
+  canRevealConversation = null,
+} = {}) {
+  const cid = cleanConvKey(payload?.conversationId);
+  const req = payload?.req;
+  if (!cid || cid === "__global__" || !req?.path) {
+    return { ok: false, hostAvailable: false, hostActive: false, canReveal: false };
+  }
+  const canReveal = Boolean(
+    typeof canRevealConversation === "function" ? canRevealConversation(cid) : canRevealConversation,
+  );
+  const host = getCobrowserShowDocHost(cid);
+  const hostVisible = isShowDocHostVisibleAndInteractive(host);
+  if (!host || typeof host.resolvePath !== "function") {
+    return { ok: true, hostAvailable: false, hostActive: false, canReveal };
+  }
+  try {
+    const dev = pickShowDocDeviceId(host, req);
+    const resolved = await host.resolvePath(dev, req.path);
+    const stillVisible = isShowDocHostVisibleAndInteractive(getCobrowserShowDocHost(cid) || host);
+    return {
+      ok: true,
+      hostAvailable: true,
+      hostActive: stillVisible,
+      canReveal,
+      deviceId: dev,
+      resolved,
+    };
+  } catch (_e) {
+    return { ok: false, hostAvailable: true, hostActive: hostVisible, canReveal };
+  }
+}
+
+/**
+ * Delivery handler for user-approved (or explicitly site-granted) aux-window `showDocument`.
+ *
+ * Guarantees (D1 + D2):
+ *  1. If the target conversation's real left-pane `ChatTab` host is currently hidden/unmounted
+ *     (e.g., user is on Project page / ProjectChatDock / Docs / Settings / Standalone Browser /
+ *     overlay / another conversation, or conversation is dock-only), attempts `revealConversation(cid)`
+ *     to bring the target conversation into the real visible `ChatTab` without stealing OS focus.
+ *  2. Strictly verifies AFTER reveal AND AFTER async `resolvePath` that a real left-pane host is
+ *     mounted AND `isVisibleAndInteractive() === true`.
+ *  3. If the host cannot become genuinely visible & interactive, returns failure truthfully
+ *     (`conversation-inactive` / `unavailable`) for BOTH in-root and out-of-root paths —
+ *     NEVER silently succeeds on a hidden panel, NEVER mutates background layout, and NEVER
+ *     strands `CocoderAddRootModal` inside a `display: none; inert` subtree.
+ */
+export async function handleAuxDeliverShowDocument({
+  payload,
+  revealConversation = null,
+  waitForVisibleHostMs = 1500,
+  pollIntervalMs = 20,
+} = {}) {
+  const cid = cleanConvKey(payload?.conversationId);
+  const req = payload?.req;
+  if (!cid || cid === "__global__" || !req?.path) {
+    return { success: false, reason: "unavailable" };
+  }
+
+  let host = getCobrowserShowDocHost(cid);
+  let visible = isShowDocHostVisibleAndInteractive(host);
+
+  if ((!host || !visible) && typeof revealConversation === "function") {
+    let revealAllowed = true;
+    try {
+      const res = await revealConversation(cid);
+      if (res === false) revealAllowed = false;
+    } catch (_e) {
+      revealAllowed = false;
+    }
+    if (revealAllowed) {
+      const deadline = Date.now() + Math.max(50, Number(waitForVisibleHostMs) || 1500);
+      const stepMs = Math.max(5, Number(pollIntervalMs) || 20);
+      while (Date.now() < deadline) {
+        host = getCobrowserShowDocHost(cid);
+        if (host && typeof host.isDeleted === "function" && host.isDeleted()) {
+          return { success: false, reason: "unavailable" };
+        }
+        visible = isShowDocHostVisibleAndInteractive(host);
+        const hydrated = !host || typeof host.isHydrated !== "function" || host.isHydrated();
+        if (host && visible && hydrated) break;
+        await new Promise((r) => setTimeout(r, stepMs));
+      }
+      host = getCobrowserShowDocHost(cid);
+      visible = isShowDocHostVisibleAndInteractive(host);
+    }
+  }
+
+  if (!host || typeof host.onShowDocument !== "function") {
+    return { success: false, reason: "unavailable" };
+  }
+  if (typeof host.isDeleted === "function" && host.isDeleted()) {
+    return { success: false, reason: "unavailable" };
+  }
+  if (!visible) {
+    return { success: false, reason: "conversation-inactive" };
+  }
+
+  try {
+    const dev = pickShowDocDeviceId(host, req);
+    const resolved = await host.resolvePath?.(dev, req.path);
+    if (!resolved || !resolved.exists) {
+      return { success: false, reason: "not-found" };
+    }
+    if (resolved.kind !== "file" && resolved.kind !== "dir") {
+      return { success: false, reason: "unsupported-kind" };
+    }
+    const liveHost = getCobrowserShowDocHost(cid) || host;
+    if (!isShowDocHostVisibleAndInteractive(liveHost)) {
+      return { success: false, reason: "conversation-inactive" };
+    }
+    const inRoots = Boolean(resolved.matchedRoot);
+    const p = (inRoots ? resolved.openPath : "") || resolved.realPath || req.path;
+    const lastSlash = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+    const suggestDir = resolved.kind === "dir" ? p : lastSlash > 0 ? p.slice(0, lastSlash) : p;
+    const out = await liveHost.onShowDocument({
+      deviceId: dev,
+      path: p,
+      realPath: resolved.realPath || "",
+      kind: resolved.kind,
+      selection: req.selection || null,
+      origin: req.origin,
+      inRoots,
+      suggestDir,
+    });
+    return {
+      success: Boolean(out?.success),
+      reason: out?.reason || (out?.success ? "opened" : "declined"),
+      kind: out?.kind || resolved.kind,
+    };
+  } catch (_e) {
+    return { success: false, reason: "error" };
+  }
 }
 
 /**
