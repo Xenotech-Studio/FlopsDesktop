@@ -98,22 +98,53 @@ test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 
   }
 });
 
-test("computeNormalThreeColFit equalizes doc pane and chat content widths while preserving tree allocation", () => {
-  const rowW = 1200;
-  // Extreme imbalance (pane=800, chat=360) must become visually equal (|pane - chat| <= 1px)
-  const res = computeNormalThreeColFit({
-    rowWidthPx: rowW,
-    currentTreePx: 220,
+test("computeNormalThreeColFit allocates fixed 1:2.5:2.5 widths independent of prior tree/pane/chat widths", () => {
+  // On 1100px (assignable content budget B = 1100 - 58 = 1042):
+  // tree = round(1042 / 6) = 174, pair = 868 -> pane = 434, chat = 434 regardless of prior tree (120/180/270/500)
+  for (const [tree, pane, chat] of [
+    [120, 600, 450],
+    [180, 530, 450],
+    [270, 530, 450],
+    [500, 800, 360],
+  ]) {
+    const res = computeNormalThreeColFit({
+      rowWidthPx: 1100,
+      currentTreePx: tree,
+      currentPanePx: pane,
+      currentChatContentPx: chat,
+    });
+    assert.equal(res.canFit, true);
+    assert.equal(res.treeWidth, 174);
+    assert.equal(res.paneWidth, 434);
+    assert.equal(res.chatContentMaxPx, 434);
+    assert.equal(wideTreeTotalNeeded(res), 1100);
+    assert.ok(Math.abs(res.treeWidth / res.paneWidth - 0.4) < 0.005);
+  }
+
+  // On 1200px (B = 1142 -> tree = 190, pane = 476, chat = 476)
+  const r1200 = computeNormalThreeColFit({
+    rowWidthPx: 1200,
+    currentTreePx: 500,
     currentPanePx: 800,
     currentChatContentPx: 360,
   });
-  assert.equal(res.canFit, true);
-  assert.ok(wideTreeTotalNeeded(res) <= rowW);
-  assert.ok(rowW - wideTreeTotalNeeded(res) <= 2);
-  assert.ok(
-    Math.abs(res.paneWidth - res.chatContentMaxPx) <= 1,
-    `Expected equal pane & chat widths, got pane=${res.paneWidth} chat=${res.chatContentMaxPx}`,
-  );
+  assert.equal(r1200.treeWidth, 190);
+  assert.equal(r1200.paneWidth, 476);
+  assert.equal(r1200.chatContentMaxPx, 476);
+  assert.equal(wideTreeTotalNeeded(r1200), 1200);
+
+  // Near floor 900px (B = 842 -> tree = 140, pair = 702 -> chat floors at 360, pane = 342)
+  const r900 = computeNormalThreeColFit({
+    rowWidthPx: 900,
+    currentTreePx: 500,
+    currentPanePx: 600,
+    currentChatContentPx: 450,
+  });
+  assert.equal(r900.canFit, true);
+  assert.equal(r900.treeWidth, 140);
+  assert.equal(r900.paneWidth, 342);
+  assert.equal(r900.chatContentMaxPx, 360);
+  assert.equal(wideTreeTotalNeeded(r900), 900);
 });
 
 test("resolveExternalTreeWidthPx uses 270px default for Cocoder only when no saved width exists", () => {

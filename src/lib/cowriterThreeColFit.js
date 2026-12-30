@@ -113,10 +113,11 @@ function splitEqualPairWithBounds(budget, minA, maxA, minB, maxB) {
 /**
  * Compute one-shot normal-width three-column fit (`treeWidth`, `paneWidth`, `chatContentMaxPx`)
  * that satisfies `cowriterWideTreeActive` within existing drag bounds:
- *   - Directory tree keeps its existing proportional share (clamped to `[120, 600]` and leaving
- *     at least `minPane + minChat` for the two main columns).
- *   - Remaining content width is split EQUALLY between visible doc/code pane width and visible
- *     chat content width (`paneWidth ≈ chatContentMaxPx`, within physical floors/caps).
+ *   - Directory tree ignores prior saved width and targets a fixed 1/6 share of the assignable
+ *     3-column content budget `B` (matching the 1 : 2.5 : 2.5 auto-expand ratio), clamped to
+ *     `[120, 600]` while always reserving at least `minPane + minChat` (320 + 360) for the two main columns.
+ *   - Remaining content width (`B - treeWidth`) is split EQUALLY (1 : 1) between visible doc/code
+ *     pane width and visible chat content width (`paneWidth ≈ chatContentMaxPx`, within physical floors/caps).
  */
 export function computeNormalThreeColFit({
   rowWidthPx,
@@ -128,6 +129,9 @@ export function computeNormalThreeColFit({
   scrollbarGutterPx = THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX,
   overheadPx = THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX,
 }) {
+  void currentTreePx;
+  void currentPanePx;
+  void currentChatContentPx;
   const row = Math.floor(Number(rowWidthPx));
   const pad = Math.max(0, Math.round(Number.isFinite(Number(inlinePadPx)) ? Number(inlinePadPx) : THREE_COL_FIT_CHAT_INLINE_PAD_PX));
   const gutter = Math.max(0, Math.round(Number.isFinite(Number(scrollbarGutterPx)) ? Number(scrollbarGutterPx) : THREE_COL_FIT_CHAT_SCROLLBAR_GUTTER_PX));
@@ -153,19 +157,12 @@ export function computeNormalThreeColFit({
   const contentBudget = row - overhead - chatFixedPx;
   const paneCap = Math.max(minPane, Math.floor(sanitizePositive(maxPanePx, 960)));
   const chatCap = THREE_COL_FIT_CHAT_CONTENT_HARD_MAX_PX;
-  const curTree = Math.max(minTree, Math.min(THREE_COL_FIT_TREE_MAX_PX, Math.round(sanitizePositive(currentTreePx, 180))));
-  const curPane = Math.max(minPane, Math.min(paneCap, Math.round(sanitizePositive(currentPanePx, 530))));
-  const curChat = Math.max(minChat, Math.min(chatCap, Math.round(sanitizePositive(currentChatContentPx, 450))));
 
   const maxTreeAllowed = Math.min(THREE_COL_FIT_TREE_MAX_PX, contentBudget - (minPane + minChat));
-  const curSum = curTree + curPane + curChat;
-  let treeWidth;
-  if (curSum <= contentBudget) {
-    treeWidth = Math.max(minTree, Math.min(maxTreeAllowed, curTree));
-  } else {
-    const scaledTree = Math.floor((contentBudget * curTree) / curSum);
-    treeWidth = Math.max(minTree, Math.min(maxTreeAllowed, scaledTree));
-  }
+  const targetTree = Math.round(
+    (contentBudget * WORKSPACE_EXPAND_TREE_WEIGHT) / WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM,
+  );
+  const treeWidth = Math.max(minTree, Math.min(maxTreeAllowed, targetTree));
 
   const pairBudget = contentBudget - treeWidth;
   const [paneWidth, chatContentMaxPx] = splitEqualPairWithBounds(
