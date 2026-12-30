@@ -26,11 +26,9 @@ frozen PyInstaller ``flops-core`` binary (``flops-core --pty-exec ...``).
 
 from __future__ import annotations
 
-import fcntl
 import os
 import signal
 import sys
-import termios
 from typing import List, MutableMapping, Optional
 
 _FROZEN_LOADER_VARS = (
@@ -150,6 +148,11 @@ def _reset_signals() -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if os.name != "posix":
+        raise RuntimeError("pty_exec is only supported on POSIX")
+    import fcntl
+    import termios
+
     args = list(sys.argv[1:] if argv is None else argv)
     ready_w: Optional[int] = None
     try:

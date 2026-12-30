@@ -44,7 +44,6 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .pty_exec import sanitize_frozen_env
 from .terminal_cwd import (
     TerminalCwdStore,
     classify_windows_shell_name,
@@ -880,6 +879,8 @@ class TerminalManager:
             # Strip parent PyInstaller _MEIPASS loader mutation BEFORE spawning the frozen
             # trampoline so the child bootloader records the user's true original loader state
             # (unset vs "" vs custom value) instead of parent's _internal directory.
+            from .pty_exec import sanitize_frozen_env  # POSIX only
+
             sanitize_frozen_env(env)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
@@ -1191,7 +1192,7 @@ class TerminalManager:
             if (
                 not sess.explicit_close
                 and sess.input_submit_seq > sess.sampled_after_submit_seq
-                and sess.cwd_source != "deleted"
+                and sess.cwd_source not in ("deleted", "unverified_win_ps")
             ):
                 sess.cwd_reliable = False
                 sess.cwd_source = "unverified_fast_exit"
