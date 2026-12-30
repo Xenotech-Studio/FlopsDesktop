@@ -1536,6 +1536,7 @@ function ChatConversationPanel({
   const pendingMergedBackupCleanupRef = useRef(null);
   const mergeInFlightRef = useRef(false);
   const pendingAtomicSendSnapshotKeyRef = useRef("");
+  const atomicSendClearHandledRef = useRef(false);
   const needsConflictBackupReloadRef = useRef(false);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
@@ -1710,7 +1711,7 @@ function ChatConversationPanel({
   }, [draftAccountScope, clearDraftAutoRetry, clearPendingDiscardConfirm]);
 
   /** 防抖结束、切对话、跨视图切换前或卸载时，整理并写入最新的编辑器内容，返回真实落盘结果并在确认成功后同步同会话兄弟实例。 */
-  const flushComposerDraft = useCallback(async (empty = false, { forceOverwrite = false, isUnmounting = false, overrideValue = undefined, overrideStamp = undefined } = {}) => {
+  const flushComposerDraft = useCallback(async (empty = false, { forceOverwrite = false, isUnmounting = false, overrideValue = undefined, overrideStamp = undefined, prunePrePartialSendKey = "" } = {}) => {
     if (draftWriteTimerRef.current) {
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
@@ -1783,6 +1784,7 @@ function ChatConversationPanel({
         return { ok: true, skipped: true };
       }
       const value = isUnmounting || overrideValue !== undefined ? capturedValue : buildCurrentDraftValue(empty);
+      const isEffectiveEmpty = Boolean(empty || value == null);
       let snapKey;
       try {
         snapKey = JSON.stringify(value);
@@ -1805,22 +1807,23 @@ function ChatConversationPanel({
         return { ok: false, reason: "ime-composing" };
       }
 
-      // B1 + R2-3 + P1-1 + B-5: 统一双脏冲突检测；将兄弟 IME 组字分离为“静默延后”，并在冲突发生当下即把各方草稿落盘到独立冲突列表！
-      // B-5 (双活脏面板直接发送): 若当前面板正在清空/发送（empty === true），绝不能因兄弟仍脏而跳过裁剪已发送的草稿或把已发稿留在盘上：
-      // 先确保兄弟未发脏稿安全落盘进冲突备份，再精准裁剪刚发送的快照键，最后清空主槽位（脏兄弟本地编辑器因 forceAdopt=false 绝不被覆写）！
+      // B1 + R2-3 + P1-1 + B-5 + E-1 + E-2: 统一双脏冲突检测；将兄弟 IME 组字分离为“静默延后”，并在冲突发生当下即把各方草稿落盘到独立冲突列表！
+      // B-5 (双活脏面板直接发送): 若当前面板正在清空/发送（isEffectiveEmpty === true），绝不能因兄弟仍脏而跳过裁剪已发送的草稿或把已发稿留在盘上：
+      // 先确保兄弟未发脏稿安全落盘进冲突备份，再精准裁剪刚发送的快照键（若裁剪失败必须保留快照键并上报错误），最后清空主槽位（脏兄弟本地编辑器因 forceAdopt=false 绝不被覆写）！
       let dualLiveEmptyPruneHandled = false;
+      let dualLivePruneFailedReason = "";
       let dualLiveEffectiveBackups = null;
       if (!forceOverwrite) {
         const conflictCheck = inspectComposerDraftConflict(panelId, draftHostTokenRef.current, snapKey, accountScope);
         if (conflictCheck.imePaused) {
           if (!isUnmounting) {
             if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
-            draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(); }, 600);
+            draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(isEffectiveEmpty); }, 600);
           }
           return { ok: false, reason: "ime-composing" };
         }
         if (conflictCheck.conflict) {
-          if (empty) {
+          if (isEffectiveEmpty) {
             const siblingDrafts = getConflictingSiblingDrafts(panelId, draftHostTokenRef.current, snapKey, accountScope);
             const siblingItems = siblingDrafts
               .filter((s) => s?.value != null)
@@ -1863,6 +1866,9 @@ function ChatConversationPanel({
                 dualLiveEffectiveBackups = pruneDual.entries || [];
                 lastNonEmptyDraftSnapshotKeyRef.current = "";
                 pendingAtomicSendSnapshotKeyRef.current = "";
+              } else {
+                // E-2: 裁剪失败绝不吞错，也绝不清快照键，让错误态可感知且可重试。
+                dualLivePruneFailedReason = pruneDual.reason || "draft-io-error";
               }
             }
             dualLiveEmptyPruneHandled = true;
@@ -1942,11 +1948,11 @@ function ChatConversationPanel({
                 if (recheck.imePaused) {
                   if (!isUnmounting) {
                     if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
-                    draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(); }, 600);
+                    draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(isEffectiveEmpty); }, 600);
                   }
                   return { ok: false, reason: "ime-composing" };
                 }
-                if (recheck.conflict && !empty) {
+                if (recheck.conflict && !isEffectiveEmpty) {
                   const stashOut = await persistAllConflictingDraftsNow(value, stamp, snapKey, true);
                   const otherSibling = stashOut.siblingDrafts?.[0] || getConflictingSiblingDraft(panelId, draftHostTokenRef.current, snapKey, accountScope);
                   const failReason = stashOut.ok ? "draft-conflict" : stashOut.reason || "draft-io-error";
@@ -2011,12 +2017,12 @@ function ChatConversationPanel({
       if (snapKey && snapKey !== "null" && !pendingAtomicSendSnapshotKeyRef.current) {
         lastNonEmptyDraftSnapshotKeyRef.current = snapKey;
       }
-      // P1-3 #4 + B1 + B-5 + Sec #4: 清空草稿（例如发送消息后）仅移除与刚清空/发送内容完全一致的冲突备份项，
+      // P1-3 #4 + B1 + B-5 + Sec #4 + E-1 + E-2: 清空草稿（含重试时 value === null）仅移除与刚清空/发送内容完全一致的冲突备份项，
       // 绝不静默删除其他未发冲突草稿；若本窗口内存暂无缓存但对端窗口可能写了磁盘备份，则先读盘探测有匹配再原子删除。
       let effectiveBackups = activeBackups;
-      let pruneFailedReason = "";
+      let pruneFailedReason = dualLivePruneFailedReason;
       const sentSnapKey = pendingAtomicSendSnapshotKeyRef.current || lastNonEmptyDraftSnapshotKeyRef.current;
-      if (empty && sentSnapKey && !dualLiveEmptyPruneHandled) {
+      if (isEffectiveEmpty && sentSnapKey && !dualLiveEmptyPruneHandled) {
         const hasLocalMatch = activeBackups.some((b) => b.snapshotKey === sentSnapKey);
         const pruneRes = await removeComposerDraftConflictBackups({
           conversationId: panelId,
@@ -2033,9 +2039,25 @@ function ChatConversationPanel({
         } else {
           pruneFailedReason = pruneRes.reason || "draft-io-error";
         }
-      } else if (empty) {
+      } else if (isEffectiveEmpty && !dualLivePruneFailedReason) {
         lastNonEmptyDraftSnapshotKeyRef.current = "";
         pendingAtomicSendSnapshotKeyRef.current = "";
+      } else if (!isEffectiveEmpty && prunePrePartialSendKey && prunePrePartialSendKey !== snapKey) {
+        // REG-1 部分上传中附件：剩余未发附件已安全写入主盘后，精准移除含已发附件的旧合并前备份快照，保留其他冲突草稿。
+        const hasPartialLocalMatch = activeBackups.some((b) => b.snapshotKey === prunePrePartialSendKey);
+        const partialPruneRes = await removeComposerDraftConflictBackups({
+          conversationId: panelId,
+          accountScope,
+          snapshotKeys: [prunePrePartialSendKey],
+          coreApi,
+          alreadySerialized: true,
+          onlyIfPresentOnDisk: !hasPartialLocalMatch && !needsConflictBackupReloadRef.current,
+        });
+        if (partialPruneRes.ok) {
+          effectiveBackups = partialPruneRes.entries || [];
+        } else {
+          pruneFailedReason = partialPruneRes.reason || "draft-io-error";
+        }
       }
       const distinctBackups = effectiveBackups.filter((b) => b.snapshotKey !== snapKey);
       if (!isUnmounting) {
@@ -2048,7 +2070,7 @@ function ChatConversationPanel({
           setDraftSaveNotice(null);
           setDraftNoticeCollapsed(false);
           clearPendingDiscardConfirm();
-        } else if (empty && distinctBackups.length > 0) {
+        } else if (isEffectiveEmpty && distinctBackups.length > 0) {
           reportDraftSaveFailure("draft-conflict", 0, {
             preview: distinctBackups[0].preview || extractComposerDraftPreviewText(distinctBackups[0].value),
             sourceLabel: distinctBackups[0].sourceLabel || "另一视图",
@@ -2095,7 +2117,8 @@ function ChatConversationPanel({
         });
       }
       if (hasOwnDirtyComposerDraftRef.current?.()) {
-        void flushComposerDraftRef.current?.(false);
+        const curIsEmpty = buildCurrentDraftValueRef.current?.(false) == null;
+        void flushComposerDraftRef.current?.(curIsEmpty);
       }
     }, delay);
   };
@@ -2104,6 +2127,7 @@ function ChatConversationPanel({
     if (!panelId || !draftPersistEnabledRef.current || !composerAccessRef.current.edit) return;
     // C3: 组字期只记脏状态、不抢在 compositionend 前刷盘；compositionend 会立刻再触发 handleComposerChange。
     if (isComposerCurrentlyComposing()) return;
+    atomicSendClearHandledRef.current = true;
     draftChangedAtRef.current = allocateComposerDraftTimestamp(draftChangedAtRef.current);
     // 清空（含只剩空段落）立即删盘。其他内容由防抖回调统一整理。
     const empty = !pendingAttachmentsForDraftRef.current.length &&
@@ -2113,18 +2137,33 @@ function ChatConversationPanel({
       void flushComposerDraft(true);
       return;
     }
-    if (!pendingAtomicSendSnapshotKeyRef.current) {
-      const curSnap = getCurrentDraftSnapshotKey();
-      if (curSnap && curSnap !== "null") {
-        lastNonEmptyDraftSnapshotKeyRef.current = curSnap;
+    if (pendingAtomicSendSnapshotKeyRef.current) {
+      // REG-1 / 部分上传中附件：发送仅移除了已就绪附件，仍有 uploading 附件留在输入框中 ->
+      // 立即落盘保留剩余未发送附件（清掉已发送的正文/就绪附件，防重载复活已发内容），并解除发送空清锁！
+      const prePartialSentKey = pendingAtomicSendSnapshotKeyRef.current;
+      pendingAtomicSendSnapshotKeyRef.current = "";
+      const remSnap = getCurrentDraftSnapshotKey();
+      if (remSnap && remSnap !== "null") {
+        lastNonEmptyDraftSnapshotKeyRef.current = remSnap;
       }
+      if (draftWriteTimerRef.current) {
+        window.clearTimeout(draftWriteTimerRef.current);
+        draftWriteTimerRef.current = null;
+      }
+      void flushComposerDraft(false, { prunePrePartialSendKey: prePartialSentKey });
+      return;
+    }
+    const curSnap = getCurrentDraftSnapshotKey();
+    if (curSnap && curSnap !== "null") {
+      lastNonEmptyDraftSnapshotKeyRef.current = curSnap;
     }
     if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
     draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraft(); }, 600);
   }, [panelId, flushComposerDraft, isComposerCurrentlyComposing, getCurrentDraftSnapshotKey]);
 
-  /** B-5: 真实发送（含正文+附件、纯附件、引用 pill、排队发送、穿插发送）清空前原子捕获完整待发草稿快照键并同步清空附件/引用 ref，
-   *  防止 `composer.clear()` 与 `clearPendingAttachments()` 分步触发时覆写 `lastNonEmptyDraftSnapshotKeyRef`。 */
+  /** B-5 + REG-1: 真实发送（含正文+附件、纯附件、部分上传中附件、引用 pill、排队发送、穿插发送）清空前
+   *  原子捕获完整待发草稿快照键并同步更新附件/引用 ref，再由 finishAtomicComposerClearForSend 保证即使
+   *  编辑器本就是空文档（纯附件发送，composer.clear() 不触发 onChange）也必定立刻执行清盘/裁剪或落盘剩余未发附件！ */
   const beginAtomicComposerClearForSend = useCallback((removedAttachmentIds = "all") => {
     const fullSnap = getCurrentDraftSnapshotKey();
     if (fullSnap && fullSnap !== "null") {
@@ -2140,7 +2179,16 @@ function ChatConversationPanel({
       );
     }
     refDataByKeyRef.current = new Map();
+    atomicSendClearHandledRef.current = false;
   }, [getCurrentDraftSnapshotKey]);
+
+  const finishAtomicComposerClearForSend = useCallback(() => {
+    if (atomicSendClearHandledRef.current) return;
+    // 纯附件发送（无正文）场景下 composer.clear() 不会触发 handleComposerChange，在此显式触发 scheduleComposerDraft()：
+    // - 全部已发（附件已清空）-> 立刻 flushComposerDraft(true) 清主盘并精准裁剪冲突备份；
+    // - 仍有未发送的 uploading 附件 -> 立刻 flushComposerDraft(false) 仅保留剩余未发附件！
+    scheduleComposerDraft();
+  }, [scheduleComposerDraft]);
 
   const resolveOrdinaryRecommendationMatch = useCallback((text) => {
     const ctx = recommendationMatchContextRef.current;
@@ -2656,9 +2704,17 @@ function ChatConversationPanel({
   useEffect(() => {
     const prevList = pendingAttachmentsForDraftRef.current || [];
     if (prevList !== pendingAttachments) {
-      // 若之前已由 beginAtomicComposerClearForSend 同步清空且当前亦为空，跳过冗余触发；
+      const sameAttachments =
+        prevList.length === pendingAttachments.length &&
+        prevList.every(
+          (item, idx) =>
+            item?.id === pendingAttachments[idx]?.id &&
+            item?.status === pendingAttachments[idx]?.status &&
+            item?.cosUrl === pendingAttachments[idx]?.cosUrl,
+        );
+      // 若之前已由 beginAtomicComposerClearForSend + finishAtomicComposerClearForSend 同步处理完且无待清理发送快照，跳过冗余触发；
       // 否则在清空最后一个附件前捕获非空快照键，支持纯附件草稿手动清空时的精准裁剪。
-      if (prevList.length === 0 && pendingAttachments.length === 0) {
+      if (sameAttachments && !pendingAtomicSendSnapshotKeyRef.current) {
         pendingAttachmentsForDraftRef.current = pendingAttachments;
         return;
       }
@@ -9934,6 +9990,7 @@ function ChatConversationPanel({
         if (!hasOverride) {
           refDataByKeyRef.current = new Map();
           clearPendingAttachments();
+          finishAtomicComposerClearForSend();
           if (directSubagentPayload) directSubagentRef.current?.resetAll();
         }
       },
@@ -10805,6 +10862,7 @@ function ChatConversationPanel({
         composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
         setComposerRawText("");
         removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
+        finishAtomicComposerClearForSend();
         if (directSubagentPayload) directSubagentRef.current?.resetAll();
       } },
       publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText, attachments: queuedAttachments, metadata: optimisticMeta }]),
@@ -11129,6 +11187,7 @@ function ChatConversationPanel({
     composerRef.current?.clear?.();
     refDataByKeyRef.current = new Map();
     removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
+    finishAtomicComposerClearForSend();
     try {
       const data = await coreApi.enqueueSendQueue({
         conversation_id: id,

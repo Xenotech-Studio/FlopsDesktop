@@ -4623,20 +4623,25 @@ test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty confl
 
   const mountedRealComposers = new Map();
   const mountedRealSubmitters = new Map();
+  const mountedRealKeyDowns = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
     const submitRef = React.useRef(props.onSubmit);
     submitRef.current = props.onSubmit;
+    const keyDownRef = React.useRef(props.onComposerKeyDown);
+    keyDownRef.current = props.onComposerKeyDown;
     React.useEffect(() => {
       const el = wrapRef.current;
       if (el) {
         mountedRealComposers.set(el, props.composerRef);
         mountedRealSubmitters.set(el, () => submitRef.current?.());
+        mountedRealKeyDowns.set(el, (ev) => keyDownRef.current?.(ev));
       }
       return () => {
         if (el) {
           mountedRealComposers.delete(el);
           mountedRealSubmitters.delete(el);
+          mountedRealKeyDowns.delete(el);
         }
       };
     }, [props.composerRef]);
@@ -4844,6 +4849,17 @@ test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty confl
     if (id.endsWith("conversationModelLabel.js")) return { getEffectiveConversationModel: () => "", resolveEffectiveModelId: () => "" };
     if (id.endsWith("encryption.js")) return { hasKUser: () => true, ensureKUser: async () => true };
     if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+    if (id.includes("composerInterjectionShortcut") || id.includes("midGenerationSend") || id.endsWith("sendKeyPolicy.js") || id.endsWith("sendKeyPolicy.mjs")) {
+      return {
+        DEFAULT_MID_GEN_SEND_MODE: "interject",
+        resolveMidGenerationEnterAction: (ev) => {
+          if (!ev || ev.key !== "Enter") return null;
+          return ev.metaKey || ev.ctrlKey ? { action: "queue" } : { action: "interject" };
+        },
+        resolveMidGenerationPrimaryAction: () => "interject",
+        readMidGenerationSendMode: () => "interject",
+      };
+    }
     if (id.endsWith("workspaceIcons.jsx") || id.includes("ProjectWorkspace")) {
       return new Proxy(
         { __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) },
@@ -5457,20 +5473,25 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
 
   const mountedRealComposers = new Map();
   const mountedRealSubmitters = new Map();
+  const mountedRealKeyDowns = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
     const submitRef = React.useRef(props.onSubmit);
     submitRef.current = props.onSubmit;
+    const keyDownRef = React.useRef(props.onComposerKeyDown);
+    keyDownRef.current = props.onComposerKeyDown;
     React.useEffect(() => {
       const el = wrapRef.current;
       if (el) {
         mountedRealComposers.set(el, props.composerRef);
         mountedRealSubmitters.set(el, () => submitRef.current?.());
+        mountedRealKeyDowns.set(el, (ev) => keyDownRef.current?.(ev));
       }
       return () => {
         if (el) {
           mountedRealComposers.delete(el);
           mountedRealSubmitters.delete(el);
+          mountedRealKeyDowns.delete(el);
         }
       };
     }, [props.composerRef]);
@@ -5675,6 +5696,17 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
     if (id.endsWith("conversationModelLabel.js")) return { getEffectiveConversationModel: () => "", resolveEffectiveModelId: () => "" };
     if (id.endsWith("encryption.js")) return { hasKUser: () => true, ensureKUser: async () => true };
     if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+    if (id.includes("composerInterjectionShortcut") || id.includes("midGenerationSend") || id.endsWith("sendKeyPolicy.js") || id.endsWith("sendKeyPolicy.mjs")) {
+      return {
+        DEFAULT_MID_GEN_SEND_MODE: "interject",
+        resolveMidGenerationEnterAction: (ev) => {
+          if (!ev || ev.key !== "Enter") return null;
+          return ev.metaKey || ev.ctrlKey ? { action: "queue" } : { action: "interject" };
+        },
+        resolveMidGenerationPrimaryAction: () => "interject",
+        readMidGenerationSendMode: () => "interject",
+      };
+    }
     if (id.endsWith("workspaceIcons.jsx") || id.includes("ProjectWorkspace")) {
       return new Proxy(
         { __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) },
@@ -6392,20 +6424,25 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
 
   const mountedRealComposers = new Map();
   const mountedRealSubmitters = new Map();
+  const mountedRealKeyDowns = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
     const submitRef = React.useRef(props.onSubmit);
     submitRef.current = props.onSubmit;
+    const keyDownRef = React.useRef(props.onComposerKeyDown);
+    keyDownRef.current = props.onComposerKeyDown;
     React.useEffect(() => {
       const el = wrapRef.current;
       if (el) {
         mountedRealComposers.set(el, props.composerRef);
         mountedRealSubmitters.set(el, () => submitRef.current?.());
+        mountedRealKeyDowns.set(el, (ev) => keyDownRef.current?.(ev));
       }
       return () => {
         if (el) {
           mountedRealComposers.delete(el);
           mountedRealSubmitters.delete(el);
+          mountedRealKeyDowns.delete(el);
         }
       };
     }, [props.composerRef]);
@@ -6591,6 +6628,17 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
     if (id.endsWith("conversationModelLabel.js")) return { getEffectiveConversationModel: () => "", resolveEffectiveModelId: () => "" };
     if (id.endsWith("encryption.js")) return { hasKUser: () => true, ensureKUser: async () => true };
     if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+    if (id.includes("composerInterjectionShortcut") || id.includes("midGenerationSend") || id.endsWith("sendKeyPolicy.js") || id.endsWith("sendKeyPolicy.mjs")) {
+      return {
+        DEFAULT_MID_GEN_SEND_MODE: "interject",
+        resolveMidGenerationEnterAction: (ev) => {
+          if (!ev || ev.key !== "Enter") return null;
+          return ev.metaKey || ev.ctrlKey ? { action: "queue" } : { action: "interject" };
+        },
+        resolveMidGenerationPrimaryAction: () => "interject",
+        readMidGenerationSendMode: () => "interject",
+      };
+    }
     if (id.endsWith("workspaceIcons.jsx") || id.includes("ProjectWorkspace")) {
       return new Proxy({ __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) }, { get: (t, p) => (p in t ? t[p] : StubComp) });
     }
@@ -8096,10 +8144,13 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
   let useIoErrorDisk = false;
   let beforeReadHook = null;
   let failBackupWriteOnly = false;
+  let failBackupRemoveOnly = false;
   let failPrimaryWriteOnce = null; // null | { promise, mode: "fail" | "ok" }
   let failDiskReadKey = null;
   let useAtomicMain = true;
   let useOldMainBooleanOnly = false;
+  const enqueuedPayloads = [];
+  const injectedPayloads = [];
   const lsStore = new Map();
   const baseLayout = {
     active_mode: "cobrowser",
@@ -8163,8 +8214,19 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       if (failBackupWriteOnly && String(payload?.diskKey || "").startsWith("__conflict_backup__:")) {
         return { ok: false, reason: "io-error" };
       }
+      if (failBackupRemoveOnly && payload?.op === "remove" && String(payload?.diskKey || "").startsWith("__conflict_backup__:")) {
+        return { ok: false, reason: "io-error" };
+      }
       const target = useIoErrorDisk ? ioErrSettings : realSettings;
       return target.mutateComposerDraftConflictBackups(payload);
+    },
+    enqueueSendQueue: async (payload) => {
+      enqueuedPayloads.push(payload);
+      return { id: payload?.client_msg_id || `q-${enqueuedPayloads.length}` };
+    },
+    injectSendQueueItem: async (payload) => {
+      injectedPayloads.push(payload);
+      return { ok: true };
     },
     getConversation: async (id) => ({
       conversation: {
@@ -8265,20 +8327,25 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
 
   const mountedRealComposers = new Map();
   const mountedRealSubmitters = new Map();
+  const mountedRealKeyDowns = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
     const submitRef = React.useRef(props.onSubmit);
     submitRef.current = props.onSubmit;
+    const keyDownRef = React.useRef(props.onComposerKeyDown);
+    keyDownRef.current = props.onComposerKeyDown;
     React.useEffect(() => {
       const el = wrapRef.current;
       if (el) {
         mountedRealComposers.set(el, props.composerRef);
         mountedRealSubmitters.set(el, () => submitRef.current?.());
+        mountedRealKeyDowns.set(el, (ev) => keyDownRef.current?.(ev));
       }
       return () => {
         if (el) {
           mountedRealComposers.delete(el);
           mountedRealSubmitters.delete(el);
+          mountedRealKeyDowns.delete(el);
         }
       };
     }, [props.composerRef]);
@@ -8464,6 +8531,17 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
     if (id.endsWith("conversationModelLabel.js")) return { getEffectiveConversationModel: () => "", resolveEffectiveModelId: () => "" };
     if (id.endsWith("encryption.js")) return { hasKUser: () => true, ensureKUser: async () => true };
     if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+    if (id.includes("composerInterjectionShortcut") || id.includes("midGenerationSend") || id.endsWith("sendKeyPolicy.js") || id.endsWith("sendKeyPolicy.mjs")) {
+      return {
+        DEFAULT_MID_GEN_SEND_MODE: "interject",
+        resolveMidGenerationEnterAction: (ev) => {
+          if (!ev || ev.key !== "Enter") return null;
+          return ev.metaKey || ev.ctrlKey ? { action: "queue" } : { action: "interject" };
+        },
+        resolveMidGenerationPrimaryAction: () => "interject",
+        readMidGenerationSendMode: () => "interject",
+      };
+    }
     if (id.endsWith("workspaceIcons.jsx") || id.includes("ProjectWorkspace")) {
       return new Proxy({ __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) }, { get: (t, p) => (p in t ? t[p] : StubComp) });
     }
@@ -8552,6 +8630,9 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       { id: "conv-b4-enc-locked", title: "Conv B4 Enc Locked", cowriter_layout: baseLayout },
       { id: "conv-b5-dual", title: "Conv B5 Dual", cowriter_layout: baseLayout },
       { id: "conv-b5-text-att", title: "Conv B5 Text+Att", cowriter_layout: baseLayout },
+      { id: "conv-reg1-direct", title: "Conv REG1 Direct", cowriter_layout: baseLayout },
+      { id: "conv-reg1-stream", title: "Conv REG1 Stream", cowriter_layout: baseLayout },
+      { id: "conv-e2-dual-prune-fail", title: "Conv E2 Dual Prune Fail", cowriter_layout: baseLayout },
       { id: "conv-b5-merge-idem", title: "Conv B5 Merge Idem", cowriter_layout: baseLayout },
     ]);
     const openOrSelectConversation = React.useCallback((id) => {
@@ -9410,6 +9491,269 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       for (const setter of activeAttachmentSetters) setter(STABLE_EMPTY_ARR);
     });
     await flush(40);
+
+    // ── REG-1a (P1): Pure-attachment (NO text!) direct `handleSendMessage` clears primary disk + prunes backup, NO reload resurrection! ──
+    await act(async () => { ctrl.setConversationId("conv-reg1-direct"); });
+    await flush(100);
+    const reg1AttDirect = {
+      id: "att-reg1-direct",
+      status: "ready",
+      kind: "image",
+      cosUrl: "https://cdn.isolated.test/reg1-direct.png",
+      name: "reg1-direct.png",
+      mimeType: "image/png",
+      size: 2048,
+    };
+    const reg1DirectDraft = createComposerDraft({
+      document: [{ type: "paragraph", children: [{ text: "" }] }],
+      refs: [],
+      attachments: [reg1AttDirect],
+    });
+    await act(async () => {
+      for (const setter of activeAttachmentSetters) setter([reg1AttDirect]);
+    });
+    await flush(720); // Wait >600ms so pure-attachment draft persists to primary disk!
+    assert.equal(
+      realSettings.readComposerDraft("conv-reg1-direct")?.attachments?.length,
+      1,
+      "REG-1a setup: pure-attachment draft persisted to primary disk before send",
+    );
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-reg1-direct",
+      accountScope: scopeA,
+      items: [
+        { value: reg1DirectDraft, updatedAt: Date.now() + 20, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("REG1_DIRECT_KEEP_OTHER"), updatedAt: Date.now() + 10, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    const reg1DirectPill = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="real-slate-pill"]');
+    const reg1DirectSubmit = reg1DirectPill ? mountedRealSubmitters.get(reg1DirectPill) : null;
+    assert.equal(typeof reg1DirectSubmit, "function");
+    await act(async () => { try { await reg1DirectSubmit(); } catch {} });
+    await flush(160);
+    assert.equal(
+      realSettings.readComposerDraft("conv-reg1-direct"),
+      null,
+      "REG-1a: pure-attachment direct send MUST clear primary disk to null so reload never resurrects sent image!",
+    );
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-reg1-direct", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["REG1_DIRECT_KEEP_OTHER"],
+      "REG-1a: pure-attachment direct send MUST prune sent pure-attachment backup and keep distinct unsent backup!",
+    );
+    await act(async () => {
+      for (const setter of activeAttachmentSetters) setter(STABLE_EMPTY_ARR);
+    });
+    await flush(40);
+
+    // ── REG-1b / REG-1c / REG-1d: Streaming pure-attachment queue send, live-inject send, AND partial-uploading queue send! ──
+    await act(async () => { ctrl.setConversationId("conv-reg1-stream"); });
+    await flush(100);
+    const streamRef = getComposerRefIn(".chat-panel-layer.is-active");
+    // Enter genuine streaming `loading === true` state via real handleSendMessage
+    await act(async () => { streamRef.current.setPlainText("START_STREAM_TURN"); });
+    await flush(50);
+    const streamPillEl = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="real-slate-pill"]');
+    const streamSubmit = streamPillEl ? mountedRealSubmitters.get(streamPillEl) : null;
+    const streamKeyDown = streamPillEl ? mountedRealKeyDowns.get(streamPillEl) : null;
+    assert.equal(typeof streamKeyDown, "function");
+    await act(async () => { try { await streamSubmit(); } catch {} });
+    await flush(100);
+
+    // REG-1b: Pure-attachment queue send (`Mod+Enter` -> real `enqueueMessage`)!
+    const reg1AttQueue = {
+      id: "att-reg1-queue",
+      status: "ready",
+      kind: "image",
+      cosUrl: "https://cdn.isolated.test/reg1-queue.png",
+      name: "reg1-queue.png",
+      mimeType: "image/png",
+      size: 1024,
+    };
+    const reg1QueueDraft = createComposerDraft({
+      document: [{ type: "paragraph", children: [{ text: "" }] }],
+      refs: [],
+      attachments: [reg1AttQueue],
+    });
+    await act(async () => {
+      for (const setter of activeAttachmentSetters) setter([reg1AttQueue]);
+    });
+    await flush(720);
+    assert.equal(realSettings.readComposerDraft("conv-reg1-stream")?.attachments?.length, 1);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-reg1-stream",
+      accountScope: scopeA,
+      items: [
+        { value: reg1QueueDraft, updatedAt: Date.now() + 20, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("REG1_QUEUE_KEEP_OTHER"), updatedAt: Date.now() + 10, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    const enqueueCountBefore = enqueuedPayloads.length;
+    await act(async () => {
+      streamKeyDown({ key: "Enter", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    });
+    await flush(160);
+    assert.equal(enqueuedPayloads.length, enqueueCountBefore + 1, "REG-1b: Mod+Enter invoked real enqueueMessage");
+    assert.equal(realSettings.readComposerDraft("conv-reg1-stream"), null, "REG-1b: pure-attachment queue send clears primary disk");
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-reg1-stream", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["REG1_QUEUE_KEEP_OTHER"],
+      "REG-1b: pure-attachment queue send prunes sent backup and keeps distinct unsent backup!",
+    );
+    await act(async () => { for (const setter of activeAttachmentSetters) setter(STABLE_EMPTY_ARR); });
+    await flush(40);
+
+    // REG-1c: Pure-attachment live-inject send (`Enter` -> real `enqueueAndInject`)!
+    const reg1AttInject = {
+      id: "att-reg1-inject",
+      status: "ready",
+      kind: "image",
+      cosUrl: "https://cdn.isolated.test/reg1-inject.png",
+      name: "reg1-inject.png",
+      mimeType: "image/png",
+      size: 1024,
+    };
+    const reg1InjectDraft = createComposerDraft({
+      document: [{ type: "paragraph", children: [{ text: "" }] }],
+      refs: [],
+      attachments: [reg1AttInject],
+    });
+    await act(async () => {
+      for (const setter of activeAttachmentSetters) setter([reg1AttInject]);
+    });
+    await flush(720);
+    assert.equal(realSettings.readComposerDraft("conv-reg1-stream")?.attachments?.length, 1);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-reg1-stream",
+      accountScope: scopeA,
+      items: [{ value: reg1InjectDraft, updatedAt: Date.now() + 30, sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    const injectCountBefore = injectedPayloads.length;
+    await act(async () => {
+      streamKeyDown({ key: "Enter", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    });
+    await flush(160);
+    assert.equal(injectedPayloads.length, injectCountBefore + 1, "REG-1c: Enter invoked real enqueueAndInject");
+    assert.equal(realSettings.readComposerDraft("conv-reg1-stream"), null, "REG-1c: pure-attachment live-inject send clears primary disk");
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-reg1-stream", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["REG1_QUEUE_KEEP_OTHER"],
+      "REG-1c: pure-attachment live-inject send prunes sent backup and preserves distinct unsent backup!",
+    );
+    await act(async () => { for (const setter of activeAttachmentSetters) setter(STABLE_EMPTY_ARR); });
+    await flush(40);
+
+    // REG-1d: Partial-uploading attachments (`[readyAtt, uploadingAtt]` with empty text -> `enqueueMessage`)!
+    // MUST send ONLY `readyAtt`, remove ONLY `readyAtt` from primary disk & pre-send backup, and PRESERVE unsent `uploadingAtt`!
+    const reg1PartialReady = {
+      id: "att-reg1-partial-ready",
+      status: "ready",
+      kind: "image",
+      cosUrl: "https://cdn.isolated.test/reg1-partial-ready.png",
+      name: "partial-ready.png",
+      mimeType: "image/png",
+      size: 512,
+    };
+    const reg1PartialUploading = {
+      id: "att-reg1-partial-uploading",
+      status: "uploading",
+      kind: "image",
+      cosUrl: null,
+      name: "partial-uploading.png",
+      mimeType: "image/png",
+      size: 4096,
+    };
+    const reg1PartialPreSendDraft = createComposerDraft({
+      document: [{ type: "paragraph", children: [{ text: "" }] }],
+      refs: [],
+      attachments: [reg1PartialReady, reg1PartialUploading],
+    });
+    await act(async () => {
+      for (const setter of activeAttachmentSetters) setter([reg1PartialReady, reg1PartialUploading]);
+    });
+    await flush(720);
+    assert.equal(realSettings.readComposerDraft("conv-reg1-stream")?.attachments?.length, 2);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-reg1-stream",
+      accountScope: scopeA,
+      items: [{ value: reg1PartialPreSendDraft, updatedAt: Date.now() + 40, sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    await act(async () => {
+      streamKeyDown({ key: "Enter", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    });
+    await flush(180);
+    const partialDiskAfter = realSettings.readComposerDraft("conv-reg1-stream");
+    assert.deepEqual(
+      (partialDiskAfter?.attachments || []).map((a) => a.id),
+      ["att-reg1-partial-uploading"],
+      "REG-1d: partial-uploading queue send MUST remove sent ready attachment and IMMEDIATELY persist ONLY remaining uploading attachment!",
+    );
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-reg1-stream", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["REG1_QUEUE_KEEP_OTHER"],
+      "REG-1d: stale pre-send backup containing already-sent ready attachment pruned while distinct unsent backup preserved!",
+    );
+    await act(async () => { for (const setter of activeAttachmentSetters) setter(STABLE_EMPTY_ARR); });
+    await flush(40);
+
+    // ── E-2: Dual-live direct send where `stashSib` succeeds & `pruneDual` fails -> surfaces draft-io-error and keeps sibling B safe! ──
+    await act(async () => { ctrl.setConversationId("conv-e2-dual-prune-fail"); });
+    await flush(100);
+    const tabE2Ref = getComposerRefIn(".chat-panel-layer.is-active");
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-e2-dual`,
+      JSON.stringify({ convs: [{ id: "conv-e2-dual-prune-fail", title: "Conv E2" }], activeId: "conv-e2-dual-prune-fail" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-e2-dual", name: "Proj E2" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(100);
+    const dockE2Ref = getComposerRefIn(".project-chat-dock");
+    await act(async () => {
+      tabE2Ref.current.setPlainText("E2_SEND_A");
+      dockE2Ref.current.setPlainText("E2_KEEP_B");
+    });
+    await flush(720);
+    failBackupRemoveOnly = true;
+    await act(async () => { tabE2Ref.current.clear(); });
+    await flush(160);
+    failBackupRemoveOnly = false;
+    assert.ok(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-e2-dual-prune-fail", scopeA))
+        ?.entries?.some((e) => extractDraftText(e.value) === "E2_KEEP_B"),
+      "E-2: unsent sibling B safely persisted on disk when pruneDual fails",
+    );
+    const e2WarningReasons = Array.from(
+      dom.window.document.querySelectorAll('[data-testid="composer-draft-warning"]'),
+    ).map((el) => el.getAttribute("data-reason"));
+    assert.equal(
+      e2WarningReasons.includes("draft-io-error"),
+      true,
+      `E-2: pruneDual failure MUST surface draft-io-error instead of swallowing error! (got reasons=${JSON.stringify(e2WarningReasons)})`,
+    );
+    await act(async () => {
+      ctrl.setProjectChatOpen(false);
+      ctrl.setSelectedProject(null);
+    });
+    await flush(80);
 
     // ── Sec #2a & #2b Real UI: Rapid double-click merge (no false re-entry conflict) + cross-switch idempotent merge retry! ──
     await act(async () => { ctrl.setConversationId("conv-b5-merge-idem"); });
