@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const { installDialogs, registerDialogPreload, FLAG: DIALOG_FLAG } = require('./cobrowserDialogs');
+const { registerAppRegionPreload, installAppRegionGuard } = require('./cobrowserAppRegion');
 const { createPermissionManager } = require('./cobrowserPermissions');
 const { webUrl } = require('./cobrowserPrivate');
 const { installExternalAppNavigation, handleExternalAppPermission, classifyExternalUrl } = require('./cobrowserExternalApps');
@@ -155,6 +156,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, registerP
     const partition = `flops-private-${crypto.randomUUID()}`;
     const ses = session.fromPartition(partition, { cache: false });
     registerDialogPreload(ses);
+    registerAppRegionPreload(ses);
     const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false, tempProxyRules: [], proxyFailuresOpen: false, proxyFailuresOpenRevision: 0 };
     g.unsubBeforeRequest = observeBeforeRequest(ses, details => {
       for (const t of g.tabs.values()) if (t.wc.id === details.webContentsId) t.navigation.request(details);
@@ -207,6 +209,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, registerP
     if (g.closed) return;
     const view = new WebContentsView({ ...(popupOptions?.webContents ? { webContents: popupOptions.webContents } : {}), webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } });
     const wc = view.webContents;
+    installAppRegionGuard(wc);
     const externalApps = installExternalAppNavigation(wc, { getHost, getNavigation: () => t.navigation, requests: externalAppRequests,
       getPresentation: () => { const surface = presenting();
         return g.selected && surface?.cid === g.cid && g.active === t.id && surface.bounds

@@ -703,6 +703,7 @@ const { logView } = viewLog;
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
 const COBROWSER_ISOLATED_WORLD = 1001;
 const { installDialogs, registerDialogPreload, FLAG: DIALOG_FLAG } = require('./cobrowserDialogs');
+const { registerAppRegionPreload, installAppRegionGuard } = require('./cobrowserAppRegion');
 
 // Privileged asynchronous transport for window.flops.showDocument.
 // JS dialogs use cobrowserDialogs; register this scheme before app ready.
@@ -6118,7 +6119,9 @@ function buildPageContextMenu(win, params) {
 }
 
 function browserPagePreferences() {
-  registerDialogPreload(session.fromPartition(BROWSER_PARTITION));
+  const ses = session.fromPartition(BROWSER_PARTITION);
+  registerDialogPreload(ses);
+  registerAppRegionPreload(ses);
   return {
     preload: path.join(__dirname, "..", "bridge", "cobrowserWebApiPreload.js"),
     contextIsolation: true,
@@ -6171,6 +6174,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   view.setBackgroundColor(normalizeUrl(url) === homePageUrl()
     ? (nativeTheme.shouldUseDarkColors ? '#191919' : '#fafafa') : '#ffffff');
 
+  if (typeof installAppRegionGuard === "function") installAppRegionGuard(view.webContents);
   passwords.bind(view.webContents);
   const id = presetId || newWindowObjectId();
   const win = {
