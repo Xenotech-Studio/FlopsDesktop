@@ -27,4 +27,13 @@ contextBridge.exposeInMainWorld("flopsDragPreview", {
     ipcRenderer.on("aux-preview:clear", handler);
     return () => ipcRenderer.removeListener("aux-preview:clear", handler);
   },
+  notifyRendered: (payload) => {
+    if (!payload || typeof payload !== "object") return;
+    const renderSeq = Number(payload.renderSeq);
+    ipcRenderer.send("aux-preview:rendered", {
+      dragId: typeof payload.dragId === "string" ? payload.dragId : "",
+      renderSeq: Number.isFinite(renderSeq) ? renderSeq : 0,
+      mode: payload.mode === "chip" ? "chip" : "window",
+    });
+  },
 });

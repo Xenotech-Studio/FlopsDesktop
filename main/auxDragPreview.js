@@ -27,11 +27,17 @@ function boundsExceedTolerance(a, b, tol = 2) {
  * Transient, strictly in-memory translucent floating window preview controller.
  *
  * Guarantees:
- * 1. Never persists or uploads webpage screenshots; clears image memory on every `hide()`.
- * 2. Fail-closed click-through (`setIgnoreMouseEvents(true)`) + `focusable: false` +
+ * 1. Never persists or uploads webpage screenshots; clears image, favicon, and text DOM
+ *    state on every `hide({ clearImage: true })`, and supports full `destroy()` on account
+ *    switch / logout / lock-screen / suspend.
+ * 2. Render-gated presentation: never calls `showInactive()` (or reveals non-zero opacity
+ *    after a session/mode switch) until the preview renderer ACKs `aux-preview:rendered`
+ *    for the exact `(dragId, renderSeq)` — preventing async IPC races from flashing stale
+ *    title/URL/media frames.
+ * 3. Fail-closed click-through (`setIgnoreMouseEvents(true)`) + `focusable: false` +
  *    `showInactive()` so the preview never steals focus or intercepts underlying
  *    window / chat-area hit-testing.
- * 3. macOS fullscreen-safe (`visibleOnFullScreen: true, skipTransformProcessType: true`
+ * 4. macOS fullscreen-safe (`visibleOnFullScreen: true, skipTransformProcessType: true`
  *    + `type: 'panel'`); Windows mixed-DPI cross-display double-`setBounds` stabilization.
  */
 function createAuxDragPreviewController({
@@ -44,11 +50,18 @@ function createAuxDragPreviewController({
 } = {}) {
   let win = null;
   let ready = false;
-  let visible = false;
+  let desiredVisible = false;
+  let presented = false;
+  let osWindowShown = false;
   let currentDragId = "";
+  let currentSessionSeq = 0;
   let currentMode = PREVIEW_MODES.WINDOW;
+  let nextRenderSeq = 0;
+  let nextSessionSeq = 0;
+  let awaitingRenderSeq = 0;
   let lastScaleFactor = null;
   let lastBounds = null;
+  let pendingBounds = null;
   let pendingPayload = null;
   let hideTimer = null;
 
@@ -72,7 +85,13 @@ function createAuxDragPreviewController({
     }
   }
 
-  function enforcePreviewWindowProperties(bw, mode = currentMode) {
+  function targetOpacityForMode(mode) {
+    return mode === PREVIEW_MODES.CHIP
+      ? CHIP_OPACITY
+      : Math.max(0.1, Math.min(1, Number(opacity) || PREVIEW_OPACITY));
+  }
+
+  function enforcePreviewWindowProperties(bw, mode = currentMode, { hiddenOpacity = false } = {}) {
     if (!bw || bw.isDestroyed()) return false;
     try {
       if (typeof bw.setIgnoreMouseEvents === "function") {
@@ -85,10 +104,7 @@ function createAuxDragPreviewController({
     }
     try {
       if (typeof bw.setOpacity === "function") {
-        const targetOpacity = mode === PREVIEW_MODES.CHIP
-          ? CHIP_OPACITY
-          : Math.max(0.1, Math.min(1, Number(opacity) || PREVIEW_OPACITY));
-        bw.setOpacity(targetOpacity);
+        bw.setOpacity(hiddenOpacity ? 0 : targetOpacityForMode(mode));
       }
     } catch (_e) {}
     try {
@@ -155,11 +171,67 @@ function createAuxDragPreviewController({
   }
 
   function flushPendingPayload() {
-    if (!isAlive() || !ready || !pendingPayload) return;
-    try {
-      win.webContents.send("aux-preview:update", pendingPayload);
-    } catch (_e) {}
+    if (!isAlive() || !ready) return;
+    if (!desiredVisible) {
+      pendingPayload = null;
+      try {
+        win.webContents.send("aux-preview:clear", { dragId: "", renderSeq: ++nextRenderSeq });
+      } catch (_e) {}
+      return;
+    }
+    if (!pendingPayload) return;
+    const payload = pendingPayload;
     pendingPayload = null;
+    try {
+      win.webContents.send("aux-preview:update", payload);
+    } catch (_e) {}
+  }
+
+  function handleRenderedAck(bw, payload) {
+    if (win !== bw || !bw || bw.isDestroyed()) return;
+    if (!desiredVisible || !awaitingRenderSeq) return;
+    if (!payload || typeof payload !== "object") return;
+    const ackDragId = typeof payload.dragId === "string" ? payload.dragId : "";
+    const ackSeq = Number(payload.renderSeq);
+    if (!ackDragId || ackDragId !== currentDragId) return;
+    if (!Number.isFinite(ackSeq) || ackSeq !== awaitingRenderSeq) return;
+
+    awaitingRenderSeq = 0;
+    if (pendingBounds) {
+      applyBoundsStable(bw, pendingBounds);
+    }
+    if (!enforcePreviewWindowProperties(bw, currentMode, { hiddenOpacity: false })) {
+      return;
+    }
+    if (!osWindowShown) {
+      try {
+        if (typeof bw.showInactive === "function") {
+          bw.showInactive();
+        } else {
+          bw.show();
+        }
+        osWindowShown = true;
+      } catch (_e) {
+        return;
+      }
+    }
+    presented = true;
+  }
+
+  function attachRenderedListener(bw) {
+    const wc = bw?.webContents;
+    if (!wc) return;
+    if (wc.ipc && typeof wc.ipc.on === "function") {
+      wc.ipc.on("aux-preview:rendered", (_event, payload) => {
+        handleRenderedAck(bw, payload);
+      });
+    } else if (typeof wc.on === "function") {
+      wc.on("ipc-message", (_event, channel, payload) => {
+        if (channel === "aux-preview:rendered") {
+          handleRenderedAck(bw, payload);
+        }
+      });
+    }
   }
 
   function ensureWindow() {
@@ -206,10 +278,19 @@ function createAuxDragPreviewController({
       }
     });
     bw.webContents.on("will-attach-webview", (event) => event.preventDefault());
+    bw.webContents.on("render-process-gone", () => {
+      if (win === bw) {
+        destroy();
+      }
+    });
+    attachRenderedListener(bw);
 
     win = bw;
     ready = false;
-    visible = false;
+    desiredVisible = false;
+    presented = false;
+    osWindowShown = false;
+    awaitingRenderSeq = 0;
 
     bw.webContents.once("did-finish-load", () => {
       if (win !== bw || bw.isDestroyed()) return;
@@ -221,15 +302,21 @@ function createAuxDragPreviewController({
       if (win === bw) {
         win = null;
         ready = false;
-        visible = false;
+        desiredVisible = false;
+        presented = false;
+        osWindowShown = false;
+        awaitingRenderSeq = 0;
         currentDragId = "";
+        currentSessionSeq = 0;
         currentMode = PREVIEW_MODES.WINDOW;
         lastBounds = null;
+        pendingBounds = null;
+        pendingPayload = null;
         lastScaleFactor = null;
       }
     });
 
-    enforcePreviewWindowProperties(bw);
+    enforcePreviewWindowProperties(bw, PREVIEW_MODES.WINDOW, { hiddenOpacity: true });
     void bw.loadFile(previewPath).catch(() => {});
     return bw;
   }
@@ -244,15 +331,57 @@ function createAuxDragPreviewController({
     bounds,
   }) {
     clearHideTimer();
+    const nextDragId = String(dragId || "");
+    if (!nextDragId) return false;
+
     const bw = ensureWindow();
     if (!bw || bw.isDestroyed()) return false;
     const nextMode = mode === PREVIEW_MODES.CHIP ? PREVIEW_MODES.CHIP : PREVIEW_MODES.WINDOW;
-    if (!enforcePreviewWindowProperties(bw, nextMode)) return false;
 
-    const nextDragId = String(dragId || "");
     const sessionChanged = nextDragId !== currentDragId;
+    const modeChanged = nextMode !== currentMode;
+    const wasPresented = presented;
+    const needsRenderGate = !wasPresented || sessionChanged || modeChanged;
+
+    if (!enforcePreviewWindowProperties(bw, nextMode, { hiddenOpacity: needsRenderGate })) {
+      return false;
+    }
+
+    if (sessionChanged) {
+      currentSessionSeq = ++nextSessionSeq;
+      if (osWindowShown) {
+        try {
+          bw.hide();
+        } catch (_e) {}
+        osWindowShown = false;
+      }
+    }
+
     currentDragId = nextDragId;
     currentMode = nextMode;
+    desiredVisible = true;
+
+    const normalizedBounds = bounds ? normalizeRect(bounds) : null;
+    if (normalizedBounds) {
+      pendingBounds = normalizedBounds;
+      lastBounds = normalizedBounds;
+    }
+
+    // If switching window <-> chip while OS window is already shown (at opacity 0),
+    // pre-apply bounds while invisible so getBounds() matches the new mode immediately
+    // with zero clipped/stretched frame flash before renderer ACKs `aux-preview:rendered`.
+    if (normalizedBounds && (!needsRenderGate || (osWindowShown && modeChanged && !sessionChanged))) {
+      applyBoundsStable(bw, normalizedBounds);
+    }
+
+    const renderSeq = ++nextRenderSeq;
+    if (needsRenderGate) {
+      presented = false;
+      awaitingRenderSeq = renderSeq;
+    } else {
+      awaitingRenderSeq = 0;
+    }
+
     const theme = effectiveAppearanceIsDark?.() ? "dark" : "light";
     // Session isolation: whenever a new drag session starts (even inside a prior 240ms
     // deferred-hide window), ALWAYS force snapshotDataUrl & faviconDataUrl to null if not
@@ -267,6 +396,8 @@ function createAuxDragPreviewController({
         : null;
     const msg = {
       dragId: nextDragId,
+      renderSeq,
+      sessionSeq: currentSessionSeq,
       mode: nextMode,
       theme,
       platform,
@@ -284,29 +415,16 @@ function createAuxDragPreviewController({
       pendingPayload = sessionChanged ? msg : { ...(pendingPayload || {}), ...msg };
     }
 
-    if (bounds) {
-      applyBoundsStable(bw, bounds);
-    }
-
-    if (!visible) {
-      try {
-        if (typeof bw.showInactive === "function") {
-          bw.showInactive();
-        } else {
-          bw.show();
-        }
-        visible = true;
-      } catch (_e) {
-        return false;
-      }
-    }
+    // NOTE: When `needsRenderGate` is true, `bw.showInactive()` / non-zero opacity reveal
+    // is strictly gated on `handleRenderedAck` receiving `aux-preview:rendered` for
+    // `(nextDragId, renderSeq)` — guaranteeing async IPC can NEVER flash stale DOM frames.
     return true;
   }
 
   function updateFavicon(dragId, faviconDataUrl) {
     const targetId = String(dragId || "");
     if (!targetId || targetId !== currentDragId) return false;
-    if (!isAlive()) return false;
+    if (!isAlive() || !desiredVisible) return false;
     const validFavicon =
       typeof faviconDataUrl === "string" && faviconDataUrl.startsWith("data:image/")
         ? faviconDataUrl
@@ -315,6 +433,7 @@ function createAuxDragPreviewController({
       try {
         win.webContents.send("aux-preview:update", {
           dragId: targetId,
+          sessionSeq: currentSessionSeq,
           faviconOnly: true,
           faviconDataUrl: validFavicon,
         });
@@ -328,7 +447,7 @@ function createAuxDragPreviewController({
   function updateSnapshot(dragId, snapshotDataUrl) {
     const targetId = String(dragId || "");
     if (!targetId || targetId !== currentDragId) return false;
-    if (!isAlive()) return false;
+    if (!isAlive() || !desiredVisible) return false;
     const validSnap =
       typeof snapshotDataUrl === "string" && snapshotDataUrl.startsWith("data:image/")
         ? snapshotDataUrl
@@ -337,6 +456,7 @@ function createAuxDragPreviewController({
       try {
         win.webContents.send("aux-preview:update", {
           dragId: targetId,
+          sessionSeq: currentSessionSeq,
           snapshotOnly: true,
           snapshotDataUrl: validSnap,
         });
@@ -350,8 +470,17 @@ function createAuxDragPreviewController({
   }
 
   function move(bounds) {
-    if (!isAlive() || !visible || !bounds) return false;
-    return applyBoundsStable(win, bounds);
+    if (!isAlive() || !desiredVisible || !bounds) return false;
+    const normalized = normalizeRect(bounds);
+    if (!normalized) return false;
+    pendingBounds = normalized;
+    lastBounds = normalized;
+    if (!osWindowShown) {
+      // Still gated awaiting `aux-preview:rendered`; store latest bounds so the window
+      // opens directly at the exact latest cursor position with zero jump.
+      return true;
+    }
+    return applyBoundsStable(win, normalized);
   }
 
   function hide({ clearImage = true, deferMs = 0, expectedDragId = "" } = {}) {
@@ -363,30 +492,46 @@ function createAuxDragPreviewController({
       if (expectedDragId && currentDragId && currentDragId !== targetId) {
         return;
       }
+      const clearSeq = ++nextRenderSeq;
+      desiredVisible = false;
+      presented = false;
+      awaitingRenderSeq = 0;
+      pendingBounds = null;
       if (!isAlive()) {
-        visible = false;
-        if (clearImage) currentDragId = "";
+        osWindowShown = false;
+        if (clearImage) {
+          pendingPayload = null;
+          currentDragId = "";
+          currentSessionSeq = 0;
+          currentMode = PREVIEW_MODES.WINDOW;
+        }
         return;
+      }
+      try {
+        if (typeof win.setOpacity === "function") win.setOpacity(0);
+      } catch (_e) {}
+      if (osWindowShown) {
+        try {
+          win.hide();
+        } catch (_e) {}
+        osWindowShown = false;
       }
       if (clearImage && ready) {
         try {
-          win.webContents.send("aux-preview:clear", { dragId: targetId });
+          win.webContents.send("aux-preview:clear", { dragId: targetId, renderSeq: clearSeq });
         } catch (_e) {}
       }
       if (clearImage) {
         pendingPayload = null;
         currentDragId = "";
+        currentSessionSeq = 0;
         currentMode = PREVIEW_MODES.WINDOW;
-      }
-      if (visible) {
-        try {
-          win.hide();
-        } catch (_e) {}
-        visible = false;
       }
     };
 
-    if (Number.isFinite(Number(deferMs)) && Number(deferMs) > 0) {
+    // Only honor deferred handoff hide when the preview is actually presented on screen;
+    // if still gated awaiting first render, cancel immediately so a late ACK cannot pop up post-drop.
+    if (Number.isFinite(Number(deferMs)) && Number(deferMs) > 0 && osWindowShown && presented) {
       hideTimer = setTimeout(doHide, Number(deferMs));
       if (hideTimer.unref) hideTimer.unref();
       return true;
@@ -397,9 +542,16 @@ function createAuxDragPreviewController({
 
   function destroy() {
     clearHideTimer();
+    nextRenderSeq += 1;
     pendingPayload = null;
+    pendingBounds = null;
     currentDragId = "";
-    visible = false;
+    currentSessionSeq = 0;
+    currentMode = PREVIEW_MODES.WINDOW;
+    desiredVisible = false;
+    presented = false;
+    osWindowShown = false;
+    awaitingRenderSeq = 0;
     ready = false;
     if (isAlive()) {
       const bw = win;
@@ -420,12 +572,13 @@ function createAuxDragPreviewController({
     move,
     hide,
     destroy,
-    isVisible: () => visible && isAlive(),
+    isVisible: () => desiredVisible && isAlive(),
+    isPresented: () => presented && desiredVisible && isAlive(),
     isPreviewWindow: (bw) => Boolean(bw && win && bw === win),
     getWindow: () => (isAlive() ? win : null),
     getLastBounds: () => (lastBounds ? { ...lastBounds } : null),
     getCurrentDragId: () => currentDragId,
-    getCurrentMode: () => (visible && isAlive() ? currentMode : PREVIEW_MODES.NONE),
+    getCurrentMode: () => (desiredVisible && isAlive() ? currentMode : PREVIEW_MODES.NONE),
   };
 }
 

@@ -434,6 +434,10 @@ function createAuxWorkspaceManager() {
       try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
       clearAllPtrDragFeedback();
     }
+    // Physically destroy the transient preview BrowserWindow on account switch / logout /
+    // lock-screen / suspend so no prior-account DOM or GPU compositor backing surface can
+    // survive across security boundaries; the controller recreates a fresh window on next drag.
+    try { dragPreview?.destroy?.(); } catch (_e) {}
     const legacyDrag = state.getDragSession();
     if (legacyDrag && state.clearDragSession(legacyDrag.dragId)) {
       broadcastDragState();

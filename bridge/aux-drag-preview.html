@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light" data-mode="window">
+<html lang="zh-CN" data-theme="light" data-mode="window" data-cleared="true">
 <head>
   <meta charset="utf-8" />
   <meta
@@ -57,6 +57,10 @@
       padding: 12px;
       display: flex;
       align-items: stretch;
+    }
+    html[data-cleared="true"] .pv-stage {
+      opacity: 0;
+      visibility: hidden;
     }
     html[data-mode="chip"] .pv-stage {
       align-items: center;
@@ -274,7 +278,7 @@
               <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z"></path>
             </svg>
           </span>
-          <span id="pv-title" class="pv-tab-title">浏览器标签页</span>
+          <span id="pv-title" class="pv-tab-title"></span>
         </div>
       </div>
       <div class="pv-addr-row">
@@ -283,7 +287,7 @@
       <div class="pv-body">
         <img id="pv-snapshot" class="pv-snapshot" alt="" draggable="false" />
         <div id="pv-skeleton" class="pv-skeleton">
-          <div id="pv-skel-title" class="pv-skeleton-title">浏览器标签页</div>
+          <div id="pv-skel-title" class="pv-skeleton-title"></div>
           <div id="pv-skel-url" class="pv-skeleton-url"></div>
         </div>
       </div>
@@ -297,7 +301,7 @@
           <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z"></path>
         </svg>
       </span>
-      <span id="pv-chip-title" class="pv-chip-title">浏览器标签页</span>
+      <span id="pv-chip-title" class="pv-chip-title"></span>
     </div>
   </div>
   <script src="./aux-drag-preview.js"></script>

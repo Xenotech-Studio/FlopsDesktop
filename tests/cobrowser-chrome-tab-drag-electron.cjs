@@ -71,6 +71,7 @@ class NonIntrusiveAuxWindow extends BrowserWindow {
 const previewAudit = {
   ignoreMouseEventsCalls: [],
   opacityCalls: [],
+  showInactiveCalls: 0,
 };
 
 class AuditedPreviewWindow extends BrowserWindow {
@@ -89,7 +90,12 @@ class AuditedPreviewWindow extends BrowserWindow {
     previewAudit.opacityCalls.push(Number(val));
     return super.setOpacity(val);
   }
+  showInactive() {
+    previewAudit.showInactiveCalls += 1;
+    return super.showInactive();
+  }
   show() {
+    previewAudit.showInactiveCalls += 1;
     return super.showInactive();
   }
   focus() {}
@@ -541,12 +547,13 @@ app.whenReady().then(async () => {
 
     const previewCtrl = await until(() => {
       const c = auxWorkspace.getDragPreviewController();
-      return c && c.isVisible() ? c : null;
-    }, 5000, "real preview window visible from React DOM pointer drag");
+      return c && c.isPresented() ? c : null;
+    }, 5000, "real preview window presented after render ACK from React DOM pointer drag");
     const previewWin = previewCtrl.getWindow();
     assert.equal(previewWin.isFocusable(), false);
     assert.ok(previewAudit.ignoreMouseEventsCalls.some((c) => c.ignore === true));
     assert.ok(previewAudit.opacityCalls.some((v) => v > 0.5 && v < 0.95));
+    assert.ok(previewAudit.showInactiveCalls >= 1);
 
     // Verify in-memory JPEG snapshot arrived in real preview DOM
     await until(
@@ -560,7 +567,7 @@ app.whenReady().then(async () => {
     await mainWin.webContents.executeJavaScript(`
       window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
     `);
-    await until(() => previewCtrl.isVisible() && previewCtrl.getCurrentMode() === "chip", 4000, "preview switched to compact cursor-following chip over chat area");
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "chip", 4000, "preview switched and presented as compact cursor-following chip over chat area");
     const chipDomState = await until(
       () =>
         previewWin.webContents
@@ -595,7 +602,7 @@ app.whenReady().then(async () => {
     await mainWin.webContents.executeJavaScript(`
       window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 200, clientY: 260, screenX: ${mainContent.x} + 200, screenY: ${mainContent.y} + 260 }));
     `);
-    await until(() => previewCtrl.isVisible() && previewCtrl.getCurrentMode() === "window", 4000, "leaving chat area restores expanded window preview");
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 4000, "leaving chat area restores and presents expanded window preview");
     const restoredBounds = previewWin.getBounds();
     assert.ok(restoredBounds.width >= 460 && restoredBounds.height >= 360, `restored full window preview (${restoredBounds.width}x${restoredBounds.height})`);
     const restoredSnap = await previewWin.webContents.executeJavaScript(`document.getElementById('pv-snapshot')?.src?.startsWith('data:image/jpeg;base64,')`);
@@ -685,7 +692,7 @@ app.whenReady().then(async () => {
         window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 4, clientX: 200, clientY: 280, screenX: ${mainContent.x} + 200, screenY: ${mainContent.y} + 280 }));
       })();
     `);
-    await until(() => previewCtrl.isVisible(), 4000, "preview visible for rapid second drag wid2");
+    await until(() => previewCtrl.isPresented(), 4000, "preview presented for rapid second drag wid2");
     const wid2SnapSrc = await previewWin.webContents.executeJavaScript(`document.getElementById('pv-snapshot')?.getAttribute('src') || ""`);
     assert.equal(wid2SnapSrc, "", "wid1 screenshot MUST be wiped immediately for rapid second drag wid2 (zero cross-drag bleed)");
     liveWin2.pendingDialog = null;
@@ -694,9 +701,10 @@ app.whenReady().then(async () => {
     const auxHasDropOverlay = await auxBw1.webContents.executeJavaScript(`Boolean(document.getElementById('drop-overlay'))`);
     assert.equal(auxHasDropOverlay, false, "aux-1 never shows #drop-overlay during other tab drag");
 
-    // PowerMonitor lock-screen cancels wid2 drag cleanly!
+    // PowerMonitor lock-screen cancels wid2 drag AND physically destroys the preview BrowserWindow!
     for (const fn of fakePowerListeners.get("lock-screen") || []) fn();
-    await until(() => !previewCtrl.isVisible(), 4000, "lock-screen cancels active drag and hides preview");
+    await until(() => !previewCtrl.isVisible() && previewWin.isDestroyed(), 4000, "lock-screen cancels active drag and destroys preview window");
+    assert.equal(previewCtrl.getWindow(), null, "destroyed preview window is cleared from controller");
 
     // Verify wid1 live identity preserved in aux-1!
     const wid1State = await liveWin1.view.webContents.executeJavaScript(`({ token: window.__heap.token, inp: document.getElementById('inp').value, scrollY: window.scrollY })`);
@@ -958,13 +966,73 @@ setTimeout(() => app.exit(0), 10000).unref();
     }
     prodWiringMgr.destroyAll();
 
-    // Reset for account change via real IPC reclaims static aux window cleanly!
+    // Reset for account change via real IPC reclaims static aux window AND destroys preview window cleanly!
+    // SCENARIO 13: Real Electron preview hide/clear DOM wipe + cross-account destroy & clean first-frame re-show!
+    const dAcctA = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid1)}, ownerConversationId: "conv-A", screenPoint: { x: ${mainContent.x + 100}, y: ${mainContent.y + 20} } })`,
+    );
+    await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragMove({ dragId: ${JSON.stringify(dAcctA.dragId)}, screenPoint: { x: ${mainContent.x + 200}, y: ${mainContent.y + 260} } })`,
+    );
+    await until(() => previewCtrl.isPresented(), 4000, "Account A preview presented before clear/account-switch test");
+    const acctAPreviewWin = previewCtrl.getWindow();
+    assert.ok(acctAPreviewWin && !acctAPreviewWin.isDestroyed());
+    // Cancel (normal hide+clear without destroy) -> verify ALL 5 text nodes & mode & data-cleared="true" are wiped!
+    await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dAcctA.dragId)}, "test-clear")`);
+    const clearedRealDom = await until(
+      () =>
+        acctAPreviewWin.webContents
+          .executeJavaScript(`({
+            cleared: document.documentElement.dataset.cleared,
+            mode: document.documentElement.dataset.mode,
+            title: document.getElementById('pv-title')?.textContent || "",
+            chipTitle: document.getElementById('pv-chip-title')?.textContent || "",
+            addr: document.getElementById('pv-addr')?.textContent || "",
+            skelTitle: document.getElementById('pv-skel-title')?.textContent || "",
+            skelUrl: document.getElementById('pv-skel-url')?.textContent || "",
+            snap: document.getElementById('pv-snapshot')?.getAttribute('src') || "",
+          })`)
+          .then((st) => (st.cleared === "true" ? st : null))
+          .catch(() => null),
+      4000,
+      "real preview DOM wiped completely on cancel/clear",
+    );
+    assert.equal(clearedRealDom.mode, "window");
+    assert.equal(clearedRealDom.title, "");
+    assert.equal(clearedRealDom.chipTitle, "");
+    assert.equal(clearedRealDom.addr, "");
+    assert.equal(clearedRealDom.skelTitle, "");
+    assert.equal(clearedRealDom.skelUrl, "");
+    assert.equal(clearedRealDom.snap, "");
+
     const resetRes = await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.resetForAccountChange("logout")`);
     assert.equal(resetRes.ok, true);
     assert.equal(resetRes.reclaimedCount, 1);
     assert.equal(auxWorkspace.getGlobalSnapshot().auxWindows.length, 0);
+    assert.equal(acctAPreviewWin.isDestroyed(), true, "account logout destroys preview BrowserWindow completely");
+    assert.equal(previewCtrl.getWindow(), null);
 
-    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (12/12 MainHarness+RealAux scenarios)");
+    // Account B re-show creates a brand-new preview BrowserWindow and presents clean Account B DOM!
+    const dAcctB = await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragStart({ kind: "cobrowser", itemId: ${JSON.stringify(wid2)}, ownerConversationId: "conv-A", screenPoint: { x: ${mainContent.x + 100}, y: ${mainContent.y + 20} } })`,
+    );
+    await mainWin.webContents.executeJavaScript(
+      `window.flopsCore.auxWorkspace.ptrDragMove({ dragId: ${JSON.stringify(dAcctB.dragId)}, screenPoint: { x: ${mainContent.x + 200}, y: ${mainContent.y + 260} } })`,
+    );
+    await until(() => previewCtrl.isPresented(), 5000, "fresh post-account-switch preview presented cleanly");
+    const acctBPreviewWin = previewCtrl.getWindow();
+    assert.ok(acctBPreviewWin && !acctBPreviewWin.isDestroyed() && acctBPreviewWin !== acctAPreviewWin);
+    const acctBDom = await acctBPreviewWin.webContents.executeJavaScript(`({
+      cleared: document.documentElement.dataset.cleared,
+      title: document.getElementById('pv-title')?.textContent || "",
+      addr: document.getElementById('pv-addr')?.textContent || "",
+    })`);
+    assert.equal(acctBDom.cleared, "false");
+    assert.equal(acctBDom.title, "Synthetic-beta");
+    assert.ok(acctBDom.addr.includes("tag=beta"), `expected beta URL, got ${acctBDom.addr}`);
+    await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dAcctB.dragId)}, "done")`);
+
+    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (13/13 MainHarness+RealAux scenarios)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();

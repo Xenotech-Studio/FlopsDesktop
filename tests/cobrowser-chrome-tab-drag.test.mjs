@@ -46,7 +46,7 @@ const {
 } = require("../main/auxDragStateModel.js");
 
 const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager.js");
-const { createAuxDragPreviewController } = require("../main/auxDragPreview.js");
+const { createAuxDragPreviewController, PREVIEW_STAGE_PAD } = require("../main/auxDragPreview.js");
 const { createAuxWindowOcclusionChecker, extractNativeWindowId } = require("../main/auxWindowOcclusion.js");
 
 function makeFakeWindow() {
@@ -1946,6 +1946,389 @@ test("Chat-area compact cursor-following tab chip: enter, follow, leave->restore
   const chatPanelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "ChatConversationPanel.jsx"), "utf8");
   assert.equal(chatPanelSrc.includes("chat-webtab-ref-hint"), false, "special chat drop-hint banner removed from ChatConversationPanel");
   assert.equal(chatPanelSrc.includes("chat-body-main--webtab-ref-target"), false, "special chat target highlight class removed from ChatConversationPanel");
+
+  mgr.destroyAll();
+});
+
+test("P2-1 / render-gate: preview clear wipes all text/mode/media, gates showInactive until renderer ACK, blocks out-of-order IPC, and destroys on logout/account-switch/lock/suspend", async () => {
+  // 1. Wire REAL createAuxDragPreviewController <-> REAL auxDragPreviewPreload.js <-> REAL aux-drag-preview.html/js
+  //    with a controllable async IPC transport so we can test delayed/out-of-order IPC deterministically!
+  const html = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.html"), "utf8");
+  const preloadCode = fs.readFileSync(path.join(ROOT, "bridge", "auxDragPreviewPreload.js"), "utf8");
+  const previewScript = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.js"), "utf8");
+
+  const createdWindows = [];
+  class BridgedPreviewBW {
+    constructor() {
+      this._destroyed = false;
+      this._bounds = { x: 0, y: 0, width: 544, height: 424 };
+      this._opacityHistory = [];
+      this._showInactiveCalls = [];
+      this._hideCalls = 0;
+      this._closedCbs = [];
+      this._didFinishLoadCbs = [];
+      this._mainIpcListeners = new Map();
+      this._rendererIpcListeners = new Map();
+      this._outboundQueue = [];
+      this._dom = new JSDOM(html, { url: "file:///preview.html" });
+      // Use deterministic controllable rAF queue on JSDOM window
+      this._rafQueue = [];
+      let rafSeq = 0;
+      this._dom.window.requestAnimationFrame = (cb) => {
+        const id = ++rafSeq;
+        this._rafQueue.push({ id, cb });
+        return id;
+      };
+      this._dom.window.cancelAnimationFrame = (id) => {
+        this._rafQueue = this._rafQueue.filter((item) => item.id !== id);
+      };
+      this._dom.window.setTimeout = () => 0;
+      this._dom.window.clearTimeout = () => {};
+
+      const fakeIpcRenderer = {
+        on: (ch, fn) => {
+          if (!this._rendererIpcListeners.has(ch)) this._rendererIpcListeners.set(ch, new Set());
+          this._rendererIpcListeners.get(ch).add(fn);
+        },
+        removeListener: (ch, fn) => {
+          this._rendererIpcListeners.get(ch)?.delete(fn);
+        },
+        send: (ch, data) => {
+          const listeners = this._mainIpcListeners.get(ch);
+          if (listeners) {
+            for (const fn of listeners) fn({}, data);
+          }
+        },
+      };
+      let exposedApi = null;
+      vm.runInNewContext(preloadCode, {
+        require: () => ({
+          contextBridge: { exposeInMainWorld: (name, api) => { if (name === "flopsDragPreview") exposedApi = api; } },
+          ipcRenderer: fakeIpcRenderer,
+        }),
+      });
+      this._dom.window.flopsDragPreview = exposedApi;
+      vm.runInNewContext(previewScript, {
+        window: this._dom.window,
+        document: this._dom.window.document,
+        URL: this._dom.window.URL,
+      });
+
+      this.webContents = {
+        ipc: {
+          on: (ch, fn) => {
+            if (!this._mainIpcListeners.has(ch)) this._mainIpcListeners.set(ch, new Set());
+            this._mainIpcListeners.get(ch).add(fn);
+          },
+        },
+        setWindowOpenHandler() {},
+        on() {},
+        once: (ev, fn) => {
+          if (ev === "did-finish-load") this._didFinishLoadCbs.push(fn);
+        },
+        send: (ch, data) => {
+          this._outboundQueue.push({ ch, data });
+        },
+      };
+      createdWindows.push(this);
+    }
+    finishLoad() {
+      const cbs = this._didFinishLoadCbs.splice(0);
+      for (const fn of cbs) fn();
+    }
+    deliverNextToRenderer() {
+      const msg = this._outboundQueue.shift();
+      if (!msg) return null;
+      for (const fn of this._rendererIpcListeners.get(msg.ch) || []) fn({}, msg.data);
+      return msg;
+    }
+    deliverAllToRenderer() {
+      const delivered = [];
+      while (this._outboundQueue.length > 0) delivered.push(this.deliverNextToRenderer());
+      return delivered;
+    }
+    flushFrames() {
+      for (let pass = 0; pass < 4 && this._rafQueue.length > 0; pass += 1) {
+        const batch = this._rafQueue.splice(0);
+        for (const item of batch) item.cb(pass * 16);
+      }
+    }
+    readDomSnapshot() {
+      const d = this._dom.window.document;
+      return {
+        cleared: d.documentElement.dataset.cleared,
+        mode: d.documentElement.dataset.mode,
+        title: d.getElementById("pv-title")?.textContent || "",
+        chipTitle: d.getElementById("pv-chip-title")?.textContent || "",
+        addr: d.getElementById("pv-addr")?.textContent || "",
+        skelTitle: d.getElementById("pv-skel-title")?.textContent || "",
+        skelUrl: d.getElementById("pv-skel-url")?.textContent || "",
+        snapshotSrc: d.getElementById("pv-snapshot")?.getAttribute("src") || "",
+        winFavSrc: d.getElementById("pv-win-favicon")?.getAttribute("src") || "",
+        chipFavSrc: d.getElementById("pv-chip-favicon")?.getAttribute("src") || "",
+      };
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setOpacity(v) { this._opacityHistory.push(v); }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this._bounds = b; }
+    getBounds() { return this._bounds; }
+    showInactive() {
+      this._showInactiveCalls.push({ bounds: { ...this._bounds }, domAtShow: this.readDomSnapshot() });
+    }
+    hide() { this._hideCalls += 1; }
+    destroy() {
+      this._destroyed = true;
+      for (const fn of this._closedCbs) fn();
+    }
+    on(ev, fn) { if (ev === "closed") this._closedCbs.push(fn); }
+    loadFile() { return Promise.resolve(); }
+  }
+
+  const ctrl = createAuxDragPreviewController({
+    BrowserWindow: BridgedPreviewBW,
+    appRoot: ROOT,
+    screen: { getPrimaryDisplay: () => ({ scaleFactor: 2 }), getDisplayMatching: () => ({ scaleFactor: 2 }) },
+  });
+
+  // Account A starts dragging a sensitive page
+  ctrl.show({
+    dragId: "acctA-drag-1",
+    mode: PREVIEW_MODES.CHIP,
+    title: "Confidential Q4 Payroll",
+    url: "https://payroll.corp.internal/secret",
+    faviconDataUrl: "data:image/png;base64,QUNB",
+    snapshotDataUrl: "data:image/jpeg;base64,U0VD",
+    bounds: { x: 100, y: 100, width: 200, height: 30 },
+  });
+  const bw1 = createdWindows[0];
+  assert.equal(bw1.readDomSnapshot().cleared, "true", "fresh preview starts cleared with zero text");
+  assert.equal(bw1.readDomSnapshot().title, "");
+  assert.equal(bw1._showInactiveCalls.length, 0, "NEVER calls showInactive before did-finish-load + rendered ACK");
+
+  // Move pointer while gated -> updates bounds without premature showInactive!
+  ctrl.move({ x: 260, y: 220, width: 200, height: 30 });
+  assert.equal(bw1._showInactiveCalls.length, 0, "move() while gated never bypasses render gate");
+
+  bw1.finishLoad();
+  assert.equal(bw1._showInactiveCalls.length, 0, "still gated after did-finish-load until renderer renders");
+  const updateMsgA = bw1.deliverNextToRenderer();
+  assert.equal(updateMsgA.ch, "aux-preview:update");
+  assert.ok(updateMsgA.data.renderSeq > 0);
+  assert.equal(bw1._showInactiveCalls.length, 0, "still gated after DOM mutation until paint rAF completes");
+
+  bw1.flushFrames();
+  assert.equal(bw1._showInactiveCalls.length, 1, "showInactive fires ONLY after renderer double-rAF ACK");
+  assert.equal(ctrl.isPresented(), true);
+  assert.equal(bw1._showInactiveCalls[0].domAtShow.title, "Confidential Q4 Payroll");
+  assert.equal(bw1._showInactiveCalls[0].domAtShow.cleared, "false");
+  assert.equal(bw1._showInactiveCalls[0].bounds.x, 260 - PREVIEW_STAGE_PAD, "opens at exact latest cursor bounds");
+
+  // Normal hide({ clearImage: true }) -> wipes ALL 5 text nodes, resets mode to window, marks data-cleared="true"!
+  ctrl.hide({ clearImage: true });
+  assert.equal(ctrl.isVisible(), false);
+  assert.equal(ctrl.isPresented(), false);
+  bw1.deliverAllToRenderer();
+  const clearedDom = bw1.readDomSnapshot();
+  assert.equal(clearedDom.cleared, "true");
+  assert.equal(clearedDom.mode, "window", "clear resets dataset.mode back to window");
+  assert.equal(clearedDom.title, "", "pv-title cleared");
+  assert.equal(clearedDom.chipTitle, "", "pv-chip-title cleared");
+  assert.equal(clearedDom.addr, "", "pv-addr cleared");
+  assert.equal(clearedDom.skelTitle, "", "pv-skel-title cleared");
+  assert.equal(clearedDom.skelUrl, "", "pv-skel-url cleared");
+  assert.equal(clearedDom.snapshotSrc, "", "snapshot cleared");
+  assert.equal(clearedDom.winFavSrc, "", "window favicon cleared");
+  assert.equal(clearedDom.chipFavSrc, "", "chip favicon cleared");
+
+  // Out-of-order stale snapshotOnly / faviconOnly / old full update arriving AFTER clear MUST NOT revive Account A!
+  for (const fn of bw1._rendererIpcListeners.get("aux-preview:update") || []) {
+    fn({}, { dragId: "acctA-drag-1", sessionSeq: updateMsgA.data.sessionSeq, snapshotOnly: true, snapshotDataUrl: "data:image/jpeg;base64,U1RBTEU=" });
+    fn({}, { dragId: "acctA-drag-1", sessionSeq: updateMsgA.data.sessionSeq, faviconOnly: true, faviconDataUrl: "data:image/png;base64,U1RBTEU=" });
+    fn({}, updateMsgA.data); // old renderSeq!
+  }
+  assert.equal(bw1.readDomSnapshot().cleared, "true", "out-of-order stale update/media after clear ignored");
+  assert.equal(bw1.readDomSnapshot().title, "", "Account A title never revived by stale IPC");
+  assert.equal(bw1.readDomSnapshot().snapshotSrc, "", "Account A snapshot never revived by stale IPC");
+
+  // Re-show on same persistent BrowserWindow (without destroy) for new session B:
+  // Even if main->renderer IPC is delayed and a stale ACK from session A arrives out-of-order,
+  // showInactive() MUST NOT fire until session B's exact renderSeq ACK arrives!
+  ctrl.show({
+    dragId: "acctB-drag-2",
+    mode: PREVIEW_MODES.WINDOW,
+    title: "Public Docs B",
+    url: "https://docs.public.test/b",
+    faviconDataUrl: null,
+    snapshotDataUrl: null,
+    bounds: { x: 300, y: 180, width: 520, height: 400 },
+  });
+  assert.equal(bw1._showInactiveCalls.length, 1, "re-show is gated: showInactive NOT called synchronously before IPC delivery");
+  // Inject stale/forged ACK from Account A's old renderSeq and mismatched dragId
+  for (const fn of bw1._mainIpcListeners.get("aux-preview:rendered") || []) {
+    fn({}, { dragId: "acctA-drag-1", renderSeq: updateMsgA.data.renderSeq, mode: "chip" });
+    fn({}, { dragId: "acctB-drag-2", renderSeq: updateMsgA.data.renderSeq, mode: "window" });
+  }
+  assert.equal(bw1._showInactiveCalls.length, 1, "stale renderSeq / wrong dragId ACK rejected");
+  assert.equal(ctrl.isPresented(), false);
+
+  // Now deliver session B update + flush paint frames -> showInactive fires with 100% session B DOM!
+  const updateMsgB = bw1.deliverNextToRenderer();
+  assert.equal(updateMsgB.data.dragId, "acctB-drag-2");
+  bw1.flushFrames();
+  assert.equal(bw1._showInactiveCalls.length, 2, "showInactive fires once session B renderSeq ACKs");
+  assert.equal(bw1._showInactiveCalls[1].domAtShow.title, "Public Docs B");
+  assert.equal(bw1._showInactiveCalls[1].domAtShow.addr, "https://docs.public.test/b");
+  assert.equal(bw1._showInactiveCalls[1].domAtShow.cleared, "false");
+  assert.equal(bw1._showInactiveCalls[1].domAtShow.snapshotSrc, "");
+  assert.equal(bw1._showInactiveCalls[1].domAtShow.winFavSrc, "");
+
+  // Out-of-order stale clear from acctA-drag-1 MUST NOT wipe active acctB-drag-2!
+  for (const fn of bw1._rendererIpcListeners.get("aux-preview:clear") || []) {
+    fn({}, { dragId: "acctA-drag-1", renderSeq: updateMsgA.data.renderSeq });
+  }
+  assert.equal(bw1.readDomSnapshot().title, "Public Docs B", "stale clear from older drag ignored");
+  assert.equal(bw1.readDomSnapshot().cleared, "false");
+
+  // Rapid drop/cancel BEFORE rendered ACK arrives (even with deferMs=240) -> late ACK NEVER pops up window!
+  ctrl.hide({ clearImage: true });
+  bw1.deliverAllToRenderer();
+  ctrl.show({
+    dragId: "rapid-drag-3",
+    mode: PREVIEW_MODES.WINDOW,
+    title: "Rapid Tab",
+    url: "https://rapid.test",
+    bounds: { x: 200, y: 200, width: 520, height: 400 },
+  });
+  const updateMsg3 = bw1.deliverNextToRenderer();
+  // Drop happens before rAF finishes (passing deferMs=240 like tear-off handoff)
+  ctrl.hide({ clearImage: true, deferMs: 240, expectedDragId: "rapid-drag-3" });
+  // Simulate late rendered ACK arriving out-of-order for rapid-drag-3
+  for (const fn of bw1._mainIpcListeners.get("aux-preview:rendered") || []) {
+    fn({}, { dragId: "rapid-drag-3", renderSeq: updateMsg3.data.renderSeq, mode: "window" });
+  }
+  assert.equal(bw1._showInactiveCalls.length, 2, "cancelled/dropped gated preview NEVER pops up on late ACK");
+  assert.equal(ctrl.isVisible(), false);
+  ctrl.destroy();
+
+  // 2. Full AuxWorkspaceManager + REAL createAuxDragPreviewController cross-account / logout / lock-screen / suspend test!
+  createdWindows.length = 0;
+  let resolveSlowSnapA = null;
+  let resolveSlowFavA = null;
+  const powerListeners = new Map();
+  let curPt = { x: 1400, y: 260 };
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1, send() {}, on() {} },
+  };
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: BridgedPreviewBW,
+    appRoot: ROOT,
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    isPointOccludedByExternalApp: () => false,
+    powerMonitor: {
+      on(ev, fn) {
+        if (!powerListeners.has(ev)) powerListeners.set(ev, new Set());
+        powerListeners.get(ev).add(fn);
+      },
+    },
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 }, scaleFactor: 2 }),
+      getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 }, scaleFactor: 2 }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 }, scaleFactor: 2 }),
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({
+        ok: true,
+        summary: {
+          id: wid,
+          globalId: `local:${wid}`,
+          ownerConversationId: wid === "w-acctA" ? "conv-A" : "conv-B",
+          title: wid === "w-acctA" ? "Account A Private HR" : "Account B Welcome",
+          url: wid === "w-acctA" ? "https://hr.acct-a.test/private" : "https://welcome.acct-b.test",
+          live: true,
+        },
+      }),
+      getAuxWindowSummary: (wid) => ({
+        id: wid,
+        globalId: `local:${wid}`,
+        ownerConversationId: wid === "w-acctA" ? "conv-A" : "conv-B",
+        title: wid === "w-acctA" ? "Account A Private HR" : "Account B Welcome",
+        url: wid === "w-acctA" ? "https://hr.acct-a.test/private" : "https://welcome.acct-b.test",
+        live: true,
+      }),
+      resolveAuxPreviewFavicon: (wid) =>
+        wid === "w-acctA"
+          ? new Promise((r) => { resolveSlowFavA = r; })
+          : Promise.resolve("data:image/png;base64,QUNUQg=="),
+      captureAuxPreviewSnapshot: (wid) =>
+        wid === "w-acctA"
+          ? new Promise((r) => { resolveSlowSnapA = r; })
+          : Promise.resolve("data:image/jpeg;base64,U05BUEI="),
+      applyBounds() {},
+    },
+  });
+
+  // Account A drags tab -> preview presented
+  const dA = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-acctA", ownerConversationId: "conv-A" });
+  mgr.movePointerDrag("main", { dragId: dA.dragId });
+  const acctABw = createdWindows[0];
+  acctABw.finishLoad();
+  acctABw.deliverAllToRenderer();
+  acctABw.flushFrames();
+  assert.equal(acctABw._showInactiveCalls.length, 1);
+  assert.equal(acctABw._showInactiveCalls[0].domAtShow.title, "Account A Private HR");
+
+  // Account A logs out / switches account -> preview BrowserWindow MUST be physically destroyed!
+  mgr.handleAccountScopeChanged({ authenticated: false, reason: "account-switch" });
+  assert.equal(acctABw.isDestroyed(), true, "account switch destroys previous account preview BrowserWindow completely");
+  assert.equal(mgr.getDragPreviewController().getWindow(), null);
+
+  // Late async snapshot & favicon promises from Account A resolve AFTER account switch -> MUST be dropped!
+  resolveSlowSnapA("data:image/jpeg;base64,TEVBS0VEQQ==");
+  resolveSlowFavA("data:image/png;base64,TEVBS0VEQQ==");
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Account B starts dragging -> brand-new BrowserWindow created, gated until Account B renders, ZERO Account A leakage!
+  const dB = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-acctB", ownerConversationId: "conv-B" });
+  await new Promise((r) => setTimeout(r, 10));
+  mgr.movePointerDrag("main", { dragId: dB.dragId });
+  assert.equal(createdWindows.length, 2, "fresh BrowserWindow created for Account B");
+  const acctBBw = createdWindows[1];
+  assert.notEqual(acctBBw, acctABw);
+  assert.equal(acctBBw._showInactiveCalls.length, 0, "Account B preview does not showInactive before render ACK");
+  acctBBw.finishLoad();
+  acctBBw.deliverAllToRenderer();
+  acctBBw.flushFrames();
+  assert.equal(acctBBw._showInactiveCalls.length, 1);
+  assert.equal(acctBBw._showInactiveCalls[0].domAtShow.title, "Account B Welcome");
+  assert.equal(acctBBw._showInactiveCalls[0].domAtShow.addr, "https://welcome.acct-b.test");
+  assert.equal(acctBBw._showInactiveCalls[0].domAtShow.cleared, "false");
+  assert.equal(acctBBw._showInactiveCalls[0].domAtShow.snapshotSrc, "data:image/jpeg;base64,U05BUEI=");
+
+  // Lock-screen & suspend ALSO physically destroy the preview BrowserWindow!
+  for (const fn of powerListeners.get("lock-screen") || []) fn();
+  assert.equal(acctBBw.isDestroyed(), true, "lock-screen destroys preview BrowserWindow cleanly");
+  assert.equal(mgr.getDragPreviewController().getWindow(), null);
+
+  // Subsequent drag after unlock recreates a fresh window, and suspend destroys it too!
+  const dAfterLock = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-acctB", ownerConversationId: "conv-B" });
+  mgr.movePointerDrag("main", { dragId: dAfterLock.dragId });
+  assert.equal(createdWindows.length, 3);
+  const bw3 = createdWindows[2];
+  for (const fn of powerListeners.get("suspend") || []) fn();
+  assert.equal(bw3.isDestroyed(), true, "suspend destroys preview BrowserWindow cleanly");
 
   mgr.destroyAll();
 });

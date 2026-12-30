@@ -18,6 +18,32 @@
   const chipFallbackEl = document.getElementById("pv-chip-fallback");
 
   let activeDragId = "";
+  let activeSessionSeq = 0;
+  let lastAppliedSeq = 0;
+  let pendingRaf1 = 0;
+  let pendingRaf2 = 0;
+  let pendingAckTimer = null;
+
+  function cancelPendingAck() {
+    if (pendingRaf1 && typeof window.cancelAnimationFrame === "function") {
+      try {
+        window.cancelAnimationFrame(pendingRaf1);
+      } catch (_e) {}
+    }
+    if (pendingRaf2 && typeof window.cancelAnimationFrame === "function") {
+      try {
+        window.cancelAnimationFrame(pendingRaf2);
+      } catch (_e) {}
+    }
+    pendingRaf1 = 0;
+    pendingRaf2 = 0;
+    if (pendingAckTimer && typeof window.clearTimeout === "function") {
+      try {
+        window.clearTimeout(pendingAckTimer);
+      } catch (_e) {}
+      pendingAckTimer = null;
+    }
+  }
 
   function setFaviconPair(imgEl, fallbackEl, dataUrl) {
     if (!imgEl || !fallbackEl) return;
@@ -58,16 +84,92 @@
     clearFavicons();
   }
 
+  function clearAllText() {
+    if (titleEl) titleEl.textContent = "";
+    if (chipTitleEl) chipTitleEl.textContent = "";
+    if (addrEl) addrEl.textContent = "";
+    if (skelTitleEl) skelTitleEl.textContent = "";
+    if (skelUrlEl) skelUrlEl.textContent = "";
+  }
+
+  function resetClearedState() {
+    cancelPendingAck();
+    activeDragId = "";
+    activeSessionSeq = 0;
+    clearAllMedia();
+    clearAllText();
+    document.documentElement.dataset.mode = "window";
+    document.documentElement.dataset.cleared = "true";
+  }
+
+  function scheduleRenderedAck(dragId, renderSeq, mode) {
+    cancelPendingAck();
+    if (typeof api.notifyRendered !== "function") return;
+    let sent = false;
+    const fire = () => {
+      if (sent) return;
+      sent = true;
+      cancelPendingAck();
+      if (document.documentElement.dataset.cleared === "true") return;
+      if (!activeDragId || activeDragId !== dragId) return;
+      if (renderSeq > 0 && lastAppliedSeq !== renderSeq) return;
+      try {
+        api.notifyRendered({ dragId, renderSeq, mode });
+      } catch (_e) {}
+    };
+
+    // Double-rAF guarantees layout & compositor paint after synchronous DOM updates.
+    // Keep a short fallback timer (64ms) in case a platform throttles rAF while hidden
+    // after DOM text/media has already been synchronously replaced and flushed.
+    if (typeof window.setTimeout === "function") {
+      pendingAckTimer = window.setTimeout(fire, 64);
+    }
+    if (typeof window.requestAnimationFrame === "function") {
+      pendingRaf1 = window.requestAnimationFrame(() => {
+        pendingRaf1 = 0;
+        pendingRaf2 = window.requestAnimationFrame(() => {
+          pendingRaf2 = 0;
+          fire();
+        });
+      });
+    } else {
+      fire();
+    }
+  }
+
   api.onUpdate((payload) => {
     if (!payload || typeof payload !== "object") return;
     const incomingId = typeof payload.dragId === "string" ? payload.dragId : "";
+    const rawRenderSeq = Number(payload.renderSeq);
+    const incomingSeq = Number.isFinite(rawRenderSeq) && rawRenderSeq > 0 ? rawRenderSeq : 0;
+    const rawSessionSeq = Number(payload.sessionSeq);
+    const incomingSessionSeq = Number.isFinite(rawSessionSeq) && rawSessionSeq > 0 ? rawSessionSeq : 0;
 
-    // Late async snapshot or favicon from a previous drag session MUST NEVER overwrite current preview!
+    // Late async snapshot or favicon from a previous drag session or cleared preview
+    // MUST NEVER overwrite current preview!
     if (payload.snapshotOnly || payload.faviconOnly) {
+      if (document.documentElement.dataset.cleared === "true") return;
       if (!incomingId || incomingId !== activeDragId) return;
-    } else if (incomingId && incomingId !== activeDragId) {
-      activeDragId = incomingId;
-      clearAllMedia();
+      if (incomingSessionSeq > 0 && activeSessionSeq > 0 && incomingSessionSeq !== activeSessionSeq) return;
+    } else {
+      // Out-of-order full update from an older render sequence MUST NEVER revive stale state!
+      if (incomingSeq > 0 && incomingSeq < lastAppliedSeq) return;
+      if (!incomingId) return;
+      if (incomingSeq > lastAppliedSeq) {
+        lastAppliedSeq = incomingSeq;
+      }
+      const isNewSession =
+        incomingId !== activeDragId ||
+        (incomingSessionSeq > 0 && activeSessionSeq > 0 && incomingSessionSeq !== activeSessionSeq);
+      if (isNewSession) {
+        cancelPendingAck();
+        activeDragId = incomingId;
+        activeSessionSeq = incomingSessionSeq;
+        clearAllMedia();
+        clearAllText();
+      } else if (incomingSessionSeq > 0 && activeSessionSeq === 0) {
+        activeSessionSeq = incomingSessionSeq;
+      }
     }
 
     if (payload.mode === "chip" || payload.mode === "window") {
@@ -88,6 +190,7 @@
       if (addrEl) addrEl.textContent = url || title;
       if (skelTitleEl) skelTitleEl.textContent = title;
       if (skelUrlEl) skelUrlEl.textContent = url;
+      document.documentElement.dataset.cleared = "false";
     }
 
     if (Object.prototype.hasOwnProperty.call(payload, "faviconDataUrl")) {
@@ -108,13 +211,27 @@
     } else if (payload.snapshotDataUrl === null) {
       clearSnapshot();
     }
+
+    if (!payload.snapshotOnly && !payload.faviconOnly) {
+      // Flush style/layout synchronously before scheduling rendered ACK so main process
+      // only calls showInactive / reveals opacity after new DOM is committed.
+      try {
+        void document.documentElement.offsetHeight;
+      } catch (_e) {}
+      scheduleRenderedAck(incomingId, incomingSeq, document.documentElement.dataset.mode || "window");
+    }
   });
 
   api.onClear((payload) => {
     const clearId = payload && typeof payload === "object" && typeof payload.dragId === "string" ? payload.dragId : "";
-    // Ignore stale deferred clear from an older drag session!
+    const rawClearSeq = payload && typeof payload === "object" ? Number(payload.renderSeq) : NaN;
+    const clearSeq = Number.isFinite(rawClearSeq) && rawClearSeq > 0 ? rawClearSeq : 0;
+    // Ignore stale/out-of-order deferred clear from an older drag session!
+    if (clearSeq > 0 && clearSeq < lastAppliedSeq) return;
     if (clearId && activeDragId && clearId !== activeDragId) return;
-    activeDragId = "";
-    clearAllMedia();
+    if (clearSeq > lastAppliedSeq) {
+      lastAppliedSeq = clearSeq;
+    }
+    resetClearedState();
   });
 })();
