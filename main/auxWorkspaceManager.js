@@ -606,6 +606,7 @@ function createAuxWorkspaceManager() {
     targetAuxWindowId = "",
     dropPoint = null,
     activateWindow = true,
+    activateInAux = true,
     syncConversation = false,
   } = {}) {
     const validated = validateTransfer({ kind, itemId, ownerConversationId });
@@ -620,7 +621,7 @@ function createAuxWorkspaceManager() {
       url: validated.url,
       meta: validated.meta,
       canLosslessTransfer: true,
-      activateInAux: true,
+      activateInAux: Boolean(activateInAux),
     });
     if (!placed.ok) return placed;
 
@@ -812,6 +813,70 @@ function createAuxWorkspaceManager() {
       syncConversation: false,
     });
     return { ...moved, action: moved.ok ? "moved-to-existing-aux-drop" : "blocked" };
+  }
+
+  /**
+   * Explicit HTML5 drop on mainWindow's CoBrowser reclaim drop overlay / tab strip.
+   * Ensures aux -> main drag-back works reliably even when mainWindow hosts a live
+   * native WebContentsView (which yields via useBrowserOcclusionClaim during drag).
+   */
+  function acceptReclaimDropOnMain({ dragId = "", activateInMain = true } = {}) {
+    const session = state.getDragSession();
+    if (!session) return { ok: true, action: "noop-no-session" };
+    if (dragId && session.dragId !== dragId) return { ok: true, action: "noop-stale-session" };
+    if (session.sourceWindowId === MAIN_HOST_ID) return { ok: true, action: "noop-same-window" };
+
+    state.clearDragSession(session.dragId);
+    broadcastDragState();
+
+    const reclaimed = reclaimItemToMain({
+      itemKey: session.itemKey,
+      activateInMain,
+    });
+    return { ...reclaimed, action: reclaimed.ok ? "reclaimed-to-main-drop" : "noop" };
+  }
+
+  /**
+   * Explicit HTML5 drop on mainWindow's dedicated tear-off drop zone.
+   * Enables single-monitor maximized/fullscreen main windows to drag tabs into a new
+   * auxiliary window without colliding with tab reorder, Composer drop, or Escape cancel.
+   */
+  function acceptTearOffDropFromMain({ dragId = "", screenPoint = null, activateWindow = true } = {}) {
+    const session = state.getDragSession();
+    if (!session) return { ok: true, action: "noop-no-session" };
+    if (dragId && session.dragId !== dragId) return { ok: true, action: "noop-stale-session" };
+    if (session.sourceWindowId !== MAIN_HOST_ID) return { ok: true, action: "noop-not-main-source" };
+
+    state.clearDragSession(session.dragId);
+    broadcastDragState();
+
+    if (session.canLosslessTransfer === false) {
+      return {
+        ok: false,
+        blocked: true,
+        action: "blocked",
+        reason: session.blockedReason || "lossless_transfer_unavailable",
+        userMessage:
+          session.blockedReason || "当前标签页暂不支持无损跨窗口迁移，已阻止操作以保护状态。",
+      };
+    }
+
+    let pt = screenPoint;
+    if (!pt || !Number.isFinite(Number(pt.x)) || !Number.isFinite(Number(pt.y))) {
+      try {
+        pt = deps?.screen?.getCursorScreenPoint?.() || null;
+      } catch (_e) {
+        pt = null;
+      }
+    }
+    const detached = detachOrMoveItem({
+      kind: session.kind,
+      itemId: session.itemId,
+      ownerConversationId: session.ownerConversationId,
+      dropPoint: pt,
+      activateWindow,
+    });
+    return { ...detached, action: detached.ok ? "torn-off-via-drop-zone" : "blocked" };
   }
 
   function completeDrag({
@@ -1029,12 +1094,14 @@ function createAuxWorkspaceManager() {
       const p = state.getItemPlacement("cobrowser", openerWid);
       if (!p) return;
       // Dock child popup into the same aux window when opener lives in an aux window!
+      // Preserve foreground=false (Cmd/middle-click background tab) without stealing focus or active tab.
       detachOrMoveItem({
         kind: "cobrowser",
         itemId: childWid,
         ownerConversationId: ownerConvId || p.ownerConversationId,
         targetAuxWindowId: p.hostWindowId,
         activateWindow: Boolean(foreground),
+        activateInAux: Boolean(foreground),
         syncConversation: false,
       });
     },
@@ -1354,6 +1421,25 @@ function createAuxWorkspaceManager() {
       });
     });
 
+    // Explicit HTML5 drop on mainWindow's CoBrowser reclaim drop overlay / tab strip!
+    ipcMain.handle("aux:accept-reclaim-drop", (event, payload) => {
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      return acceptReclaimDropOnMain({
+        dragId: payload?.dragId || "",
+        activateInMain: payload?.activateInMain !== false,
+      });
+    });
+
+    // Explicit HTML5 drop on mainWindow's dedicated tear-off drop zone (works in maximized/fullscreen)!
+    ipcMain.handle("aux:accept-tear-off-drop", (event, payload) => {
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      return acceptTearOffDropFromMain({
+        dragId: payload?.dragId || "",
+        screenPoint: payload?.screenPoint || null,
+        activateWindow: payload?.activateWindow !== false,
+      });
+    });
+
     ipcMain.handle("aux:drag-complete", (event, payload) => {
       const auxId = getAuxCallerId(event);
       const isMain = !auxId && isMainCaller(event);
@@ -1406,6 +1492,8 @@ function createAuxWorkspaceManager() {
     reclaimItemToMain,
     syncActiveConversation,
     acceptExternalDropOnAux,
+    acceptReclaimDropOnMain,
+    acceptTearOffDropFromMain,
     completeDrag,
     handleSecondaryWindowModW,
     focusAuxWindow,

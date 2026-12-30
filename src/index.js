@@ -2222,7 +2222,13 @@ function App() {
       if (seq > 0 && seq <= lastAuxSyncSeqRef.current) return;
       if (seq > 0) lastAuxSyncSeqRef.current = seq;
       const nextId = String(ev?.conversationId || "").trim();
-      if (!nextId || nextId === "__global__") return;
+      if (!nextId) return;
+      if (nextId === "__global__") {
+        incomingAuxConvSyncRef.current = "__global__";
+        setStandaloneBrowserOpen(true);
+        return;
+      }
+      setStandaloneBrowserOpen(false);
       if (nextId === String(conversationIdRef.current || "").trim()) return;
       const unfocused = typeof document === "undefined" || !document.hasFocus();
       if (ev?.clearUnread === false && unfocused) {
@@ -2244,7 +2250,7 @@ function App() {
   }, [coreApi]);
 
   useEffect(() => {
-    const cid = String(conversationId || "").trim();
+    const cid = standaloneBrowserOpen ? "__global__" : String(conversationId || "").trim();
     const auxApi = coreApi?.auxWorkspace;
     if (!cid || !auxApi || typeof auxApi.syncConversation !== "function") return;
     if (incomingAuxConvSyncRef.current === cid) {
@@ -2252,18 +2258,16 @@ function App() {
       return;
     }
     void auxApi.syncConversation(cid, { userInitiated: true }).catch(() => {});
-  }, [conversationId, coreApi]);
+  }, [conversationId, standaloneBrowserOpen, coreApi]);
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi || typeof auxApi.setConversationTitles !== "function") return;
-    const map = {};
+    const map = { __global__: "独立浏览器" };
     for (const item of [...(historyList || []), ...(conversationList || [])]) {
       if (item && item.id && item.title) map[item.id] = item.title;
     }
-    if (Object.keys(map).length > 0) {
-      void auxApi.setConversationTitles(map).catch(() => {});
-    }
+    void auxApi.setConversationTitles(map).catch(() => {});
   }, [conversationList, historyList, coreApi]);
 
   // 切离曾被手动标未读的活跃会话（换 tab 或离开聊天页去文档/项目/设置）时释放保护态，

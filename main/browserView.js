@@ -274,6 +274,7 @@ const newtabHandoff = require('./cobrowserNewtabHandoff').createNewtabHandoff({
 });
 const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenController({
   main: () => getMainWindow(),
+  hostForWindow: win => getAuxPresentation(win.id)?.hostWindow || getMainWindow(),
   presented: win => !!presentingConvForWindow(win.id) || !!getAuxPresentation(win.id)?.visible,
   casting: win => !!win._castHosted && !!win._frameStream,
   mount: (...args) => mountPage(...args),
@@ -530,7 +531,14 @@ const externalWaits = createExternalWaitRequests({
     try { if (wc && !wc.isDestroyed()) wc.send("browser:externalWaits", requests); } catch (_) {}
   },
   isCurrent: context => {
-    if (!isWaitDocumentCurrent(context) || embeddedPrivateBrowser?.blocksOrdinary()) return false;
+    if (!isWaitDocumentCurrent(context)) return false;
+    const auxPres = getAuxPresentation(context.windowId);
+    if (auxPres && auxPres.visible) {
+      const win = getWindow(context.windowId);
+      const ownerCid = win ? groupKeyOf(auxPres.ownerConversationId || win.ownerConversationId) : null;
+      return !!ownerCid && ownerCid !== GLOBAL_GROUP && ownerCid === context.conversationId;
+    }
+    if (embeddedPrivateBrowser?.blocksOrdinary()) return false;
     const conv = convs.get(context.conversationId);
     const presented = presentingConvKeyForWindow(context.windowId);
     // The consent card covers the same selected viewport while its native view yields.
@@ -928,9 +936,17 @@ function getAuxWindowSummary(rawWid) {
   const navError = navigationOverlay(navSnap)
     ? {
         failed: true,
-        crashed: Boolean(navSnap?.crashed || navSnap?.state === "crashed"),
-        errorDescription: String(navSnap?.errorDescription || navSnap?.reason || navSnap?.errorCode || "页面加载失败或渲染异常"),
-        url: String(navSnap?.url || liveUrl || ""),
+        crashed: navSnap?.status === "crashed" || navSnap?.error?.category === "crash",
+        errorCode: String(navSnap?.error?.code || ""),
+        errorDescription: String(
+          (navSnap?.status === "crashed" && navSnap?.error?.reason
+            ? `渲染进程异常退出 (${navSnap.error.reason})`
+            : "") ||
+          navSnap?.error?.reason ||
+          navSnap?.error?.code ||
+          "页面加载失败或渲染异常",
+        ),
+        url: String(navSnap?.requestedUrl || navSnap?.finalUrl || liveUrl || ""),
       }
     : null;
   return {
@@ -980,7 +996,7 @@ function resolveSafeAuxNavUrl(rawInput) {
   if (typeof isInternalManagementUrl === "function" && isInternalManagementUrl(s)) {
     return { ok: false, error: "internal_management_url_disallowed" };
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+  if (/^https?:\/\//i.test(s)) {
     try {
       const parsed = new URL(s);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -991,10 +1007,22 @@ function resolveSafeAuxNavUrl(rawInput) {
       return { ok: false, error: "invalid_url" };
     }
   }
-  // Plain host/domain or search query -> always resolve strictly to http(s).
-  if (!/\s/.test(s) && /^(localhost(?::\d+)?|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|[^/\s]+\.[^/\s]+)(\/.*)?$/i.test(s)) {
-    const scheme = /^(localhost|127\.0\.0\.1)(?::\d+)?(\/|$)/i.test(s) ? "http://" : "https://";
-    return { ok: true, url: `${scheme}${s}` };
+  // Check bare host[:port][/path] BEFORE generic scheme regex so inputs like
+  // `localhost:3000` or `example.com:8080/api` are not misclassified as schemes.
+  if (
+    !/\s/.test(s) &&
+    /^(localhost(?::\d{1,5})?|(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?|\[[0-9a-fA-F:]+\](?::\d{1,5})?|[^/:@\s]+\.[^/:@\s]+(?::\d{1,5})?)(\/.*|\?.*|#.*)?$/i.test(s)
+  ) {
+    const scheme = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?([/?#]|$)/i.test(s) ? "http://" : "https://";
+    try {
+      const parsed = new URL(`${scheme}${s}`);
+      return { ok: true, url: parsed.toString() };
+    } catch (_e) {
+      return { ok: false, error: "invalid_url" };
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    return { ok: false, error: "disallowed_protocol" };
   }
   return { ok: true, url: `https://www.bing.com/search?q=${encodeURIComponent(s)}` };
 }
@@ -2448,13 +2476,25 @@ function ensureUndockWindow(win) {
     show: true,
   });
   win._devtoolsWindow = w;
-  // 主窗口没了，这个独立 devtools 就是个孤儿（被调试的网页 view 是主窗口的子 view，一起没了）。
-  // 跟着关掉，别留一扇连着死会话的窗口在桌面上。
+  // 主窗口没了，若该页面属于主窗口（非辅助窗口宿主），独立 devtools 跟着关掉；
+  // 若该页面正宿主在独立辅助窗口中，主窗口关闭不应杀死辅助窗口的 DevTools！
+  // 同时绑定被调试页面自身的 destroyed 事件，避免产生孤儿 DevTools 窗口。
+  try {
+    const inspectedWc = win.view && win.view.webContents;
+    if (inspectedWc && !inspectedWc.isDestroyed()) {
+      inspectedWc.once("destroyed", () => {
+        try {
+          if (w && !w.isDestroyed()) w.destroy();
+        } catch (_e) {}
+      });
+    }
+  } catch (_e) {}
   try {
     const mainWin = getMainWindow();
     if (mainWin) {
       mainWin.once("closed", () => {
         try {
+          if (isAuxHosted(win.id)) return;
           if (w && !w.isDestroyed()) w.destroy();
         } catch (_e) {}
       });
@@ -2484,9 +2524,17 @@ function ensureUndockWindow(win) {
 
 /** 切换 devtools 的停靠形态。devtools 没开着时只记偏好（下次开就按它来）。 */
 function setWindowDevToolsDock(win, dock) {
-  const next = normalizeDock(dock);
+  let next = normalizeDock(dock);
   const prev = normalizeDock(win && win._devtoolsDock);
   if (!win) return false;
+  // Aux-hosted pages cannot dock onto the main window's splitter; keep them undocked
+  // without clobbering the user's preferred dock side for main-window tabs.
+  if (isAuxHosted(win.id) && next !== "undock") {
+    next = "undock";
+    win._devtoolsDock = "undock";
+    syncDevToolsDockState(win);
+    return true;
+  }
   win._devtoolsDock = next;
   try {
     settings.writeWindowCloseSetting({ cobrowserDevtoolsDock: next });
@@ -3593,6 +3641,22 @@ function presentingConvKeyForWindow(wid) {
   if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
   for (const [cid, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return cid;
+  }
+  return null;
+}
+
+/**
+ * Returns the conversation key that is actively presenting `wid` to the user —
+ * either in `mainWindow` OR visibly presented in an auxiliary workspace window.
+ * Keeps `presentingConvKeyForWindow` strictly main-window-only for main layout logic.
+ */
+function activePresentedConvKeyForWindow(wid) {
+  const mainCid = presentingConvKeyForWindow(wid);
+  if (mainCid) return mainCid;
+  const auxPres = getAuxPresentation(wid);
+  if (auxPres && auxPres.visible) {
+    const win = getWindow(wid);
+    if (win) return groupKeyOf(auxPres.ownerConversationId || win.ownerConversationId);
   }
   return null;
 }
@@ -13101,7 +13165,7 @@ function registerIpcHandlers(ipcMain) {
     try { origin = new URL(frame.url).origin; } catch (_) { return { success: false, reason: "forbidden" }; }
     if (!/^https?:\/\//.test(origin)) return { success: false, reason: "forbidden" };
     return externalRequests.request(raw, { windowId: win.id, documentId: win._navSeq,
-      documentUrl: frame.url, origin, conversationId: presentingConvKeyForWindow(win.id) || (isAuxHosted(win.id) ? groupKeyOf(win.ownerConversationId) : null) });
+      documentUrl: frame.url, origin, conversationId: activePresentedConvKeyForWindow(win.id) });
   });
   function waitIpcDocument(event) {
     const win = [...windows.values()].find(w => w.view.webContents === event.sender);
@@ -13110,8 +13174,7 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle("browser:waitForTask", (event, raw) => {
     const context = waitIpcDocument(event);
     if (!context) return { success: false, reason: "forbidden" };
-    const win = getWindow(context.windowId);
-    const conversationId = presentingConvKeyForWindow(context.windowId) || (win && isAuxHosted(win.id) ? groupKeyOf(win.ownerConversationId) : null);
+    const conversationId = activePresentedConvKeyForWindow(context.windowId);
     return externalWaits.request(raw, { ...context,
       conversationId: conversationId && conversationId !== GLOBAL_GROUP ? conversationId : null });
   });
@@ -13121,14 +13184,13 @@ function registerIpcHandlers(ipcMain) {
     }
     const context = waitIpcDocument(event);
     if (!context || (!isAuxHosted(context.windowId) && embeddedPrivateBrowser?.blocksOrdinary())) return { success: false, reason: "forbidden" };
-    const win = getWindow(context.windowId);
-    const conversationId = presentingConvKeyForWindow(context.windowId) || (win && isAuxHosted(win.id) ? groupKeyOf(win.ownerConversationId) : null);
+    const conversationId = activePresentedConvKeyForWindow(context.windowId);
     if (!conversationId || conversationId === GLOBAL_GROUP) return { success: false, reason: "no_conversation" };
     try {
       const reply = await postWait("/site-control", {
         conversation_id: conversationId, origin: context.origin, ...(waitId === undefined ? {} : { wait_id: waitId }),
       });
-      if (!isWaitDocumentCurrent(context) || presentingConvKeyForWindow(context.windowId) !== conversationId) {
+      if (!isWaitDocumentCurrent(context) || activePresentedConvKeyForWindow(context.windowId) !== conversationId) {
         return { success: false, reason: "cancelled" };
       }
       if (!reply.ok || !Array.isArray(reply.body?.waits)) return { success: false, reason: "unavailable" };

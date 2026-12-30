@@ -2,9 +2,15 @@
 const { BrowserWindow, screen } = require('electron');
 
 // HTML fullscreen is presentation, not a change to the shell's macOS Space.
-function createFullscreenController({ main, presented, casting, mount, layout, hideChrome }) {
+function createFullscreenController({ main, hostForWindow, presented, casting, mount, layout, hideChrome }) {
   const records = new Map();
   let local = null;
+  const resolveShell = (win) => {
+    const candidate = typeof hostForWindow === 'function' ? hostForWindow(win) : null;
+    if (candidate && !candidate.isDestroyed()) return candidate;
+    const m = typeof main === 'function' ? main() : null;
+    return m && !m.isDestroyed() ? m : null;
+  };
   function exit(win, { request = true, relayout = true, restoreFocus = true } = {}) {
     const r = records.get(win);
     if (!r) return;
@@ -46,7 +52,11 @@ function createFullscreenController({ main, presented, casting, mount, layout, h
       return;
     }
     if (local) exit(local.win, { relayout: false });
-    const shell = main();
+    const shell = resolveShell(win);
+    if (!shell || shell.isDestroyed()) {
+      void win.view.webContents.executeJavaScript('document.exitFullscreen().catch(()=>{})').catch(() => {});
+      return;
+    }
     const bounds = screen.getDisplayMatching(shell.getBounds()).bounds;
     // Moving a page out of an already-native-fullscreen Space can strand
     // Chromium's fullscreen promise. The shell is already screen-sized: cover
@@ -81,7 +91,7 @@ function createFullscreenController({ main, presented, casting, mount, layout, h
       host.on('blur', () => { if (!host.isDestroyed()) host.setAlwaysOnTop(false); });
       host.on('focus', () => { if (!host.isDestroyed()) host.setAlwaysOnTop(true, 'screen-saver'); });
     }
-    hideChrome();
+    if (typeof main === 'function' && shell === main()) hideChrome();
     if (!mount(win, host, 'html-fullscreen')) { exit(win); return; }
     if (!borrowed) host.setBounds(bounds);
     else host.contentView.addChildView(win.view);
@@ -100,12 +110,12 @@ function createFullscreenController({ main, presented, casting, mount, layout, h
       if (!casting(win) || presented(win)) exit(win, { relayout: false });
       return false;
     }
-    if (!presented(win) || r.host.isDestroyed() || !main() || main().isDestroyed() || (r.borrowed && !r.shell.isFullScreen())) {
+    if (!presented(win) || r.host.isDestroyed() || !r.shell || r.shell.isDestroyed() || (r.borrowed && !r.shell.isFullScreen())) {
       exit(win, { relayout: false }); return false;
     }
-    hideChrome();
+    if (typeof main === 'function' && r.shell === main()) hideChrome();
     if (mount(win, r.host, 'html-fullscreen-reconcile')) {
-      if (!r.borrowed) r.host.setBounds(screen.getDisplayMatching(main().getBounds()).bounds);
+      if (!r.borrowed) r.host.setBounds(screen.getDisplayMatching(r.shell.getBounds()).bounds);
       else if (r.host.contentView.children.at(-1) !== win.view) r.host.contentView.addChildView(win.view);
       const b = r.host.getContentBounds();
       if (typeof win.view.setBorderRadius === 'function') win.view.setBorderRadius(0);

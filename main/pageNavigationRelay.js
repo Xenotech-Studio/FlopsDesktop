@@ -181,16 +181,19 @@ function installPageNavigationRelay(wc, host, options = {}) {
   installComposerFocus(host);
   const initialHost = host();
   if (initialHost) registerManagedView(initialHost, wc);
+  const shouldRelay = typeof options?.shouldRelay === 'function' ? options.shouldRelay : null;
   installFocusComposerKeyRelay(wc, host, {
-    shouldRelay: options?.shouldRelay,
+    shouldRelay,
     trackManagedView: false,
   });
   let held = false;
-  const send = data => {
+  const send = (data, { bypassGuard = false } = {}) => {
+    if (!bypassGuard && shouldRelay && !shouldRelay()) return;
     const target = host();
     if (target && !target.isDestroyed()) target.send('browser:navigation-key', data);
   };
   const relay = data => {
+    if (shouldRelay && !shouldRelay()) return;
     if (!data || !['keydown', 'keyup'].includes(data.type)) return;
     const key = String(data.key || '');
     const code = String(data.code || '');
@@ -217,9 +220,12 @@ function installPageNavigationRelay(wc, host, options = {}) {
   });
   // Keyup may land in a different view/window after navigation. Clear hints on
   // lifecycle loss too, without dispatching host blur (which clears other state).
+  // `held` can only become true while `shouldRelay()` allowed a keydown, so
+  // releasing it with `bypassGuard` safely clears any previously-held main hint
+  // without ever emitting stray events from aux-only sessions.
   for (const name of ['blur', 'destroyed', 'render-process-gone', 'did-start-loading'])
     wc.on(name, () => {
-      if (held) send({ type: 'keyup', key: 'Meta' });
+      if (held) send({ type: 'keyup', key: 'Meta' }, { bypassGuard: true });
       held = false;
     });
   return relay;

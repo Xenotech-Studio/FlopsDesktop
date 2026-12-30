@@ -49,12 +49,20 @@ if (process.platform === "darwin" && app.dock) {
 
 const ROOT = path.resolve(__dirname, "..");
 
+// In isolated test mode (no live Core), route businessFetch directly to local fixture HTTP server.
+const bnPath = require.resolve(path.join(ROOT, "main", "businessNetwork.js"));
+const realBn = require(bnPath);
+require.cache[bnPath].exports = {
+  ...realBn,
+  businessFetch: (url, opts) => globalThis.fetch(url, opts),
+};
+
 const bvFile = path.join(ROOT, "main", "browserView.js");
 const bvMod = new Module(bvFile, module);
 bvMod.filename = bvFile;
 bvMod.paths = Module._nodeModulePaths(path.dirname(bvFile));
 bvMod._compile(
-  fs.readFileSync(bvFile, "utf8") + "\nmodule.exports.__probe = { windows, convs };",
+  fs.readFileSync(bvFile, "utf8") + "\nmodule.exports.__probe = { windows, convs, serverSync, htmlFullscreen };",
   bvFile,
 );
 const browserView = bvMod.exports;
@@ -78,10 +86,25 @@ function startFixtureServer() {
   return new Promise((resolve) => {
     const sseClients = new Map();
     const sseConnCounts = new Map();
+    const waitControlRequests = [];
 
     const srv = http.createServer((req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
       const tag = u.searchParams.get("tag") || "default";
+      if (u.pathname === "/api/cobrowser/waits/site-control" && req.method === "POST") {
+        let raw = "";
+        req.on("data", (c) => { raw += c; });
+        req.on("end", () => {
+          let parsed = null;
+          try { parsed = JSON.parse(raw || "{}"); } catch {}
+          waitControlRequests.push(parsed);
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({
+            waits: [{ wait_id: "xw_00000000000000000000000000000001", status: "active" }],
+          }));
+        });
+        return;
+      }
       if (u.pathname === "/step1") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(`<!doctype html><html><head><title>Step1-${tag}</title></head><body><h1>Step1 ${tag}</h1></body></html>`);
@@ -134,6 +157,7 @@ function startFixtureServer() {
           }
         },
         getSseConnections: (tag) => sseConnCounts.get(tag) || 0,
+        getWaitControlRequests: () => waitControlRequests.slice(),
         close: () =>
           new Promise((done) => {
             for (const set of sseClients.values()) {
@@ -219,7 +243,9 @@ app.whenReady().then(async () => {
       <script>
         window.__syncEvents = [];
         window.__navKeyEvents = [];
+        window.__dragStateEvents = [];
         window.flopsCore?.auxWorkspace?.onConversationSync?.((ev) => window.__syncEvents.push(ev));
+        window.flopsCore?.auxWorkspace?.onDragState?.((ev) => window.__dragStateEvents.push(ev));
         window.flopsCore?.browser?.onNavigationKey?.((ev) => window.__navKeyEvents.push(ev));
       </script>
       <div>Main Shell Fixture</div>
@@ -236,6 +262,8 @@ app.whenReady().then(async () => {
 
   browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
   browserView.registerIpcHandlers(ipcMain);
+  bvProbe.serverSync.baseUrl = baseUrl;
+  bvProbe.serverSync.token = "test-wait-token";
 
   auxMgr.configure({
     app,
@@ -337,13 +365,90 @@ app.whenReady().then(async () => {
   assert.equal(aux1Bw.webContents.getURL(), originalAuxUrl, "B2: aux shell must not navigate to external URL");
   assert.equal(navPrevented, true, "B2: will-navigate must preventDefault");
 
-  // ── 3. B4 Security: aux:browser-action navigate rejects unsafe protocols ────
-  for (const badUrl of ["file:///etc/passwd", "flops://passwords", "javascript:alert(1)", "chrome://settings"]) {
+  // ── 3. B4 / R5 Security & host:port nav checks ──────────────────────────────
+  for (const badUrl of ["file:///etc/passwd", "flops://passwords", "javascript:alert(1)", "chrome://settings", "data:text/html,hi"]) {
     const navRes = await aux1Bw.webContents.executeJavaScript(
       `window.flopsAuxWindow.browserAction(${JSON.stringify(tabA1.win.id)}, "navigate", { url: ${JSON.stringify(badUrl)} })`,
     );
     assert.equal(navRes.ok, false, `B4: ${badUrl} must be rejected`);
   }
+
+  // ── 3b. R1 Real browser:navigation-key IPC & subframe relay isolation in aux ─
+  const navBeforeR1 = await mainWin.webContents.executeJavaScript(`window.__navKeyEvents.length`);
+  for (const keyEvt of [
+    { type: "keydown", key: "1", code: "Digit1", metaKey: true, altKey: false, ctrlKey: false, shiftKey: false },
+    { type: "keydown", key: "d", code: "KeyD", metaKey: true, altKey: false, ctrlKey: false, shiftKey: false },
+    { type: "keydown", key: "Escape", code: "Escape", metaKey: false, altKey: false, ctrlKey: false, shiftKey: false },
+    { type: "keydown", key: "ArrowDown", code: "ArrowDown", metaKey: false, altKey: true, ctrlKey: false, shiftKey: false },
+    { type: "keydown", key: "`", code: "Backquote", metaKey: true, altKey: false, ctrlKey: false, shiftKey: false },
+  ]) {
+    // Path A: real cobrowserWebApiPreload.js wc.ipc 'browser:navigation-key' path
+    tabA1.win.view.webContents.ipc.emit("browser:navigation-key", { sender: tabA1.win.view.webContents }, keyEvt);
+    // Path B: real CDP subframe _relayPageNavigation path
+    tabA1.win._relayPageNavigation(keyEvt);
+  }
+  await wait(120);
+  const navAfterR1 = await mainWin.webContents.executeJavaScript(`window.__navKeyEvents.length`);
+  assert.equal(navAfterR1, navBeforeR1, "R1: browser:navigation-key IPC & subframe relay from aux webpage MUST NOT leak to mainWindow");
+
+  // ── 3c. R3 Real window.flops.siteWaitControl() inside aux-hosted webpage ────
+  const waitCtrlRes = await tabA1.win.view.webContents.executeJavaScript(
+    `window.flops && typeof window.flops.siteWaitControl === "function" ? window.flops.siteWaitControl() : { success: false, reason: "missing_api" }`,
+  );
+  assert.equal(waitCtrlRes.success, true, `R3: siteWaitControl in aux must succeed (got ${JSON.stringify(waitCtrlRes)})`);
+  assert.equal(Array.isArray(waitCtrlRes.waits) && waitCtrlRes.waits.length, 1);
+  const waitReqs = srv.getWaitControlRequests();
+  assert.equal(waitReqs.length >= 1 && waitReqs[waitReqs.length - 1].conversation_id, "conv-A");
+
+  // ── 3d. R6-2 Background popup in aux must NOT steal active tab in aux ───────
+  const tabABg = await createLiveTab("conv-A", "a-bg");
+  const activeBeforeBg = auxMgr.getAuxWindowSnapshot(aux1Id).activeItemKey;
+  assert.equal(activeBeforeBg, `cobrowser:${tabA1.win.id}`);
+  auxMgr.detachOrMoveItem({
+    kind: "cobrowser",
+    itemId: tabABg.win.id,
+    ownerConversationId: "conv-A",
+    targetAuxWindowId: aux1Id,
+    activateWindow: false,
+    activateInAux: false,
+    syncConversation: false,
+  });
+  assert.equal(auxMgr.getAuxWindowSnapshot(aux1Id).activeItemKey, `cobrowser:${tabA1.win.id}`, "R6-2: background popup in aux must NOT steal active tab");
+  assert.equal(tabA1.win.view.getVisible(), true);
+
+  // ── 3e. R2 Maximized-safe tear-off drop zone & aux->main reclaim drop IPC ───
+  const dsTearOff = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsTearOff.ok, true);
+  const resTearOffDrop = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.acceptTearOffDrop({ dragId: ${JSON.stringify(dsTearOff.dragSession.dragId)}, activateWindow: false })`,
+  );
+  assert.equal(resTearOffDrop.ok, true);
+  assert.equal(resTearOffDrop.action, "torn-off-via-drop-zone", "R2: tear-off drop zone must detach even inside maximized main window");
+  const aux2Id = resTearOffDrop.auxWindowId;
+  const aux2Bw = auxMgr.getHostBrowserWindow(aux2Id);
+  await until(() => aux2Bw.contentView.children.includes(tabA2.win.view), 5000, "tabA2 mounted in aux2");
+  assert.equal(tabA2.win.view.webContents.id, tabA2.wcId);
+
+  // Drag tabA2 from aux2 -> mainWin receives aux:drag-state -> mainWin invokes acceptReclaimDrop!
+  const dsReclaim = await aux2Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
+  );
+  assert.equal(dsReclaim.ok, true);
+  await until(
+    () => mainWin.webContents.executeJavaScript(`window.__dragStateEvents.some((ev) => ev && ev.active && ev.drag && ev.drag.dragId === ${JSON.stringify(dsReclaim.dragSession.dragId)} && ev.drag.sourceWindowId === ${JSON.stringify(aux2Id)})`),
+    5000,
+    "R2: mainWin received aux:drag-state for aux->main drag",
+  );
+  const resReclaimDrop = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.acceptReclaimDrop({ dragId: ${JSON.stringify(dsReclaim.dragSession.dragId)}, activateInMain: true })`,
+  );
+  assert.equal(resReclaimDrop.ok, true);
+  assert.equal(resReclaimDrop.action, "reclaimed-to-main-drop", "R2: mainWin drop overlay IPC must reclaim aux tab cleanly");
+  await until(() => mainWin.contentView.children.includes(tabA2.win.view), 5000, "tabA2 returned to mainWin");
+  assert.equal(tabA2.win.view.webContents.id, tabA2.wcId);
+  assert.equal(aux2Bw.isDestroyed(), true, "empty aux2 destroyed after reclaim drop");
 
   // ── 4. M1 Least-Privilege IPC checks from inside aux1 renderer ──────────────
   const auxSyncUnheld = await aux1Bw.webContents.executeJavaScript(
@@ -478,9 +583,27 @@ app.whenReady().then(async () => {
   assert.equal(a1Snap.area, "multiline-a1");
   assert.equal(tabA1.win.view.webContents.navigationHistory.canGoBack(), true);
 
-  // ── 10. M3-3 Navigation error in aux renders #error-state (not blank screen) ─
+  // Verify R1 dynamic recovery: now that tabA1 is back in mainWin, page navigation relay resumes!
+  const navBeforeMainResume = await mainWin.webContents.executeJavaScript(`window.__navKeyEvents.length`);
+  tabA1.win._relayPageNavigation({ type: "keydown", key: "1", code: "Digit1", metaKey: true, altKey: false, ctrlKey: false, shiftKey: false });
+  await until(
+    () => mainWin.webContents.executeJavaScript(`window.__navKeyEvents.length > ${navBeforeMainResume}`),
+    3000,
+    "R1: mainWin shortcut relay resumes after tabA1 reclaimed to mainWin",
+  );
+
+  // ── 10. R5 host:port navigation + M3-3 nav error + R6-1 crash snapshot ──────
   await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-B")`);
   await until(() => tabB1.win.view.getVisible(), 5000, "tabB1 visible");
+  // R5: bare localhost:<port> must NOT be rejected as unknown protocol!
+  const hostPortNav = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.browserAction(${JSON.stringify(tabB1.win.id)}, "navigate", { url: ${JSON.stringify(`localhost:${srv.port}/step1?tag=hostport`)} })`,
+  );
+  assert.equal(hostPortNav.ok, true, `R5: localhost:<port> must succeed (got ${JSON.stringify(hostPortNav)})`);
+  assert.equal(String(hostPortNav.url || "").startsWith(`http://localhost:${srv.port}/step1`), true);
+  await until(() => tabB1.win.view.webContents.getURL().includes("tag=hostport") && !tabB1.win.view.webContents.isLoading(), 8000, "R5 host:port page loaded");
+
+  // M3-3 failed navigation renders error card
   await aux1Bw.webContents.executeJavaScript(
     `window.flopsAuxWindow.browserAction(${JSON.stringify(tabB1.win.id)}, "navigate", { url: "http://127.0.0.1:1/unreachable" })`,
   );
@@ -490,13 +613,45 @@ app.whenReady().then(async () => {
     "M3-3: aux error-state card shown on failed navigation",
   );
 
-  // ── 11. M3-1 Main destroyed + safe close of aux invokes ensureMainWindow ────
+  // R6-1 real renderer crash renders crash title & real reason (not generic load failure)
+  tabB1.win.view.webContents.forcefullyCrashRenderer();
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`document.getElementById("error-title").textContent === "网页渲染进程已崩溃"`),
+    8000,
+    "R6-1: crashed aux page must display crash title",
+  );
+  const crashDesc = await aux1Bw.webContents.executeJavaScript(`document.getElementById("error-desc").textContent`);
+  assert.ok(crashDesc && crashDesc.includes("渲染进程异常退出"), `R6-1: crash desc should include real reason, got: ${crashDesc}`);
+
+  // ── 11. R4 Aux HTML fullscreen + R6-4 Aux DevTools survival + M3-1 rebuild ──
+  // Switch aux1 to conv-A (hosting live tabABg), open DevTools, then destroy mainWin!
+  await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.syncConversation("conv-A")`);
+  await until(() => tabABg.win.view.getVisible(), 5000, "tabABg visible in aux1");
+  const dtOpenAux = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.browserAction(${JSON.stringify(tabABg.win.id)}, "devtools")`,
+  );
+  assert.equal(dtOpenAux.ok, true);
+  assert.ok(tabABg.win._devtoolsWindow && !tabABg.win._devtoolsWindow.isDestroyed(), "aux DevTools opened");
+
   mainWin.destroy();
   assert.equal(mainWin.isDestroyed(), true);
+  await wait(120);
+  // R6-4: aux DevTools must survive mainWin.destroy()!
+  assert.equal(tabABg.win._devtoolsWindow.isDestroyed(), false, "R6-4: aux DevTools must survive mainWindow closing");
+
+  // R4: HTML fullscreen in aux window when mainWin is destroyed must NOT throw and must mount on aux host!
+  tabABg.win.view.webContents.emit("enter-html-full-screen");
+  await until(() => Boolean(bvProbe.htmlFullscreen.hostFor(tabABg.win)), 5000, "R4: HTML fullscreen entered in aux with destroyed mainWin");
+  const fsHost = bvProbe.htmlFullscreen.hostFor(tabABg.win);
+  assert.ok(fsHost && !fsHost.isDestroyed());
+  assert.equal(fsHost.contentView.children.includes(tabABg.win.view), true);
+  tabABg.win.view.webContents.emit("leave-html-full-screen");
+  await until(() => aux1Bw.contentView.children.includes(tabABg.win.view), 5000, "R4: HTML fullscreen cleanly exited back to aux1");
+
   aux1Bw.close();
   await until(() => aux1Bw.isDestroyed(), 5000, "aux1 closed after mainWin destroyed");
   assert.equal(ensureMainCalls, 1, "M3-1: reclaiming from aux with destroyed mainWin must rebuild mainWin");
-  assert.equal(tabB1.win.view.webContents.isDestroyed(), false, "tabB1 survives aux close even when mainWin was destroyed");
+  assert.equal(tabABg.win.view.webContents.isDestroyed(), false, "tabABg survives aux close even when mainWin was destroyed");
 
   const report = {
     pass: true,
@@ -506,18 +661,28 @@ app.whenReady().then(async () => {
       liveWcIdPreserved: true,
       a1NavDuringTransfers,
       a1SseConnections: srv.getSseConnections("a1"),
+      r1AuxNavKeyIpcAndSubframeNoMainLeak: navAfterR1 === navBeforeR1,
+      r1MainNavKeyResumesAfterReclaim: true,
+      r2TearOffDropZoneIpcDetached: true,
+      r2AuxToMainReclaimDropIpcSucceeded: true,
+      r3AuxSiteWaitControlSucceeded: waitCtrlRes.success === true,
+      r4AuxHtmlFullscreenWithMainDestroyedSucceeded: true,
+      r5AuxLocalhostPortNavAllowed: hostPortNav.ok === true,
+      r6CrashSnapshotShowsCrashTitleAndReason: true,
+      r6BackgroundPopupDidNotStealAuxActiveTab: true,
+      r6AuxDevToolsSurvivedMainDestroy: true,
       b1OverlapZOrderProtected: true,
       b1RealDomDropInAuxWithViewYield: true,
       b2WillNavigateBlocked: navPrevented,
       b3ModWNoMainLeak: navKeysAfter === navKeysBefore,
-      b4UnsafeNavSchemesBlocked: 4,
+      b4UnsafeNavSchemesBlocked: 5,
       m1LeastPrivilegeIpcEnforced: true,
       m3MainDestroyedRebuildOnReclaim: ensureMainCalls === 1,
       m3NavErrorCardShown: true,
       m4AuxDevToolsUndockedVisible: true,
       passiveSyncNoFocusSteal: mainFocusCalls === 0 && unrelatedFocusCalls === 0,
     },
-    notCoveredHere: "OS-level physical pointer drag gesture across macOS/Windows displays (requires manual desktop acceptance)",
+    notCoveredHere: "OS-level physical pointer drag gesture & OS-native Escape cancel inside NSDraggingSession/DoDragDrop across macOS/Windows displays (requires manual desktop acceptance)",
   };
   console.log(JSON.stringify(report, null, 2));
 
