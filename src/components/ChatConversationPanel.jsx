@@ -165,6 +165,15 @@ import {
   notifyComposerDraftConflict,
   clearComposerDraftConflictForConversation,
   formatComposerDraftErrorNotice,
+  runSerializedComposerDraftWrite,
+  stashComposerDraftConflictBackup,
+  getComposerDraftConflictBackup,
+  loadComposerDraftConflictBackup,
+  clearComposerDraftConflictBackup,
+  hasComposingSiblingForConversation,
+  getConflictingSiblingDraft,
+  hasAnyDirtySiblingForConversation,
+  extractComposerDraftPreviewText,
 } from "../lib/cobrowserShowDocBridge.js";
 import {
   formatCocoderOpenErrorMessage,
@@ -1479,6 +1488,8 @@ function ChatConversationPanel({
   const diskBaselineStampRef = useRef(0);
   const draftConflictStampRef = useRef(0);
   const draftWriteTimerRef = useRef(null);
+  const draftAutoRetryTimerRef = useRef(null);
+  const draftAutoRetryCountRef = useRef(0);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
   const composerIsComposingRef = useRef(false);
@@ -1487,6 +1498,8 @@ function ChatConversationPanel({
   const lastSyncedDraftDocJsonRef = useRef("");
   const draftHostTokenRef = useRef(Symbol("draft-host"));
   const [draftSaveNotice, setDraftSaveNotice] = useState(null);
+  const [draftNoticeCollapsed, setDraftNoticeCollapsed] = useState(false);
+  const [conflictBackupState, setConflictBackupState] = useState(null);
   const protectedRecommendationDraftRef = useRef(false);
   const {
     dictationState,
@@ -1571,17 +1584,40 @@ function ChatConversationPanel({
     [panelId],
   );
 
-  const reportDraftSaveFailure = useCallback((reason, currentStamp = 0) => {
+  const draftSourceLabel = disableLeftPane ? "项目侧边对话" : "主对话窗口";
+
+  const clearDraftAutoRetry = useCallback(() => {
+    if (draftAutoRetryTimerRef.current) {
+      window.clearTimeout(draftAutoRetryTimerRef.current);
+      draftAutoRetryTimerRef.current = null;
+    }
+    draftAutoRetryCountRef.current = 0;
+  }, []);
+
+  const reportDraftSaveFailure = useCallback((reason, currentStamp = 0, { preview = "", sourceLabel = "" } = {}) => {
     if (currentStamp > 0) {
       draftConflictStampRef.current = Math.max(draftConflictStampRef.current, currentStamp);
     }
     const message = formatComposerDraftErrorNotice(reason);
     if (!message) return;
-    setDraftSaveNotice((prev) => (prev && prev.reason === reason && prev.message === message ? prev : { reason, message }));
+    setDraftSaveNotice((prev) => {
+      if (
+        prev &&
+        prev.reason === reason &&
+        prev.message === message &&
+        prev.preview === preview &&
+        prev.sourceLabel === sourceLabel
+      ) {
+        return prev;
+      }
+      return { reason, message, preview, sourceLabel };
+    });
   }, []);
 
+  const scheduleTransientDraftRetryRef = useRef(null);
+
   /** 防抖结束、切对话、跨视图切换前或卸载时，整理并写入最新的编辑器内容，返回真实落盘结果并在确认成功后同步同会话兄弟实例。 */
-  const flushComposerDraft = useCallback(async (empty = false, { forceOverwrite = false } = {}) => {
+  const flushComposerDraft = useCallback(async (empty = false, { forceOverwrite = false, isUnmounting = false } = {}) => {
     if (draftWriteTimerRef.current) {
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
@@ -1595,132 +1631,262 @@ function ChatConversationPanel({
     if (!empty && isComposerCurrentlyComposing()) {
       return { ok: false, reason: "ime-composing" };
     }
-    const stamp = draftChangedAtRef.current;
-    if (!empty && !forceOverwrite && stamp <= lastFlushedDraftAtRef.current) {
+    const capturedStamp = draftChangedAtRef.current;
+    if (!empty && !forceOverwrite && capturedStamp <= lastFlushedDraftAtRef.current) {
       return { ok: true, skipped: true };
     }
-    const value = buildCurrentDraftValue(empty);
-    // B1: 所有保存入口（600ms 防抖、清空、isActive 失焦、卸载、showDocument）统一校验同会话双脏冲突；
-    // 除非用户显式点击「保留此版本并保存」（forceOverwrite=true），否则绝不覆写另一份不同未保存草稿！
-    if (!forceOverwrite) {
+    const capturedValue = buildCurrentDraftValue(empty);
+
+    // R1: 卸载瞬间同步检测双脏冲突，并在卸载完成前把被卸载侧的草稿同步转存到可恢复冲突槽（内存 + localStorage + 磁盘备份键），
+    // 确保关闭 ProjectChatDock / 切项目 / 切回主聊天 / 重载后两份草稿均可完整找回！
+    if (isUnmounting && !forceOverwrite) {
+      let unmountSnapKey;
+      try {
+        unmountSnapKey = JSON.stringify(capturedValue);
+      } catch (_e) {
+        unmountSnapKey = undefined;
+      }
+      const preUnmountConflict = inspectComposerDraftConflict(panelId, draftHostTokenRef.current, unmountSnapKey);
+      if (preUnmountConflict.conflict) {
+        if (capturedValue != null) {
+          stashComposerDraftConflictBackup({
+            conversationId: panelId,
+            value: capturedValue,
+            updatedAt: capturedStamp,
+            sourceLabel: draftSourceLabel,
+            coreApi,
+          });
+        }
+        notifyComposerDraftConflict(panelId, "draft-conflict");
+        return { ok: false, reason: "draft-conflict", stashed: Boolean(capturedValue != null) };
+      }
+    }
+
+    // R2-1: 按 conversationId 串行化所有写盘事务，杜绝同实例并发重入乱序与虚假冲突。
+    return runSerializedComposerDraftWrite(panelId, async () => {
+      if (!isUnmounting && panelIdRef.current !== panelId) {
+        return { ok: true, skipped: true };
+      }
+      const stamp = isUnmounting ? capturedStamp : draftChangedAtRef.current;
+      if (!empty && !forceOverwrite && stamp <= lastFlushedDraftAtRef.current) {
+        return { ok: true, skipped: true };
+      }
+      const value = isUnmounting ? capturedValue : buildCurrentDraftValue(empty);
       let snapKey;
       try {
         snapKey = JSON.stringify(value);
       } catch (_e) {
         snapKey = undefined;
       }
-      const conflictCheck = inspectComposerDraftConflict(panelId, draftHostTokenRef.current, snapKey);
-      if (conflictCheck.conflict) {
-        const reason = conflictCheck.reason || "draft-conflict";
-        notifyComposerDraftConflict(panelId, reason);
-        reportDraftSaveFailure(reason);
-        return { ok: false, reason };
+
+      // R3-2: 强制覆盖前检查兄弟是否正在 IME 组字；若兄弟正在组字则拒绝强制覆盖，防止 compositionend 后反覆写用户选择！
+      if (forceOverwrite && hasComposingSiblingForConversation(panelId, draftHostTokenRef.current)) {
+        if (!isUnmounting) {
+          setDraftNoticeCollapsed(false);
+          const otherSibling = getConflictingSiblingDraft(panelId, draftHostTokenRef.current, snapKey) || getComposerDraftConflictBackup(panelId);
+          reportDraftSaveFailure("draft-conflict-ime-blocked", 0, {
+            preview: otherSibling?.preview || "",
+            sourceLabel: otherSibling?.sourceLabel || "",
+          });
+        }
+        return { ok: false, reason: "ime-composing" };
       }
-    }
-    const writeOnce = async (writeStamp) => {
-      if (typeof coreApi?.setComposerDraftDetailed === "function") {
-        try {
-          return await coreApi.setComposerDraftDetailed(panelId, value, writeStamp);
-        } catch (err) {
-          const msg = String(err?.message || err || "");
-          if (/No handler registered/i.test(msg) && typeof coreApi?.setComposerDraft === "function") {
-            return await coreApi.setComposerDraft(panelId, value, writeStamp);
+
+      // B1 + R2-3: 统一双脏冲突检测；将兄弟 IME 组字分离为“静默延后（不弹冲突条、不清对方防抖）”。
+      if (!forceOverwrite) {
+        const conflictCheck = inspectComposerDraftConflict(panelId, draftHostTokenRef.current, snapKey);
+        if (conflictCheck.imePaused) {
+          if (!isUnmounting) {
+            if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
+            draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(); }, 600);
           }
-          throw err;
+          return { ok: false, reason: "ime-composing" };
+        }
+        if (conflictCheck.conflict) {
+          if (isUnmounting && value != null) {
+            stashComposerDraftConflictBackup({
+              conversationId: panelId,
+              value,
+              updatedAt: stamp,
+              sourceLabel: draftSourceLabel,
+              coreApi,
+            });
+          }
+          const otherSibling = getConflictingSiblingDraft(panelId, draftHostTokenRef.current, snapKey);
+          notifyComposerDraftConflict(panelId, "draft-conflict");
+          if (!isUnmounting) {
+            reportDraftSaveFailure("draft-conflict", 0, {
+              preview: otherSibling?.preview || "",
+              sourceLabel: otherSibling?.sourceLabel || "",
+            });
+          }
+          return { ok: false, reason: "draft-conflict" };
         }
       }
-      if (typeof coreApi?.setComposerDraft === "function") {
-        return await coreApi.setComposerDraft(panelId, value, writeStamp);
-      }
-      return { ok: true, updatedAt: writeStamp };
-    };
 
-    let finalStamp = stamp;
-    if (typeof coreApi?.setComposerDraftDetailed === "function" || typeof coreApi?.setComposerDraft === "function") {
-      let res;
-      try {
-        res = await writeOnce(finalStamp);
-      } catch (_e) {
-        reportDraftSaveFailure("draft-flush-rejected");
-        return { ok: false, reason: "draft-flush-rejected" };
-      }
-      const isOk = (r) => r === true || (Boolean(r) && typeof r === "object" && r.ok === true);
-      if (!isOk(res)) {
-        // N1-B: 明确区分真实 I/O 失败与盘上超前时间戳（例如重启前系统时钟偏快导致 composer-drafts.json 残留未来 updatedAt）。
-        // 仅当盘上 currentStamp 严格大于本渲染进程全部分配水位且为未来时钟（或等于本实例恢复基线）时，推进水位重试一次；
-        // 绝不盲目覆盖其他活跃实例已写入的新草稿，也绝不把 io-error 当成可重试的时钟冲突！
-        if (res && typeof res === "object" && res.reason === "stale-timestamp") {
-          const currentStamp = Number(res.currentStamp) || 0;
-          const isPreExistingFutureOrBaseline =
-            currentStamp > 0 &&
-            (forceOverwrite ||
-              currentStamp === diskBaselineStampRef.current ||
-              (currentStamp > getLastAllocatedComposerDraftTimestamp() && currentStamp > Date.now()));
-          if (isPreExistingFutureOrBaseline && panelIdRef.current === panelId && draftChangedAtRef.current === stamp) {
-            const retryStamp = allocateComposerDraftTimestamp(Math.max(finalStamp, currentStamp));
-            draftChangedAtRef.current = retryStamp;
-            finalStamp = retryStamp;
-            try {
-              res = await writeOnce(retryStamp);
-            } catch (_e) {
-              reportDraftSaveFailure("draft-flush-rejected");
-              return { ok: false, reason: "draft-flush-rejected" };
+      const writeOnce = async (writeStamp) => {
+        if (typeof coreApi?.setComposerDraftDetailed === "function") {
+          try {
+            return await coreApi.setComposerDraftDetailed(panelId, value, writeStamp);
+          } catch (err) {
+            const msg = String(err?.message || err || "");
+            if (/No handler registered/i.test(msg) && typeof coreApi?.setComposerDraft === "function") {
+              return await coreApi.setComposerDraft(panelId, value, writeStamp);
             }
-          } else {
-            reportDraftSaveFailure("draft-timestamp-conflict", currentStamp);
-            return { ok: false, reason: "draft-timestamp-conflict", currentStamp };
+            throw err;
           }
         }
+        if (typeof coreApi?.setComposerDraft === "function") {
+          return await coreApi.setComposerDraft(panelId, value, writeStamp);
+        }
+        return { ok: true, updatedAt: writeStamp };
+      };
+
+      let finalStamp = stamp;
+      const isSuperseded = () =>
+        !isUnmounting &&
+        (panelIdRef.current !== panelId ||
+          draftChangedAtRef.current !== finalStamp ||
+          lastFlushedDraftAtRef.current >= finalStamp);
+
+      if (typeof coreApi?.setComposerDraftDetailed === "function" || typeof coreApi?.setComposerDraft === "function") {
+        let res;
+        try {
+          res = await writeOnce(finalStamp);
+        } catch (_e) {
+          if (isSuperseded()) return { ok: true, superseded: true };
+          if (!isUnmounting) {
+            reportDraftSaveFailure("draft-flush-rejected");
+            scheduleTransientDraftRetryRef.current?.();
+          }
+          return { ok: false, reason: "draft-flush-rejected" };
+        }
+        const isOk = (r) => r === true || (Boolean(r) && typeof r === "object" && r.ok === true);
         if (!isOk(res)) {
-          if (res && typeof res === "object" && res.reason === "io-error") {
-            reportDraftSaveFailure("draft-io-error");
-            return { ok: false, reason: "draft-io-error" };
-          }
+          if (isSuperseded()) return { ok: true, superseded: true };
+          // N1-B + R2-2: 仅当盘上 currentStamp 为重启前未来时钟或自身恢复基线，且在途期间无新变脏的冲突兄弟时，推进水位重试一次。
           if (res && typeof res === "object" && res.reason === "stale-timestamp") {
-            const cur = Number(res.currentStamp) || 0;
-            reportDraftSaveFailure("draft-timestamp-conflict", cur);
-            return { ok: false, reason: "draft-timestamp-conflict", currentStamp: cur };
+            const currentStamp = Number(res.currentStamp) || 0;
+            const isPreExistingFutureOrBaseline =
+              currentStamp > 0 &&
+              (forceOverwrite ||
+                currentStamp === diskBaselineStampRef.current ||
+                (currentStamp > getLastAllocatedComposerDraftTimestamp() && currentStamp > Date.now()));
+            if (isPreExistingFutureOrBaseline && (isUnmounting || (panelIdRef.current === panelId && draftChangedAtRef.current === stamp))) {
+              // R2-2: 重试前必须复检同会话冲突，防止异步在途期间兄弟变脏后被未来时间戳重试反杀！
+              if (!forceOverwrite) {
+                const recheck = inspectComposerDraftConflict(panelId, draftHostTokenRef.current, snapKey);
+                if (recheck.imePaused) {
+                  if (!isUnmounting) {
+                    if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
+                    draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(); }, 600);
+                  }
+                  return { ok: false, reason: "ime-composing" };
+                }
+                if (recheck.conflict) {
+                  if (isUnmounting && value != null) {
+                    stashComposerDraftConflictBackup({
+                      conversationId: panelId,
+                      value,
+                      updatedAt: stamp,
+                      sourceLabel: draftSourceLabel,
+                      coreApi,
+                    });
+                  }
+                  const otherSibling = getConflictingSiblingDraft(panelId, draftHostTokenRef.current, snapKey);
+                  notifyComposerDraftConflict(panelId, "draft-conflict");
+                  if (!isUnmounting) {
+                    reportDraftSaveFailure("draft-conflict", 0, {
+                      preview: otherSibling?.preview || "",
+                      sourceLabel: otherSibling?.sourceLabel || "",
+                    });
+                  }
+                  return { ok: false, reason: "draft-conflict" };
+                }
+              }
+              const retryStamp = allocateComposerDraftTimestamp(Math.max(finalStamp, currentStamp));
+              if (!isUnmounting) draftChangedAtRef.current = retryStamp;
+              finalStamp = retryStamp;
+              try {
+                res = await writeOnce(retryStamp);
+              } catch (_e) {
+                if (isSuperseded()) return { ok: true, superseded: true };
+                if (!isUnmounting) {
+                  reportDraftSaveFailure("draft-flush-rejected");
+                  scheduleTransientDraftRetryRef.current?.();
+                }
+                return { ok: false, reason: "draft-flush-rejected" };
+              }
+            } else {
+              if (!isUnmounting) reportDraftSaveFailure("draft-timestamp-conflict", currentStamp);
+              return { ok: false, reason: "draft-timestamp-conflict", currentStamp };
+            }
           }
-          reportDraftSaveFailure("draft-flush-failed");
-          return { ok: false, reason: "draft-flush-failed" };
+          if (!isOk(res)) {
+            if (isSuperseded()) return { ok: true, superseded: true };
+            if (res && typeof res === "object" && res.reason === "io-error") {
+              if (!isUnmounting) {
+                reportDraftSaveFailure("draft-io-error");
+                scheduleTransientDraftRetryRef.current?.();
+              }
+              return { ok: false, reason: "draft-io-error" };
+            }
+            if (res && typeof res === "object" && res.reason === "stale-timestamp") {
+              const cur = Number(res.currentStamp) || 0;
+              if (!isUnmounting) reportDraftSaveFailure("draft-timestamp-conflict", cur);
+              return { ok: false, reason: "draft-timestamp-conflict", currentStamp: cur };
+            }
+            if (!isUnmounting) {
+              reportDraftSaveFailure("draft-flush-failed");
+              scheduleTransientDraftRetryRef.current?.();
+            }
+            return { ok: false, reason: "draft-flush-failed" };
+          }
         }
       }
-    }
-    lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, finalStamp);
-    diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, finalStamp);
-    draftConflictStampRef.current = 0;
-    setDraftSaveNotice(null);
-    clearComposerDraftConflictForConversation(panelId);
-    // 仅当异步写盘期间未发生更新编辑，且仍处于同一 panelId 时同步给兄弟实例。
-    if (panelIdRef.current === panelId && draftChangedAtRef.current === finalStamp) {
-      recordFlushedComposerDraft({
-        conversationId: panelId,
-        value,
-        updatedAt: finalStamp,
-        sourceInstance: draftHostTokenRef.current,
-        forceAdopt: Boolean(forceOverwrite),
-      });
-    }
-    return { ok: true, updatedAt: finalStamp };
-  }, [panelId, coreApi, isComposerCurrentlyComposing, buildCurrentDraftValue, reportDraftSaveFailure]);
+      lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, finalStamp);
+      diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, finalStamp);
+      draftConflictStampRef.current = 0;
+      clearDraftAutoRetry();
+      const activeBackup = getComposerDraftConflictBackup(panelId);
+      if (!isUnmounting) {
+        if (!activeBackup || activeBackup.snapshotKey === snapKey || forceOverwrite) {
+          setDraftSaveNotice(null);
+          setDraftNoticeCollapsed(false);
+        }
+      }
+      // R2-2: 仅当无其他脏兄弟且无未解决的冲突备份（或本次为用户显式强制解决）时才清理其他视图告警。
+      if (forceOverwrite || (!hasAnyDirtySiblingForConversation(panelId, draftHostTokenRef.current) && !activeBackup)) {
+        clearComposerDraftConflictForConversation(panelId);
+      }
+      // 仅当异步写盘期间未发生更新编辑，且仍处于同一 panelId 时同步给兄弟实例。
+      if ((isUnmounting || (panelIdRef.current === panelId && draftChangedAtRef.current === finalStamp))) {
+        recordFlushedComposerDraft({
+          conversationId: panelId,
+          value,
+          updatedAt: finalStamp,
+          sourceInstance: draftHostTokenRef.current,
+          forceAdopt: Boolean(forceOverwrite),
+        });
+      }
+      return { ok: true, updatedAt: finalStamp };
+    });
+  }, [panelId, coreApi, draftSourceLabel, isComposerCurrentlyComposing, buildCurrentDraftValue, reportDraftSaveFailure, clearDraftAutoRetry]);
 
-  const handleRetryOrKeepDraftSave = useCallback(() => {
-    if (!panelId || !draftPersistEnabledRef.current) return;
-    const isConflict =
-      draftSaveNotice?.reason === "draft-conflict" ||
-      draftSaveNotice?.reason === "draft-timestamp-conflict";
-    if (isConflict) {
-      draftChangedAtRef.current = allocateComposerDraftTimestamp(
-        Math.max(draftChangedAtRef.current, draftConflictStampRef.current),
-      );
-      void flushComposerDraft(false, { forceOverwrite: true });
-      return;
-    }
-    if (draftChangedAtRef.current <= lastFlushedDraftAtRef.current) {
-      draftChangedAtRef.current = allocateComposerDraftTimestamp(draftChangedAtRef.current);
-    }
-    void flushComposerDraft(false);
-  }, [panelId, draftSaveNotice, flushComposerDraft]);
+  // M2: 针对暂时性磁盘/写入失败（draft-io-error / draft-flush-failed / draft-flush-rejected）安排有限次退避重试，
+  // 即使在用户收起提示后，只要磁盘恢复即可自动落盘并清除状态指示，不让草稿静默滞留内存。
+  scheduleTransientDraftRetryRef.current = () => {
+    const delays = [1200, 2500, 5000, 10000];
+    if (draftAutoRetryCountRef.current >= delays.length) return;
+    if (draftAutoRetryTimerRef.current) return;
+    const delay = delays[draftAutoRetryCountRef.current];
+    draftAutoRetryCountRef.current += 1;
+    draftAutoRetryTimerRef.current = window.setTimeout(() => {
+      draftAutoRetryTimerRef.current = null;
+      if (!panelIdRef.current || !hasOwnDirtyComposerDraftRef.current?.()) return;
+      void flushComposerDraftRef.current?.(false);
+    }, delay);
+  };
 
   const scheduleComposerDraft = useCallback(() => {
     if (!panelId || !draftPersistEnabledRef.current || !composerAccessRef.current.edit) return;
@@ -8256,6 +8422,7 @@ function ChatConversationPanel({
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
     }
+    clearDraftAutoRetry();
     draftChangedAtRef.current = 0;
     lastFlushedDraftAtRef.current = 0;
     diskBaselineStampRef.current = 0;
@@ -8265,6 +8432,8 @@ function ChatConversationPanel({
     composerIsComposingRef.current = false;
     lastSyncedDraftDocJsonRef.current = "";
     setDraftSaveNotice(null);
+    setDraftNoticeCollapsed(false);
+    setConflictBackupState(null);
     setComposerDraftScope(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
@@ -11894,6 +12063,17 @@ function ChatConversationPanel({
       draftRestoredRef.current = true;
       draftPersistEnabledRef.current = true;
       setComposerDraftScope(composerScope);
+      // R1: 恢复时同步检查是否存在因卸载/重载暂存的冲突副本；若存在且与当前编辑器不同，立即向用户呈现可恢复入口！
+      void loadComposerDraftConflictBackup(panelId, coreApi).then((backup) => {
+        if (cancelled || panelIdRef.current !== panelId) return;
+        if (backup && backup.value != null && backup.snapshotKey !== getCurrentDraftSnapshotKeyRef.current?.()) {
+          setConflictBackupState(backup);
+          reportDraftSaveFailureRef.current?.("draft-conflict", 0, {
+            preview: backup.preview || extractComposerDraftPreviewText(backup.value),
+            sourceLabel: backup.sourceLabel || "另一视图",
+          });
+        }
+      });
     }).catch(() => {
       if (!cancelled && composerAccessRef.current.scope === composerScope) {
         // A failed read is not an empty draft. Permit typing without replacing disk data.
@@ -12009,6 +12189,182 @@ function ChatConversationPanel({
 
   const reportDraftSaveFailureRef = useRef(reportDraftSaveFailure);
   reportDraftSaveFailureRef.current = reportDraftSaveFailure;
+  const buildCurrentDraftValueRef = useRef(buildCurrentDraftValue);
+  buildCurrentDraftValueRef.current = buildCurrentDraftValue;
+
+  const resolveOtherConflictDraft = useCallback(() => {
+    const snapKey = getCurrentDraftSnapshotKey();
+    const liveSibling = getConflictingSiblingDraft(panelId, draftHostTokenRef.current, snapKey);
+    if (liveSibling) return liveSibling;
+    const backup = conflictBackupState || getComposerDraftConflictBackup(panelId);
+    if (backup && backup.value != null && backup.snapshotKey !== snapKey) {
+      return {
+        value: backup.value,
+        preview: backup.preview || extractComposerDraftPreviewText(backup.value),
+        sourceLabel: backup.sourceLabel || "另一视图",
+        updatedAt: backup.updatedAt || 0,
+        fromBackup: true,
+      };
+    }
+    return null;
+  }, [panelId, conflictBackupState, getCurrentDraftSnapshotKey]);
+
+  const applyDraftLocallyForResolution = useCallback((draftObj) => {
+    const restored = draftObj ? restoreComposerDraft(draftObj) : null;
+    syncingDraftFromPeerRef.current = true;
+    try {
+      if (restored && !isComposerDraftEmpty(restored)) {
+        refDataByKeyRef.current = new Map(restored.refs.map((ref) => [ref.key, ref]));
+        latestComposerDocumentRef.current = restored.document;
+        pendingAttachmentsForDraftRef.current = restored.attachments;
+        replacePendingAttachments(restored.attachments);
+        composerRef.current?.setDraftDocument?.(restored.document);
+        try {
+          const normDoc = composerRef.current?.getDocumentSnapshot?.() ?? restored.document;
+          lastSyncedDraftDocJsonRef.current = JSON.stringify(normDoc || []);
+        } catch (_e) {}
+        composerWasEmptyForDraftRef.current = false;
+      } else {
+        const emptyDoc = [{ type: "paragraph", children: [{ text: "" }] }];
+        refDataByKeyRef.current = new Map();
+        latestComposerDocumentRef.current = emptyDoc;
+        pendingAttachmentsForDraftRef.current = [];
+        replacePendingAttachments([]);
+        composerRef.current?.clear?.();
+        try {
+          const normDoc = composerRef.current?.getDocumentSnapshot?.() ?? emptyDoc;
+          lastSyncedDraftDocJsonRef.current = JSON.stringify(normDoc || []);
+        } catch (_e) {}
+        composerWasEmptyForDraftRef.current = true;
+      }
+    } finally {
+      syncingDraftFromPeerRef.current = false;
+    }
+  }, [replacePendingAttachments]);
+
+  /** R3-1 + R1: 无损合并当前草稿与另一份冲突/备份草稿，不丢弃任何一方内容。 */
+  const handleMergeConflictingDrafts = useCallback(async () => {
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    if (hasComposingSiblingForConversation(panelId, draftHostTokenRef.current)) {
+      const other = resolveOtherConflictDraft();
+      setDraftNoticeCollapsed(false);
+      reportDraftSaveFailure("draft-conflict-ime-blocked", 0, {
+        preview: other?.preview || "",
+        sourceLabel: other?.sourceLabel || "",
+      });
+      return;
+    }
+    const other = resolveOtherConflictDraft();
+    if (!other || !other.value) return;
+    const currentDraft = buildCurrentDraftValue(false);
+    const otherRestored = restoreComposerDraft(other.value);
+    const currentDoc = Array.isArray(currentDraft?.document) ? currentDraft.document : [];
+    const otherDoc = Array.isArray(otherRestored?.document) ? otherRestored.document : [];
+    const mergedDoc = currentDoc.length && otherDoc.length
+      ? [...currentDoc, { type: "paragraph", children: [{ text: "---" }] }, ...otherDoc]
+      : currentDoc.length
+        ? currentDoc
+        : otherDoc;
+    const mergedRefsMap = new Map();
+    for (const r of [...(currentDraft?.refs || []), ...(otherRestored?.refs || [])]) {
+      if (r?.key) mergedRefsMap.set(r.key, r);
+    }
+    const mergedAttsMap = new Map();
+    for (const a of [...(currentDraft?.attachments || []), ...(otherRestored?.attachments || [])]) {
+      if (a?.id) mergedAttsMap.set(a.id, a);
+    }
+    const mergedDraft = createComposerDraft({
+      document: mergedDoc,
+      refs: Array.from(mergedRefsMap.values()),
+      attachments: Array.from(mergedAttsMap.values()),
+    });
+    applyDraftLocallyForResolution(mergedDraft);
+    draftChangedAtRef.current = allocateComposerDraftTimestamp(
+      Math.max(draftChangedAtRef.current, draftConflictStampRef.current, other.updatedAt || 0),
+    );
+    const res = await flushComposerDraft(false, { forceOverwrite: true });
+    if (res?.ok) {
+      clearComposerDraftConflictBackup(panelId, coreApi);
+      setConflictBackupState(null);
+      setDraftSaveNotice(null);
+      setDraftNoticeCollapsed(false);
+    }
+  }, [panelId, coreApi, resolveOtherConflictDraft, buildCurrentDraftValue, applyDraftLocallyForResolution, flushComposerDraft, reportDraftSaveFailure]);
+
+  /** R3-1 + R1: 可逆切换查看另一份冲突草稿（先将当前草稿暂存至备份槽，再载入另一份，零数据丢失）。 */
+  const handleSwapToOtherConflictDraft = useCallback(() => {
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    if (hasComposingSiblingForConversation(panelId, draftHostTokenRef.current)) {
+      const other = resolveOtherConflictDraft();
+      setDraftNoticeCollapsed(false);
+      reportDraftSaveFailure("draft-conflict-ime-blocked", 0, {
+        preview: other?.preview || "",
+        sourceLabel: other?.sourceLabel || "",
+      });
+      return;
+    }
+    const other = resolveOtherConflictDraft();
+    if (!other || !other.value) return;
+    const currentValue = buildCurrentDraftValue(false);
+    const currentStamp = draftChangedAtRef.current || allocateComposerDraftTimestamp();
+    if (currentValue != null) {
+      const nextBackup = stashComposerDraftConflictBackup({
+        conversationId: panelId,
+        value: currentValue,
+        updatedAt: currentStamp,
+        sourceLabel: draftSourceLabel,
+        coreApi,
+      });
+      setConflictBackupState(nextBackup);
+    }
+    applyDraftLocallyForResolution(other.value);
+    draftChangedAtRef.current = allocateComposerDraftTimestamp(Math.max(currentStamp, other.updatedAt || 0));
+    lastFlushedDraftAtRef.current = Math.min(lastFlushedDraftAtRef.current, draftChangedAtRef.current - 1);
+    setDraftNoticeCollapsed(false);
+    reportDraftSaveFailure("draft-conflict", 0, {
+      preview: extractComposerDraftPreviewText(currentValue),
+      sourceLabel: draftSourceLabel,
+    });
+  }, [panelId, coreApi, draftSourceLabel, resolveOtherConflictDraft, buildCurrentDraftValue, applyDraftLocallyForResolution, reportDraftSaveFailure]);
+
+  const handleRetryOrKeepDraftSave = useCallback(async () => {
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    const isConflict =
+      draftSaveNotice?.reason === "draft-conflict" ||
+      draftSaveNotice?.reason === "draft-conflict-ime-blocked" ||
+      draftSaveNotice?.reason === "draft-timestamp-conflict" ||
+      Boolean(conflictBackupState);
+    if (isConflict) {
+      // R3-2: 若另一视图正在 IME 组字，拒绝强制覆盖，避免 compositionend 反覆写！
+      if (hasComposingSiblingForConversation(panelId, draftHostTokenRef.current)) {
+        const other = resolveOtherConflictDraft();
+        setDraftNoticeCollapsed(false);
+        reportDraftSaveFailure("draft-conflict-ime-blocked", 0, {
+          preview: other?.preview || "",
+          sourceLabel: other?.sourceLabel || "",
+        });
+        return;
+      }
+      draftChangedAtRef.current = allocateComposerDraftTimestamp(
+        Math.max(draftChangedAtRef.current, draftConflictStampRef.current),
+      );
+      const res = await flushComposerDraft(false, { forceOverwrite: true });
+      if (res?.ok) {
+        clearComposerDraftConflictBackup(panelId, coreApi);
+        setConflictBackupState(null);
+        setDraftSaveNotice(null);
+        setDraftNoticeCollapsed(false);
+      }
+      return;
+    }
+    // M1: 针对旧主进程（忽略 detailed:true 返回布尔 false 的 stale-timestamp 场景）与瞬态盘错，
+    // 显式「重试保存」时推进单调时间戳后再试（仍走统一双脏冲突校验，绝不越权覆盖脏兄弟）。
+    draftChangedAtRef.current = allocateComposerDraftTimestamp(
+      Math.max(draftChangedAtRef.current, draftConflictStampRef.current),
+    );
+    clearDraftAutoRetry();
+    await flushComposerDraft(false);
+  }, [panelId, coreApi, draftSaveNotice, conflictBackupState, flushComposerDraft, reportDraftSaveFailure, clearDraftAutoRetry]);
 
   /** 注册到渲染层草稿协调器：showDocument 跨视图切回（可能卸载 ProjectChatDock）前可先 await 全部防抖草稿落盘，
    *  并把更新同步给同对话的其他实例（如后台已挂载的 ChatTab 副本），避免末尾字符丢失或被旧副本覆盖。 */
@@ -12017,23 +12373,42 @@ function ChatConversationPanel({
     return registerComposerDraftHost({
       token: draftHostTokenRef.current,
       getConversationId: () => panelId,
+      getSourceLabel: () => draftSourceLabel,
+      getDraftValue: () => buildCurrentDraftValueRef.current?.(false) ?? null,
       flush: () => flushComposerDraftRef.current?.(),
       syncFromPeer: (peer) => syncDraftFromPeerRef.current?.(peer),
       isComposing: () => isComposerCurrentlyComposing(),
       hasDirtyDraft: () => Boolean(hasOwnDirtyComposerDraftRef.current?.()),
       getDraftChangedAt: () => draftChangedAtRef.current,
       getDraftSnapshotKey: () => getCurrentDraftSnapshotKeyRef.current?.(),
+      onConflictBackupChanged: (backup) => {
+        if (panelIdRef.current !== panelId) return;
+        setConflictBackupState(backup || null);
+        if (backup && backup.value != null && backup.snapshotKey !== getCurrentDraftSnapshotKeyRef.current?.()) {
+          reportDraftSaveFailureRef.current?.("draft-conflict", 0, {
+            preview: backup.preview || extractComposerDraftPreviewText(backup.value),
+            sourceLabel: backup.sourceLabel || "另一视图",
+          });
+        }
+      },
       onDraftConflict: (reason) => {
-        // B1 + M1: 发生双脏冲突时立刻暂停排队中的自动防抖写盘并展示明确非阻塞提示，保留双方内容。
+        // B1 + M1: 发生双脏冲突时立刻暂停排队中的自动防抖写盘并展示明确非阻塞提示（附另一视图预览），保留双方内容。
         if (draftWriteTimerRef.current) {
           window.clearTimeout(draftWriteTimerRef.current);
           draftWriteTimerRef.current = null;
         }
-        reportDraftSaveFailureRef.current?.(reason || "draft-conflict");
+        const curKey = getCurrentDraftSnapshotKeyRef.current?.();
+        const other = getConflictingSiblingDraft(panelId, draftHostTokenRef.current, curKey) || getComposerDraftConflictBackup(panelId);
+        reportDraftSaveFailureRef.current?.(reason || "draft-conflict", 0, {
+          preview: other?.preview || "",
+          sourceLabel: other?.sourceLabel || "",
+        });
       },
       clearDraftNotice: () => {
         draftConflictStampRef.current = 0;
+        clearDraftAutoRetry();
         setDraftSaveNotice(null);
+        setDraftNoticeCollapsed(false);
       },
       markSyncedAt: (syncedAt, expectedStamp = null, expectedKey = null) => {
         const stamp = Number(syncedAt) || 0;
@@ -12056,11 +12431,13 @@ function ChatConversationPanel({
         draftChangedAtRef.current = Math.max(draftChangedAtRef.current, stamp);
         lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, stamp);
         diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, stamp);
+        clearDraftAutoRetry();
         setDraftSaveNotice(null);
+        setDraftNoticeCollapsed(false);
         return true;
       },
     });
-  }, [panelId, isComposerCurrentlyComposing]);
+  }, [panelId, draftSourceLabel, isComposerCurrentlyComposing, clearDraftAutoRetry]);
 
   /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿；切回（false→true）时若兄弟实例刚 flush 了更新草稿则同步接管。 */
   const wasActiveForDraftRef = useRef(isActive);
@@ -12072,12 +12449,23 @@ function ChatConversationPanel({
       if (peer && peer.updatedAt > draftChangedAtRef.current) {
         syncDraftFromPeer(peer, { allowFocusedTakeover: true });
       }
+      const backup = getComposerDraftConflictBackup(panelId);
+      if (backup && backup.value != null && backup.snapshotKey !== getCurrentDraftSnapshotKeyRef.current?.()) {
+        setConflictBackupState(backup);
+        reportDraftSaveFailureRef.current?.("draft-conflict", 0, {
+          preview: backup.preview || extractComposerDraftPreviewText(backup.value),
+          sourceLabel: backup.sourceLabel || "另一视图",
+        });
+      }
     }
     wasActiveForDraftRef.current = isActive;
   }, [isActive, panelId, composerConversationAccessible, flushComposerDraft, syncDraftFromPeer]);
 
-  /** 卸载时把待写草稿落盘（也清掉 debounce 计时器）。 */
-  useEffect(() => () => { void flushComposerDraft(); }, [flushComposerDraft]);
+  /** 卸载时把待写草稿落盘（冲突时自动转存至可恢复冲突槽，也清掉 debounce/auto-retry 计时器）。 */
+  useEffect(() => () => {
+    clearDraftAutoRetry();
+    void flushComposerDraft(false, { isUnmounting: true });
+  }, [flushComposerDraft, clearDraftAutoRetry]);
 
   /**
    * 「跟随贴底」意图的唯一翻转处（读者是上面那个贴底 useLayoutEffect 里的 autoFollowRef）。
@@ -13232,27 +13620,82 @@ function ChatConversationPanel({
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
-                {draftSaveNotice ? (
+                {draftSaveNotice && draftNoticeCollapsed ? (
+                  <button
+                    type="button"
+                    className="composer-draft-warning composer-draft-warning--collapsed"
+                    role="status"
+                    data-testid="composer-draft-warning-collapsed"
+                    data-reason={draftSaveNotice.reason}
+                    onClick={() => setDraftNoticeCollapsed(false)}
+                  >
+                    <span className="composer-draft-warning__text">
+                      {draftSaveNotice.reason === "draft-conflict" ||
+                      draftSaveNotice.reason === "draft-conflict-ime-blocked" ||
+                      draftSaveNotice.reason === "draft-timestamp-conflict"
+                        ? "存在未解决的草稿冲突（两份已保留）· 点击展开"
+                        : "草稿尚未安全保存（已保留并自动重试）· 点击展开"}
+                    </span>
+                  </button>
+                ) : draftSaveNotice ? (
                   <div className="composer-draft-warning" role="alert" data-testid="composer-draft-warning" data-reason={draftSaveNotice.reason}>
-                    <span className="composer-draft-warning__text">{draftSaveNotice.message}</span>
+                    <div className="composer-draft-warning__body">
+                      <span className="composer-draft-warning__text">{draftSaveNotice.message}</span>
+                      {draftSaveNotice.preview ? (
+                        <span className="composer-draft-warning__preview" data-testid="composer-draft-conflict-preview">
+                          另一份草稿（{draftSaveNotice.sourceLabel || "另一视图"}）：「{draftSaveNotice.preview}」
+                        </span>
+                      ) : null}
+                    </div>
                     <div className="composer-draft-warning__actions">
-                      <button
-                        type="button"
-                        className="composer-draft-warning__btn composer-draft-warning__btn--primary"
-                        data-testid="composer-draft-warning-action"
-                        onClick={handleRetryOrKeepDraftSave}
-                      >
-                        {draftSaveNotice.reason === "draft-conflict" || draftSaveNotice.reason === "draft-timestamp-conflict"
-                          ? "保留此版本并保存"
-                          : "重试保存"}
-                      </button>
+                      {draftSaveNotice.reason === "draft-conflict" ||
+                      draftSaveNotice.reason === "draft-conflict-ime-blocked" ||
+                      conflictBackupState ? (
+                        <>
+                          <button
+                            type="button"
+                            className="composer-draft-warning__btn composer-draft-warning__btn--primary"
+                            data-testid="composer-draft-action-merge"
+                            onClick={() => void handleMergeConflictingDrafts()}
+                          >
+                            合并两份
+                          </button>
+                          <button
+                            type="button"
+                            className="composer-draft-warning__btn"
+                            data-testid="composer-draft-action-swap"
+                            onClick={handleSwapToOtherConflictDraft}
+                          >
+                            切换到另一份
+                          </button>
+                          <button
+                            type="button"
+                            className="composer-draft-warning__btn"
+                            data-testid="composer-draft-warning-action"
+                            onClick={() => void handleRetryOrKeepDraftSave()}
+                          >
+                            仅保留当前（丢弃另一份）
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="composer-draft-warning__btn composer-draft-warning__btn--primary"
+                          data-testid="composer-draft-warning-action"
+                          onClick={() => void handleRetryOrKeepDraftSave()}
+                        >
+                          {draftSaveNotice.reason === "draft-timestamp-conflict"
+                            ? "保留当前版本并覆盖"
+                            : "重试保存"}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="composer-draft-warning__btn"
                         data-testid="composer-draft-warning-dismiss"
-                        onClick={() => setDraftSaveNotice(null)}
+                        onClick={() => setDraftNoticeCollapsed(true)}
                       >
-                        忽略
+                        收起
                       </button>
                     </div>
                   </div>

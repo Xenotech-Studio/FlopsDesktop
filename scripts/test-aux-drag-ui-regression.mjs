@@ -5992,3 +5992,816 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
     globalThis.fetch = prevGlobals.fetch;
   }
 });
+
+test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), serialized re-entry, mid-flight sibling dirty vs future retry, sibling IME block, real old-main stale-timestamp retry, and collapsed auto-retry", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const ReactDOM = require("react-dom");
+  const Module = require("node:module");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:4000/" });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
+    Node: globalThis.Node,
+    Text: globalThis.Text,
+    Range: globalThis.Range,
+    Selection: globalThis.Selection,
+    Event: globalThis.Event,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    CompositionEvent: globalThis.CompositionEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+    DateNow: Date.now,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
+  globalThis.Node = dom.window.Node;
+  globalThis.Text = dom.window.Text;
+  globalThis.Range = dom.window.Range;
+  globalThis.Selection = dom.window.Selection;
+  globalThis.Event = dom.window.Event;
+  globalThis.KeyboardEvent = dom.window.KeyboardEvent;
+  globalThis.CompositionEvent = dom.window.CompositionEvent;
+  globalThis.getComputedStyle = dom.window.getComputedStyle;
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  dom.window.localStorage.setItem("flowuser_kUser", "mock-k-user");
+  dom.window.document.hasFocus = () => false;
+
+  const pendingRafs = new Set();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => { pendingRafs.delete(id); try { fn(Date.now()); } catch {} }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.MutationObserver = dom.window.MutationObserver;
+  globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+  dom.window.matchMedia = globalThis.matchMedia;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const loadRealSettings = (userDataDir) => {
+    const settingsFile = path.join(repoRoot, "main/settings.js");
+    const settingsSrc = fs.readFileSync(settingsFile, "utf8");
+    const settingsMod = new Module(settingsFile);
+    settingsMod.filename = settingsFile;
+    settingsMod.paths = Module._nodeModulePaths(path.dirname(settingsFile));
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === "electron") return { app: { getPath: () => userDataDir } };
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      settingsMod._compile(settingsSrc, settingsFile);
+    } finally {
+      Module._load = origLoad;
+    }
+    return settingsMod.exports;
+  };
+
+  const normalDir = `/tmp/flops-probe-r1r2r3-ok-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const ioErrDir = `/tmp/flops-probe-r1r2r3-ioerr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.mkdirSync(normalDir, { recursive: true });
+  fs.mkdirSync(ioErrDir, { recursive: true });
+  const realSettings = loadRealSettings(normalDir);
+  const ioErrSettings = loadRealSettings(ioErrDir);
+  fs.mkdirSync(`${ioErrSettings.getComposerDraftsPath()}.tmp`, { recursive: true });
+
+  let useIoErrorDisk = false;
+  let exposeGetMeta = true;
+  let oldMainBooleanOnly = false;
+  let beforeWriteHook = null;
+  const writeLog = [];
+  const lsStore = new Map();
+  const baseLayout = {
+    active_mode: "cobrowser",
+    cowriter: { doc_ids: ["doc-1"], active_doc_id: "doc-1" },
+    cocoder: { project_ids: ["dev1:/work"], active_project_id: "dev1:/work" },
+    cobrowser: { open: true },
+  };
+  dom.window.flopsCore = {
+    patchCowriterLayout: async () => ({ ok: true }),
+    getComposerDraft: async (cid) => realSettings.readComposerDraft(cid),
+    getComposerDraftMeta: async (cid) => {
+      if (!exposeGetMeta) {
+        throw new Error("Error invoking remote method 'core:composerDraft:getMeta': Error: No handler registered for 'core:composerDraft:getMeta'");
+      }
+      return realSettings.readComposerDraftMeta(cid);
+    },
+    setComposerDraft: async (cid, draft, updatedAt) => {
+      const target = useIoErrorDisk ? ioErrSettings : realSettings;
+      const ok = target.writeComposerDraft(cid, draft, updatedAt);
+      writeLog.push({ api: "bool", cid, updatedAt, res: ok });
+      return ok;
+    },
+    setComposerDraftDetailed: async (cid, draft, updatedAt) => {
+      if (typeof beforeWriteHook === "function") {
+        await beforeWriteHook({ cid, draft, updatedAt });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      const target = useIoErrorDisk ? ioErrSettings : realSettings;
+      if (oldMainBooleanOnly) {
+        // Exact real old-main behavior: ignores `detailed: true` and returns real writeComposerDraft boolean!
+        const ok = target.writeComposerDraft(cid, draft, updatedAt);
+        writeLog.push({ api: "old-main-bool", cid, updatedAt, res: ok });
+        return ok;
+      }
+      const res = target.writeComposerDraftDetailed(cid, draft, updatedAt);
+      writeLog.push({ api: "detailed", cid, updatedAt, res });
+      return res;
+    },
+    getConversation: async (id) => ({
+      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      messages: [],
+    }),
+    getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
+    listConversations: async () => ({ conversations: [] }),
+    listMessages: async () => ({ messages: [], has_more: false }),
+    browser: { command: async () => ({ ok: true }) },
+    auxWorkspace: { onGlobalState: () => () => {} },
+  };
+
+  const compileFile = (rel) => {
+    const abs = path.join(repoRoot, rel);
+    return babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: ["@babel/preset-react"],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+  };
+
+  const composerDraftMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerDraft.js"))((id) => require(id), composerDraftMod, composerDraftMod.exports);
+  const { createComposerDraft } = composerDraftMod.exports;
+
+  const useComposerRefsMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/useComposerReferences.js"))(
+    (id) => (id === "react" ? React : id.endsWith("conversationReferences.js") ? {} : require(id)),
+    useComposerRefsMod,
+    useComposerRefsMod.exports,
+  );
+  const showDocBridgeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))((id) => require(id), showDocBridgeMod, showDocBridgeMod.exports);
+  const {
+    flushAllPendingComposerDrafts,
+    getConflictBackupDiskKey,
+    resetComposerDraftCoordinatorForTests,
+  } = showDocBridgeMod.exports;
+  resetComposerDraftCoordinatorForTests();
+
+  const refHistoryMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/composerRefHistory.js"))((id) => require(id), refHistoryMod, refHistoryMod.exports);
+  const refLifecycleMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/composerRefLifecycle.js"))(
+    (id) => {
+      if (id.endsWith("composerRefHistory.js")) return refHistoryMod.exports;
+      if (id.endsWith("composerHydrateFromUserMessage.js")) return { refPillJumpFields: () => ({}) };
+      if (id.endsWith("conversationReferences.js")) return { conversationRefId: () => "", conversationRefMessageRole: () => "", isConversationRef: () => false };
+      return require(id);
+    },
+    refLifecycleMod,
+    refLifecycleMod.exports,
+  );
+  const multilineMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerMultilineLayout.mjs"))((id) => require(id), multilineMod, multilineMod.exports);
+
+  const StubComp = () => null;
+  const PassThroughProvider = ({ children }) => React.createElement(React.Fragment, null, children);
+  const EmptyContext = React.createContext({});
+  const noopFnProxy = new Proxy(function noop() { return () => {}; }, { get(_t, p) { return p === "then" ? undefined : noopFnProxy; } });
+
+  const slateComposerMod = { exports: {} };
+  new Function("require", "module", "exports", "React", compileFile("src/components/MiniSlateComposer.jsx"))(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "react-dom") return ReactDOM;
+      if (id === "slate" || id === "slate-react" || id === "slate-history") return require(id);
+      if (id.endsWith("composerRefLifecycle.js")) return refLifecycleMod.exports;
+      if (id.endsWith("ComposerRefPill.jsx")) return { __esModule: true, default: StubComp };
+      if (id.endsWith("composerHydrateFromUserMessage.js")) return { buildSlateDocumentFromUserMessageContent: () => [], refPillJumpFields: () => ({}) };
+      if (id.endsWith("slashSkills.js")) return { normalizeSkillPillTarget: () => null };
+      if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+      if (id.endsWith("composerDropCaret.js")) return { resolveComposerDropPoint: () => null, measureComposerDropCaret: () => null };
+      if (id.endsWith("composerPerfDebug.js")) return { setImeComposing: () => {}, noteComposerOnChange: () => {} };
+      if (id.endsWith("composerMultilineLayout.mjs")) return multilineMod.exports;
+      return require(id);
+    },
+    slateComposerMod,
+    slateComposerMod.exports,
+    React,
+  );
+  const RealMiniSlateComposer = slateComposerMod.exports.default;
+
+  const mountedRealComposers = new Map();
+  const RealSlateComposerPillWrapper = (props) => {
+    const wrapRef = React.useRef(null);
+    React.useEffect(() => {
+      const el = wrapRef.current;
+      if (el) mountedRealComposers.set(el, props.composerRef);
+      return () => { if (el) mountedRealComposers.delete(el); };
+    }, [props.composerRef]);
+    return React.createElement(
+      "div",
+      { ref: wrapRef, "data-testid": "real-slate-pill" },
+      React.createElement(RealMiniSlateComposer, {
+        ref: props.composerRef,
+        disabled: Boolean(props.textareaDisabled),
+        onChange: props.onComposerChange,
+        onSend: props.onSubmit,
+        onKeyDown: props.onComposerKeyDown,
+      }),
+    );
+  };
+
+  const STABLE_EMPTY_ARR = [];
+  const STABLE_EMPTY_OBJ = {};
+  const STABLE_EMPTY_SET = new Set();
+  const STABLE_DEVICES = [{ deviceId: "dev1", name: "Mac", online: true }];
+  const STABLE_DEVICE_HOOK = { devices: STABLE_DEVICES, devicesLoaded: true, refresh: () => {} };
+  const STABLE_ATTACHMENTS_HOOK = {
+    pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
+    handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
+    handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
+  const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
+  const STABLE_DICTATION = { state: "idle", active: false };
+  const STABLE_REPLY_RECS = { items: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_TOP_WIDGETS = { widgets: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_SUBAGENT_HOOK = { mode: "off", setMode: () => {}, reset: () => {} };
+  const STABLE_REALTIME_CALL = {
+    isCallLive: false, isViewingBoundConversation: false, boundConversationId: "", boundConversationTitle: "",
+    callState: "idle", elapsedSeconds: 0, panelOpen: false, setPanelOpen: () => {}, returnToBoundConversation: () => {},
+    toggleMute: () => {}, endCall: () => {}, startCall: () => {}, redial: () => {}, refreshStatus: () => {},
+    selectProvider: () => {}, selectModel: () => {}, selectVoice: () => {}, interrupt: () => {}, sendText: () => {},
+    unlockAudioPlayback: () => {}, clearError: () => {}, statusLoading: false, statusSnapshot: null, statusError: "",
+    remoteStopNotice: "", selectedProvider: "", selectedModel: "", selectedVoice: "",
+  };
+  const STABLE_USE_NOOP = () => STABLE_EMPTY_OBJ;
+  const genericExportProxy = new Proxy(
+    { __esModule: true, default: StubComp },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        if (typeof prop === "string" && prop.startsWith("use")) return STABLE_USE_NOOP;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Context")) return EmptyContext;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Provider")) return PassThroughProvider;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop)) return StubComp;
+        return noopFnProxy;
+      },
+    },
+  );
+  const localSettingsStub = {
+    LS_KEYS: new Proxy({}, { get: (_t, k) => `ls:${String(k)}` }),
+    lsGet: (k, d = null) => (lsStore.has(k) ? lsStore.get(k) : d),
+    lsSet: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, v); },
+    lsGetJSON: (k, d = null) => { if (!lsStore.has(k)) return d; try { return JSON.parse(lsStore.get(k)); } catch { return d; } },
+    lsSetJSON: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, JSON.stringify(v)); },
+    lsSubscribe: () => () => {},
+  };
+
+  const sharedResolve = (id) => {
+    if (id === "react") return React;
+    if (id === "react-dom") return ReactDOM;
+    if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
+    if (id.endsWith(".css")) return {};
+    if (id.endsWith("composerDraft.js")) return composerDraftMod.exports;
+    if (id.endsWith("useComposerReferences.js")) return useComposerRefsMod.exports;
+    if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+    if (id.endsWith("CobrowserPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CowriterDocPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderAddRootModal.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("DesktopChatComposerPill.jsx")) return { __esModule: true, default: RealSlateComposerPillWrapper };
+    if (id.endsWith("MiniSlateComposer.jsx")) return { __esModule: true, default: RealMiniSlateComposer };
+    if (id.endsWith("storage.js") || id.endsWith("localSettings.js")) return localSettingsStub;
+    if (id.endsWith("backdropDismiss.js")) return { backdropDismiss: () => ({}) };
+    if (id.endsWith("cocoderFs.js") || id.endsWith("cocoderClient.js")) {
+      return {
+        rootFromId: (rid) => { const s = String(rid || ""); const i = s.indexOf(":"); return i > 0 ? { id: s, deviceId: s.slice(0, i), path: s.slice(i + 1) } : null; },
+        rootIdFor: (d, p) => `${d}:${p}`,
+        parseRootId: (rid) => { const s = String(rid || ""); const i = s.indexOf(":"); return i > 0 ? { deviceId: s.slice(0, i), path: s.slice(i + 1) } : null; },
+        pathBasename: (p) => String(p || "").split(/[\\/]/).pop() || "",
+        isPathWithinRoot: (p, r) => p === r || String(p || "").startsWith(`${r}/`),
+        cocoderStatFile: async () => ({ exists: true, size: 12 }),
+        cocoderListDir: async () => ({ entries: [] }),
+        cocoderListDevices: async () => STABLE_DEVICES,
+        cocoderListAgentTerminals: async () => [],
+        cocoderResolveWorkspaceRoot: async () => null,
+      };
+    }
+    if (id.endsWith("cocoderRefWorkspacePick.js")) return { formatCocoderOpenErrorMessage: () => "err", isUnknownStatToolError: () => false, mergePickModalDevices: (d) => d || [], normalizeRefLineRange: () => ({ lineStart: null, lineEnd: null }), resolvePickedTargetPath: () => ({ ok: true }), showDocReasonFromError: () => "error", suggestRootDirForRef: (p) => String(p || "").replace(/\/[^/]+$/, "") };
+    if (id.endsWith("cocoderDevicesCache.js") || id.includes("useCocoderDevice")) return { useCocoderDeviceList: () => STABLE_DEVICE_HOOK };
+    if (id.endsWith("cowriterLayoutStorage.js") || id.endsWith("cowriterLayoutResolve.js")) {
+      return new Proxy({ readChatLayoutMap: () => ({}), writeChatLayoutMap: () => {}, normalizeCowriterLayoutFromSaved: () => null, resolveCowriterLayoutFromServerIds: async (ids, active) => ({ openDocIds: Array.isArray(ids) ? ids : [], activeDocId: active || null }), focusOptionsFromServerFocus: () => null }, { get: (t, p) => (p in t ? t[p] : () => 480) });
+    }
+    if (id.endsWith("appForeground.js")) return { subscribeAppForeground: () => () => {}, getForegroundEpoch: () => 1 };
+    if (id.endsWith("conversationResumeInbox.js")) return { resumeInboxEvidence: () => null, subscribeResumeInbox: () => () => {} };
+    if (id.endsWith("focusActiveComposer.mjs")) return { activeComposerFocusRegistry: { register: () => () => {} }, hasBlockingComposerFocusOverlay: () => false, clearComposerPillFocusCue: () => {}, triggerComposerPillFocusCue: () => {} };
+    if (id.endsWith("externalUrlRouter.js")) return { registerActiveUrlOpener: () => () => {} };
+    if (id.endsWith("remoteMicStore.jsx")) return { useRemoteMicRegistry: () => STABLE_REMOTE_MIC };
+    if (id.endsWith("mergeCallDocumentBlocks.js")) return { mergeDocumentBlocks: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("localDictationStore.jsx")) return { useLocalDictation: () => STABLE_DICTATION };
+    if (id.endsWith("useContextUsage.js")) return { useContextUsage: () => STABLE_CTX_USAGE };
+    if (id.endsWith("useThinkingStrength.js")) return { useThinkingStrength: () => ["medium", () => {}] };
+    if (id.endsWith("useSpeedPreference.js")) return { speedModesForModel: () => STABLE_EMPTY_ARR, useSpeedPreference: () => ["normal", () => {}] };
+    if (id.endsWith("useReplyRecommendations.js")) return { useReplyRecommendations: () => STABLE_REPLY_RECS };
+    if (id.endsWith("useAgentLoopDebug.js")) { const v = { enabledByConversation: STABLE_EMPTY_OBJ, toggle: () => {} }; return { useAgentLoopDebug: () => v }; }
+    if (id.endsWith("shortcuts/store.js")) { const k = { getBinding: () => "", bindings: STABLE_EMPTY_OBJ }; return { dispatcher: noopFnProxy, useShortcut: () => {}, useShortcutScope: () => {}, useChatTabCloseSurface: () => {}, useKeymap: () => k }; }
+    if (id.endsWith("shortcuts/core.mjs")) return { canonical: (x) => x, createSidebarShortcutController: () => noopFnProxy, eventBinding: () => "", formatBinding: () => "", isMac: () => true, isSidebarSearchFocused: () => false, mountSidebarFindShortcut: () => () => {}, resolveSidebarFindAction: () => null };
+    if (id.endsWith("escClaimRegistry.js")) return { isEscClaimActive: () => false, hasVisibleAriaModal: () => false, useEscClaim: () => {} };
+    if (id.endsWith("browserOcclusionRegistry.js")) return { useBrowserOcclusionClaim: () => {}, useIsBrowserOccluded: () => false };
+    if (id.endsWith("globalVoiceAudio.js")) return { globalVoiceAudio: noopFnProxy };
+    if (id.endsWith("composerPerfDebug.js")) return noopFnProxy;
+    if (id.endsWith("desktopRealtimeKeys.js")) return { createDesktopRealtimeKeyManager: () => noopFnProxy };
+    if (id.endsWith("agentDisplay.js")) return { formatAgentDisplayLabel: (x) => String(x || "default"), resolveNewConversationAgentId: () => "default" };
+    if (id.endsWith("flowtaskCoreInit.js")) return { buildAuthHeaders: () => ({}), fetchUserProjects: async () => [] };
+    if (id.endsWith("convTitleDecrypt.js")) return { decryptConvListTitles: (x) => (Array.isArray(x) ? x : []) };
+    if (id.endsWith("userTime.js")) return { formatUserDateTime: () => "", userInstantEpoch: () => 0 };
+    if (id.endsWith("conversationTabNavigation.js")) return { adjacentConversation: () => null, conversationTabBadges: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("manualUnreadHold.mjs")) return { shouldShowTabUnread: () => false };
+    if (id.endsWith("flops-chat-ui") || id.endsWith("flops-chat-ui/index.js")) {
+      return new Proxy(
+        {
+          useTopBarWidgets: () => STABLE_TOP_WIDGETS, useDirectSubagentComposer: () => STABLE_SUBAGENT_HOOK,
+          useRealtimeCall: () => STABLE_REALTIME_CALL, RealtimeCallPanel: StubComp, RealtimeCallFloatingBar: StubComp,
+          BranchConfirmModal: StubComp, TAB_DRAG_MIMES: {}, computeTabReorderSlot: () => null, tabDragSession: { subscribe: () => () => {} },
+          FlowDocItemMetaProvider: PassThroughProvider, ChatScrollRootContext: EmptyContext, ConversationAttachmentsContext: EmptyContext,
+          ConversationDefaultExecutorContext: EmptyContext, CocoderRefContext: EmptyContext, CocoderWorkspaceContext: EmptyContext,
+          ModelVisionContext: EmptyContext, RegenerateConfirmModal: StubComp, UsageHoverTooltip: StubComp,
+          ComposerAutoOpenPackagesHint: StubComp, DirectSubagentComposerBar: StubComp, resolveContextCompressDividerPlacement: () => null,
+          latestTaskJump: () => null, readCoplannerFocusWatermark: () => 0, writeCoplannerFocusWatermark: () => {},
+          resolvePendingAutoOpenPackages: () => null, applyToolPackageNavResultToOpened: (x) => x, buildSlashSkillPayload: () => ({}),
+          recordSlashRecentUsage: () => {}, isDirectSubagentQueueItem: () => false, detectDirectSubagentCommand: () => null,
+          DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE: "off", DIRECT_SUBAGENT_SOURCE: "direct", WIDGET_ECHO_EVENT: "e", WIDGET_ECHO_ACK_EVENT: "a",
+          WIDGET_ECHO_MAX_TEXT: 100, WIDGET_ECHO_QUEUE_SOFT_MAX: 5, formatWidgetEcho: () => "",
+        },
+        { get: (t, p) => (p in t ? t[p] : StubComp) },
+      );
+    }
+    if (id.endsWith("realtimeCallStore.jsx")) return { useRealtimeCall: () => STABLE_REALTIME_CALL, RealtimeCallProvider: PassThroughProvider };
+    if (id.endsWith("useTopStatusWidgets.js")) return { useTopStatusWidgets: () => STABLE_TOP_WIDGETS };
+    if (id.endsWith("useDirectSubagentMode.js")) return { useDirectSubagentMode: () => STABLE_SUBAGENT_HOOK };
+    if (id.endsWith("conversationModelLabel.js")) return { getEffectiveConversationModel: () => "", resolveEffectiveModelId: () => "" };
+    if (id.endsWith("encryption.js")) return { hasKUser: () => true, ensureKUser: async () => true };
+    if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+    if (id.endsWith("workspaceIcons.jsx") || id.includes("ProjectWorkspace")) {
+      return new Proxy({ __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) }, { get: (t, p) => (p in t ? t[p] : StubComp) });
+    }
+    if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
+    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
+    if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
+    if (id.endsWith("activeRunFollow.js")) return { chatStreamRunId: () => "", classifyActiveRun: () => ({ kind: "none" }), isRunAlreadyActiveError: () => false };
+    if (id.endsWith("injectionIdentity.mjs")) return { injectionBlocks: () => [], reconcileInjections: (m) => (Array.isArray(m) ? m : []), upsertTriggerTaskEventMessage: (m) => (Array.isArray(m) ? m : []) };
+    if (id.endsWith("messageTransform.js")) return { rawMessagesToLocal: () => [], truncateMessagesAfterLastUser: (x) => (Array.isArray(x) ? x : []), mapRawMessageIndexToLocalAssistantIndex: () => -1, resolveLocalAssistantIndexFromRawUsageIndex: () => -1 };
+    if (id.endsWith("bootWorkspaceLayoutHint.js")) return { resolveBootWorkspaceHint: () => null };
+    if (id.endsWith("DocTreeManager.js")) return { DocTreeManager: class { subscribe() { return () => {}; } destroy() {} } };
+    if (id.includes("cocoderTerminal")) return new Proxy({ splitTerminalKeysAndNames: () => ({ keys: STABLE_EMPTY_ARR, names: STABLE_EMPTY_OBJ }), reconcileTerminalLayoutSync: () => ({ resolvedTerms: STABLE_EMPTY_ARR, resolvedNames: STABLE_EMPTY_OBJ, resolvedActiveTerm: null, nextPending: STABLE_EMPTY_OBJ, droppedPending: STABLE_EMPTY_ARR }), pruneExitedTermKeys: () => STABLE_EMPTY_ARR, pruneTermGoneInfo: () => STABLE_EMPTY_OBJ }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.includes("cocoderLayoutPrefs")) return { splitCocoderPrefKeys: (arr) => ({ keys: Array.isArray(arr) ? arr : [], prefs: {} }), cocoderPrefKey: (k, v) => `pref:${k}=${v}` };
+    if (id.endsWith("cocoderIdentity.js")) {
+      const mod = { exports: {} };
+      new Function("require", "module", "exports", compileFile("src/cocoder-ui-core/lib/cocoderIdentity.js"))((sub) => require(sub), mod, mod.exports);
+      return mod.exports;
+    }
+    return genericExportProxy;
+  };
+
+  const panelMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatConversationPanel.jsx"))(sharedResolve, panelMod, panelMod.exports);
+  const ChatConversationPanel = panelMod.exports.default;
+  const dockMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ProjectChatDock.jsx"))(
+    (id) => (id.endsWith("ChatConversationPanel.jsx") ? { __esModule: true, default: ChatConversationPanel } : sharedResolve(id)),
+    dockMod,
+    dockMod.exports,
+  );
+  const ProjectChatDock = dockMod.exports.default;
+  const chatTabMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatTab.jsx"))(
+    (id) => {
+      if (id.endsWith("ChatConversationPanel.jsx")) return { __esModule: true, default: ChatConversationPanel };
+      if (id.endsWith("ProjectChatDock.jsx")) return { __esModule: true, default: ProjectChatDock };
+      return sharedResolve(id);
+    },
+    chatTabMod,
+    chatTabMod.exports,
+  );
+  const ChatTab = chatTabMod.exports.default;
+
+  const session = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1", user_id: "u1" };
+  const makeDraftObj = (text) => createComposerDraft({ document: [{ type: "paragraph", children: [{ text }] }], refs: [], attachments: [] });
+  const extractDraftText = (d) =>
+    Array.isArray(d?.document) ? d.document.map((p) => (p.children || []).map((c) => c.text || "").join("")).join("\n") : "";
+  const flush = async (ms = 50) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+
+  let ctrl = null;
+  function R1Shell({ initialConvId = "conv-r1" }) {
+    const [selectedProject, setSelectedProject] = React.useState(null);
+    const [projectChatOpen, setProjectChatOpen] = React.useState(false);
+    const [conversationId, setConversationId] = React.useState(initialConvId);
+    const [conversationList, setConversationList] = React.useState([
+      { id: "conv-r1", title: "Conv R1", cowriter_layout: baseLayout },
+      { id: "conv-r1-reload", title: "Conv R1 Reload", cowriter_layout: baseLayout },
+      { id: "conv-r2-reentry", title: "Conv R2 Reentry", cowriter_layout: baseLayout },
+      { id: "conv-r2-future", title: "Conv R2 Future", cowriter_layout: baseLayout },
+      { id: "conv-r2-ime", title: "Conv R2 IME", cowriter_layout: baseLayout },
+      { id: "conv-r3", title: "Conv R3", cowriter_layout: baseLayout },
+      { id: "conv-m1-old", title: "Conv M1 Old", cowriter_layout: baseLayout },
+      { id: "conv-m2-retry", title: "Conv M2 Retry", cowriter_layout: baseLayout },
+    ]);
+    const openOrSelectConversation = React.useCallback((id) => {
+      if (!id) return;
+      setConversationId(id);
+      setConversationList((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, { id, title: `Conv ${id}` }]));
+    }, []);
+    ctrl = {
+      getState: () => ({ selectedProject, projectChatOpen, conversationId }),
+      setSelectedProject,
+      setProjectChatOpen,
+      setConversationId,
+    };
+    return React.createElement(ChatTab, {
+      hidden: false,
+      session,
+      coreApi: dom.window.flopsCore,
+      conversationList,
+      conversationId,
+      selectConversation: setConversationId,
+      openOrSelectConversation,
+      selectedProject,
+      setSelectedProject,
+      projectChatOpen,
+      setProjectChatOpen,
+      localDeviceId: "dev1",
+      historyList: STABLE_EMPTY_ARR,
+      archivedIds: STABLE_EMPTY_SET,
+      unconfirmedArchiveIds: STABLE_EMPTY_SET,
+      panelStreamingById: STABLE_EMPTY_OBJ,
+      panelUnreadById: STABLE_EMPTY_OBJ,
+      panelAwaitingUserById: STABLE_EMPTY_OBJ,
+      manualUnreadHoldById: STABLE_EMPTY_OBJ,
+      panelRunningTasksById: STABLE_EMPTY_OBJ,
+      effectiveModelOptions: STABLE_EMPTY_ARR,
+      agentPickerOptions: STABLE_EMPTY_ARR,
+    });
+  }
+
+  let root = createRoot(dom.window.document.getElementById("root"));
+  const getComposerRefIn = (selector) => {
+    const el = dom.window.document.querySelector(`${selector} [data-testid="real-slate-pill"]`);
+    return el ? mountedRealComposers.get(el) : null;
+  };
+
+  try {
+    await act(async () => { root.render(React.createElement(R1Shell, { initialConvId: "conv-r1" })); });
+    await flush(80);
+
+    // ── R1-a: Conflict -> close ProjectChatDock / switch back to main chat -> BOTH drafts recoverable via Preview + Swap! ──
+    const tabR1Ref = getComposerRefIn(".chat-panel-layer.is-active");
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-r1`,
+      JSON.stringify({ convs: [{ id: "conv-r1", title: "Conv R1" }], activeId: "conv-r1" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-r1", name: "Proj R1" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockR1Ref = getComposerRefIn(".project-chat-dock");
+    await act(async () => {
+      tabR1Ref.current.setPlainText("Tab R1 alpha draft");
+      dockR1Ref.current.setPlainText("Dock R1 beta draft");
+    });
+    await flush(40);
+    // Close dock & return to main chat (unmounts ProjectChatDock while conflicting!)
+    await act(async () => {
+      ctrl.setProjectChatOpen(false);
+      ctrl.setSelectedProject(null);
+    });
+    await flush(100);
+    // Verify Dock's draft was persisted to real disk backup slot AND ChatTab kept its own draft AND shows beta's preview!
+    assert.equal(tabR1Ref.current.getText(), "Tab R1 alpha draft", "R1: ChatTab kept alpha draft");
+    assert.equal(
+      extractDraftText(realSettings.readComposerDraft(getConflictBackupDiskKey("conv-r1"))),
+      "Dock R1 beta draft",
+      "R1: unmounted Dock draft was persisted to real disk conflict backup!",
+    );
+    const r1Preview = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-conflict-preview"]');
+    assert.ok(r1Preview && r1Preview.textContent.includes("Dock R1 beta draft"), `R1+R3: preview shows unmounted Dock draft (got ${r1Preview?.textContent})`);
+    // Reversible swap: click "切换到另一份" -> loads beta into editor while stashing alpha to backup!
+    const swapBtn1 = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-swap"]');
+    assert.ok(swapBtn1);
+    await act(async () => { swapBtn1.click(); });
+    await flush(60);
+    assert.equal(tabR1Ref.current.getText(), "Dock R1 beta draft", "R1: swap recovered exact unmounted Dock draft into editor");
+    const r1PreviewAfterSwap = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-conflict-preview"]');
+    assert.ok(r1PreviewAfterSwap && r1PreviewAfterSwap.textContent.includes("Tab R1 alpha draft"), "R1: swap stashed alpha reversibly");
+    // Merge both cleanly so conv-r1 is resolved
+    const mergeBtn1 = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]');
+    await act(async () => { mergeBtn1.click(); });
+    await flush(100);
+    assert.ok(tabR1Ref.current.getText().includes("Dock R1 beta draft") && tabR1Ref.current.getText().includes("Tab R1 alpha draft"), "R1+R3: merge preserved BOTH drafts");
+    assert.equal(realSettings.readComposerDraft(getConflictBackupDiskKey("conv-r1")), null, "R1: backup cleared after explicit merge");
+
+    // ── R1-b: FULL APP RELOAD (unmount entire root, clear in-memory + localStorage -> remount from REAL DISK ONLY!) ──
+    await act(async () => { ctrl.setConversationId("conv-r1-reload"); });
+    await flush(80);
+    const tabReloadRef = getComposerRefIn(".chat-panel-layer.is-active");
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-r1-rel`,
+      JSON.stringify({ convs: [{ id: "conv-r1-reload", title: "Conv R1 Reload" }], activeId: "conv-r1-reload" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-r1-rel", name: "Proj Reload" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockReloadRef = getComposerRefIn(".project-chat-dock");
+    await act(async () => {
+      tabReloadRef.current.setPlainText("Alpha survives full reload");
+      dockReloadRef.current.setPlainText("Beta survives full reload");
+    });
+    // Simulate full app close/reload: unmount ENTIRE root!
+    await act(async () => { root.unmount(); });
+    await flush(100);
+    // Wipe in-memory coordinator AND localStorage to prove BOTH drafts survive purely on REAL DISK (`composer-drafts.json`)!
+    resetComposerDraftCoordinatorForTests();
+    root = createRoot(dom.window.document.getElementById("root"));
+    await act(async () => { root.render(React.createElement(R1Shell, { initialConvId: "conv-r1-reload" })); });
+    await flush(120);
+    const reloadedTabRef = getComposerRefIn(".chat-panel-layer.is-active");
+    const reloadPreview = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-conflict-preview"]');
+    assert.ok(reloadPreview, "R1-b: after full reload from real disk only, conflict backup banner is restored!");
+    const combinedVisible = `${reloadedTabRef.current.getText()} || ${reloadPreview.textContent}`;
+    assert.ok(
+      combinedVisible.includes("Alpha survives full reload") && combinedVisible.includes("Beta survives full reload"),
+      `R1-b: BOTH drafts recovered after full unmount/reload from real disk (got: ${combinedVisible})`,
+    );
+    // Merge both after reload and verify disk persists both!
+    await act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]').click();
+    });
+    await flush(100);
+    const diskReloadMerged = extractDraftText(realSettings.readComposerDraft("conv-r1-reload"));
+    assert.ok(diskReloadMerged.includes("Alpha survives full reload") && diskReloadMerged.includes("Beta survives full reload"));
+
+    // ── R2-1: Same-instance re-entrant flush serialization -> ZERO bogus conflict banner! ──
+    await act(async () => { ctrl.setConversationId("conv-r2-reentry"); });
+    await flush(80);
+    const tabReentryRef = getComposerRefIn(".chat-panel-layer.is-active");
+    let firstSlowReleased = null;
+    let firstSlowCount = 0;
+    beforeWriteHook = async ({ cid }) => {
+      if (cid === "conv-r2-reentry" && firstSlowCount === 0) {
+        firstSlowCount += 1;
+        await new Promise((r) => { firstSlowReleased = r; setTimeout(r, 80); });
+      }
+    };
+    await act(async () => { tabReentryRef.current.setPlainText("reentry first draft"); });
+    const pFlush1 = flushAllPendingComposerDrafts();
+    await flush(20);
+    // While flush #1 is still in flight, user clears (triggers immediate flush #2) then types final text!
+    await act(async () => { tabReentryRef.current.setPlainText("reentry final draft"); });
+    const pFlush2 = flushAllPendingComposerDrafts();
+    if (firstSlowReleased) firstSlowReleased();
+    const [rF1, rF2] = await Promise.all([pFlush1, pFlush2]);
+    beforeWriteHook = null;
+    await flush(60);
+    assert.equal(rF1.ok, true);
+    assert.equal(rF2.ok, true);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-r2-reentry")), "reentry final draft", "R2-1: serialized writes preserve final edit");
+    assert.equal(dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]'), null, "R2-1: ZERO bogus conflict banner after serialized re-entry");
+
+    // ── R2-2: Sibling becomes dirty MID-FLIGHT before future-clock retry -> retry MUST ABORT (no clobbering newer sibling!) ──
+    const futureR2 = Date.now() + 400_000_000;
+    realSettings.writeComposerDraft("conv-r2-future", makeDraftObj("seed future r2"), futureR2);
+    resetComposerDraftCoordinatorForTests();
+    exposeGetMeta = false;
+    await act(async () => { ctrl.setConversationId("conv-r2-future"); });
+    await flush(80);
+    const tabR2FutRef = getComposerRefIn(".chat-panel-layer.is-active");
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-r2-fut`,
+      JSON.stringify({ convs: [{ id: "conv-r2-future", title: "Conv R2 Future" }], activeId: "conv-r2-future" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-r2-fut", name: "Proj R2 Fut" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockR2FutRef = getComposerRefIn(".project-chat-dock");
+    // Only ChatTab edits first (Dock is still clean when ChatTab enters writeOnce!)
+    await act(async () => { tabR2FutRef.current.setPlainText("old tab edit before dock typed"); });
+    let injectedDockDirtyMidFlight = false;
+    beforeWriteHook = async ({ cid }) => {
+      if (cid === "conv-r2-future" && !injectedDockDirtyMidFlight) {
+        injectedDockDirtyMidFlight = true;
+        // Mid-flight during ChatTab's first writeOnce (which will hit stale-timestamp=futureR2): Dock becomes dirty!
+        await act(async () => { dockR2FutRef.current.setPlainText("newer dock edit mid-flight"); });
+      }
+    };
+    const r2FutRes = await flushAllPendingComposerDrafts();
+    beforeWriteHook = null;
+    exposeGetMeta = true;
+    await flush(60);
+    assert.equal(injectedDockDirtyMidFlight, true);
+    assert.equal(r2FutRes.ok, false, "R2-2: future-clock retry MUST abort when sibling became dirty mid-flight");
+    assert.equal(r2FutRes.reason, "draft-conflict", `Got ${JSON.stringify(r2FutRes)}`);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-r2-future")), "seed future r2", "R2-2: old tab edit did NOT clobber disk with future+1");
+    assert.equal(dockR2FutRef.current.getText(), "newer dock edit mid-flight");
+    // Resolve conv-r2-future cleanly via merge so it won't interfere with later tests
+    await act(async () => {
+      dom.window.document.querySelector('.project-chat-dock [data-testid="composer-draft-action-merge"]').click();
+    });
+    await flush(80);
+
+    // ── R2-3 + R3-2: Sibling IME composition does NOT pop false conflict banner on composing editor AND blocks forceOverwrite! ──
+    await act(async () => {
+      ctrl.setSelectedProject(null);
+      ctrl.setConversationId("conv-r2-ime");
+    });
+    await flush(80);
+    const tabR2ImeRef = getComposerRefIn(".chat-panel-layer.is-active");
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-r2-ime`,
+      JSON.stringify({ convs: [{ id: "conv-r2-ime", title: "Conv R2 IME" }], activeId: "conv-r2-ime" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-r2-ime", name: "Proj R2 IME" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockR2ImeRef = getComposerRefIn(".project-chat-dock");
+    // Start real IME composition in ProjectChatDock (while Dock is clean, Tab is dirty!)
+    const dockImeEditable = dom.window.document.querySelector('.project-chat-dock [contenteditable="true"]');
+    const dockImeTarget = dockImeEditable?.querySelector("[data-slate-string]") || dockImeEditable;
+    await act(async () => {
+      dockImeTarget.dispatchEvent(new dom.window.CompositionEvent("compositionstart", { bubbles: true, cancelable: true, data: "zh" }));
+      tabR2ImeRef.current.setPlainText("tab edit while dock composing");
+    });
+    await flush(660); // Tab's 600ms debounce fires while Dock is IME-composing!
+    assert.equal(
+      dom.window.document.querySelector('.project-chat-dock [data-testid="composer-draft-warning"]'),
+      null,
+      "R2-3: composing ProjectChatDock MUST NOT get a false conflict banner while typing Chinese!",
+    );
+    // R3-2: End IME on Dock, create real conflict, start IME on Dock again, then try clicking "仅保留当前（丢弃另一份）" on ChatTab -> MUST BLOCK!
+    await act(async () => {
+      dockImeTarget.dispatchEvent(new dom.window.CompositionEvent("compositionend", { bubbles: true, cancelable: true, data: "中文" }));
+      dockR2ImeRef.current.setPlainText("dock chinese draft");
+    });
+    await flush(660); // Conflict banner appears on ChatTab
+    const keepCurrentBtn = dom.window.document.querySelector('.chat-panels-stack [data-testid="composer-draft-warning-action"]');
+    assert.ok(keepCurrentBtn && keepCurrentBtn.textContent.includes("丢弃另一份"), "R3-1: destructive keep button explicitly warns about discarding other draft");
+    // Start IME on Dock right before clicking keepCurrentBtn on ChatTab!
+    await act(async () => {
+      dockImeTarget.dispatchEvent(new dom.window.CompositionEvent("compositionstart", { bubbles: true, cancelable: true, data: "x" }));
+    });
+    await act(async () => { keepCurrentBtn.click(); });
+    await flush(60);
+    // Must be BLOCKED with draft-conflict-ime-blocked warning (preserving conflict actions & preview!)
+    const tabImeBlockWarn = dom.window.document.querySelector('.chat-panels-stack [data-testid="composer-draft-warning"]');
+    assert.ok(tabImeBlockWarn && tabImeBlockWarn.getAttribute("data-reason") === "draft-conflict-ime-blocked", "R3-2: forceOverwrite blocked while sibling is IME-composing");
+    // End IME on Dock -> now merge succeeds cleanly!
+    await act(async () => {
+      dockImeTarget.dispatchEvent(new dom.window.CompositionEvent("compositionend", { bubbles: true, cancelable: true, data: "完成" }));
+    });
+    await flush(40);
+    const keepBtnAfterIme = dom.window.document.querySelector('.chat-panels-stack [data-testid="composer-draft-warning-action"]');
+    await act(async () => { keepBtnAfterIme.click(); });
+    await flush(80);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-r2-ime")), "tab edit while dock composing");
+
+    // ── M1: REAL old-main boolean writeComposerDraft returning false due to stale-timestamp -> "重试保存" advances stamp & self-heals! ──
+    await act(async () => {
+      ctrl.setSelectedProject(null);
+      ctrl.setConversationId("conv-m1-old");
+    });
+    await flush(80);
+    const tabM1OldRef = getComposerRefIn(".chat-panel-layer.is-active");
+    // Simulate real old main process (no getMeta, setComposerDraftDetailed returns real writeComposerDraft boolean!)
+    oldMainBooleanOnly = true;
+    const baseTime = 1700001000000;
+    realSettings.writeComposerDraft("conv-m1-old", makeDraftObj("earlier disk draft"), baseTime);
+    resetComposerDraftCoordinatorForTests();
+    // Freeze Date.now() 500ms behind disk's stamp so first edit allocates stamp < baseTime -> REAL main/settings.js:239 returns false!
+    Date.now = () => baseTime - 500;
+    await act(async () => { tabM1OldRef.current.setPlainText("new edit hitting old-main stale stamp"); });
+    const oldFailRes = await flushAllPendingComposerDrafts();
+    await flush(40);
+    assert.equal(oldFailRes.ok, false, "M1: real old-main writeComposerDraft returned boolean false for stale stamp");
+    assert.equal(oldFailRes.reason, "draft-flush-failed");
+    const oldMainWarn = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]');
+    assert.ok(oldMainWarn, "M1: old-main stale false displays retry banner");
+    // Advance clock past baseTime and click "重试保存" -> MUST allocate a fresh monotonic stamp > baseTime and succeed on real disk!
+    Date.now = () => baseTime + 5000;
+    await act(async () => {
+      oldMainWarn.querySelector('[data-testid="composer-draft-warning-action"]').click();
+    });
+    await flush(80);
+    oldMainBooleanOnly = false;
+    Date.now = prevGlobals.DateNow;
+    assert.equal(
+      extractDraftText(realSettings.readComposerDraft("conv-m1-old")),
+      "new edit hitting old-main stale stamp",
+      "M1: clicking 重试保存 allocated fresh stamp and self-healed on real old-main boolean writeComposerDraft!",
+    );
+    assert.equal(dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]'), null);
+
+    // ── M2: Collapse ("收起") keeps persistent indicator AND transient draft-io-error auto-retries & saves on disk recovery! ──
+    await act(async () => { ctrl.setConversationId("conv-m2-retry"); });
+    await flush(80);
+    const tabM2RetryRef = getComposerRefIn(".chat-panel-layer.is-active");
+    useIoErrorDisk = true;
+    await act(async () => { tabM2RetryRef.current.setPlainText("auto-retry after collapse draft"); });
+    await flush(700); // regular 600ms debounce hits real OS EISDIR error!
+    const m2IoWarn = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]');
+    assert.ok(m2IoWarn, "M2: real OS io-error shows warning banner");
+    // User clicks "收起" -> collapses to persistent status pill (NEVER silently vanishes!)
+    await act(async () => {
+      m2IoWarn.querySelector('[data-testid="composer-draft-warning-dismiss"]').click();
+    });
+    await flush(30);
+    const collapsedPill = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-collapsed"]');
+    assert.ok(collapsedPill, "M2: collapsing warning leaves persistent compact indicator visible");
+    // Disk recovers WITHOUT user typing or clicking anything -> bounded background auto-retry persists & clears pill!
+    useIoErrorDisk = false;
+    await flush(1500);
+    assert.equal(
+      extractDraftText(realSettings.readComposerDraft("conv-m2-retry")),
+      "auto-retry after collapse draft",
+      "M2: bounded background auto-retry persisted draft automatically after disk recovered!",
+    );
+    assert.equal(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-collapsed"]'),
+      null,
+      "M2: collapsed indicator cleared automatically once draft safely persisted",
+    );
+
+    await act(async () => { root.unmount(); });
+  } finally {
+    beforeWriteHook = null;
+    try { await act(async () => { root.unmount(); }); } catch {}
+    Date.now = prevGlobals.DateNow;
+    for (const id of pendingRafs) clearTimeout(id);
+    pendingRafs.clear();
+    try { dom.window.close(); } catch {}
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.Text = prevGlobals.Text;
+    globalThis.Range = prevGlobals.Range;
+    globalThis.Selection = prevGlobals.Selection;
+    globalThis.Event = prevGlobals.Event;
+    globalThis.KeyboardEvent = prevGlobals.KeyboardEvent;
+    globalThis.CompositionEvent = prevGlobals.CompositionEvent;
+    globalThis.getComputedStyle = prevGlobals.getComputedStyle;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});
