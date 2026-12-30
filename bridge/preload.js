@@ -442,6 +442,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ipcRenderer.invoke("core:composerDraft:set", { conversationId, draft, updatedAt }),
   setComposerDraftDetailed: (conversationId, draft, updatedAt) =>
     ipcRenderer.invoke("core:composerDraft:set", { conversationId, draft, updatedAt, detailed: true }),
+  mutateComposerDraftConflictBackups: (payload) =>
+    ipcRenderer.invoke("core:composerDraft:mutateConflictBackups", payload),
   // 项目视口(pan/zoom)持久化：flowtask-core ViewportStore 的 Desktop 后端
   getViewportState: (projectId) => ipcRenderer.invoke("core:viewportState:get", projectId),
   setViewportState: (projectId, kind, vp) =>

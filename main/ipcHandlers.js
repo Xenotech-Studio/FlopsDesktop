@@ -423,6 +423,9 @@ function registerIpcHandlers(opts) {
     }
     return settings.writeComposerDraft(cid, draft, updatedAt);
   });
+  ipcMain.handle("core:composerDraft:mutateConflictBackups", (_event, payload) => {
+    return settings.mutateComposerDraftConflictBackups(payload);
+  });
 
   // 项目视口(pan/zoom)持久化 —— flowtask-core ViewportStore 的 Desktop 落盘后端
   ipcMain.handle("core:viewportState:get", (_event, projectId) => {

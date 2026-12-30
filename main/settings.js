@@ -204,33 +204,46 @@ function getComposerDraftsPath() {
   return path.join(app.getPath("userData"), COMPOSER_DRAFTS_FILENAME);
 }
 
-function readComposerDrafts() {
+function readComposerDraftsStrict() {
   try {
     const p = getComposerDraftsPath();
-    if (!fs.existsSync(p)) return {};
+    if (!fs.existsSync(p)) return { ok: true, data: {} };
     const raw = fs.readFileSync(p, "utf8");
     const data = JSON.parse(raw);
-    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
-  } catch (_e) {
-    return {};
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { ok: false, reason: "io-error", error: "invalid-composer-drafts-root" };
+    }
+    return { ok: true, data };
+  } catch (e) {
+    return { ok: false, reason: "io-error", error: String(e?.message || e || "io-error") };
   }
 }
 
+function readComposerDrafts() {
+  const res = readComposerDraftsStrict();
+  return res.ok ? res.data : {};
+}
+
 function readComposerDraftMeta(conversationId) {
-  const drafts = readComposerDrafts();
+  const readRes = readComposerDraftsStrict();
+  if (!readRes.ok) {
+    return { ok: false, reason: readRes.reason || "io-error", error: readRes.error, draft: null, updatedAt: 0 };
+  }
+  const drafts = readRes.data;
   const key = String(conversationId);
   const entry = drafts[key];
   // v1: { cid: "plain text" }; v2: { cid: { updatedAt, draft|null } }.
   if (typeof entry === "string") {
-    return { draft: entry, updatedAt: 0 };
+    return { ok: true, draft: entry, updatedAt: 0 };
   }
   if (entry && typeof entry === "object" && Object.prototype.hasOwnProperty.call(entry, "draft")) {
     return {
+      ok: true,
       draft: entry.draft,
       updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
     };
   }
-  return { draft: null, updatedAt: 0 };
+  return { ok: true, draft: null, updatedAt: 0 };
 }
 
 function readComposerDraft(conversationId) {
@@ -239,7 +252,11 @@ function readComposerDraft(conversationId) {
 
 function writeComposerDraftDetailed(conversationId, draft, updatedAt = Date.now()) {
   try {
-    const drafts = readComposerDrafts();
+    const readRes = readComposerDraftsStrict();
+    if (!readRes.ok) {
+      return { ok: false, reason: readRes.reason || "io-error", error: readRes.error };
+    }
+    const drafts = readRes.data;
     const key = String(conversationId);
     if (!key || key === "undefined" || key === "null") {
       return { ok: false, reason: "invalid-key", currentStamp: 0 };
@@ -258,6 +275,132 @@ function writeComposerDraftDetailed(conversationId, draft, updatedAt = Date.now(
     fs.writeFileSync(tmp, JSON.stringify(drafts, null, 2), "utf8");
     fs.renameSync(tmp, p);
     return { ok: true, updatedAt: stamp };
+  } catch (e) {
+    return { ok: false, reason: "io-error", error: String(e?.message || e || "io-error") };
+  }
+}
+
+function normalizeMainConflictBackupEntry(rawEntry, { conversationId = "", accountScope = "" } = {}) {
+  if (!rawEntry || typeof rawEntry !== "object") return null;
+  const val = Object.prototype.hasOwnProperty.call(rawEntry, "value") ? rawEntry.value : rawEntry;
+  if (val == null) return null;
+  let snapshotKey = "";
+  try {
+    snapshotKey =
+      typeof rawEntry.snapshotKey === "string" && rawEntry.snapshotKey
+        ? rawEntry.snapshotKey
+        : JSON.stringify(val);
+  } catch (_e) {
+    return null;
+  }
+  if (!snapshotKey || snapshotKey === "null") return null;
+  const stamp = Number(rawEntry.updatedAt) || 0;
+  return {
+    id: typeof rawEntry.id === "string" && rawEntry.id ? rawEntry.id : `bk-${stamp || Date.now()}-${snapshotKey.length}`,
+    conversationId: String(conversationId || rawEntry.conversationId || "").trim(),
+    accountScope: String(accountScope || rawEntry.accountScope || "").trim(),
+    value: val,
+    updatedAt: stamp,
+    sourceLabel: String(rawEntry.sourceLabel || "另一视图"),
+    preview: String(rawEntry.preview || ""),
+    snapshotKey,
+  };
+}
+
+function parseMainConflictBackupEntries(raw, { conversationId = "", accountScope = "" } = {}) {
+  if (!raw || typeof raw !== "object") return [];
+  const scope = String(accountScope || "").trim();
+  if (raw.conflictBackups === true && Array.isArray(raw.entries)) {
+    const rawScope = String(raw.accountScope || "").trim();
+    if (scope && rawScope && rawScope !== scope) return [];
+    const out = [];
+    for (const item of raw.entries) {
+      const norm = normalizeMainConflictBackupEntry(item, { conversationId, accountScope: scope || rawScope });
+      if (norm) out.push(norm);
+    }
+    return out;
+  }
+  const rawScope = String(raw.accountScope || "").trim();
+  if (scope && rawScope !== scope) return [];
+  const single = normalizeMainConflictBackupEntry(raw, { conversationId, accountScope: scope });
+  return single ? [single] : [];
+}
+
+function mergeMainConflictBackupEntries(existingList, incomingList) {
+  const byKey = new Map();
+  for (const item of [...(Array.isArray(existingList) ? existingList : []), ...(Array.isArray(incomingList) ? incomingList : [])]) {
+    if (!item || typeof item.snapshotKey !== "string" || !item.snapshotKey || item.snapshotKey === "null") continue;
+    const prev = byKey.get(item.snapshotKey);
+    if (!prev || (Number(item.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) {
+      byKey.set(item.snapshotKey, item);
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+}
+
+/**
+ * Atomic single-threaded main-process read-modify-write for account-scoped conflict backup lists (B3).
+ * Prevents concurrent renderer windows from overwriting each other's stashes or partial removals,
+ * fails closed on any disk read/parse error without wiping existing data, and never truncates entries.
+ */
+function mutateComposerDraftConflictBackups(payload = {}) {
+  try {
+    const diskKey = String(payload?.diskKey || "").trim();
+    const cid = String(payload?.conversationId || "").trim();
+    const scope = String(payload?.accountScope || "").trim();
+    const op = String(payload?.op || "").trim();
+    if (!diskKey || diskKey === "undefined" || diskKey === "null") {
+      return { ok: false, reason: "invalid-key" };
+    }
+    if (!scope) {
+      return { ok: false, reason: "invalid-scope" };
+    }
+    if (op !== "stash" && op !== "remove") {
+      return { ok: false, reason: "invalid-op" };
+    }
+    const readRes = readComposerDraftsStrict();
+    if (!readRes.ok) {
+      return { ok: false, reason: readRes.reason || "io-error", error: readRes.error };
+    }
+    const drafts = readRes.data;
+    const current = drafts[diskKey];
+    const currentStamp = current && typeof current === "object" ? Number(current.updatedAt) || 0 : 0;
+    const currentDraft = current && typeof current === "object" && Object.prototype.hasOwnProperty.call(current, "draft")
+      ? current.draft
+      : null;
+    const existing = parseMainConflictBackupEntries(currentDraft, { conversationId: cid, accountScope: scope });
+
+    let nextEntries;
+    if (op === "stash") {
+      const incoming = [];
+      for (const rawItem of Array.isArray(payload?.items) ? payload.items : []) {
+        const norm = normalizeMainConflictBackupEntry(rawItem, { conversationId: cid, accountScope: scope });
+        if (norm) incoming.push(norm);
+      }
+      nextEntries = mergeMainConflictBackupEntries(existing, incoming);
+    } else {
+      const removeAll = payload?.snapshotKeys == null;
+      if (removeAll) {
+        nextEntries = [];
+      } else {
+        const keySet = new Set((Array.isArray(payload.snapshotKeys) ? payload.snapshotKeys : []).filter(Boolean));
+        nextEntries = existing.filter((item) => !keySet.has(item.snapshotKey));
+      }
+    }
+
+    const reqStamp = Number.isFinite(Number(payload?.updatedAt)) ? Number(payload.updatedAt) : 0;
+    const stamp = Math.max(currentStamp + 1, Date.now(), reqStamp);
+    const nextDraft =
+      nextEntries.length > 0
+        ? { version: 2, conflictBackups: true, accountScope: scope, entries: nextEntries }
+        : null;
+    drafts[diskKey] = { updatedAt: stamp, draft: nextDraft };
+    const p = getComposerDraftsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = `${p}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(drafts, null, 2), "utf8");
+    fs.renameSync(tmp, p);
+    return { ok: true, updatedAt: stamp, entries: nextEntries };
   } catch (e) {
     return { ok: false, reason: "io-error", error: String(e?.message || e || "io-error") };
   }
@@ -650,6 +793,7 @@ module.exports = {
   readComposerDraftMeta,
   writeComposerDraft,
   writeComposerDraftDetailed,
+  mutateComposerDraftConflictBackups,
   VIEWPORT_STATES_FILENAME,
   getViewportStatesPath,
   readViewportStates,

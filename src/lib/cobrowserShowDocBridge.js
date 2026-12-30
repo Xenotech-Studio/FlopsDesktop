@@ -11,6 +11,7 @@ const showDocHostsByConv = new Map();
 const composerDraftHosts = new Set();
 const latestFlushedDraftByConv = new Map(); // bucketKey -> { value, updatedAt }
 const conflictBackupsByConv = new Map(); // bucketKey -> Array<{ id, conversationId, accountScope, value, updatedAt, sourceLabel, preview, snapshotKey }>
+const unpersistedBackupsByConv = new Map(); // bucketKey -> Array<entry> pending durable disk write after a prior I/O failure
 const backupMutationEpochByConv = new Map(); // bucketKey -> monotonic number
 const draftWriteChainByConv = new Map(); // bucketKey -> Promise
 let lastAllocatedDraftStamp = 0;
@@ -35,14 +36,41 @@ function makeDraftBucketKey(conversationId, accountScope = "") {
 
 export function getConflictBackupDiskKey(conversationId, accountScope = "") {
   const cid = cleanConvKey(conversationId);
-  if (!cid) return "";
   const scope = normalizeDraftAccountScope(accountScope);
-  return scope ? `${CONFLICT_BACKUP_DISK_PREFIX}${scope}:${cid}` : `${CONFLICT_BACKUP_DISK_PREFIX}${cid}`;
+  if (!cid || !scope) return "";
+  return `${CONFLICT_BACKUP_DISK_PREFIX}${scope}:${cid}`;
 }
 
 export function getLegacyConflictBackupDiskKey(conversationId) {
   const cid = cleanConvKey(conversationId);
   return cid ? `${CONFLICT_BACKUP_DISK_PREFIX}${cid}` : "";
+}
+
+/**
+ * B2: Strictly verifies whether a legacy (unscoped-key) disk or localStorage record
+ * explicitly proves ownership by `scope`.
+ * NEVER guesses ownership when `accountScope` is missing/empty or when `scope` is empty.
+ */
+export function doesLegacyRecordExplicitlyMatchScope(raw, accountScope = "") {
+  const scope = normalizeDraftAccountScope(accountScope);
+  if (!scope || !raw || typeof raw !== "object") return false;
+  if (raw.conflictBackups === true && Array.isArray(raw.entries)) {
+    const topScope = normalizeDraftAccountScope(raw.accountScope);
+    if (topScope) {
+      if (topScope !== scope) return false;
+      for (const item of raw.entries) {
+        if (!item || typeof item !== "object") continue;
+        const itemScope = normalizeDraftAccountScope(item.accountScope);
+        if (itemScope && itemScope !== scope) return false;
+      }
+      return true;
+    }
+    if (raw.entries.length === 0) return false;
+    return raw.entries.every(
+      (item) => item && typeof item === "object" && normalizeDraftAccountScope(item.accountScope) === scope,
+    );
+  }
+  return normalizeDraftAccountScope(raw.accountScope) === scope;
 }
 
 function getLegacyConflictBackupLsKey(conversationId) {
@@ -146,15 +174,75 @@ function isWriteResultOk(res) {
 }
 
 /**
- * Verified disk write helper for conflict backup keys (P1-3 #1).
- * Uses `setComposerDraftDetailed` when available (with `No handler registered` fallback to
- * legacy boolean `setComposerDraft`), handles a single future-clock `stale-timestamp` retry,
- * and NEVER swallows I/O or rejection failures.
+ * Verified disk read helper for conflict backup keys (B3).
+ * Prefers `getComposerDraftMeta` (which explicitly reports `{ ok: false, reason: "io-error" }`
+ * on unreadable/corrupt disk files instead of pretending the file is empty), with clean
+ * fallback to legacy `getComposerDraft` on older main processes.
  */
-async function writeDiskKeyVerified(coreApi, diskKey, payloadValue, stamp) {
+async function readDiskKeyVerified(coreApi, diskKey) {
+  if (!diskKey) return { ok: false, reason: "draft-invalid-key", value: null, updatedAt: 0 };
+  if (typeof coreApi?.getComposerDraftMeta === "function") {
+    try {
+      const meta = await coreApi.getComposerDraftMeta(diskKey);
+      if (meta && typeof meta === "object") {
+        if (meta.ok === false) {
+          return {
+            ok: false,
+            reason: meta.reason === "io-error" ? "draft-io-error" : meta.reason || "draft-io-error",
+            value: null,
+            updatedAt: 0,
+          };
+        }
+        if (Object.prototype.hasOwnProperty.call(meta, "draft")) {
+          return {
+            ok: true,
+            value: meta.draft ?? null,
+            updatedAt: Number.isFinite(Number(meta.updatedAt)) ? Number(meta.updatedAt) : 0,
+          };
+        }
+      }
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (!/No handler registered/i.test(msg) || typeof coreApi?.getComposerDraft !== "function") {
+        return { ok: false, reason: "draft-io-error", value: null, updatedAt: 0 };
+      }
+    }
+  }
+  if (typeof coreApi?.getComposerDraft === "function") {
+    try {
+      const raw = await coreApi.getComposerDraft(diskKey);
+      if (
+        raw &&
+        typeof raw === "object" &&
+        raw.ok === false &&
+        !Object.prototype.hasOwnProperty.call(raw, "value") &&
+        !Object.prototype.hasOwnProperty.call(raw, "entries")
+      ) {
+        return {
+          ok: false,
+          reason: raw.reason === "io-error" ? "draft-io-error" : raw.reason || "draft-io-error",
+          value: null,
+          updatedAt: 0,
+        };
+      }
+      return { ok: true, value: raw ?? null, updatedAt: 0 };
+    } catch (_e) {
+      return { ok: false, reason: "draft-io-error", value: null, updatedAt: 0 };
+    }
+  }
+  return { ok: false, reason: "draft-read-unavailable", value: null, updatedAt: 0 };
+}
+
+/**
+ * Verified disk write helper for conflict backup keys (P1-3 #1 + B2 + B3).
+ * Uses `setComposerDraftDetailed` when available (with `No handler registered` fallback to
+ * legacy boolean `setComposerDraft`), fails closed when write APIs are missing (NEVER returns
+ * `{ ok: true }` without a real writer), and NEVER swallows boolean `false`, `io-error`, or rejections.
+ */
+async function writeDiskKeyVerified(coreApi, diskKey, payloadValue, stamp, { retryOnStale = true } = {}) {
   if (!diskKey) return { ok: false, reason: "draft-flush-failed" };
   if (typeof coreApi?.setComposerDraftDetailed !== "function" && typeof coreApi?.setComposerDraft !== "function") {
-    return { ok: true, updatedAt: stamp };
+    return { ok: false, reason: "draft-flush-unavailable" };
   }
   const writeOnce = async (writeStamp) => {
     if (typeof coreApi?.setComposerDraftDetailed === "function") {
@@ -180,7 +268,7 @@ async function writeDiskKeyVerified(coreApi, diskKey, payloadValue, stamp) {
   if (isWriteResultOk(res)) {
     return { ok: true, updatedAt: stamp };
   }
-  if (res && typeof res === "object" && res.reason === "stale-timestamp") {
+  if (retryOnStale && res && typeof res === "object" && res.reason === "stale-timestamp") {
     const currentStamp = Number(res.currentStamp) || 0;
     if (currentStamp > 0) {
       const retryStamp = allocateComposerDraftTimestamp(Math.max(stamp, currentStamp));
@@ -201,6 +289,49 @@ async function writeDiskKeyVerified(coreApi, diskKey, payloadValue, stamp) {
     return { ok: false, reason: "draft-timestamp-conflict", currentStamp: Number(res.currentStamp) || 0 };
   }
   return { ok: false, reason: "draft-flush-failed" };
+}
+
+/**
+ * Invokes main-process atomic conflict-backup read-modify-write when supported (B3).
+ * Cleanly reports `{ supported: false }` on older/un-restarted main processes (`No handler registered`).
+ */
+async function tryAtomicMutateConflictBackups(coreApi, payload) {
+  if (typeof coreApi?.mutateComposerDraftConflictBackups !== "function") {
+    return { supported: false };
+  }
+  try {
+    const res = await coreApi.mutateComposerDraftConflictBackups(payload);
+    if (res && typeof res === "object" && res.ok === true) {
+      const entries = Array.isArray(res.entries)
+        ? res.entries
+            .map((item) =>
+              normalizeConflictBackupEntry(item, {
+                conversationId: payload?.conversationId,
+                accountScope: payload?.accountScope,
+              }),
+            )
+            .filter(Boolean)
+        : [];
+      return {
+        supported: true,
+        ok: true,
+        updatedAt: Number(res.updatedAt) || 0,
+        entries,
+      };
+    }
+    const reason = res && typeof res === "object" && res.reason === "io-error"
+      ? "draft-io-error"
+      : res && typeof res === "object" && typeof res.reason === "string"
+        ? res.reason
+        : "draft-flush-failed";
+    return { supported: true, ok: false, reason };
+  } catch (err) {
+    const msg = String(err?.message || err || "");
+    if (/No handler registered/i.test(msg)) {
+      return { supported: false };
+    }
+    return { supported: true, ok: false, reason: "draft-flush-rejected" };
+  }
 }
 
 function notifyHostsBackupsChanged(conversationId, accountScope, entries) {
@@ -257,7 +388,7 @@ export async function stashComposerDraftConflictBackups({
   const cid = cleanConvKey(conversationId);
   const scope = normalizeDraftAccountScope(accountScope);
   const bucketKey = makeDraftBucketKey(cid, scope);
-  if (!bucketKey) return { ok: true, entries: [] };
+  if (!cid || !scope || !bucketKey) return { ok: false, reason: "draft-invalid-scope", entries: [] };
 
   const incoming = [];
   for (const rawItem of Array.isArray(items) ? items : []) {
@@ -275,31 +406,83 @@ export async function stashComposerDraftConflictBackups({
 
   const exec = async () => {
     const diskKey = getConflictBackupDiskKey(cid, scope);
-    let diskExisting = [];
-    if (diskKey && typeof coreApi?.getComposerDraft === "function") {
-      try {
-        const rawDisk = await coreApi.getComposerDraft(diskKey);
-        diskExisting = parseConflictBackupEnvelope(rawDisk, { conversationId: cid, accountScope: scope });
-      } catch (_e) {}
-    }
     const memExisting = conflictBackupsByConv.get(bucketKey) || [];
-    const merged = mergeConflictBackupEntries(mergeConflictBackupEntries(diskExisting, memExisting), incoming);
-    const writeStamp = allocateComposerDraftTimestamp();
-    const envelope = {
-      version: 2,
-      conflictBackups: true,
-      accountScope: scope,
-      entries: merged,
-    };
-    bumpBackupEpoch(bucketKey);
-    conflictBackupsByConv.set(bucketKey, merged);
-    notifyHostsBackupsChanged(cid, scope, merged);
+    const pendingUnpersisted = unpersistedBackupsByConv.get(bucketKey) || [];
+    const itemsToSend = mergeConflictBackupEntries(pendingUnpersisted, incoming);
+    const fallbackMemView = mergeConflictBackupEntries(memExisting, itemsToSend);
 
-    const writeRes = await writeDiskKeyVerified(coreApi, diskKey, envelope, writeStamp);
-    if (!writeRes.ok) {
-      return { ok: false, reason: writeRes.reason || "draft-io-error", entries: merged };
+    // B3: Prefer atomic main-process read-modify-write so concurrent renderer windows NEVER overwrite each other
+    // AND stale in-memory entries deleted by another window are NEVER resurrected.
+    const atomicRes = await tryAtomicMutateConflictBackups(coreApi, {
+      diskKey,
+      conversationId: cid,
+      accountScope: scope,
+      op: "stash",
+      items: itemsToSend,
+      updatedAt: allocateComposerDraftTimestamp(),
+    });
+    if (atomicRes.supported) {
+      if (!atomicRes.ok) {
+        bumpBackupEpoch(bucketKey);
+        unpersistedBackupsByConv.set(bucketKey, itemsToSend);
+        conflictBackupsByConv.set(bucketKey, fallbackMemView);
+        notifyHostsBackupsChanged(cid, scope, fallbackMemView);
+        return { ok: false, reason: atomicRes.reason || "draft-io-error", entries: fallbackMemView };
+      }
+      if (atomicRes.updatedAt > 0) advanceComposerDraftWatermark(atomicRes.updatedAt);
+      const finalEntries = atomicRes.entries;
+      unpersistedBackupsByConv.delete(bucketKey);
+      bumpBackupEpoch(bucketKey);
+      conflictBackupsByConv.set(bucketKey, finalEntries);
+      notifyHostsBackupsChanged(cid, scope, finalEntries);
+      return { ok: true, updatedAt: atomicRes.updatedAt, entries: finalEntries };
     }
-    return { ok: true, updatedAt: writeRes.updatedAt, entries: merged };
+
+    // Fallback for older/un-restarted main processes: verified read + CAS re-read-on-stale-timestamp.
+    // B3: NEVER treat a failed disk read as an empty list or clobber existing disk backups!
+    const maxAttempts = 3;
+    let lastReason = "draft-io-error";
+    let lastMerged = fallbackMemView;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const readRes = await readDiskKeyVerified(coreApi, diskKey);
+      if (!readRes.ok) {
+        bumpBackupEpoch(bucketKey);
+        unpersistedBackupsByConv.set(bucketKey, itemsToSend);
+        conflictBackupsByConv.set(bucketKey, fallbackMemView);
+        notifyHostsBackupsChanged(cid, scope, fallbackMemView);
+        return { ok: false, reason: readRes.reason || "draft-io-error", entries: fallbackMemView };
+      }
+      const diskExisting = parseConflictBackupEnvelope(readRes.value, { conversationId: cid, accountScope: scope });
+      const merged = mergeConflictBackupEntries(diskExisting, itemsToSend);
+      lastMerged = merged;
+      const writeStamp = allocateComposerDraftTimestamp(readRes.updatedAt);
+      const envelope = {
+        version: 2,
+        conflictBackups: true,
+        accountScope: scope,
+        entries: merged,
+      };
+      const writeRes = await writeDiskKeyVerified(coreApi, diskKey, envelope, writeStamp, { retryOnStale: false });
+      if (writeRes.ok) {
+        if (writeRes.updatedAt > 0) advanceComposerDraftWatermark(writeRes.updatedAt);
+        unpersistedBackupsByConv.delete(bucketKey);
+        bumpBackupEpoch(bucketKey);
+        conflictBackupsByConv.set(bucketKey, merged);
+        notifyHostsBackupsChanged(cid, scope, merged);
+        return { ok: true, updatedAt: writeRes.updatedAt, entries: merged };
+      }
+      lastReason = writeRes.reason || "draft-io-error";
+      if (writeRes.reason === "draft-timestamp-conflict" && attempt < maxAttempts - 1) {
+        if (writeRes.currentStamp > 0) advanceComposerDraftWatermark(writeRes.currentStamp);
+        continue;
+      }
+      break;
+    }
+    bumpBackupEpoch(bucketKey);
+    unpersistedBackupsByConv.set(bucketKey, itemsToSend);
+    conflictBackupsByConv.set(bucketKey, lastMerged);
+    notifyHostsBackupsChanged(cid, scope, lastMerged);
+    return { ok: false, reason: lastReason, entries: lastMerged };
   };
 
   return alreadySerialized ? exec() : runSerializedComposerDraftWrite(cid, exec, scope);
@@ -342,7 +525,7 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
   const cid = cleanConvKey(conversationId);
   const scope = normalizeDraftAccountScope(accountScope);
   const bucketKey = makeDraftBucketKey(cid, scope);
-  if (!bucketKey) return { ok: true, entries: [] };
+  if (!cid || !scope || !bucketKey) return { ok: true, entries: [] };
 
   return runSerializedComposerDraftWrite(cid, async () => {
     const startEpoch = getBackupEpoch(bucketKey);
@@ -350,28 +533,34 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
     const legacyDiskKey = getLegacyConflictBackupDiskKey(cid);
     const collected = [...(conflictBackupsByConv.get(bucketKey) || [])];
 
-    if (typeof coreApi?.getComposerDraft === "function") {
-      if (diskKey) {
-        try {
-          const raw = await coreApi.getComposerDraft(diskKey);
-          collected.push(...parseConflictBackupEnvelope(raw, { conversationId: cid, accountScope: scope }));
-        } catch (_e) {}
-      }
-      if (legacyDiskKey && legacyDiskKey !== diskKey) {
-        try {
-          const rawLegacy = await coreApi.getComposerDraft(legacyDiskKey);
-          if (rawLegacy) {
-            const legacyRawScope =
-              rawLegacy && typeof rawLegacy === "object" ? normalizeDraftAccountScope(rawLegacy.accountScope) : "";
-            if (!legacyRawScope || !scope || legacyRawScope === scope) {
-              collected.push(...parseConflictBackupEnvelope(rawLegacy, { conversationId: cid, accountScope: scope }));
-            }
-          }
-        } catch (_e) {}
+    // B3: Verified disk read — NEVER silently treat an I/O/parse failure as an empty backup list!
+    const primaryRead = await readDiskKeyVerified(coreApi, diskKey);
+    if (!primaryRead.ok) {
+      return {
+        ok: false,
+        reason: primaryRead.reason || "draft-io-error",
+        entries: getComposerDraftConflictBackups(cid, scope),
+      };
+    }
+    if (primaryRead.updatedAt > 0) advanceComposerDraftWatermark(primaryRead.updatedAt);
+    collected.push(...parseConflictBackupEnvelope(primaryRead.value, { conversationId: cid, accountScope: scope }));
+
+    // B2: Only inspect legacy disk key if its stored accountScope EXPLICITLY matches current scope.
+    // Unknown-owner (unscoped) legacy disk backups are left 100% untouched (never displayed, migrated, or deleted).
+    let legacyDiskMatchedEntries = [];
+    if (legacyDiskKey && legacyDiskKey !== diskKey) {
+      const legacyRead = await readDiskKeyVerified(coreApi, legacyDiskKey);
+      if (legacyRead.ok && legacyRead.value && doesLegacyRecordExplicitlyMatchScope(legacyRead.value, scope)) {
+        legacyDiskMatchedEntries = parseConflictBackupEnvelope(legacyRead.value, {
+          conversationId: cid,
+          accountScope: scope,
+        });
+        collected.push(...legacyDiskMatchedEntries);
       }
     }
 
-    // Read-only check for pre-existing legacy localStorage backup from prior builds (NEVER write new localStorage!).
+    // B2: Read-only check for pre-existing legacy localStorage backup from prior builds (NEVER write new localStorage!).
+    // Unknown-owner (unscoped) or other-account localStorage backups are left 100% untouched!
     let legacyLsEntries = [];
     const legacyLsKey = getLegacyConflictBackupLsKey(cid);
     try {
@@ -379,8 +568,7 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
         const rawLs = localStorage.getItem(legacyLsKey);
         if (rawLs) {
           const parsed = JSON.parse(rawLs);
-          const parsedScope = parsed && typeof parsed === "object" ? normalizeDraftAccountScope(parsed.accountScope) : "";
-          if (!parsedScope || !scope || parsedScope === scope) {
+          if (doesLegacyRecordExplicitlyMatchScope(parsed, scope)) {
             legacyLsEntries = parseConflictBackupEnvelope(parsed, { conversationId: cid, accountScope: scope });
             collected.push(...legacyLsEntries);
           }
@@ -392,20 +580,59 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
       return { ok: true, entries: getComposerDraftConflictBackups(cid, scope) };
     }
 
-    const merged = mergeConflictBackupEntries([], collected);
+    let merged = mergeConflictBackupEntries([], collected);
     let migrationWriteFailed = false;
-    if (legacyLsEntries.length > 0 && merged.length > 0) {
-      const envelope = {
-        version: 2,
-        conflictBackups: true,
+    let migrationFailReason = "draft-io-error";
+    if ((legacyLsEntries.length > 0 || legacyDiskMatchedEntries.length > 0) && merged.length > 0) {
+      const atomicMig = await tryAtomicMutateConflictBackups(coreApi, {
+        diskKey,
+        conversationId: cid,
         accountScope: scope,
-        entries: merged,
-      };
-      const writeRes = await writeDiskKeyVerified(coreApi, diskKey, envelope, allocateComposerDraftTimestamp());
-      if (writeRes.ok) {
-        try {
-          if (typeof localStorage !== "undefined") localStorage.removeItem(legacyLsKey);
-        } catch (_e) {}
+        op: "stash",
+        items: merged,
+        updatedAt: allocateComposerDraftTimestamp(),
+      });
+      let migOk = false;
+      if (atomicMig.supported) {
+        migOk = Boolean(atomicMig.ok);
+        if (migOk) {
+          if (atomicMig.updatedAt > 0) advanceComposerDraftWatermark(atomicMig.updatedAt);
+          merged = atomicMig.entries;
+        } else {
+          migrationFailReason = atomicMig.reason || "draft-io-error";
+        }
+      } else {
+        const envelope = {
+          version: 2,
+          conflictBackups: true,
+          accountScope: scope,
+          entries: merged,
+        };
+        const writeRes = await writeDiskKeyVerified(coreApi, diskKey, envelope, allocateComposerDraftTimestamp());
+        migOk = Boolean(writeRes.ok);
+        if (!migOk) {
+          migrationFailReason = writeRes.reason || "draft-io-error";
+        }
+      }
+      if (migOk) {
+        if (legacyLsEntries.length > 0) {
+          try {
+            if (typeof localStorage !== "undefined") {
+              const rawAgain = localStorage.getItem(legacyLsKey);
+              if (rawAgain && doesLegacyRecordExplicitlyMatchScope(JSON.parse(rawAgain), scope)) {
+                localStorage.removeItem(legacyLsKey);
+              }
+            }
+          } catch (_e) {}
+        }
+        if (legacyDiskMatchedEntries.length > 0 && legacyDiskKey && legacyDiskKey !== diskKey) {
+          try {
+            const recheckLegacy = await readDiskKeyVerified(coreApi, legacyDiskKey);
+            if (recheckLegacy.ok && recheckLegacy.value && doesLegacyRecordExplicitlyMatchScope(recheckLegacy.value, scope)) {
+              await writeDiskKeyVerified(coreApi, legacyDiskKey, null, allocateComposerDraftTimestamp());
+            }
+          } catch (_e) {}
+        }
       } else {
         migrationWriteFailed = true;
       }
@@ -423,7 +650,7 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
     notifyHostsBackupsChanged(cid, scope, merged);
     return {
       ok: !migrationWriteFailed,
-      reason: migrationWriteFailed ? "draft-io-error" : undefined,
+      reason: migrationWriteFailed ? migrationFailReason : undefined,
       entries: merged,
     };
   }, scope);
@@ -433,8 +660,10 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
  * Remove specific `snapshotKeys` (or ALL entries when `snapshotKeys == null`) from a conversation's
  * conflict backup list.
  *
- * - Runs inside `runSerializedComposerDraftWrite` and verifies disk write/clear result (P1-3 #1).
- * - NEVER clears in-memory entries or legacy localStorage if disk write fails.
+ * - Prefers atomic main-process mutation so concurrent renderer windows NEVER clobber each other (B3).
+ * - Fallback reads disk first on partial removal (so post-lock-scrub partial remove NEVER wipes disk items!).
+ * - NEVER clears in-memory entries or verified-owner legacy backups if disk write fails.
+ * - NEVER deletes unscoped or other-account legacy disk / localStorage backups (B2).
  */
 export async function removeComposerDraftConflictBackups({
   conversationId,
@@ -446,35 +675,86 @@ export async function removeComposerDraftConflictBackups({
   const cid = cleanConvKey(conversationId);
   const scope = normalizeDraftAccountScope(accountScope);
   const bucketKey = makeDraftBucketKey(cid, scope);
-  if (!bucketKey) return { ok: true, entries: [] };
+  if (!cid || !scope || !bucketKey) return { ok: false, reason: "draft-invalid-scope", entries: [] };
 
   const exec = async () => {
     const diskKey = getConflictBackupDiskKey(cid, scope);
     const legacyDiskKey = getLegacyConflictBackupDiskKey(cid);
     const current = conflictBackupsByConv.get(bucketKey) || [];
     const removeAll = snapshotKeys == null;
-    const keySet = removeAll ? null : new Set(Array.from(snapshotKeys).filter(Boolean));
-    const remaining = removeAll ? [] : current.filter((item) => !keySet.has(item.snapshotKey));
+    const normalizedKeys = removeAll ? null : Array.from(snapshotKeys).filter(Boolean);
+    const keySet = removeAll ? null : new Set(normalizedKeys);
 
-    const writeStamp = allocateComposerDraftTimestamp();
-    const nextPayload = remaining.length > 0
-      ? { version: 2, conflictBackups: true, accountScope: scope, entries: remaining }
-      : null;
-
-    const writeRes = await writeDiskKeyVerified(coreApi, diskKey, nextPayload, writeStamp);
-    if (!writeRes.ok) {
-      return { ok: false, reason: writeRes.reason || "draft-io-error", entries: current };
-    }
-    if (remaining.length === 0 && legacyDiskKey && legacyDiskKey !== diskKey && typeof coreApi?.getComposerDraft === "function") {
-      try {
-        const legacyRaw = await coreApi.getComposerDraft(legacyDiskKey);
-        if (legacyRaw) {
-          const legacyClearRes = await writeDiskKeyVerified(coreApi, legacyDiskKey, null, allocateComposerDraftTimestamp());
-          if (!legacyClearRes.ok) {
-            return { ok: false, reason: legacyClearRes.reason || "draft-io-error", entries: current };
+    let remaining = null;
+    const atomicRes = await tryAtomicMutateConflictBackups(coreApi, {
+      diskKey,
+      conversationId: cid,
+      accountScope: scope,
+      op: "remove",
+      snapshotKeys: normalizedKeys,
+      updatedAt: allocateComposerDraftTimestamp(),
+    });
+    if (atomicRes.supported) {
+      if (!atomicRes.ok) {
+        return { ok: false, reason: atomicRes.reason || "draft-io-error", entries: current };
+      }
+      if (atomicRes.updatedAt > 0) advanceComposerDraftWatermark(atomicRes.updatedAt);
+      remaining = atomicRes.entries;
+    } else {
+      // Fallback for older/un-restarted main processes:
+      // B3: For partial remove, MUST read current disk entries first (even if memory was scrubbed on lock!)
+      // and retry with re-read on stale-timestamp so concurrent renderer stashes are never wiped.
+      const maxAttempts = 3;
+      let lastReason = "draft-io-error";
+      let succeeded = false;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        let baseEntries = [];
+        let baseStamp = 0;
+        if (!removeAll) {
+          const readRes = await readDiskKeyVerified(coreApi, diskKey);
+          if (!readRes.ok) {
+            return { ok: false, reason: readRes.reason || "draft-io-error", entries: current };
           }
+          baseStamp = readRes.updatedAt;
+          const diskExisting = parseConflictBackupEnvelope(readRes.value, { conversationId: cid, accountScope: scope });
+          baseEntries = mergeConflictBackupEntries(diskExisting, current);
         }
-      } catch (_e) {}
+        const candidateRemaining = removeAll ? [] : baseEntries.filter((item) => !keySet.has(item.snapshotKey));
+        const writeStamp = allocateComposerDraftTimestamp(baseStamp);
+        const nextPayload =
+          candidateRemaining.length > 0
+            ? { version: 2, conflictBackups: true, accountScope: scope, entries: candidateRemaining }
+            : null;
+        const writeRes = await writeDiskKeyVerified(coreApi, diskKey, nextPayload, writeStamp, {
+          retryOnStale: removeAll,
+        });
+        if (writeRes.ok) {
+          if (writeRes.updatedAt > 0) advanceComposerDraftWatermark(writeRes.updatedAt);
+          remaining = candidateRemaining;
+          succeeded = true;
+          break;
+        }
+        lastReason = writeRes.reason || "draft-io-error";
+        if (!removeAll && writeRes.reason === "draft-timestamp-conflict" && attempt < maxAttempts - 1) {
+          if (writeRes.currentStamp > 0) advanceComposerDraftWatermark(writeRes.currentStamp);
+          continue;
+        }
+        break;
+      }
+      if (!succeeded) {
+        return { ok: false, reason: lastReason, entries: current };
+      }
+    }
+
+    // B2: Only clean up legacy disk / localStorage keys if their stored accountScope EXPLICITLY matches `scope`!
+    if (remaining.length === 0 && legacyDiskKey && legacyDiskKey !== diskKey) {
+      const legacyRead = await readDiskKeyVerified(coreApi, legacyDiskKey);
+      if (legacyRead.ok && legacyRead.value && doesLegacyRecordExplicitlyMatchScope(legacyRead.value, scope)) {
+        const legacyClearRes = await writeDiskKeyVerified(coreApi, legacyDiskKey, null, allocateComposerDraftTimestamp());
+        if (!legacyClearRes.ok) {
+          return { ok: false, reason: legacyClearRes.reason || "draft-io-error", entries: current };
+        }
+      }
     }
 
     if (remaining.length === 0) {
@@ -484,8 +764,7 @@ export async function removeComposerDraftConflictBackups({
           const rawLs = localStorage.getItem(legacyLsKey);
           if (rawLs) {
             const parsed = JSON.parse(rawLs);
-            const parsedScope = parsed && typeof parsed === "object" ? normalizeDraftAccountScope(parsed.accountScope) : "";
-            if (!parsedScope || !scope || parsedScope === scope) {
+            if (doesLegacyRecordExplicitlyMatchScope(parsed, scope)) {
               localStorage.removeItem(legacyLsKey);
             }
           }
@@ -494,6 +773,13 @@ export async function removeComposerDraftConflictBackups({
     }
 
     bumpBackupEpoch(bucketKey);
+    if (removeAll) {
+      unpersistedBackupsByConv.delete(bucketKey);
+    } else if (unpersistedBackupsByConv.has(bucketKey)) {
+      const remUnp = (unpersistedBackupsByConv.get(bucketKey) || []).filter((item) => !keySet.has(item.snapshotKey));
+      if (remUnp.length > 0) unpersistedBackupsByConv.set(bucketKey, remUnp);
+      else unpersistedBackupsByConv.delete(bucketKey);
+    }
     if (remaining.length > 0) {
       conflictBackupsByConv.set(bucketKey, remaining);
     } else {
@@ -525,6 +811,7 @@ export function scrubComposerDraftCoordinatorMemory(accountScope = "") {
     for (const bucketKey of conflictBackupsByConv.keys()) bumpBackupEpoch(bucketKey);
     for (const bucketKey of backupMutationEpochByConv.keys()) bumpBackupEpoch(bucketKey);
     conflictBackupsByConv.clear();
+    unpersistedBackupsByConv.clear();
     latestFlushedDraftByConv.clear();
     return;
   }
@@ -533,6 +820,11 @@ export function scrubComposerDraftCoordinatorMemory(accountScope = "") {
     if (key.startsWith(prefix)) {
       bumpBackupEpoch(key);
       conflictBackupsByConv.delete(key);
+    }
+  }
+  for (const key of Array.from(unpersistedBackupsByConv.keys())) {
+    if (key.startsWith(prefix)) {
+      unpersistedBackupsByConv.delete(key);
     }
   }
   for (const key of Array.from(latestFlushedDraftByConv.keys())) {
@@ -692,6 +984,8 @@ export function formatComposerDraftErrorNotice(reason) {
       return "另一视图正在输入法组字中，请等待其完成输入后再处理草稿冲突";
     case "draft-flush-failed":
     case "draft-flush-rejected":
+    case "draft-flush-unavailable":
+    case "draft-read-unavailable":
     case "draft-concurrent-edit":
       return "草稿尚未安全保存，已中止覆盖并保留当前输入";
     default:
@@ -1054,6 +1348,7 @@ export function isUserActivelyEditingInMain() {
 export function resetComposerDraftCoordinatorForTests() {
   latestFlushedDraftByConv.clear();
   conflictBackupsByConv.clear();
+  unpersistedBackupsByConv.clear();
   backupMutationEpochByConv.clear();
   draftWriteChainByConv.clear();
   lastAllocatedDraftStamp = 0;

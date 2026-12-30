@@ -7880,6 +7880,11 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
 
   let useIoErrorDisk = false;
   let beforeReadHook = null;
+  let failBackupWriteOnly = false;
+  let failPrimaryWriteOnce = null; // null | { promise, mode: "fail" | "ok" }
+  let failDiskReadKey = null;
+  let useAtomicMain = true;
+  let useOldMainBooleanOnly = false;
   const lsStore = new Map();
   const baseLayout = {
     active_mode: "cobrowser",
@@ -7887,21 +7892,64 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
     cocoder: { project_ids: ["dev1:/work"], active_project_id: "dev1:/work" },
     cobrowser: { open: true },
   };
-  dom.window.flopsCore = {
+  const makeWiredCoreApi = () => ({
     patchCowriterLayout: async () => ({ ok: true }),
     getComposerDraft: async (cid) => {
       if (typeof beforeReadHook === "function") await beforeReadHook(cid);
+      if (failDiskReadKey && cid === failDiskReadKey) throw new Error("EACCES: simulated read failure");
       return realSettings.readComposerDraft(cid);
     },
-    getComposerDraftMeta: async (cid) => realSettings.readComposerDraftMeta(cid),
+    getComposerDraftMeta: async (cid) => {
+      if (typeof beforeReadHook === "function") await beforeReadHook(cid);
+      if (useOldMainBooleanOnly) throw new Error("No handler registered for 'core:composerDraft:getMeta'");
+      if (failDiskReadKey && cid === failDiskReadKey) {
+        return { ok: false, reason: "io-error", draft: null, updatedAt: 0 };
+      }
+      return realSettings.readComposerDraftMeta(cid);
+    },
     setComposerDraft: async (cid, draft, updatedAt) => {
+      if (failBackupWriteOnly && String(cid).startsWith("__conflict_backup__:")) return false;
+      if (failPrimaryWriteOnce && !String(cid).startsWith("__conflict_backup__:")) {
+        const hook = failPrimaryWriteOnce;
+        failPrimaryWriteOnce = null;
+        await hook.promise;
+        if (hook.mode === "fail") return false;
+      }
       const target = useIoErrorDisk ? ioErrSettings : realSettings;
       return target.writeComposerDraft(cid, draft, updatedAt);
     },
     setComposerDraftDetailed: async (cid, draft, updatedAt) => {
       await new Promise((r) => setTimeout(r, 12));
+      if (useOldMainBooleanOnly) {
+        if (failBackupWriteOnly && String(cid).startsWith("__conflict_backup__:")) return false;
+        const target = useIoErrorDisk ? ioErrSettings : realSettings;
+        return target.writeComposerDraft(cid, draft, updatedAt);
+      }
+      if (failBackupWriteOnly && String(cid).startsWith("__conflict_backup__:")) {
+        return { ok: false, reason: "io-error" };
+      }
+      if (failPrimaryWriteOnce && !String(cid).startsWith("__conflict_backup__:")) {
+        const hook = failPrimaryWriteOnce;
+        failPrimaryWriteOnce = null;
+        await hook.promise;
+        if (hook.mode === "fail") return { ok: false, reason: "io-error" };
+      }
       const target = useIoErrorDisk ? ioErrSettings : realSettings;
       return target.writeComposerDraftDetailed(cid, draft, updatedAt);
+    },
+    mutateComposerDraftConflictBackups: async (payload) => {
+      await new Promise((r) => setTimeout(r, 12));
+      if (!useAtomicMain || useOldMainBooleanOnly) {
+        throw new Error("No handler registered for 'core:composerDraft:mutateConflictBackups'");
+      }
+      if (failDiskReadKey && payload?.diskKey === failDiskReadKey) {
+        return { ok: false, reason: "io-error" };
+      }
+      if (failBackupWriteOnly && String(payload?.diskKey || "").startsWith("__conflict_backup__:")) {
+        return { ok: false, reason: "io-error" };
+      }
+      const target = useIoErrorDisk ? ioErrSettings : realSettings;
+      return target.mutateComposerDraftConflictBackups(payload);
     },
     getConversation: async (id) => ({
       conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
@@ -7912,7 +7960,8 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
     listMessages: async () => ({ messages: [], has_more: false }),
     browser: { command: async () => ({ ok: true }) },
     auxWorkspace: { onGlobalState: () => () => {} },
-  };
+  });
+  dom.window.flopsCore = makeWiredCoreApi();
 
   const compileFile = (rel) => {
     const abs = path.join(repoRoot, rel);
@@ -7939,10 +7988,12 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
   new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))((id) => require(id), showDocBridgeMod, showDocBridgeMod.exports);
   const {
     getConflictBackupDiskKey,
+    getLegacyConflictBackupDiskKey,
     getComposerDraftConflictBackups,
     loadComposerDraftConflictBackups,
     clearComposerDraftConflictBackup,
     stashComposerDraftConflictBackups,
+    removeComposerDraftConflictBackups,
     scrubComposerDraftCoordinatorMemory,
     resetComposerDraftCoordinatorForTests,
   } = showDocBridgeMod.exports;
@@ -8216,6 +8267,12 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       { id: "conv-legacy-ls", title: "Conv Legacy LS", cowriter_layout: baseLayout },
       { id: "conv-lock", title: "Conv Lock", cowriter_layout: baseLayout },
       { id: "conv-shared-id", title: "Conv Shared", cowriter_layout: baseLayout },
+      { id: "conv-b1-swap", title: "Conv B1 Swap", cowriter_layout: baseLayout },
+      { id: "conv-b1-crash", title: "Conv B1 Crash", cowriter_layout: baseLayout },
+      { id: "conv-b4-lock", title: "Conv B4 Lock", cowriter_layout: baseLayout },
+      { id: "conv-b4-merge", title: "Conv B4 Merge", cowriter_layout: baseLayout },
+      { id: "conv-b4-concurrent", title: "Conv B4 Concurrent", cowriter_layout: baseLayout },
+      { id: "conv-armed-reset", title: "Conv Armed Reset", cowriter_layout: baseLayout },
     ]);
     const openOrSelectConversation = React.useCallback((id) => {
       if (!id) return;
@@ -8438,11 +8495,11 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
     const afterPruneBackups = getComposerDraftConflictBackups("conv-send-prune", scopeA).map((b) => extractDraftText(b.value));
     assert.deepEqual(afterPruneBackups, ["Distinct unsent B"], "P1-3 #4: clearing sent Draft A pruned ONLY matching A and preserved distinct unsent B!");
 
-    // ── P2-1 Part 1: Legacy localStorage preservation on disk io-error vs verified migration on healthy disk ──
+    // ── P2-1 Part 1: Verified-owner legacy localStorage preservation on disk io-error vs verified migration on healthy disk ──
     const legacyLsKey = "flops_composer_draft_conflict_v1:conv-legacy-ls";
     dom.window.localStorage.setItem(
       legacyLsKey,
-      JSON.stringify({ value: makeDraftObj("Precious legacy LS draft"), sourceLabel: "旧版" }),
+      JSON.stringify({ accountScope: scopeA, value: makeDraftObj("Precious legacy LS draft"), sourceLabel: "旧版" }),
     );
     // Disk fails during migration -> MUST NOT delete legacy localStorage!
     useIoErrorDisk = true;
@@ -8510,6 +8567,447 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       Boolean(dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]')),
       false,
       "P2-1: User B UI shows ZERO leak of User A conflict draft!",
+    );
+
+    // ══════════════════════════════════════════════════════════════════════════════
+    // ── B1 / B2 / B3 / B4 + Armed-Confirm + Old-Main + Cross-Renderer Regressions ──
+    // ══════════════════════════════════════════════════════════════════════════════
+
+    // ── B2-a: Unscoped (unknown-owner) legacy disk & localStorage backups MUST stay untouched by ALL accounts! ──
+    const unscopedDiskKey = getLegacyConflictBackupDiskKey("conv-b2-unknown");
+    const unscopedDiskVal = { value: makeDraftObj("UNKNOWN_OWNER_DISK_DRAFT"), sourceLabel: "旧版磁盘" };
+    realSettings.writeComposerDraftDetailed(unscopedDiskKey, unscopedDiskVal, Date.now() + 50);
+    const unscopedLsKey = "flops_composer_draft_conflict_v1:conv-b2-unknown";
+    const unscopedLsRaw = JSON.stringify({ value: makeDraftObj("UNKNOWN_OWNER_LS_DRAFT"), sourceLabel: "旧版LS" });
+    dom.window.localStorage.setItem(unscopedLsKey, unscopedLsRaw);
+
+    const loadUnknownA = await loadComposerDraftConflictBackups("conv-b2-unknown", dom.window.flopsCore, scopeA);
+    assert.equal(loadUnknownA.ok, true);
+    assert.equal(loadUnknownA.entries.length, 0, "B2: User A MUST NOT claim unknown-owner legacy backups");
+    const loadUnknownB = await loadComposerDraftConflictBackups("conv-b2-unknown", dom.window.flopsCore, scopeB);
+    assert.equal(loadUnknownB.ok, true);
+    assert.equal(loadUnknownB.entries.length, 0, "B2: User B MUST NOT claim unknown-owner legacy backups");
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b2-unknown",
+      accountScope: scopeB,
+      items: [{ value: makeDraftObj("User B own draft"), sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    const clearBUnknown = await clearComposerDraftConflictBackup("conv-b2-unknown", dom.window.flopsCore, scopeB);
+    assert.equal(clearBUnknown.ok, true);
+    assert.deepEqual(
+      realSettings.readComposerDraft(unscopedDiskKey),
+      unscopedDiskVal,
+      "B2: unknown-owner legacy disk backup MUST stay untouched after another account clears same cid!",
+    );
+    assert.equal(
+      dom.window.localStorage.getItem(unscopedLsKey),
+      unscopedLsRaw,
+      "B2: unknown-owner legacy localStorage backup MUST stay untouched after another account clears same cid!",
+    );
+
+    // ── B2-b: Scoped legacy LS requires matching owner AND real core writer (missing writer MUST NOT delete!) ──
+    const scopedLsKey = "flops_composer_draft_conflict_v1:conv-b2-scoped";
+    const scopedLsRaw = JSON.stringify({
+      accountScope: scopeA,
+      value: makeDraftObj("VERIFIED_OWNER_A_LS"),
+      sourceLabel: "旧版",
+    });
+    dom.window.localStorage.setItem(scopedLsKey, scopedLsRaw);
+    const loadScopedB = await loadComposerDraftConflictBackups("conv-b2-scoped", dom.window.flopsCore, scopeB);
+    assert.equal(loadScopedB.entries.length, 0, "B2: User B cannot claim User A's scoped legacy LS");
+    assert.equal(dom.window.localStorage.getItem(scopedLsKey), scopedLsRaw);
+    const readOnlyCoreApi = {
+      getComposerDraft: dom.window.flopsCore.getComposerDraft,
+      getComposerDraftMeta: dom.window.flopsCore.getComposerDraftMeta,
+    };
+    const loadNoWriter = await loadComposerDraftConflictBackups("conv-b2-scoped", readOnlyCoreApi, scopeA);
+    assert.equal(loadNoWriter.ok, false, "B2: missing coreApi write functions MUST fail migration");
+    assert.equal(loadNoWriter.reason, "draft-flush-unavailable");
+    assert.equal(
+      dom.window.localStorage.getItem(scopedLsKey),
+      scopedLsRaw,
+      "B2: legacy LS MUST NOT be deleted when coreApi lacks write methods!",
+    );
+    const loadScopedAOk = await loadComposerDraftConflictBackups("conv-b2-scoped", dom.window.flopsCore, scopeA);
+    assert.equal(loadScopedAOk.ok, true);
+    assert.equal(dom.window.localStorage.getItem(scopedLsKey), null);
+
+    // ── B3-a: Disk `get` failure during stash MUST fail closed and preserve existing disk backups ──
+    const b3ReadFailKey = getConflictBackupDiskKey("conv-b3-readfail", scopeA);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-readfail",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("EXISTING_DISK_KEEP_B3"), sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    scrubComposerDraftCoordinatorMemory(scopeA);
+    useAtomicMain = false;
+    failDiskReadKey = b3ReadFailKey;
+    const failedReadStash = await stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-readfail",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("NEW_WHILE_READ_FAILS"), sourceLabel: "项目侧边对话" }],
+      coreApi: dom.window.flopsCore,
+    });
+    failDiskReadKey = null;
+    assert.equal(failedReadStash.ok, false, "B3: fallback stash MUST fail when disk get fails");
+    assert.deepEqual(
+      realSettings.readComposerDraft(b3ReadFailKey)?.entries?.map((e) => extractDraftText(e.value)),
+      ["EXISTING_DISK_KEEP_B3"],
+      "B3: failed disk get MUST NOT overwrite existing disk backups with empty+incoming!",
+    );
+
+    // ── B3-b: Post-lock-scrub partial `remove` MUST read disk and preserve remaining entries (fallback AND atomic) ──
+    useAtomicMain = true;
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-lockrem",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("KEEP_DISK_A_POST_LOCK"), sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("REMOVE_ONLY_B_POST_LOCK"), sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    const keyRemB3 = JSON.stringify(makeDraftObj("REMOVE_ONLY_B_POST_LOCK"));
+    scrubComposerDraftCoordinatorMemory(scopeA);
+    useAtomicMain = false;
+    const remPostLock = await removeComposerDraftConflictBackups({
+      conversationId: "conv-b3-lockrem",
+      accountScope: scopeA,
+      snapshotKeys: [keyRemB3],
+      coreApi: dom.window.flopsCore,
+    });
+    assert.equal(remPostLock.ok, true);
+    assert.deepEqual(
+      realSettings.readComposerDraft(getConflictBackupDiskKey("conv-b3-lockrem", scopeA))?.entries?.map((e) => extractDraftText(e.value)),
+      ["KEEP_DISK_A_POST_LOCK"],
+      "B3: partial remove after lock-scrub MUST preserve remaining disk entries!",
+    );
+
+    // ── B3-c: Old main-process boolean `setComposerDraft` returning `false` MUST fail (NEVER treated as ok!) ──
+    useOldMainBooleanOnly = true;
+    failBackupWriteOnly = true;
+    const oldBoolStashFail = await stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-oldbool",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("OLD_BOOL_DRAFT"), sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    assert.equal(oldBoolStashFail.ok, false, "B3: legacy boolean false MUST fail stash");
+    failBackupWriteOnly = false;
+    const oldBoolStashOk = await stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-oldbool",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("OLD_BOOL_DRAFT"), sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    assert.equal(oldBoolStashOk.ok, true);
+    failBackupWriteOnly = true;
+    const oldBoolClearFail = await clearComposerDraftConflictBackup("conv-b3-oldbool", dom.window.flopsCore, scopeA);
+    assert.equal(oldBoolClearFail.ok, false, "B3: legacy boolean false MUST fail clear and retain backup");
+    assert.equal(getComposerDraftConflictBackups("conv-b3-oldbool", scopeA).length, 1);
+    failBackupWriteOnly = false;
+    useOldMainBooleanOnly = false;
+    useAtomicMain = true;
+
+    // ── B3-d: Cross-renderer concurrent read-modify-write (two independent renderer module instances on same real disk!) ──
+    const peerRendererBridgeMod = { exports: {} };
+    new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))(
+      (id) => require(id),
+      peerRendererBridgeMod,
+      peerRendererBridgeMod.exports,
+    );
+    peerRendererBridgeMod.exports.resetComposerDraftCoordinatorForTests();
+    const peerCoreApi = makeWiredCoreApi();
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-crossproc",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("INITIAL_OLD_XPROC"), sourceLabel: "窗口1" }],
+      coreApi: dom.window.flopsCore,
+    });
+    await Promise.all([
+      stashComposerDraftConflictBackups({
+        conversationId: "conv-b3-crossproc",
+        accountScope: scopeA,
+        items: [{ value: makeDraftObj("FROM_RENDERER_1"), sourceLabel: "窗口1" }],
+        coreApi: dom.window.flopsCore,
+      }),
+      peerRendererBridgeMod.exports.stashComposerDraftConflictBackups({
+        conversationId: "conv-b3-crossproc",
+        accountScope: scopeA,
+        items: [{ value: makeDraftObj("FROM_RENDERER_2"), sourceLabel: "窗口2" }],
+        coreApi: peerCoreApi,
+      }),
+    ]);
+    await removeComposerDraftConflictBackups({
+      conversationId: "conv-b3-crossproc",
+      accountScope: scopeA,
+      snapshotKeys: [JSON.stringify(makeDraftObj("INITIAL_OLD_XPROC"))],
+      coreApi: dom.window.flopsCore,
+    });
+    await peerRendererBridgeMod.exports.stashComposerDraftConflictBackups({
+      conversationId: "conv-b3-crossproc",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("FROM_RENDERER_2_LATER"), sourceLabel: "窗口2" }],
+      coreApi: peerCoreApi,
+    });
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-b3-crossproc", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value))
+        .sort(),
+      ["FROM_RENDERER_1", "FROM_RENDERER_2", "FROM_RENDERER_2_LATER"],
+      "B3: cross-renderer atomic mutations preserve all concurrent stashes AND never resurrect deleted entries!",
+    );
+
+    // Switch back to User A for real UI regressions B1, B4, and Armed-Confirm!
+    await act(async () => {
+      ctrl.setCurSession(sessionA);
+      ctrl.setConversationId("conv-b1-swap");
+    });
+    await flush(120);
+
+    // ── B1-a: Swap A -> B and send B immediately WITHOUT editing -> MUST prune B and PRESERVE unsent A! ──
+    const b1SwapRef = getComposerRefIn(".chat-panel-layer.is-active");
+    await act(async () => { b1SwapRef.current.setPlainText("UNSENT_SWAP_A"); });
+    await flush(50);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b1-swap",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("UNSENT_SWAP_A"), updatedAt: Date.now() + 20, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("SWAPPED_DIRECT_SEND_B"), updatedAt: Date.now() + 10, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    const b1SwapBtn = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-swap"]');
+    assert.ok(b1SwapBtn, "B1-a: swap button rendered");
+    await act(async () => { b1SwapBtn.click(); });
+    await flush(80);
+    assert.equal(b1SwapRef.current.getText(), "SWAPPED_DIRECT_SEND_B", "B1-a: editor swapped to B");
+    // Direct send (clear) WITHOUT typing a single character!
+    await act(async () => { b1SwapRef.current.clear(); });
+    await flush(120);
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-b1-swap", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["UNSENT_SWAP_A"],
+      "B1-a: direct send after swap MUST prune sent B and PRESERVE unsent A!",
+    );
+    assert.ok(
+      dom.window.document
+        .querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-conflict-preview"]')
+        ?.textContent.includes("UNSENT_SWAP_A"),
+      "B1-a: conflict warning stays visible showing remaining unsent A!",
+    );
+
+    // ── B1-b: Crash recovery (primary empty, backups [CrashA, CrashB] on disk) -> direct send B WITHOUT editing! ──
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b1-crash",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("CRASH_UNSENT_A"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("CRASH_DIRECT_SEND_B"), updatedAt: Date.now() + 50, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    scrubComposerDraftCoordinatorMemory(scopeA);
+    await act(async () => { ctrl.setConversationId("conv-b1-crash"); });
+    await flush(150);
+    const b1CrashRef = getComposerRefIn(".chat-panel-layer.is-active");
+    assert.equal(b1CrashRef.current.getText(), "CRASH_DIRECT_SEND_B", "B1-b: crash recovery auto-loaded latest backup B");
+    await act(async () => { b1CrashRef.current.clear(); });
+    await flush(120);
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-b1-crash", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["CRASH_UNSENT_A"],
+      "B1-b: direct send after crash recovery MUST prune sent B and PRESERVE unsent A!",
+    );
+
+    // ── B4-a: Same-account Lock -> Unlock MUST restore conflict backups in memory & UI! ──
+    await act(async () => { ctrl.setConversationId("conv-b4-lock"); });
+    await flush(100);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b4-lock",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("LOCK_RESTORE_A"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("LOCK_RESTORE_B"), updatedAt: Date.now() + 20, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    assert.ok(dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]'));
+    await act(async () => { ctrl.setCurSession(sessionALocked); });
+    await flush(80);
+    assert.equal(Boolean(dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]')), false);
+    assert.equal(getComposerDraftConflictBackups("conv-b4-lock", scopeA).length, 0);
+    // Unlock same account A!
+    await act(async () => { ctrl.setCurSession(sessionA); });
+    await flush(150);
+    assert.equal(
+      getComposerDraftConflictBackups("conv-b4-lock", scopeA).length,
+      2,
+      "B4-a: same-account unlock MUST reload conflict backups from disk!",
+    );
+    assert.ok(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]'),
+      "B4-a: conflict banner MUST reappear after same-account unlock!",
+    );
+
+    // ── B4-b: Merge primary write succeeds, backup clear fails -> retry cleans backups WITHOUT double-appending! ──
+    await act(async () => { ctrl.setConversationId("conv-b4-merge"); });
+    await flush(100);
+    const b4MergeRef = getComposerRefIn(".chat-panel-layer.is-active");
+    await act(async () => { b4MergeRef.current.setPlainText("MERGE_PART_ONE"); });
+    await flush(50);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b4-merge",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("MERGE_PART_ONE"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("MERGE_PART_TWO"), updatedAt: Date.now() + 20, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    failBackupWriteOnly = true;
+    await act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]').click();
+    });
+    await flush(100);
+    assert.equal(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]')?.getAttribute("data-reason"),
+      "draft-io-error",
+      "B4-b: failed backup clear reports draft-io-error",
+    );
+    failBackupWriteOnly = false;
+    await act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]').click();
+    });
+    await flush(100);
+    const b4MergedText = b4MergeRef.current.getText();
+    assert.equal(b4MergedText.split("MERGE_PART_ONE").length - 1, 1, "B4-b: retry MUST NOT double-append MERGE_PART_ONE!");
+    assert.equal(b4MergedText.split("MERGE_PART_TWO").length - 1, 1, "B4-b: retry MUST NOT double-append MERGE_PART_TWO!");
+    assert.equal(realSettings.readComposerDraft(getConflictBackupDiskKey("conv-b4-merge", scopeA)), null);
+    assert.equal(Boolean(dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning"]')), false);
+
+    // ── B4-c: Async merge failure during concurrent edit NEVER rolls back stamp or loses new edit! ──
+    await act(async () => { ctrl.setConversationId("conv-b4-concurrent"); });
+    await flush(100);
+    const b4ConcRef = getComposerRefIn(".chat-panel-layer.is-active");
+    await act(async () => { b4ConcRef.current.setPlainText("BASE_BEFORE_MERGE"); });
+    await flush(50);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b4-concurrent",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("BASE_BEFORE_MERGE"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("OTHER_FOR_MERGE"), updatedAt: Date.now() + 20, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    let releaseConcFail;
+    failPrimaryWriteOnce = { promise: new Promise((r) => { releaseConcFail = r; }), mode: "fail" };
+    const concClickP = act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]').click();
+      await flush(10);
+    });
+    await flush(25);
+    await act(async () => {
+      b4ConcRef.current.setPlainText("CONCURRENT_EDIT_KEEP_ME");
+    });
+    await flush(20);
+    releaseConcFail();
+    await concClickP;
+    await flush(750);
+    assert.equal(b4ConcRef.current.getText(), "CONCURRENT_EDIT_KEEP_ME", "B4-c: concurrent edit kept in editor after async merge failure");
+    assert.equal(
+      extractDraftText(realSettings.readComposerDraft("conv-b4-concurrent")),
+      "CONCURRENT_EDIT_KEEP_ME",
+      "B4-c: async merge failure MUST NOT roll back draftChangedAtRef — concurrent edit flushes cleanly to disk!",
+    );
+
+    // ── B4-c Part 2: Async merge SUCCESS while user concurrently edits MUST NOT overwrite editor with stale mergedDraft ──
+    let releaseConcOk;
+    failPrimaryWriteOnce = { promise: new Promise((r) => { releaseConcOk = r; }), mode: "ok" };
+    const concOkClickP = act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]').click();
+      await flush(10);
+    });
+    await flush(25);
+    await act(async () => {
+      b4ConcRef.current.setPlainText("TYPED_WHILE_MERGE_SUCCEEDED");
+    });
+    await flush(20);
+    releaseConcOk();
+    await concOkClickP;
+    await flush(120);
+    assert.equal(
+      b4ConcRef.current.getText(),
+      "TYPED_WHILE_MERGE_SUCCEEDED",
+      "B4-c: async merge success MUST NOT overwrite user's newer concurrent edit in editor!",
+    );
+
+    // ── Armed 2-step discard confirmation MUST reset when a new unseen conflict arrives! ──
+    await act(async () => { ctrl.setConversationId("conv-armed-reset"); });
+    await flush(100);
+    const armedRef = getComposerRefIn(".chat-panel-layer.is-active");
+    await act(async () => { armedRef.current.setPlainText("ARM_CURRENT_A"); });
+    await flush(50);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-armed-reset",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("ARM_CURRENT_A"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("ARM_SEEN_B"), updatedAt: Date.now() + 20, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    await act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-action"]').click();
+    });
+    await flush(40);
+    assert.equal(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-action"]')?.getAttribute("data-confirm-step"),
+      "armed",
+      "Armed-confirm: 1st click arms discard",
+    );
+    // New unseen conflict C arrives while armed!
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-armed-reset",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("ARM_UNSEEN_C"), updatedAt: Date.now() + 30, sourceLabel: "新窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    assert.equal(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-action"]')?.getAttribute("data-confirm-step"),
+      "idle",
+      "Armed-confirm: unseen new conflict C MUST immediately reset armed confirmation to idle!",
+    );
+    // Clicking once now only re-arms; unseen C is NOT deleted!
+    await act(async () => {
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-action"]').click();
+    });
+    await flush(60);
+    assert.equal(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-warning-action"]')?.getAttribute("data-confirm-step"),
+      "armed",
+    );
+    assert.equal(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-armed-reset", scopeA))
+        ?.entries?.some((e) => extractDraftText(e.value) === "ARM_UNSEEN_C"),
+      true,
+      "Armed-confirm: unseen conflict C MUST NOT be deleted by single click!",
     );
 
     await act(async () => { root.unmount(); });
