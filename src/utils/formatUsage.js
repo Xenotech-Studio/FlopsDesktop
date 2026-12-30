@@ -56,8 +56,13 @@ export function formatUsageHoverDetail(u, options = {}) {
   lines.push(`输出: ${ct} tokens`);
   lines.push(`合计: ${tt} tokens`);
   const cost = u.estimated_cost_usd;
+  const hasUnknownPrice = u.price_unknown === true;
   if (cost != null && Number(cost) > 0) {
-    lines.push(`${refLabel}: ${formatUsdCnyHeaderMoney(Number(cost), currencyMode)}`);
+    lines.push(
+      `${refLabel}: ${formatUsdCnyHeaderMoney(Number(cost), currencyMode)}${hasUnknownPrice ? "（含未收录价目模型）" : ""}`,
+    );
+  } else if (tt > 0 && (hasUnknownPrice || (cost == null && "estimated_cost_usd" in u))) {
+    lines.push(`${refLabel}: 未知（未收录价目）`);
   } else if (tt > 0 && cost != null && Number(cost) === 0) {
     lines.push(`${refLabel}: 免费（参考）`);
   }
@@ -79,8 +84,10 @@ export function formatUsageHoverDetail(u, options = {}) {
       lines.push(`  · 输入 ${mpt} · 输出 ${mct}`);
       if (mc != null && Number(mc) > 0) {
         lines.push(`  · 参考: ${formatUsdCnyHeaderMoney(Number(mc), currencyMode)}`);
+      } else if ((mpt > 0 || mct > 0) && (row.price_unknown === true || (mc == null && "estimated_cost_usd" in row))) {
+        lines.push("  · 参考: 未知（未收录价目）");
       } else if ((mpt > 0 || mct > 0) && mc != null && Number(mc) === 0) {
-        lines.push(`  · 参考: 免费`);
+        lines.push("  · 参考: 免费");
       }
       const cat = formatCatalogPriceForModel(mid, modelPriceReference);
       if (cat) lines.push(`  · ${cat}`);

@@ -72,6 +72,17 @@ function renderDesktopSettings(props, modal = null) {
           resolveSettingsTabShortcut: () => null,
         };
       }
+      if (relative === 'src/flops-chat-ui/index.js' || relative === 'src/flops-chat-ui') {
+        return {
+          __esModule: true,
+          RealtimeSettingsSection: () => null,
+          DEFAULT_MID_GEN_SEND_MODE: 'enter_queue',
+          MID_GEN_SEND_MODE_ENTER_QUEUE: 'enter_queue',
+          MID_GEN_SEND_MODE_ENTER_INTERJECT: 'enter_interject',
+          MID_GEN_SEND_MODE_BOTH_INTERJECT: 'both_interject',
+          midGenerationModifierLabel: () => 'Cmd',
+        };
+      }
       return { __esModule: true, default: () => null };
     }
     if (modules.has(file)) return modules.get(file).exports;
@@ -334,4 +345,105 @@ test('FlopsDesktop SettingsTab handles old server without model_provider_keys vi
 
   const titles = sectionsOf(tree).map(sectionTitle);
   assert.deepEqual(titles, ['Nova Vendor']);
+});
+
+test('FlopsDesktop SettingsTab renders xingchiapi section with refresh action and UsageStatsPanel surfaces unknown/mixed pricing', () => {
+  const xcCfg = {
+    all_models: {
+      '星驰 API · GPT-6.1 Sol': 'alice:xingchiapi/gpt-6.1-sol',
+      'OpenAI · GPT-6.2 Sol': 'alice:openai/gpt-6.2-sol',
+    },
+    model_provider_keys: {
+      'alice:xingchiapi/gpt-6.1-sol': 'xingchiapi',
+      'alice:openai/gpt-6.2-sol': 'openai',
+    },
+    allowlist_provider_catalog: [
+      { key: 'openai', label: 'OpenAI 官方 API' },
+      { key: 'xingchiapi', label: '星驰 API（第三方中转）' },
+      { key: 'other', label: '其他' },
+    ],
+    provider_key_status: {
+      xingchiapi: { configured: true, hint: '••••1234' },
+    },
+    provider_catalog_status: {
+      xingchiapi: { model_count: 1, error: 'catalog_unavailable' },
+    },
+  };
+
+  const refreshed = [];
+  const { tree, html } = renderDesktopSettings({
+    modelConfigForSettings: xcCfg,
+    allowlistSelectedIds: ['alice:xingchiapi/gpt-6.1-sol'],
+    allowlistProviderKeys: ['xingchiapi'],
+    allowlistProvidersExpanded: { xingchiapi: true },
+    onRefreshProviderModels: (pk) => refreshed.push(pk),
+  });
+
+  const titles = sectionsOf(tree).map(sectionTitle);
+  assert.ok(titles.includes('星驰 API（第三方中转）'));
+  assert.ok(html.includes('刷新模型'));
+  assert.ok(html.includes('catalog_unavailable'));
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    if (node && typeof node === 'object') return textOf(node.props?.children);
+    return '';
+  };
+  const refreshBtn = findElements(tree, (n) => n.type === 'button' && textOf(n).includes('刷新模型'))[0];
+  assert.ok(refreshBtn, 'Expected 刷新模型 button');
+  refreshBtn.props.onClick({ stopPropagation: () => {} });
+  assert.deepEqual(refreshed, ['xingchiapi']);
+
+  // Verify UsageStatsPanel SSR rendering for pure unknown & mixed account-level usage rows.
+  const panelFile = path.join(root, 'src/components/UsageStatsPanel.jsx');
+  const displayFile = path.join(root, 'src/utils/usageDisplay.js');
+  const pricingFile = path.join(root, 'src/constants/pricingDisplay.js');
+  const loadCjs = (filePath, reqMap) => {
+    const code = babel.transformSync(fs.readFileSync(filePath, 'utf8'), {
+      filename: filePath,
+      babelrc: false,
+      configFile: false,
+      presets: [
+        [presetEnv, { targets: { node: 'current' }, modules: 'commonjs' }],
+        [presetReact, { runtime: 'classic' }],
+      ],
+    }).code;
+    const mod = { exports: {} };
+    vm.runInNewContext(
+      code,
+      {
+        module: mod,
+        exports: mod.exports,
+        console,
+        require(name) {
+          if (name === 'react') return React;
+          if (reqMap[name]) return reqMap[name];
+          return require(name);
+        },
+      },
+      { filename: filePath },
+    );
+    return mod.exports;
+  };
+  const pricingMod = loadCjs(pricingFile, {});
+  const displayMod = loadCjs(displayFile, { '../constants/pricingDisplay.js': pricingMod });
+  const UsageStatsPanel = loadCjs(panelFile, { '../utils/usageDisplay.js': displayMod }).default;
+  const usageHtml = renderToStaticMarkup(
+    React.createElement(UsageStatsPanel, {
+      usageCurrencyDisplay: 'usd',
+      usageSummary: {
+        monthly_totals: [
+          { month: '2026-11', prompt_tokens: 40000, completion_tokens: 20000, estimated_cost_usd: null, price_unknown: true },
+          { month: '2026-12', prompt_tokens: 50000, completion_tokens: 25000, estimated_cost_usd: 0.04, price_unknown: true },
+        ],
+        daily: [
+          { date: '2026-11-30', has_data: true, prompt_tokens: 40000, completion_tokens: 20000, estimated_cost_usd: null, price_unknown: true },
+          { date: '2026-12-01', has_data: true, prompt_tokens: 50000, completion_tokens: 25000, estimated_cost_usd: 0.04, price_unknown: true },
+        ],
+      },
+    }),
+  );
+  assert.ok(usageHtml.includes('未知（未收录价目）'), `Expected unknown-price label in: ${usageHtml}`);
+  assert.ok(usageHtml.includes('~$0.0400（含未收录价目模型）'), `Expected mixed-price label in: ${usageHtml}`);
+  assert.ok(!usageHtml.includes('免费'));
 });

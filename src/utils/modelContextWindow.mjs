@@ -2,7 +2,7 @@ import { userInstantParts } from './userTime.js';
 
 const SOURCES = {
   platform_query: '平台查询（供应商目录）',
-  provider: '供应商目录', node: '节点上报', admin: '管理员设置',
+  provider: '供应商目录', third_party_catalog: '第三方目录申报', node: '节点上报', admin: '管理员设置',
   manual: '本地配置表', litellm: 'LiteLLM资料', default: '默认估计',
 };
 const validTokens = value => Number.isSafeInteger(value) && value > 0;
@@ -42,6 +42,7 @@ export function modelContextWindow(config, modelId, now = new Date()) {
   }
   const label = SOURCES[source] || '旧版配置（来源未提供）';
   const provenance = source === 'platform_query' ? `${label} · ${formatContextQueryTime(info.queried_at, now)}`
+    : source === 'third_party_catalog' ? `${label} · ${formatContextQueryTime(info.queried_at, now)}`
     : fallback ? `估算 · ${label}`
     : source === 'provider' ? `官方查询 · ${formatContextQueryTime(info.queried_at, now)}` : label;
   return { tokens, fallback, text: formatContextTokens(tokens),

@@ -171,8 +171,10 @@ export default function SettingsTab({
   // BYOK：每供应商 API key 配置
   providerKeyDrafts = {},
   providerKeySaving = {},
+  providerModelsRefreshing = {},
   onProviderKeyDraftChange,
   onSaveProviderKey,
+  onRefreshProviderModels,
   // general
   startupSetting,
   onToggleStartup,
@@ -316,34 +318,6 @@ export default function SettingsTab({
   const [addProviderTestResult, setAddProviderTestResult] = useState(null); // {ok, message} | null
   const [addProviderSaving, setAddProviderSaving] = useState(false);
 
-  const desktopServerBase = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
-  const desktopRealtimeApiBase = desktopServerBase ? `${desktopServerBase}/api` : "/api";
-  const desktopAccessToken = String(session?.access_token || "").trim();
-  const getDesktopRealtimeSettingsFetchInit = useCallback(
-    (baseInit = {}) => {
-      const headers = {
-        "Content-Type": "application/json",
-        ...(baseInit.headers || {}),
-      };
-      if (desktopAccessToken) {
-        headers.Authorization = `Bearer ${desktopAccessToken}`;
-      }
-      return { ...baseInit, headers };
-    },
-    [desktopAccessToken],
-  );
-  const handleOpenRealtimeProviderKeyModal = useCallback(
-    (byokRoute) => {
-      const configured = Boolean(modelConfigForSettings?.provider_key_status?.[byokRoute]?.configured);
-      if (configured) {
-        openManageProvider(byokRoute);
-      } else {
-        pickAddProvider(byokRoute);
-      }
-    },
-    [modelConfigForSettings, openManageProvider, pickAddProvider],
-  );
-
   // 第一步：打开「选供应商」弹窗
   const openAddProviderModal = useCallback(() => {
     setAddProviderSearch("");
@@ -374,6 +348,34 @@ export default function SettingsTab({
     setAddProviderSaving(false);
     setAddProviderStep("manage");
   }, []);
+
+  const desktopServerBase = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+  const desktopRealtimeApiBase = desktopServerBase ? `${desktopServerBase}/api` : "/api";
+  const desktopAccessToken = String(session?.access_token || "").trim();
+  const getDesktopRealtimeSettingsFetchInit = useCallback(
+    (baseInit = {}) => {
+      const headers = {
+        "Content-Type": "application/json",
+        ...(baseInit.headers || {}),
+      };
+      if (desktopAccessToken) {
+        headers.Authorization = `Bearer ${desktopAccessToken}`;
+      }
+      return { ...baseInit, headers };
+    },
+    [desktopAccessToken],
+  );
+  const handleOpenRealtimeProviderKeyModal = useCallback(
+    (byokRoute) => {
+      const configured = Boolean(modelConfigForSettings?.provider_key_status?.[byokRoute]?.configured);
+      if (configured) {
+        openManageProvider(byokRoute);
+      } else {
+        pickAddProvider(byokRoute);
+      }
+    },
+    [modelConfigForSettings, openManageProvider, pickAddProvider],
+  );
 
   const closeAddProviderModal = useCallback(() => setAddProviderStep(""), []);
   const addProviderInlineModalOpen =
@@ -424,28 +426,28 @@ export default function SettingsTab({
     }
   }, [addProviderType, addProviderToken, coreApi]);
 
-  // 创建 / 保存：保存 key（即创建/更新该订阅），成功后关闭弹窗
+  // 创建 / 保存：保存 key（即创建/更新该订阅），仅成功时关闭弹窗，失败留在弹窗便于修正
   const handleCreateProvider = useCallback(async () => {
     const provider = addProviderType;
     const tk = addProviderToken.trim();
     if (!provider || !tk) return;
     setAddProviderSaving(true);
     try {
-      if (onSaveProviderKey) await onSaveProviderKey(provider, tk);
-      setAddProviderStep("");
+      const ok = onSaveProviderKey ? await onSaveProviderKey(provider, tk) : false;
+      if (ok !== false) setAddProviderStep("");
     } finally {
       setAddProviderSaving(false);
     }
   }, [addProviderType, addProviderToken, onSaveProviderKey]);
 
-  // 删除订阅：清除已存 key（api_key=''），关弹窗刷新
+  // 删除订阅：清除已存 key（api_key=''），仅成功时关弹窗刷新
   const handleDeleteProvider = useCallback(async () => {
     const provider = addProviderType;
     if (!provider) return;
     setAddProviderSaving(true);
     try {
-      if (onSaveProviderKey) await onSaveProviderKey(provider, "");
-      setAddProviderStep("");
+      const ok = onSaveProviderKey ? await onSaveProviderKey(provider, "") : false;
+      if (ok !== false) setAddProviderStep("");
     } finally {
       setAddProviderSaving(false);
     }
@@ -1339,6 +1341,17 @@ export default function SettingsTab({
                               </span>
                             </button>
                             {["siwc", "codex"].includes(providerKey) ? <button type="button" className="allowlist-provider-config-btn" onClick={() => setOAuthProvider(providerKey)}>详情</button> : null}
+                            {providerKey === "xingchiapi" && typeof onRefreshProviderModels === "function" ? (
+                              <button
+                                type="button"
+                                className="allowlist-provider-config-btn"
+                                disabled={Boolean(providerModelsRefreshing?.[providerKey])}
+                                onClick={() => onRefreshProviderModels(providerKey)}
+                                title="使用已保存的个人 API Key 刷新 /v1/models 目录"
+                              >
+                                <RefreshCw size={13} aria-hidden /> {providerModelsRefreshing?.[providerKey] ? "刷新中…" : "刷新模型"}
+                              </button>
+                            ) : null}
                             {byokProviderKeys.includes(providerKey) ? (
                               <button
                                 type="button"
@@ -1362,6 +1375,14 @@ export default function SettingsTab({
                               {providerKey === "siwc" ? (
                                 <p className="settings-section-desc allowlist-provider-byok-note">
                                   已连接 ChatGPT App Connect，无需 API Key。
+                                </p>
+                              ) : null}
+                              {providerKey === "xingchiapi" ? (
+                                <p className="settings-section-desc allowlist-provider-byok-note">
+                                  第三方中转服务（非 OpenAI 官方），使用你自行配置的 API Key；未收录价目按未知处理。
+                                  {modelConfigForSettings.provider_catalog_status?.xingchiapi?.error
+                                    ? `（最近一次目录发现失败：${modelConfigForSettings.provider_catalog_status.xingchiapi.error}，可点右上角「刷新模型」重试）`
+                                    : ""}
                                 </p>
                               ) : null}
                               {entries.map(([label, modelId]) => renderRow(label, modelId))}
@@ -1538,6 +1559,12 @@ export default function SettingsTab({
                                       ? "测试成功，可以使用"
                                       : addProviderTestResult.message}
                                   </span>
+                                </div>
+                              ) : null}
+                              {allowlistSaveError ? (
+                                <div className="allowlist-modal-status is-err">
+                                  <span className="allowlist-modal-status-icon">✗</span>
+                                  <span>{allowlistSaveError}</span>
                                 </div>
                               ) : null}
                               <div className="allowlist-modal-actions">
