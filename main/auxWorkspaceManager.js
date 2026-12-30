@@ -514,6 +514,9 @@ function createAuxWorkspaceManager() {
       deps?.browserView?.applyBounds?.();
     });
     bw.on("hide", () => {
+      // On macOS, AppKit occlusion notifications can emit `hide` while bw.isVisible() is still true.
+      // Ignore phantom occlusion hides; genuine hides have bw.isVisible() === false synchronously.
+      if (!bw.isDestroyed() && bw.isVisible()) return;
       rec.visible = false;
       deps?.browserView?.applyBounds?.();
     });
@@ -1268,12 +1271,13 @@ function createAuxWorkspaceManager() {
       if (!rec || !rec.bw || rec.bw.isDestroyed()) return null;
       const snap = state.getAuxWindowSnapshot(auxId);
       if (!snap || snap.presentedItemKey !== placement.itemKey) return null;
+      const bwShown = Boolean(rec.bw.isVisible() && !rec.bw.isMinimized());
       return {
         auxWindowId: auxId,
         hostWindow: rec.bw,
         bounds: rec.viewportBounds,
-        presented: Boolean(rec.visible && !rec.closing),
-        visible: Boolean(rec.visible && rec.viewportBounds && !rec.closing),
+        presented: Boolean(rec.visible && bwShown && !rec.closing),
+        visible: Boolean(rec.visible && bwShown && rec.viewportBounds && !rec.closing),
         ownerConversationId: placement.ownerConversationId,
       };
     },
@@ -1766,22 +1770,58 @@ function createAuxWorkspaceManager() {
       }
       const granted = Boolean(deps?.browserView?.isWebApiGranted?.(req.origin, "showDocument"));
       let resolved = null;
+      let resolvedViaHost = false;
+      let hostAvailable = false;
+      let hostActive = true;
+      let resolvedDeviceId = String(req.deviceId || "").trim();
       try {
-        resolved = await deps?.browserView?.execCommand?.(
-          "showdoc.resolve",
-          { path: req.path, roots: Array.isArray(payload?.roots) ? payload.roots : [] },
-          { origin: "user", conversationId: placement.ownerConversationId },
+        const hostPrep = await requestMainWindowRelay(
+          "aux:prepare-showdoc",
+          {
+            conversationId: placement.ownerConversationId,
+            itemId,
+            requestId: req.requestId,
+            req,
+          },
+          4000,
         );
-      } catch (_e) {
-        resolved = null;
+        if (hostPrep && hostPrep.ok) {
+          hostAvailable = Boolean(hostPrep.hostAvailable);
+          hostActive = hostPrep.hostActive !== false;
+          if (hostPrep.deviceId) resolvedDeviceId = String(hostPrep.deviceId);
+          if (hostPrep.resolved && typeof hostPrep.resolved === "object") {
+            resolved = hostPrep.resolved;
+            resolvedViaHost = true;
+          }
+        }
+      } catch (_e) {}
+      if (!resolvedViaHost) {
+        try {
+          resolved = await deps?.browserView?.execCommand?.(
+            "showdoc.resolve",
+            { path: req.path, roots: Array.isArray(payload?.roots) ? payload.roots : [] },
+            { origin: "user", conversationId: placement.ownerConversationId },
+          );
+        } catch (_e) {
+          resolved = null;
+        }
       }
       return {
         ok: true,
         granted,
         req,
         resolved,
+        resolvedViaHost,
+        hostAvailable,
+        hostActive,
+        deviceId: resolvedDeviceId,
         ownerConversationId: placement.ownerConversationId,
       };
+    });
+
+    ipcMain.on("aux:prepare-showdoc-result", (event, payload) => {
+      if (!isMainCaller(event)) return;
+      settleMainWindowRelay(payload?.reqId, payload?.result);
     });
 
     ipcMain.handle("aux:showdoc-decide", async (event, payload) => {
@@ -1816,6 +1856,8 @@ function createAuxWorkspaceManager() {
         } catch (_e) {}
       }
       const expose = alreadyGranted || grantChoice === "showDocument" || grantChoice === "all-current";
+      // Match showDocument's 180s lifecycle so out-of-root CocoderAddRootModal selection is never
+      // cut off prematurely at 15s; hiding/switching/closing aux still cancels immediately via applyBounds.
       const out = await requestMainWindowRelay(
         "aux:deliver-showdoc",
         {
@@ -1825,7 +1867,7 @@ function createAuxWorkspaceManager() {
           req,
           expose,
         },
-        15000,
+        175000,
       );
       await deps?.browserView?.execCommand?.(
         "showdoc.answer",

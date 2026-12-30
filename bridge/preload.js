@@ -352,6 +352,14 @@ contextBridge.exposeInMainWorld("flopsCore", {
     replyDeliverExternalReference: (reqId, result) => {
       ipcRenderer.send("aux:deliver-external-reference-result", { reqId, result });
     },
+    onPrepareShowDocument: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, payload) => { try { cb(payload); } catch {} };
+      ipcRenderer.on("aux:prepare-showdoc", handler);
+      return () => ipcRenderer.removeListener("aux:prepare-showdoc", handler);
+    },
+    replyPrepareShowDocument: (reqId, result) =>
+      ipcRenderer.send("aux:prepare-showdoc-result", { reqId, result }),
     onDeliverShowDocument: (cb) => {
       if (typeof cb !== "function") return () => {};
       const listener = (_e, data) => {

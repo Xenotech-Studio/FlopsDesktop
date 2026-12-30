@@ -249,6 +249,7 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
   );
   const { acquireBrowserOcclusion } = occMod.exports;
 
+  const filterMod = await import("../src/components/auxTabDisplayFilter.mjs");
   const paneCompiled = compileCjs("src/components/StandaloneCobrowserPane.jsx");
   const paneMod = { exports: {} };
   const DummyIcon = () => null;
@@ -260,6 +261,7 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
       }
       if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("browserOcclusionRegistry.js")) return occMod.exports;
+      if (id.endsWith("auxTabDisplayFilter.mjs")) return filterMod;
       if (id.endsWith(".css")) return {};
       return require(id);
     },
@@ -556,6 +558,37 @@ test("useComposerReferences per-conversation registry isolates conv-A and conv-B
     assert.equal(targetA.recordsRef.current.has("ext:1"), true);
     assert.equal(targetB.recordsRef.current.has("ext:1"), false);
 
+    // B3: Dual-mounted panels for the SAME conversation (e.g. ChatTab + ProjectChatDock)
+    // Unmounting ProjectChatDock MUST NOT delete ChatTab's live registration!
+    const PanelADock = makePanel("conv-A");
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(PanelA, { key: "chat-tab" }),
+          React.createElement(PanelADock, { key: "project-dock" }),
+          React.createElement(PanelB, { key: "conv-b" }),
+        ),
+      );
+    });
+    await act(async () => {
+      // Unmount ONLY the ProjectChatDock copy of conv-A
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(PanelA, { key: "chat-tab" }),
+          React.createElement(PanelB, { key: "conv-b" }),
+        ),
+      );
+    });
+    const survivingA = getComposerReferenceTarget("conv-A");
+    assert.ok(survivingA, "B3: unmounting ProjectChatDock MUST NOT erase ChatTab's composer target");
+    survivingA.insertRef({ key: "ext:2", kind: "external_resource", title: "Spec A After Dock Close" });
+    assert.equal(inserted["conv-A"].length, 2, "B3: surviving ChatTab target still receives inserts");
+    assert.equal(inserted["conv-B"].length, 0, "B3: still zero leak into conv-B");
+
     await act(async () => {
       root.unmount();
     });
@@ -568,5 +601,269 @@ test("useComposerReferences per-conversation registry isolates conv-A and conv-B
     globalThis.Node = prevGlobals.Node;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+  }
+});
+
+test("auxTabDisplayFilter hides aux-hosted CoBrowser tabs in main window with zero placeholder, falls back to remaining tabs, and collapses locally when empty", async () => {
+  const {
+    filterMainVisibleCobrowserTabs,
+    pickMainFallbackAfterAuxMove,
+    decideEmptyMainPaneAfterAuxMove,
+  } = await import("../src/components/auxTabDisplayFilter.mjs");
+  const {
+    registerCobrowserShowDocHost,
+    getCobrowserShowDocHost,
+  } = await import("../src/lib/cobrowserShowDocBridge.js");
+
+  // 1. Dual-mounted showDoc host Set safety (matches B3)
+  const host1 = { id: "chat-tab", isActive: () => true };
+  const host2 = { id: "project-dock", isActive: () => false };
+  const off1 = registerCobrowserShowDocHost("conv-A", host1);
+  const off2 = registerCobrowserShowDocHost("conv-A", host2);
+  assert.equal(getCobrowserShowDocHost("conv-A"), host1);
+  off2();
+  assert.equal(getCobrowserShowDocHost("conv-A"), host1, "unmounting 2nd showDoc host must not remove 1st");
+  off1();
+  assert.equal(getCobrowserShowDocHost("conv-A"), null);
+
+  // 2. Moving 1 of 2 local tabs (shared + legacy) hides ONLY the moved tab in main, preserving the other
+  const sharedTabs = [
+    { shared_tab_id: "s1", title: "Moved Shared" },
+    { shared_tab_id: "s2", title: "Remaining Shared" },
+  ];
+  const liveTabs = [
+    { id: "w1", sharedTabId: "s1" },
+    { id: "w2", sharedTabId: "s2" },
+    { id: "w3" },
+  ];
+  const legacyTabs = [
+    { globalId: "dev1:w3", localId: "w3", isCurrentDevice: true, live: true, title: "Legacy Live" },
+    { globalId: "dev2:r1", localId: "r1", isCurrentDevice: false, live: false, title: "Remote Peer Tab" },
+  ];
+  const placements = {
+    "cobrowser:w1": { kind: "cobrowser", itemId: "w1", hostWindowId: "aux-1", ownerConversationId: "conv-A" },
+  };
+  const filtered1 = filterMainVisibleCobrowserTabs({
+    presentedSharedTabs: sharedTabs,
+    allTabs: legacyTabs,
+    liveTabs,
+    targetDeviceId: "dev1",
+    localDeviceId: "dev1",
+    placements,
+  });
+  assert.deepEqual(filtered1.visibleSharedTabs.map((s) => s.shared_tab_id), ["s2"]);
+  assert.equal(filtered1.hiddenAuxCount, 1);
+  assert.equal(filtered1.visibleLegacyTabs.length, 2, "remote peer tab & remaining local tab remain visible");
+  const fb1 = pickMainFallbackAfterAuxMove({
+    visibleSharedTabs: filtered1.visibleSharedTabs,
+    visibleLegacyTabs: filtered1.visibleLegacyTabs,
+    liveTabs: liveTabs.filter((t) => t.id !== "w1"),
+    localDeviceId: "dev1",
+  });
+  assert.equal(fb1.kind, "shared");
+  assert.equal(fb1.sharedTabId, "s2", "prefers remaining live shared tab");
+
+  // 3. Moving ALL local tabs while a remote peer tab remains -> NEVER collapses or deletes the remote tab
+  const allLocalMoved = {
+    "cobrowser:w1": { hostWindowId: "aux-1", ownerConversationId: "conv-A" },
+    "cobrowser:w2": { hostWindowId: "aux-1", ownerConversationId: "conv-A" },
+    "cobrowser:w3": { hostWindowId: "aux-1", ownerConversationId: "conv-A" },
+  };
+  const filteredWithRemote = filterMainVisibleCobrowserTabs({
+    presentedSharedTabs: sharedTabs,
+    allTabs: legacyTabs,
+    liveTabs,
+    targetDeviceId: "dev1",
+    localDeviceId: "dev1",
+    placements: allLocalMoved,
+  });
+  assert.equal(filteredWithRemote.visibleSharedTabs.length, 0);
+  assert.deepEqual(filteredWithRemote.visibleLegacyTabs.map((t) => t.globalId), ["dev2:r1"]);
+  const collapseWithRemote = decideEmptyMainPaneAfterAuxMove({
+    visibleSharedCount: filteredWithRemote.visibleSharedTabs.length,
+    visibleLegacyCount: filteredWithRemote.visibleLegacyTabs.length,
+    hiddenAuxCount: filteredWithRemote.hiddenAuxCount,
+    activeLayoutModes: ["cobrowser"],
+  });
+  assert.equal(collapseWithRemote.shouldCollapse, false, "remote peer tab keeps main CoBrowser pane open");
+
+  // 4. Moving ALL tabs when NO remote/internal/private tabs remain -> naturally collapses locally
+  const collapseSolo = decideEmptyMainPaneAfterAuxMove({
+    visibleSharedCount: 0,
+    visibleLegacyCount: 0,
+    internalTabCount: 0,
+    hasPrivateTabs: false,
+    openingPage: false,
+    hiddenAuxCount: 1,
+    activeLayoutModes: ["cobrowser"],
+  });
+  assert.deepEqual(collapseSolo, { shouldCollapse: true, collapseAction: "minimize-pane", fallbackMode: null });
+
+  const collapseWithCowriter = decideEmptyMainPaneAfterAuxMove({
+    visibleSharedCount: 0,
+    visibleLegacyCount: 0,
+    internalTabCount: 0,
+    hasPrivateTabs: false,
+    openingPage: false,
+    hiddenAuxCount: 1,
+    activeLayoutModes: ["cowriter", "cobrowser"],
+  });
+  assert.deepEqual(collapseWithCowriter, { shouldCollapse: true, collapseAction: "local-collapse", fallbackMode: "cowriter" });
+
+  // 5. Reclaiming w1 makes it immediately reappear in main window
+  const afterReclaim = filterMainVisibleCobrowserTabs({
+    presentedSharedTabs: sharedTabs,
+    allTabs: legacyTabs,
+    liveTabs,
+    targetDeviceId: "dev1",
+    localDeviceId: "dev1",
+    placements: {},
+  });
+  assert.deepEqual(afterReclaim.visibleSharedTabs.map((s) => s.shared_tab_id), ["s1", "s2"]);
+  assert.equal(afterReclaim.hiddenAuxCount, 0);
+
+  // 6. Verify CobrowserPane.jsx no longer renders any "已移出" / aux-detached placeholder card!
+  const paneSrc = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/components/CobrowserPane.jsx"),
+    "utf8",
+  );
+  assert.equal(paneSrc.includes("此标签页已在独立辅助窗口打开"), false, "CobrowserPane must NOT render moved-out placeholder card");
+  assert.equal(paneSrc.includes('data-native-viewport-surface="aux-detached"'), false, "CobrowserPane must NOT render aux-detached placeholder surface");
+});
+
+test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remaining tab, and restores on reclaim", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+
+  const visibleCalls = [];
+  const cmdCalls = [];
+  let auxGlobalCb = null;
+  dom.window.browser = {
+    attachUI: async () => ({ ok: true }),
+    detachUI: async () => ({ ok: true }),
+    command: async (cmd, args) => {
+      cmdCalls.push({ cmd, args });
+      if (cmd === "tab.list") {
+        return {
+          ok: true,
+          result: {
+            tabs: [
+              { id: "s-1", title: "Alpha Tab", url: "https://a.example" },
+              { id: "s-2", title: "Beta Tab", url: "https://b.example" },
+            ],
+            activeId: "s-1",
+          },
+        };
+      }
+      return { ok: true };
+    },
+    onState: () => () => {},
+    onWebAuthnWaiting: () => () => {},
+    getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+    setBounds: async () => ({ ok: true }),
+    setVisible: async (v, _g, _o, reason) => {
+      visibleCalls.push({ visible: v, reason });
+      return { ok: true };
+    },
+  };
+  dom.window.flopsCore = {
+    auxWorkspace: {
+      getState: async () => ({ ok: true, state: { placements: {}, auxWindows: [] } }),
+      onGlobalState: (cb) => { auxGlobalCb = cb; return () => {}; },
+    },
+  };
+
+  const abs = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/components/StandaloneCobrowserPane.jsx");
+  const filterMod = await import("../src/components/auxTabDisplayFilter.mjs");
+  const code = babel.transformSync(fs.readFileSync(abs, "utf8"), {
+    filename: abs,
+    presets: ["@babel/preset-react"],
+    plugins: ["@babel/plugin-transform-modules-commonjs"],
+    babelrc: false,
+    configFile: false,
+  }).code;
+  const mod = { exports: {} };
+  new Function("require", "module", "exports", code)(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "lucide-react") return new Proxy({}, { get: () => () => null });
+      if (id.endsWith(".css")) return {};
+      if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
+      if (id.endsWith("browserOcclusionRegistry.js")) return { useIsBrowserOccluded: () => false };
+      if (id.endsWith("auxTabDisplayFilter.mjs")) return filterMod;
+      return require(id);
+    },
+    mod,
+    mod.exports,
+  );
+  const StandaloneCobrowserPane = mod.exports.default;
+  const root = createRoot(dom.window.document.getElementById("root"));
+  try {
+    await act(async () => {
+      root.render(React.createElement(StandaloneCobrowserPane, { active: true }));
+    });
+    const tabTexts = () => [...dom.window.document.querySelectorAll(".standalone-cobrowser__tab-title")].map((n) => n.textContent);
+    assert.deepEqual(tabTexts(), ["Alpha Tab", "Beta Tab"]);
+
+    // Move s-1 to aux-1 -> s-1 hidden from DOM tablist, s-2 auto-activated locally!
+    await act(async () => {
+      auxGlobalCb({ placements: { "cobrowser:s-1": { hostWindowId: "aux-1", ownerConversationId: "__global__" } } });
+    });
+    assert.deepEqual(tabTexts(), ["Beta Tab"], "aux-hosted tab s-1 disappears with zero placeholder");
+    assert.ok(cmdCalls.some((c) => c.cmd === "tab.activate" && c.args?.id === "s-2"), "auto-activates remaining tab s-2");
+
+    // Move s-2 to aux-1 too -> 0 visible tabs, native view hidden cleanly!
+    await act(async () => {
+      auxGlobalCb({
+        placements: {
+          "cobrowser:s-1": { hostWindowId: "aux-1", ownerConversationId: "__global__" },
+          "cobrowser:s-2": { hostWindowId: "aux-1", ownerConversationId: "__global__" },
+        },
+      });
+    });
+    assert.deepEqual(tabTexts(), []);
+    assert.equal(visibleCalls.at(-1)?.visible, false, "native view hides when all standalone tabs are in aux");
+
+    // Reclaim s-1 -> s-1 immediately reappears!
+    await act(async () => {
+      auxGlobalCb({
+        placements: {
+          "cobrowser:s-2": { hostWindowId: "aux-1", ownerConversationId: "__global__" },
+        },
+      });
+    });
+    assert.deepEqual(tabTexts(), ["Alpha Tab"], "reclaimed tab immediately reappears in main");
+
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
   }
 });

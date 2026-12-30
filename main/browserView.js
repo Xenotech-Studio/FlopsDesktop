@@ -4783,10 +4783,23 @@ function observePresentationWindow() {
   });
 }
 
+function cancelUnpresentedShowDocuments() {
+  for (const win of windows.values()) {
+    if (!win.pendingShowDocument) continue;
+    if (isAuxHosted(win.id)) {
+      const auxPres = getAuxPresentation(win.id);
+      if (!auxPres || !auxPres.presented) {
+        abortShowDocument(win, "cancelled");
+      }
+    }
+  }
+}
+
 function applyBounds() {
   observePresentationWindow();
   externalWaits.cancelUnpresented();
   externalRequests.cancelUnpresented();
+  cancelUnpresentedShowDocuments();
   if (passkeyManager && lastWebAuthnWaiting?.windowId && !presentingConvForWindow(lastWebAuthnWaiting.windowId) && !getAuxPresentation(lastWebAuthnWaiting.windowId)?.visible) {
     passkeyManager.cancelForWindowId(lastWebAuthnWaiting.windowId, "tab_switched");
   }
@@ -8957,6 +8970,9 @@ async function onShowDocumentRequest(req, u, win) {
     reqOrigin = originOfUrl(req.referrer || "");
   } catch (_e) {}
   if (!pageOrigin || (reqOrigin && reqOrigin !== pageOrigin)) return dialogJson({ success: false, reason: "forbidden" });
+  if (isAuxHosted(win.id) && !getAuxPresentation(win.id)?.presented) {
+    return dialogJson({ success: false, reason: "cancelled" });
+  }
   if (win.pendingShowDocument) return dialogJson({ success: false, reason: "busy" });
   const now = nowMs();
   win._showDocTimes = (win._showDocTimes || []).filter((t) => now - t < 60 * 1000);
@@ -13133,9 +13149,14 @@ function registerIpcHandlers(ipcMain) {
     return { ok: true };
   });
   ipcMain.handle('browser:iconAsset', (event, payload) => {
-    if (event.senderFrame !== event.sender.mainFrame ||
-        (![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender) &&
-         !auxHostBridge?.isTrustedHostWebContents?.(event.sender))) return null;
+    const isMainOrChrome = [getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender);
+    const callerAuxId = !isMainOrChrome ? (auxHostBridge?.getAuxIdForWebContents?.(event.sender) || "") : "";
+    if (event.senderFrame !== event.sender.mainFrame || (!isMainOrChrome && !callerAuxId)) return null;
+    if (callerAuxId && payload && typeof payload === 'object' && payload.windowId) {
+      const reqWid = normalizeObjectId(payload.windowId);
+      const auxPres = reqWid ? getAuxPresentation(reqWid) : null;
+      if (!auxPres || auxPres.auxWindowId !== callerAuxId) return null;
+    }
     if (payload && typeof payload === 'object' && payload.windowId && payload.docSeq != null && !payload.cacheOnly && payload.action !== 'commit') {
       const targetId = normalizeObjectId(payload.windowId);
       const expectedDocSeq = Number(payload.docSeq);

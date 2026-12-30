@@ -2,7 +2,17 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useEscClaim } from '../lib/escClaimRegistry';
 
 /** Local desktop only: authority stays in main; the host owns the composer lifecycle. */
-export default function ExternalReferenceCard({ browser, conversationId, windowId, active, blocked, onInsert, onBusy }) {
+export default function ExternalReferenceCard({
+  browser,
+  conversationId,
+  windowId,
+  active,
+  blocked,
+  onInsert,
+  onBusy,
+  targetConversationTitle = '',
+  matchesMainConversation = true,
+}) {
   const [requests, setRequests] = useState([]);
   const [remember, setRemember] = useState(false);
   const [working, setWorking] = useState(false);
@@ -74,9 +84,18 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
     if (req?.granted && !blocked) void confirm(true);
   }, [req, blocked]);
   if (!visible) return null;
+  const targetLabel = String(targetConversationTitle || '').trim();
+  const titleText = targetLabel
+    ? `网页请求插入引用到对话「${targetLabel}」的输入框`
+    : '网页请求插入引用到当前输入框';
   return <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true" aria-label="插入外部引用">
     <div className="cobrowser-jsdialog-card cobrowser-external-reference-card" ref={cardRef} tabIndex={-1} style={{ maxHeight: '90%', overflowY: 'auto' }}>
-      <div className="cobrowser-jsdialog-title">网页请求插入引用到当前输入框</div>
+      <div className="cobrowser-jsdialog-title">{titleText}</div>
+      {targetLabel && !matchesMainConversation ? (
+        <p className="cobrowser-jsdialog-hint" data-aux-target-diverged="true">
+          目标对话：「{targetLabel}」（与主窗口当前显示的对话不同，不会写入主窗其他对话）
+        </p>
+      ) : null}
       <p className="cobrowser-jsdialog-msg">{req.title}</p>
       <p className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>来源：{req.origin}<br />目标：{req.uri}<br />类型：{req.kind}</p>
       <p className="cobrowser-jsdialog-hint">外部网站声明，未经服务端验证。{req.hasSnapshot ? '包含网页提供的快照。' : '仅资源链接。'}仅插入草稿，不发送消息或读取网页。</p>

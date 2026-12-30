@@ -16,9 +16,17 @@ function cleanConvKey(cid) {
 export function registerCobrowserShowDocHost(conversationId, host) {
   const key = cleanConvKey(conversationId);
   if (!key || !host) return () => {};
-  showDocHostsByConv.set(key, host);
+  let set = showDocHostsByConv.get(key);
+  if (!set) {
+    set = new Set();
+    showDocHostsByConv.set(key, set);
+  }
+  set.add(host);
   return () => {
-    if (showDocHostsByConv.get(key) === host) {
+    const cur = showDocHostsByConv.get(key);
+    if (!cur) return;
+    cur.delete(host);
+    if (cur.size === 0) {
       showDocHostsByConv.delete(key);
     }
   };
@@ -27,7 +35,18 @@ export function registerCobrowserShowDocHost(conversationId, host) {
 export function getCobrowserShowDocHost(conversationId) {
   const key = cleanConvKey(conversationId);
   if (!key) return null;
-  return showDocHostsByConv.get(key) || null;
+  const set = showDocHostsByConv.get(key);
+  if (!set || set.size === 0) return null;
+  let fallback = null;
+  for (const host of set) {
+    fallback = host;
+    try {
+      if (typeof host.isActive === "function" && host.isActive()) {
+        return host;
+      }
+    } catch (_e) {}
+  }
+  return fallback;
 }
 
 export function buildSelectionQuoteRef(payload, formatTitle = (s) => s) {

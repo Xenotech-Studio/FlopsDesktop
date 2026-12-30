@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Globe, KeyRound, Plus, RotateCw, X } from "lucide-react";
 import CobrowserDialog from "./CobrowserDialog.jsx";
 import { useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
+import { isItemHostedInAux } from "./auxTabDisplayFilter.mjs";
 import "./StandaloneCobrowserPane.css";
 
 const GLOBAL_CONVERSATION_ID = "__global__";
@@ -30,8 +31,10 @@ export default function StandaloneCobrowserPane({
   showBackToLogin = false,
 }) {
   const browser = typeof window !== "undefined" ? window.browser : null;
+  const auxWorkspace = typeof window !== "undefined" ? window.flopsCore?.auxWorkspace || null : null;
   const viewportRef = useRef(null);
   const [tabs, setTabs] = useState([]);
+  const [auxPlacements, setAuxPlacements] = useState({});
   const [activeId, setActiveId] = useState(null);
   const [pendingDialog, setPendingDialog] = useState(null);
   const [webauthnWaiting, setWebauthnWaiting] = useState(null);
@@ -40,7 +43,37 @@ export default function StandaloneCobrowserPane({
   const openingInitialRef = useRef(false);
   const occluded = useIsBrowserOccluded();
 
-  const activeTab = tabs.find((t) => t.id === activeId) || tabs[0] || null;
+  // Display-layer filter: hide standalone tabs that are currently hosted in an aux window.
+  const visibleTabs = useMemo(
+    () => tabs.filter((t) => !(t?.id && isItemHostedInAux(auxPlacements, "cobrowser", t.id))),
+    [tabs, auxPlacements],
+  );
+  const activeTab = visibleTabs.find((t) => t.id === activeId) || visibleTabs[0] || null;
+
+  useEffect(() => {
+    if (!auxWorkspace) return undefined;
+    let alive = true;
+    void auxWorkspace.getState?.().then((res) => {
+      if (alive && res?.ok && res.state?.placements) setAuxPlacements(res.state.placements);
+    }).catch(() => {});
+    const off = auxWorkspace.onGlobalState?.((st) => {
+      if (alive && st?.placements) setAuxPlacements(st.placements);
+    });
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, [auxWorkspace]);
+
+  // If the currently active standalone tab moved into an aux window, switch locally to another visible standalone tab.
+  useEffect(() => {
+    if (!browser || typeof browser.command !== "function") return;
+    if (activeId && isItemHostedInAux(auxPlacements, "cobrowser", activeId) && visibleTabs.length > 0) {
+      const next = visibleTabs[0];
+      setActiveId(next.id);
+      void browser.command("tab.activate", { id: next.id }, GLOBAL_CONVERSATION_ID).catch(() => {});
+    }
+  }, [browser, activeId, auxPlacements, visibleTabs]);
 
   const syncStatePayload = useCallback((payload) => {
     if (!payload) return;
@@ -129,7 +162,7 @@ export default function StandaloneCobrowserPane({
 
   useEffect(() => {
     if (!browser) return undefined;
-    const shouldShow = active && tabs.length > 0 && !pendingDialog && !occluded;
+    const shouldShow = active && visibleTabs.length > 0 && !pendingDialog && !occluded;
     if (shouldShow) {
       sendBounds();
       void browser.setVisible?.(true, GLOBAL_CONVERSATION_ID, VISIBILITY_OWNER, "active").catch(() => {});
@@ -144,7 +177,7 @@ export default function StandaloneCobrowserPane({
         .catch(() => {});
     }
     return undefined;
-  }, [active, browser, tabs.length, pendingDialog, occluded, sendBounds]);
+  }, [active, browser, visibleTabs.length, pendingDialog, occluded, sendBounds]);
 
   useEffect(() => {
     if (!active || !viewportRef.current || typeof ResizeObserver === "undefined") return undefined;
@@ -234,7 +267,7 @@ export default function StandaloneCobrowserPane({
   return (
     <div className="standalone-cobrowser" data-testid="standalone-cobrowser">
       <div className="standalone-cobrowser__tabs" role="tablist" aria-label="浏览器标签页">
-        {tabs.map((tab) => {
+        {visibleTabs.map((tab) => {
           const isCurrent = tab.id === activeTab?.id;
           return (
             <div

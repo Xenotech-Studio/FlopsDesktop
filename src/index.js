@@ -2300,8 +2300,44 @@ function App() {
     });
   }, [coreApi]);
 
-  // 3) Aux-window approved window.flops.showDocument delivery -> target conversation's registered host
-  //    (fails fast with unavailable instead of hanging 180s if target conversation's host is unmounted).
+  // 3) Aux-window window.flops.showDocument prepare + delivery -> target conversation's registered host
+  //    (resolves against the target device & real cocoderRoots when host is mounted; fails fast
+  //    instead of hanging 180s or stranding an invisible modal when host is unmounted / inactive).
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onPrepareShowDocument !== "function") return undefined;
+    return auxApi.onPrepareShowDocument(async (payload) => {
+      const reqId = String(payload?.reqId || "").trim();
+      const cid = String(payload?.conversationId || "").trim();
+      const req = payload?.req;
+      if (!reqId) return;
+      const reply = (result) => auxApi.replyPrepareShowDocument?.(reqId, result);
+      if (!cid || cid === "__global__" || !req?.path) {
+        reply({ ok: false, hostAvailable: false, hostActive: false });
+        return;
+      }
+      const host = getCobrowserShowDocHost(cid);
+      if (!host || typeof host.resolvePath !== "function") {
+        reply({ ok: true, hostAvailable: false, hostActive: cid === String(conversationIdRef.current || "").trim() });
+        return;
+      }
+      try {
+        const knownDevices = new Set((host.getDevices?.() || []).map((d) => d?.deviceId).filter(Boolean));
+        const localDev = host.getLocalDeviceId?.() || "";
+        const dev = req.deviceId && (knownDevices.has(req.deviceId) || req.deviceId === localDev)
+          ? req.deviceId
+          : localDev;
+        const resolved = await host.resolvePath(dev, req.path);
+        const hostActive = typeof host.isActive === "function"
+          ? Boolean(host.isActive())
+          : cid === String(conversationIdRef.current || "").trim();
+        reply({ ok: true, hostAvailable: true, hostActive, deviceId: dev, resolved });
+      } catch (_e) {
+        reply({ ok: false, hostAvailable: true, hostActive: cid === String(conversationIdRef.current || "").trim() });
+      }
+    });
+  }, [coreApi]);
+
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi || typeof auxApi.onDeliverShowDocument !== "function") return undefined;
@@ -2321,8 +2357,11 @@ function App() {
         return;
       }
       try {
+        const knownDevices = new Set((host.getDevices?.() || []).map((d) => d?.deviceId).filter(Boolean));
         const localDev = host.getLocalDeviceId?.() || "";
-        const dev = req.deviceId || localDev;
+        const dev = req.deviceId && (knownDevices.has(req.deviceId) || req.deviceId === localDev)
+          ? req.deviceId
+          : localDev;
         const resolved = await host.resolvePath?.(dev, req.path);
         if (!resolved || !resolved.exists) {
           reply({ success: false, reason: "not-found" });
@@ -2333,6 +2372,15 @@ function App() {
           return;
         }
         const inRoots = Boolean(resolved.matchedRoot);
+        const hostActive = typeof host.isActive === "function"
+          ? Boolean(host.isActive())
+          : cid === String(conversationIdRef.current || "").trim();
+        // Out-of-root paths require interactive CocoderAddRootModal inside the active conversation panel.
+        // Never strand an invisible orphan modal when main window is currently displaying another conversation (S5).
+        if (!inRoots && !hostActive) {
+          reply({ success: false, reason: "conversation-inactive" });
+          return;
+        }
         const p = (inRoots ? resolved.openPath : "") || resolved.realPath || req.path;
         const lastSlash = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
         const suggestDir = resolved.kind === "dir" ? p : lastSlash > 0 ? p.slice(0, lastSlash) : p;

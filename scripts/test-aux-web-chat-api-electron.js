@@ -185,6 +185,15 @@ app.whenReady().then(async () => {
           outcome: "inserted",
         });
       });
+      window.flopsCore.auxWorkspace.onPrepareShowDocument((payload) => {
+        window.flopsCore.auxWorkspace.replyPrepareShowDocument(payload.reqId, {
+          ok: true,
+          hostAvailable: window.__showDocMode !== "unavailable",
+          hostActive: true,
+          deviceId: payload?.req?.deviceId || "dev-local",
+          resolved: { ok: true, exists: true, kind: "file", realPath: payload?.req?.path || "", matchedRoot: { path: "/tmp" }, openPath: payload?.req?.path || "" },
+        });
+      });
       window.flopsCore.auxWorkspace.onDeliverShowDocument((payload) => {
         window.__deliveredShowDocs.push(payload);
         if (window.__showDocMode === "unavailable") {
@@ -258,7 +267,64 @@ app.whenReady().then(async () => {
   await wait(80);
   assert.equal(auxMgr.getAuxWindowSnapshot(detA.auxWindowId).displayedConversationId, "conv-A");
 
-  // ── 1. P1: window.flops.insertReference in aux1 while main is on conv-B (S5) ──
+  // ── 0. B1: Real JS alert / confirm / prompt inside aux1 via real <CobrowserDialog> ──
+  const alertPromise = winA.view.webContents.executeJavaScript(`(window.alert("Aux Alert B1"), "alert-done")`);
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-jsdialog-card"))`),
+    8000,
+    "B1: alert CobrowserDialog shown inside aux1",
+  );
+  await until(() => !winA.view.getVisible(), 5000, "B1: native view yielded for alert");
+  await aux1Bw.webContents.executeJavaScript(
+    `document.querySelector(".cobrowser-jsdialog-card .cobrowser-jsdialog-btn--primary").click()`,
+  );
+  assert.equal(await alertPromise, "alert-done", "B1: window.alert must resolve via dialog.answer");
+  await until(() => winA.view.getVisible(), 5000, "B1: native view restored immediately after alert");
+
+  const confirmOkPromise = winA.view.webContents.executeJavaScript(`window.confirm("Aux Confirm OK?")`);
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-jsdialog-card"))`),
+    5000,
+    "B1: confirm dialog shown",
+  );
+  await aux1Bw.webContents.executeJavaScript(
+    `document.querySelector(".cobrowser-jsdialog-card .cobrowser-jsdialog-btn--primary").click()`,
+  );
+  assert.equal(await confirmOkPromise, true, "B1: window.confirm OK must return true");
+  await until(() => winA.view.getVisible(), 5000, "B1: native view restored after confirm OK");
+
+  const promptPromise = winA.view.webContents.executeJavaScript(`window.prompt("Aux Prompt?", "init")`);
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-jsdialog-input"))`),
+    5000,
+    "B1: prompt input shown",
+  );
+  await aux1Bw.webContents.executeJavaScript(`(() => {
+    const inp = document.querySelector(".cobrowser-jsdialog-input");
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, "typed-in-aux");
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await wait(40);
+  await aux1Bw.webContents.executeJavaScript(
+    `document.querySelector(".cobrowser-jsdialog-card .cobrowser-jsdialog-btn--primary").click()`,
+  );
+  assert.equal(await promptPromise, "typed-in-aux", "B1: window.prompt must return edited text");
+  await until(() => winA.view.getVisible(), 5000, "B1: native view restored after prompt");
+
+  const confirmEscPromise = winA.view.webContents.executeJavaScript(`window.confirm("Aux Confirm Esc?")`);
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-jsdialog-card"))`),
+    5000,
+    "B1: confirm Esc dialog shown",
+  );
+  await aux1Bw.webContents.executeJavaScript(
+    `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`,
+  );
+  assert.equal(await confirmEscPromise, false, "B1: Escape on confirm must resolve false");
+  await until(() => winA.view.getVisible(), 5000, "B1: native view restored after Esc");
+
+  // ── 1. P1 + B4 + B5: window.flops.insertReference in aux1 while main is on conv-B (S5) ──
   const refPromise1 = winA.view.webContents.executeJavaScript(`window.flops.insertReference({
     schemaVersion: 1,
     provider: "demo-site",
@@ -276,6 +342,33 @@ app.whenReady().then(async () => {
     "P1: ExternalReferenceCard shown inside aux1",
   );
   await until(() => !winA.view.getVisible(), 5000, "P1: aux1 native view yielded for ExternalReferenceCard");
+
+  // B5: Confirmation card must explicitly show target conversation title ("对话 A") & divergence cue!
+  const refCardMeta = await aux1Bw.webContents.executeJavaScript(`({
+    title: document.querySelector(".cobrowser-external-reference-card .cobrowser-jsdialog-title")?.textContent || "",
+    diverged: Boolean(document.querySelector('.cobrowser-external-reference-card [data-aux-target-diverged="true"]')),
+    badgeDiverged: document.querySelector("#single-conv-badge")?.getAttribute("data-matches-main"),
+  })`);
+  assert.ok(refCardMeta.title.includes("对话 A"), `B5: insertReference card must name target conversation (got ${JSON.stringify(refCardMeta)})`);
+  assert.equal(refCardMeta.diverged, true, "B5: insertReference card must warn when main & aux conversations diverge");
+  assert.equal(refCardMeta.badgeDiverged, "false", "B5: single-conv-badge must indicate diverged state");
+
+  // B4: Dragging ANY tab in main window MUST NOT cancel pending ExternalReferenceCard in aux1!
+  const dragStartB4 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(winB.id)}, ownerConversationId: "conv-B", title: "Other Main Tab", url: "${baseUrl}/other" })`,
+  );
+  assert.equal(dragStartB4.ok, true);
+  await wait(120);
+  const aux1RefListDuringDrag = await aux1Bw.webContents.executeJavaScript(`window.flopsAuxWindow.externalReferenceAction({ action: "list" })`);
+  assert.equal(aux1RefListDuringDrag.length, 1, "B4: main-window drag MUST NOT cancel pending aux ExternalReferenceCard");
+  await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dragStartB4.dragSession.dragId)}, { reason: "immediate" })`,
+  );
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-external-reference-card"))`),
+    5000,
+    "B4: ExternalReferenceCard visible again immediately after main drag ends",
+  );
 
   // Main window MUST NOT receive aux1's request (zero mis-cancellation!)
   const mainRefList = await mainWin.webContents.executeJavaScript(`window.flopsCore.browser.externalReferenceAction({ action: "list" })`);
@@ -371,6 +464,29 @@ app.whenReady().then(async () => {
     8000,
     "P1: ExternalWaitCard shown inside aux1",
   );
+  // B5: ExternalWaitCard must show target conversation title ("对话 A") & divergence notice!
+  const waitCardMeta = await aux1Bw.webContents.executeJavaScript(`({
+    text: document.querySelector(".cobrowser-external-wait-card")?.textContent || "",
+    diverged: Boolean(document.querySelector('.cobrowser-external-wait-card [data-aux-target-diverged="true"]')),
+  })`);
+  assert.ok(waitCardMeta.text.includes("对话 A"), `B5: ExternalWaitCard must name target conversation`);
+  assert.equal(waitCardMeta.diverged, true, "B5: ExternalWaitCard must indicate main/aux conversation divergence");
+
+  // B4: Main-window drag MUST NOT cancel pending ExternalWaitCard!
+  const dragStartWaitB4 = await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(winB.id)}, ownerConversationId: "conv-B", title: "Drag During Wait", url: "${baseUrl}/other2" })`,
+  );
+  await wait(120);
+  const aux1WaitDuringDrag = await aux1Bw.webContents.executeJavaScript(`window.flopsAuxWindow.externalWaitAction({ action: "list" })`);
+  assert.equal(aux1WaitDuringDrag.length, 1, "B4: main-window drag MUST NOT cancel pending aux ExternalWaitCard");
+  await mainWin.webContents.executeJavaScript(
+    `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dragStartWaitB4.dragSession.dragId)}, { reason: "immediate" })`,
+  );
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-external-wait-card"))`),
+    5000,
+    "B4: ExternalWaitCard visible again after main drag ends",
+  );
   const mainWaitList = await mainWin.webContents.executeJavaScript(`window.flopsCore.browser.externalWaitAction({ action: "list" })`);
   assert.equal(mainWaitList.length, 0, "P1: mainWindow must NOT see aux-hosted waitForTask");
 
@@ -410,6 +526,13 @@ app.whenReady().then(async () => {
     8000,
     "P2: showDocument confirmation card shown inside aux1",
   );
+  // B5: showDocCard displays target conversation title & divergence notice
+  const showDocCardMeta = await aux1Bw.webContents.executeJavaScript(`({
+    text: document.querySelector(".cobrowser-showdoc-card")?.textContent || "",
+    diverged: Boolean(document.querySelector('.cobrowser-showdoc-card [data-aux-target-diverged="true"]')),
+  })`);
+  assert.ok(showDocCardMeta.text.includes("对话 A"), "B5: showDocCard must display target conversation title");
+  assert.equal(showDocCardMeta.diverged, true, "B5: showDocCard must show divergence notice");
   await aux1Bw.webContents.executeJavaScript(
     `document.querySelector(".cobrowser-showdoc-card .cobrowser-jsdialog-btn--primary").click()`,
   );
@@ -419,6 +542,43 @@ app.whenReady().then(async () => {
   assert.equal(deliveredShowDocs.length, 1);
   assert.equal(deliveredShowDocs[0].conversationId, "conv-A");
 
+  // B2-c (1): Escape dismisses showDocCard immediately (no 180s hang, next call not busy!)
+  const showDocEscPromise = winA.view.webContents.executeJavaScript(
+    `window.flops.showDocument({ path: ${JSON.stringify(sampleFile)} })`,
+  );
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-showdoc-card"))`),
+    8000,
+    "B2-c: showDocCard shown before Escape",
+  );
+  await aux1Bw.webContents.executeJavaScript(
+    `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`,
+  );
+  const showDocEscRes = await showDocEscPromise;
+  assert.equal(showDocEscRes.success, false, "B2-c: Escape must decline showDocument immediately");
+  assert.equal(winA.pendingShowDocument, null, "B2-c: pendingShowDocument must clear after Escape");
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`!document.querySelector(".cobrowser-showdoc-card")`),
+    5000,
+    "B2-c: showDocCard unmounted after Escape",
+  );
+
+  // B2-c (2): Minimizing aux1 while showDocCard is pending immediately cancels via applyBounds -> cancelUnpresentedShowDocuments!
+  const showDocHidePromise = winA.view.webContents.executeJavaScript(
+    `window.flops.showDocument({ path: ${JSON.stringify(sampleFile)} })`,
+  );
+  await until(
+    () => Boolean(winA.pendingShowDocument) && aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-showdoc-card"))`),
+    8000,
+    "B2-c: showDocCard shown before minimize",
+  );
+  aux1Bw.minimize();
+  const showDocHideRes = await showDocHidePromise;
+  assert.equal(showDocHideRes.success, false, "B2-c: minimizing aux1 must cancel pending showDocument immediately (no 180s hang)");
+  assert.equal(winA.pendingShowDocument, null);
+  aux1Bw.restore();
+  await until(() => winA.view.getVisible(), 5000, "B2-c: aux1 restored after showDocument minimize-cancel");
+
   // Fast unavailable (never hangs 180s when main host is unmounted in S4)
   await mainWin.webContents.executeJavaScript(`window.__showDocMode = "unavailable"`);
   const showDocUnavailPromise = winA.view.webContents.executeJavaScript(
@@ -427,13 +587,27 @@ app.whenReady().then(async () => {
   await until(
     () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector(".cobrowser-showdoc-card"))`),
     8000,
-    "P2: 2nd showDocument card shown inside aux1",
+    "P2: showDocument card shown for unavailable test",
   );
   await aux1Bw.webContents.executeJavaScript(
     `document.querySelector(".cobrowser-showdoc-card .cobrowser-jsdialog-btn--primary").click()`,
   );
   const showDocUnavailRes = await showDocUnavailPromise;
   assert.equal(showDocUnavailRes.success, false, "P2: unmounted host must fail fast instead of hanging 180s");
+
+  // Low-6: aux2 MUST NOT fetch browser:iconAsset for aux1's windowId
+  const crossAuxIcon = await aux2Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.iconAsset({ windowId: ${JSON.stringify(winA.id)}, pageUrl: "${baseUrl}/app?c=conv-A", cacheOnly: true })`,
+  );
+  assert.equal(crossAuxIcon, null, "Low-6: aux2 must be blocked from querying iconAsset for aux1's windowId");
+
+  // B5: Clicking #single-conv-badge in aux1 syncs main window back to conv-A!
+  await aux1Bw.webContents.executeJavaScript(`document.querySelector("#single-conv-badge").click()`);
+  await until(
+    () => auxMgr.getAuxWindowSnapshot(detA.auxWindowId).matchesMainConversation === true,
+    5000,
+    "B5: clicking single-conv-badge syncs main back to conv-A",
+  );
 
   // ── 5. P3: quoteSelectionToComposer routes strictly to conv-A while main is on conv-B ──
   await bvProbe.quoteSelectionToComposer(winA, { selectionText: "Selected snippet in aux1", x: 10, y: 10 });
@@ -466,6 +640,11 @@ app.whenReady().then(async () => {
     pass: true,
     electronVersion: process.versions.electron,
     verifiedAuxWebApiPaths: {
+      b1AuxJsAlertConfirmPromptAndEscRestoresNativeView: true,
+      b2cShowDocEscAndHideCancelNo180sHang: true,
+      b4MainDragDoesNotCancelAuxConfirmationCards: true,
+      b5ConfirmationCardsNameTargetConvAndSingleBadgeResyncs: true,
+      low6CrossAuxIconAssetBlocked: true,
       p1InsertReferenceInAuxCardWhileMainOnConvB: true,
       p1InsertReferenceDeclineAndHideCancelUnpresented: true,
       p1WaitForTaskInAuxCardApproveHeartbeatFinish: true,

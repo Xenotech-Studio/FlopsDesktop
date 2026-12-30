@@ -212,38 +212,81 @@ export default function AuxWorkspaceWindowRoot() {
   const activeShowDoc = activeItem?.meta?.pendingShowDocument || null;
 
   // Orchestrate window.flops.showDocument right inside this aux window (never hides in main DOM!)
+  const showDocCardRef = useRef(null);
+  showDocCardRef.current = showDocCard;
   useEffect(() => {
     if (!aux || !activeItem || !activeShowDoc?.requestId) {
       showDocHandledRef.current = "";
       setShowDocCard(null);
-      return;
+      return undefined;
     }
+    const itemId = activeItem.itemId;
     const reqId = activeShowDoc.requestId;
-    if (showDocHandledRef.current === reqId) return;
+    if (showDocHandledRef.current === reqId) return undefined;
     showDocHandledRef.current = reqId;
     let alive = true;
+    let settled = false;
     void (async () => {
-      const prep = await aux.prepareShowDocument?.({ itemId: activeItem.itemId, requestId: reqId }).catch(() => null);
+      const prep = await aux.prepareShowDocument?.({ itemId, requestId: reqId }).catch(() => null);
       if (!alive || !prep?.ok) return;
       if (prep.granted) {
-        setShowDocCard({ itemId: activeItem.itemId, requestId: reqId, origin: prep.req.origin, path: prep.req.path, resolved: prep.resolved, phase: "host", grant: "granted" });
-        await aux.decideShowDocument?.({ itemId: activeItem.itemId, requestId: reqId, accept: true, grant: "granted" }).catch(() => null);
+        setShowDocCard({
+          itemId,
+          requestId: reqId,
+          origin: prep.req.origin,
+          path: prep.req.path,
+          resolved: prep.resolved,
+          resolvedViaHost: Boolean(prep.resolvedViaHost),
+          hostAvailable: Boolean(prep.hostAvailable),
+          hostActive: prep.hostActive !== false,
+          phase: "host",
+          grant: "granted",
+        });
+        await aux.decideShowDocument?.({ itemId, requestId: reqId, accept: true, grant: "granted" }).catch(() => null);
+        settled = true;
         if (alive) setShowDocCard((c) => (c && c.requestId === reqId ? null : c));
         return;
       }
       setShowDocCard({
-        itemId: activeItem.itemId,
+        itemId,
         requestId: reqId,
         origin: prep.req.origin,
         path: prep.req.path,
         resolved: prep.resolved,
+        resolvedViaHost: Boolean(prep.resolvedViaHost),
+        hostAvailable: Boolean(prep.hostAvailable),
+        hostActive: prep.hostActive !== false,
         phase: "ask",
         grant: "once",
         busy: false,
       });
     })();
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      // B2-c: if the user switches aux tabs/conversations while an ask card is pending,
+      // cancel immediately instead of leaving win.pendingShowDocument hanging for 180s.
+      const cur = showDocCardRef.current;
+      if (!settled && cur && cur.requestId === reqId && cur.phase === "ask" && !cur.busy) {
+        void aux.decideShowDocument?.({ itemId, requestId: reqId, accept: false }).catch(() => {});
+      }
+    };
   }, [aux, activeItem?.itemId, activeShowDoc?.requestId]);
+
+  // B2-c: Escape dismisses a pending showDocument confirmation card cleanly.
+  useEffect(() => {
+    if (!aux || !showDocCard || showDocCard.phase !== "ask" || showDocCard.busy) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape" || e.repeat) return;
+      e.preventDefault();
+      const cur = showDocCard;
+      setShowDocCard((c) => (c && c.requestId === cur.requestId ? { ...c, busy: true } : c));
+      void aux.decideShowDocument?.({ itemId: cur.itemId, requestId: cur.requestId, accept: false }).finally(() => {
+        setShowDocCard((c) => (c && c.requestId === cur.requestId ? null : c));
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [aux, showDocCard]);
 
   const handleAuxExternalRefInsert = useCallback(
     async (_ref, isCurrent, req) => {
@@ -371,7 +414,7 @@ export default function AuxWorkspaceWindowRoot() {
   const handleDialogAnswer = useCallback(
     async (accept, promptText, requestId) => {
       if (!aux || !activeItem) return { ok: false };
-      return aux.browserAction(activeItem.itemId, "dialogAnswer", {
+      return aux.browserAction(activeItem.itemId, "dialog.answer", {
         requestId: requestId || activeDialog?.requestId,
         accept: Boolean(accept),
         ...(promptText !== undefined ? { promptText } : {}),
@@ -420,10 +463,14 @@ export default function AuxWorkspaceWindowRoot() {
   const items = Array.isArray(auxState?.items) ? auxState.items : [];
   const isEmptyAux = auxState?.displayMode === "empty" && items.length === 0;
   const showToolbar = Boolean(!isEmptyAux && activeItem && activeItem.kind === "cobrowser");
-  const singleConvLabel =
-    !showConvBar && conversations.length === 1
-      ? conversations[0].title || conversations[0].conversationId || ""
-      : "";
+  const singleConv = !showConvBar && conversations.length === 1 ? conversations[0] : null;
+  const singleConvLabel = singleConv ? singleConv.title || singleConv.conversationId || "" : "";
+  const matchesMainConversation = auxState?.matchesMainConversation !== false;
+  const activeConversationTitle =
+    auxState?.displayedConversationTitle ||
+    conversations.find((c) => c.conversationId === activeItem?.ownerConversationId)?.title ||
+    activeItem?.ownerConversationId ||
+    "";
 
   return (
     <div
@@ -495,15 +542,22 @@ export default function AuxWorkspaceWindowRoot() {
         <div className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar">
           <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
             <div className="cobrowser-tab-rail">
-              {singleConvLabel ? (
+              {singleConvLabel && singleConv ? (
                 <div className="cobrowser-lead-controls">
-                  <span
+                  <button
                     id="single-conv-badge"
-                    className="aux-single-conv-badge"
-                    title={`页面所属对话：${singleConvLabel}`}
+                    type="button"
+                    className={`aux-single-conv-badge${!matchesMainConversation ? " is-diverged" : ""}`}
+                    data-matches-main={matchesMainConversation ? "true" : "false"}
+                    title={
+                      matchesMainConversation
+                        ? `页面所属对话：${singleConvLabel}（点击同步主窗口）`
+                        : `页面所属对话：${singleConvLabel}（与主窗口当前对话不同，点击将主窗口切回此对话）`
+                    }
+                    onClick={() => void aux?.syncConversation?.(singleConv.conversationId)}
                   >
                     {singleConvLabel}
-                  </span>
+                  </button>
                 </div>
               ) : null}
               <div className="cowriter-doc-tabs-scroll">
@@ -769,8 +823,10 @@ export default function AuxWorkspaceWindowRoot() {
                 browser={auxWebApiBrowser}
                 conversationId={activeItem?.ownerConversationId || ""}
                 windowId={activeItem?.itemId || ""}
-                active={Boolean(activeItem && auxState?.displayMode === "active" && !externalDrag)}
-                blocked={Boolean(activeDialog || showDocCard)}
+                active={Boolean(activeItem && auxState?.displayMode === "active")}
+                blocked={Boolean(externalDrag || activeDialog || showDocCard)}
+                targetConversationTitle={activeConversationTitle}
+                matchesMainConversation={matchesMainConversation}
                 onInsert={handleAuxExternalRefInsert}
                 onBusy={setExternalRefBusy}
               />
@@ -778,8 +834,10 @@ export default function AuxWorkspaceWindowRoot() {
                 browser={auxWebApiBrowser}
                 conversationId={activeItem?.ownerConversationId || ""}
                 windowId={activeItem?.itemId || ""}
-                active={Boolean(activeItem && auxState?.displayMode === "active" && !externalDrag)}
-                blocked={Boolean(activeDialog || showDocCard || externalRefBusy)}
+                active={Boolean(activeItem && auxState?.displayMode === "active")}
+                blocked={Boolean(externalDrag || activeDialog || showDocCard || externalRefBusy)}
+                targetConversationTitle={activeConversationTitle}
+                matchesMainConversation={matchesMainConversation}
                 onBusy={setExternalWaitBusy}
               />
             </>
@@ -788,13 +846,22 @@ export default function AuxWorkspaceWindowRoot() {
           {showDocCard && showDocCard.phase === "ask" ? (
             <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true" aria-label="网页请求打开本地路径">
               <div className="cobrowser-jsdialog-card cobrowser-showdoc-card" tabIndex={-1}>
-                <div className="cobrowser-jsdialog-title">网页请求在 Cocoder 中打开本地路径</div>
+                <div className="cobrowser-jsdialog-title">
+                  {activeConversationTitle
+                    ? `网页请求在对话「${activeConversationTitle}」的 Cocoder 中打开路径`
+                    : "网页请求在 Cocoder 中打开本地路径"}
+                </div>
+                {activeConversationTitle && !matchesMainConversation ? (
+                  <p className="cobrowser-jsdialog-hint" data-aux-target-diverged="true">
+                    目标对话：「{activeConversationTitle}」（与主窗口当前显示的对话不同）
+                  </p>
+                ) : null}
                 <p className="cobrowser-jsdialog-msg cobrowser-showdoc-path" title={showDocCard.path}>
                   {showDocCard.path}
                 </p>
                 <p className="cobrowser-showdoc-status">
                   {showDocCard.resolved?.exists
-                    ? `目标${showDocCard.resolved.kind === "dir" ? "目录" : "文件"}存在于本机`
+                    ? `目标${showDocCard.resolved.kind === "dir" ? "目录" : "文件"}存在于${showDocCard.resolvedViaHost ? "目标执行端" : "本机"}`
                     : "路径不存在或暂无法访问"}
                 </p>
                 <label className="cobrowser-showdoc-row">

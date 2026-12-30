@@ -47,6 +47,7 @@ import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, pro
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, resolveEffectivePresentation, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { decideEmptyMainPaneAfterAuxMove, filterMainVisibleCobrowserTabs, pickMainFallbackAfterAuxMove } from "./auxTabDisplayFilter.mjs";
 import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 import {
   TAB_DRAG_MIMES,
@@ -295,18 +296,33 @@ function OrdinaryCobrowserPane({
   /** 网页 showDocument 请求已通过来源 / 路径校验后交给宿主执行（切到 Cocoder 打开 / 弹目录选择框）。
    *  形参 { deviceId, path, kind, selection, origin, inRoots, suggestDir }，须返回 Promise<{ success, reason }>。 */
   onShowDocument = null,
+  /** Optional local-only collapse callback (does NOT mutate server cowriter_layout) when all CoBrowser
+   *  tabs of this conversation are currently hosted in auxiliary windows. */
+  onLocalCollapseEmpty = null,
+  /** Optional local-only restore callback when a tab is reclaimed back from an auxiliary window. */
+  onLocalRestoreFromAux = null,
 }) {
   const api = typeof window !== "undefined" ? window.flopsCore : null;
   const browser = api && api.browser ? api.browser : null;
   const auxWorkspace = api && api.auxWorkspace ? api.auxWorkspace : null;
   const myGroupKey = groupKeyOf(conversationId);
   const [auxGlobalState, setAuxGlobalState] = useState({ placements: {}, auxWindows: [] });
+  const [localMainSharedOverrideId, setLocalMainSharedOverrideId] = useState("");
   const [auxActiveDrag, setAuxActiveDrag] = useState(null);
   const auxActiveDragRef = useRef(null);
   auxActiveDragRef.current = auxActiveDrag;
   const auxReclaimActivateRef = useRef(null);
+  const paneActiveRef = useRef(paneActive);
+  paneActiveRef.current = paneActive;
+  const onSelectLayoutModeRef = useRef(onSelectLayoutMode);
+  onSelectLayoutModeRef.current = onSelectLayoutMode;
+  const onLocalRestoreFromAuxRef = useRef(onLocalRestoreFromAux);
+  onLocalRestoreFromAuxRef.current = onLocalRestoreFromAux;
   const auxDragTokenRef = useRef(0);
   const [auxTearOffDropOver, setAuxTearOffDropOver] = useState(false);
+  useEffect(() => {
+    setLocalMainSharedOverrideId("");
+  }, [conversationId]);
   useEffect(() => {
     if (!auxWorkspace) return undefined;
     let alive = true;
@@ -1178,7 +1194,15 @@ function OrdinaryCobrowserPane({
   }, []);
   auxReclaimActivateRef.current = (reclaimedLocalId) => {
     const epoch = conversationEpochRef.current;
+    setLocalMainSharedOverrideId("");
     setActiveId(reclaimedLocalId, epoch);
+    if (!paneActiveRef.current) {
+      if (typeof onLocalRestoreFromAuxRef.current === "function") {
+        onLocalRestoreFromAuxRef.current();
+      } else if (typeof onSelectLayoutModeRef.current === "function") {
+        onSelectLayoutModeRef.current("cobrowser");
+      }
+    }
     const localTab = (tabsForAuxReclaimRef.current || []).find((tab) => tab && tab.id === reclaimedLocalId);
     if (localTab?.sharedTabId && typeof syncPendingSharedSelectionRef.current === "function") {
       const sharedRow = (sharedTabsRef.current || []).find((row) => row?.shared_tab_id === localTab.sharedTabId);
@@ -1225,16 +1249,47 @@ function OrdinaryCobrowserPane({
     void managementBridge?.passwordSurface?.({ action: "close" });
   }, [managementBridge]);
 
-  const activeTab = tabs.find((t) => t.id === activeId) || null;
+  // Pure local display-layer filter: tabs whose live local entity is hosted in an
+  // auxiliary window are hidden from main window's tab bar & presentation (no placeholder,
+  // no "已移出" card, no server layout/ownership mutation).
+  const isLocalIdAuxHidden = useCallback(
+    (lid) => Boolean(targetDeviceId === localDeviceId && lid && auxPlacementForLocalId(lid)),
+    [targetDeviceId, localDeviceId, auxPlacementForLocalId],
+  );
+  const auxHiddenSharedIds = useMemo(() => {
+    const set = new Set();
+    if (targetDeviceId !== localDeviceId) return set;
+    for (const t of tabs) {
+      if (t?.id && t?.sharedTabId && auxPlacementForLocalId(t.id)) {
+        set.add(String(t.sharedTabId));
+      }
+    }
+    return set;
+  }, [tabs, targetDeviceId, localDeviceId, auxPlacementForLocalId]);
+  const mainEffectiveDisplaySharedSelection = useMemo(() => {
+    const cloudId = String(displaySharedSelection?.shared_tab_id || "");
+    if (!cloudId || !auxHiddenSharedIds.has(cloudId)) return displaySharedSelection;
+    if (localMainSharedOverrideId && !auxHiddenSharedIds.has(localMainSharedOverrideId) &&
+        sharedTabs.some((row) => row?.shared_tab_id === localMainSharedOverrideId)) {
+      return { ...displaySharedSelection, shared_tab_id: localMainSharedOverrideId };
+    }
+    return { ...displaySharedSelection, shared_tab_id: "" };
+  }, [displaySharedSelection, auxHiddenSharedIds, localMainSharedOverrideId, sharedTabs]);
+  const mainVisibleLiveTabs = useMemo(
+    () => (targetDeviceId === localDeviceId ? tabs.filter((t) => !(t?.id && auxPlacementForLocalId(t.id))) : tabs),
+    [tabs, targetDeviceId, localDeviceId, auxPlacementForLocalId],
+  );
+  const mainVisibleActiveId = activeId && !isLocalIdAuxHidden(activeId) ? activeId : null;
+  const activeTab = mainVisibleLiveTabs.find((t) => t.id === mainVisibleActiveId) || null;
   const activePendingSharedClaim = !!activeTab?.awaitingSharedClaim;
   const effectivePresentation = useMemo(
     () => resolveEffectivePresentation({
       activeInternalTab,
-      activeId,
+      activeId: mainVisibleActiveId,
       activeTab,
-      tabs,
-      sharedTabs,
-      sharedSelection: displaySharedSelection,
+      tabs: mainVisibleLiveTabs,
+      sharedTabs: sharedTabs.filter((row) => !auxHiddenSharedIds.has(String(row?.shared_tab_id || ""))),
+      sharedSelection: mainEffectiveDisplaySharedSelection,
       presentationSource,
       presentationSeq,
       dismissedFollowSeq,
@@ -1242,7 +1297,7 @@ function OrdinaryCobrowserPane({
       localDeviceId,
       homeUrl: HOME_URL,
     }),
-    [activeInternalTab, activeId, activeTab, tabs, sharedTabs, displaySharedSelection, presentationSource, presentationSeq, dismissedFollowSeq, sharedChoice, localDeviceId],
+    [activeInternalTab, mainVisibleActiveId, activeTab, mainVisibleLiveTabs, sharedTabs, auxHiddenSharedIds, mainEffectiveDisplaySharedSelection, presentationSource, presentationSeq, dismissedFollowSeq, sharedChoice, localDeviceId],
   );
   const followPresenting = effectivePresentation.followPresenting;
   const effectiveSharedSelectionId = effectivePresentation.effectiveSharedSelectionId;
@@ -2498,12 +2553,30 @@ function OrdinaryCobrowserPane({
       !consumedNewtabIds.has(t.globalId) && (closingTabs.has(t.globalId) || !justClosed.has(t.globalId)));
   }, [serverWindows, tabs, targetDeviceId, localDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs, localNewtabsReady, consumedNewtabIds]);
 
+  // Display-layer split: full `presentedSharedTabs`/`allTabs` preserve authoritative
+  // metadata (never deleting/unsharing), while `mainVisibleSharedTabs`/`mainVisibleAllTabs`
+  // hide aux-hosted local tabs in main window's UI rail without any placeholder.
+  const mainDisplayFilter = useMemo(
+    () => filterMainVisibleCobrowserTabs({
+      presentedSharedTabs,
+      allTabs,
+      liveTabs: tabs,
+      targetDeviceId,
+      localDeviceId,
+      placements: auxGlobalState?.placements || null,
+    }),
+    [presentedSharedTabs, allTabs, tabs, targetDeviceId, localDeviceId, auxGlobalState?.placements],
+  );
+  const mainVisibleSharedTabs = mainDisplayFilter.visibleSharedTabs;
+  const mainVisibleAllTabs = mainDisplayFilter.visibleLegacyTabs;
+  const hiddenAuxTabCount = mainDisplayFilter.hiddenAuxCount;
+
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
-  allTabsRef.current = allTabs;
+  allTabsRef.current = mainVisibleAllTabs;
   const baseRailKeys = useMemo(() => [
-    ...presentedSharedTabs.map((shared) => String(shared.presentationKey || shared.shared_tab_id || "")),
-    ...allTabs.map((tab) => String(tab.key || tab.globalId || "")),
-  ], [presentedSharedTabs, allTabs]);
+    ...mainVisibleSharedTabs.map((shared) => String(shared.presentationKey || shared.shared_tab_id || "")),
+    ...mainVisibleAllTabs.map((tab) => String(tab.key || tab.globalId || "")),
+  ], [mainVisibleSharedTabs, mainVisibleAllTabs]);
   const presentedRailKeys = baseRailKeys;
   const railOrder = new Map(presentedRailKeys.map((key, index) => [key, index]));
   sharedTabsRef.current = presentedSharedTabs.filter((row) => !row.optimistic);
@@ -2513,6 +2586,7 @@ function OrdinaryCobrowserPane({
       sharedTabs.length ||
       internalTabs.length ||
       openingPageRef.current ||
+      hiddenAuxTabCount > 0 ||
       allTabs.some((t) => !closedTombstonesRef.current.has(t.globalId)),
     );
   }
@@ -2520,8 +2594,8 @@ function OrdinaryCobrowserPane({
   // and legacy chips share one stable key order. The entries are presentation
   // only; only an explicit shared selection mutates collaborative selection.
   const visibleRail = [
-    ...presentedSharedTabs.map((shared) => ({ presentationKey: String(shared.presentationKey || shared.shared_tab_id || ""), globalId: `shared:${shared.shared_tab_id}`, sharedTabId: shared.shared_tab_id, shared })),
-    ...allTabs.map((tab) => ({ ...tab, presentationKey: String(tab.key || tab.globalId || "") })),
+    ...mainVisibleSharedTabs.map((shared) => ({ presentationKey: String(shared.presentationKey || shared.shared_tab_id || ""), globalId: `shared:${shared.shared_tab_id}`, sharedTabId: shared.shared_tab_id, shared })),
+    ...mainVisibleAllTabs.map((tab) => ({ ...tab, presentationKey: String(tab.key || tab.globalId || "") })),
   ].sort((a, b) => (railOrder.get(a.presentationKey) ?? Number.MAX_SAFE_INTEGER) - (railOrder.get(b.presentationKey) ?? Number.MAX_SAFE_INTEGER));
   const presentedTabOrder = JSON.stringify(allTabs.map(t => t.globalId));
   useEffect(() => {
@@ -2533,7 +2607,7 @@ function OrdinaryCobrowserPane({
 
   /** 右键命中的标签在**当前显示顺序**里的位置。「关闭左侧/右侧」只有相对这个顺序才有意义，
    *  所以必须现算，不能记在菜单 state 里 —— 菜单开着的时候顺序仍可能被轮询刷新改变。 */
-  const tabMenuIndex = tabMenu?.tab ? allTabs.findIndex((x) => x.globalId === tabMenu.tab.globalId) : -1;
+  const tabMenuIndex = tabMenu?.tab ? mainVisibleAllTabs.findIndex((x) => x.globalId === tabMenu.tab.globalId) : -1;
 
   /** 切设备后要落地激活的那个窗口。切设备是异步的（viewTargetOverride → routing → targetDeviceId），
    *  命令又必须按新的 isCross 分流，所以先挂起、等 targetDeviceId 真的变过去再发。 */
@@ -2596,11 +2670,7 @@ function OrdinaryCobrowserPane({
    *  分流，所以不能在这里直接发 —— 挂起，等 targetDeviceId 真的变过去（下面那个 effect）。 */
   const onTabClick = useCallback(
     (t) => {
-      const auxPlacement = t?.localId ? auxPlacementForLocalId(t.localId) : null;
-      if (auxPlacement && auxWorkspace?.focusWindow) {
-        void auxWorkspace.focusWindow(auxPlacement.hostWindowId).catch(() => {});
-        return;
-      }
+      setLocalMainSharedOverrideId("");
       setActiveInternalTabId(null);
       setSharedRestoreState(null);
       clearSharedRestoreTimer();
@@ -2704,13 +2774,13 @@ function OrdinaryCobrowserPane({
   useEffect(() => {
     const cb = onNavStateChangeRef.current;
     if (typeof cb !== "function") return;
-    const activeTab = allTabs.find((t) => t.isCurrentDevice && t.localId === activeId);
+    const activeTab = mainVisibleAllTabs.find((t) => t.isCurrentDevice && t.localId === mainVisibleActiveId);
     cb({
-      keys: [...allTabs.map((t) => t.globalId), ...internalTabs.map((t) => t.id)],
+      keys: [...mainVisibleAllTabs.map((t) => t.globalId), ...internalTabs.map((t) => t.id)],
       activeKey: activeInternalTab ? activeInternalTab.id : (activeTab ? activeTab.globalId : null),
       select: selectTabByGlobalId,
     });
-  }, [allTabs, internalTabs, activeInternalTab, activeId, selectTabByGlobalId]);
+  }, [mainVisibleAllTabs, internalTabs, activeInternalTab, mainVisibleActiveId, selectTabByGlobalId]);
 
   // ── 上次选中的那一格：记住 + 重启后复原 ──────────────────────────────────────
   //
@@ -2724,9 +2794,9 @@ function OrdinaryCobrowserPane({
   const activeTabKey = myGroupKey ? `${LS_KEYS.cobrowserActiveTabPrefix}${myGroupKey}` : "";
   useEffect(() => {
     if (!activeTabKey || isCross || stateReadyFor !== `${conversationId}:${targetDeviceId}`) return;
-    const cur = allTabs.find((t) => t.isCurrentDevice && t.live && t.localId === activeId);
+    const cur = mainVisibleAllTabs.find((t) => t.isCurrentDevice && t.live && t.localId === mainVisibleActiveId);
     if (cur) lsSet(activeTabKey, cur.globalId);
-  }, [activeTabKey, isCross, allTabs, activeId, stateReadyFor, conversationId, targetDeviceId]);
+  }, [activeTabKey, isCross, mainVisibleAllTabs, mainVisibleActiveId, stateReadyFor, conversationId, targetDeviceId]);
 
   // One local recovery path for ordinary pages AND newtabs. Wait for actual
   // readiness, not a cancellable 400ms timer; a failed bridge call is retryable.
@@ -2754,7 +2824,7 @@ function OrdinaryCobrowserPane({
       void refreshStateRef.current?.();
       return;
     }
-    const target = selectionRestoreTarget(allTabs.filter((t) => !t?.awaitingSharedClaim), activeId, String(lsGet(activeTabKey, "") || ""), justClosed);
+    const target = selectionRestoreTarget(mainVisibleAllTabs.filter((t) => !t?.awaitingSharedClaim), mainVisibleActiveId, String(lsGet(activeTabKey, "") || ""), justClosed);
     if (!target) return;
     const restoreEpoch = typeof conversationEpochRef === "object" && conversationEpochRef ? conversationEpochRef.current : 0;
     selectionRestoreRef.current = activeTabKey;
@@ -3249,6 +3319,7 @@ function OrdinaryCobrowserPane({
   const selectSharedTab = useCallback((shared) => {
     const capturedEpoch = conversationEpochRef.current;
     if (!shared?.shared_tab_id) return;
+    setLocalMainSharedOverrideId("");
     setActiveInternalTabId(null);
     setLegacyRestoringId("");
     const wasFollow = followPresenting;
@@ -3326,8 +3397,8 @@ function OrdinaryCobrowserPane({
     const effectEpoch = convEpoch;
     if (!paneActive) return;
     if (followPresenting) { setSharedChoice(null, effectEpoch); return; }
-    const activeSelectedId = displaySharedSelection.shared_tab_id;
-    const shared = sharedTabs.find((row) => row.shared_tab_id === activeSelectedId);
+    const activeSelectedId = mainEffectiveDisplaySharedSelection.shared_tab_id;
+    const shared = mainVisibleSharedTabs.find((row) => row.shared_tab_id === activeSelectedId);
     if (!shared) {
       appliedSharedSelectionRef.current = "";
       setSharedChoice(null, effectEpoch);
@@ -3506,9 +3577,125 @@ function OrdinaryCobrowserPane({
         }, effectEpoch);
       }
     }
-  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, displaySharedSelection.shared_tab_id,
+  }, [mainVisibleSharedTabs, sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision,
+      displaySharedSelection.shared_tab_id, mainEffectiveDisplaySharedSelection.shared_tab_id,
       paneActive, convEpoch, presentationApplyNonce, localDeviceId, localCanHostSharedTabs, isCross, crossDeviceId, tabs,
       switchPresentation, sendCmdTo, openSharedTabHere, followPresenting, clearSharedRestoreTimer, setSharedChoice, setSharedRestoreState]);
+
+  // When the active tab in main window is moved out to an auxiliary window, seamlessly
+  // switch local main presentation to a remaining main-visible tab (zero server mutation);
+  // when zero main-visible tabs remain, naturally collapse the empty pane locally without
+  // creating any "已移出" placeholder or mutating server layout.
+  const auxCollapsedForConvRef = useRef("");
+  const allLocalTabsHiddenInAux = Boolean(
+    hiddenAuxTabCount > 0 &&
+    mainVisibleSharedTabs.length === 0 &&
+    mainVisibleAllTabs.length === 0 &&
+    internalTabs.length === 0 &&
+    !hasPrivateTabs &&
+    !openingPageRef.current,
+  );
+  useEffect(() => {
+    if (!allLocalTabsHiddenInAux) {
+      auxCollapsedForConvRef.current = "";
+    }
+  }, [allLocalTabsHiddenInAux, conversationId]);
+  useEffect(() => {
+    if (isCross || hiddenAuxTabCount <= 0) return;
+    const activeLegacyHidden = Boolean(activeId && isLocalIdAuxHidden(activeId));
+    const activeSharedHidden = Boolean(
+      displaySharedSelection?.shared_tab_id &&
+      auxHiddenSharedIds.has(String(displaySharedSelection.shared_tab_id)) &&
+      (!localMainSharedOverrideId || auxHiddenSharedIds.has(localMainSharedOverrideId)),
+    );
+    const hasVisibleMainSelection = Boolean(
+      activeInternalTab ||
+      (selectedSharedTab && !auxHiddenSharedIds.has(String(selectedSharedTab.shared_tab_id || ""))) ||
+      (mainVisibleActiveId && mainVisibleAllTabs.some((t) => t.isCurrentDevice && t.localId === mainVisibleActiveId)),
+    );
+    if (!activeLegacyHidden && !activeSharedHidden && hasVisibleMainSelection) return;
+
+    const fallback = pickMainFallbackAfterAuxMove({
+      visibleSharedTabs: mainVisibleSharedTabs,
+      visibleLegacyTabs: mainVisibleAllTabs,
+      internalTabs,
+      liveTabs: mainVisibleLiveTabs,
+      localDeviceId,
+    });
+    if (fallback) {
+      if (fallback.kind === "shared" && fallback.sharedTabId) {
+        if (localMainSharedOverrideId !== fallback.sharedTabId) {
+          setLocalMainSharedOverrideId(fallback.sharedTabId);
+        }
+        return;
+      }
+      if (fallback.kind === "legacy" && fallback.localId) {
+        const epoch = conversationEpochRef.current;
+        setActiveId(fallback.localId, epoch);
+        if (fallback.tab?.live) {
+          void switchPresentation("tab.activate", {
+            id: fallback.localId,
+            url: fallback.tab.url,
+            title: fallback.tab.title,
+            ownerConversationId: fallback.tab.ownerConversationId,
+          });
+        }
+        return;
+      }
+      if (fallback.kind === "internal" && fallback.internalId) {
+        setActiveInternalTabId(fallback.internalId);
+        return;
+      }
+    }
+
+    if (!paneActive || !allLocalTabsHiddenInAux) return;
+    const collapseKey = `${conversationId}:${convEpoch}`;
+    if (auxCollapsedForConvRef.current === collapseKey) return;
+    const decision = decideEmptyMainPaneAfterAuxMove({
+      visibleSharedCount: mainVisibleSharedTabs.length,
+      visibleLegacyCount: mainVisibleAllTabs.length,
+      internalTabCount: internalTabs.length,
+      hasPrivateTabs,
+      openingPage: Boolean(openingPageRef.current),
+      hiddenAuxCount: hiddenAuxTabCount,
+      activeLayoutModes,
+    });
+    if (!decision.shouldCollapse) return;
+    auxCollapsedForConvRef.current = collapseKey;
+    if (typeof onLocalCollapseEmpty === "function") {
+      onLocalCollapseEmpty({ fallbackMode: decision.fallbackMode });
+    } else if (decision.collapseAction === "minimize-pane" && typeof onMinimizePane === "function") {
+      // Purely localStorage-backed collapse (ZERO server cowriter_layout mutation); keeps
+      // CobrowserPane mounted in retainedWorkspace so reclaiming a tab immediately restores it.
+      onMinimizePane();
+    }
+  }, [
+    isCross,
+    hiddenAuxTabCount,
+    activeId,
+    isLocalIdAuxHidden,
+    displaySharedSelection?.shared_tab_id,
+    auxHiddenSharedIds,
+    localMainSharedOverrideId,
+    activeInternalTab,
+    selectedSharedTab,
+    mainVisibleActiveId,
+    mainVisibleSharedTabs,
+    mainVisibleAllTabs,
+    internalTabs,
+    mainVisibleLiveTabs,
+    localDeviceId,
+    paneActive,
+    allLocalTabsHiddenInAux,
+    conversationId,
+    convEpoch,
+    hasPrivateTabs,
+    activeLayoutModes,
+    onLocalCollapseEmpty,
+    onMinimizePane,
+    setActiveId,
+    switchPresentation,
+  ]);
 
   // Bounded single-shot self-heal if native activeId drifts away from the
   // selected local shared entity after an activation settles (never loops).
@@ -4008,7 +4195,8 @@ function OrdinaryCobrowserPane({
     legacyRestoring: Boolean(legacyRestoringId),
     activeInternalTab: Boolean(activeInternalTab),
   });
-  const wantLocalNativeVisible = presentingLocalNativeView && !yieldLocalViewport;
+  const wantLocalNativeVisible = presentingLocalNativeView && !yieldLocalViewport && !allLocalTabsHiddenInAux &&
+    Boolean(selectedSharedLocalTab || mainVisibleActiveId);
   const localNativeVisibilityReason = presentingLocalNativeView && yieldLocalViewport ? `yield:${stillReason}` : "presence";
   useEffect(() => {
     if (!browser) return undefined;
@@ -4772,6 +4960,7 @@ function OrdinaryCobrowserPane({
   useEffect(() => {
     if (typeof onShowDocument !== "function") return undefined;
     return registerCobrowserShowDocHost(myGroupKey, {
+      isActive: () => Boolean(paneActiveRef.current),
       getRoots: () => showDocRootsRef.current || [],
       getDevices: () => showDocDevicesRef.current || [],
       getLocalDeviceId: () => localDeviceId,
@@ -5161,7 +5350,7 @@ function OrdinaryCobrowserPane({
               {/* v2 shared identities are one chip regardless of how many device
                   instances exist. They intentionally do not enter the v1
                   window-id list below during the migration. */}
-              {[...presentedSharedTabs.map((shared) => {
+              {[...mainVisibleSharedTabs.map((shared) => {
                 const local = (shared.instances || []).find((row) => row?.device_id === localDeviceId);
                 // The server owns the durable shared title; the live local
                 // instance is fresher during its initial navigation/title
@@ -5245,7 +5434,7 @@ function OrdinaryCobrowserPane({
                     · **虚线 + 降透明 = 还没加载**。＝我们确知它此刻没有活 session（只有当前正在
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */
-              ...allTabs.map((t, tabIndex) => {
+              ...mainVisibleAllTabs.map((t, tabIndex) => {
                 // ⌘⇧ 按住时的快捷键角标（⌘⇧+N 直达）。cobrowser 排在工作区扁平列表最后，
                 // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⇧←→ 走的步数天然一致。
                 // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
@@ -5277,8 +5466,7 @@ function OrdinaryCobrowserPane({
                   .filter(Boolean)
                   .join(" ");
                 const where = nearby ? "" : `运行在「${deviceNameOf(t.executorId)}」上（画面经中继）`;
-                const auxPlaced = t.localId ? auxPlacementForLocalId(t.localId) : null;
-                const state = auxPlaced ? "已在独立辅助窗口打开（点击聚焦，右键可收回主窗口）" : t.special === "newtab" && !localCanHostBrowser ? "本机浏览器执行端不可用" : sleeping ? "未加载，点击加载" : agentHere ? "Agent 正在用这个标签页，点一下过去看" : "";
+                const state = t.special === "newtab" && !localCanHostBrowser ? "本机浏览器执行端不可用" : sleeping ? "未加载，点击加载" : agentHere ? "Agent 正在用这个标签页，点一下过去看" : "";
                 return (
                   <CobrowserTabItem
                     key={t.key}
@@ -5811,22 +5999,6 @@ function OrdinaryCobrowserPane({
         ) : (
           <>
             <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />
-            {(() => {
-              const currentLocalId = selectedSharedLocalTab?.id || activeId || "";
-              const placed = currentLocalId ? auxPlacementForLocalId(currentLocalId) : null;
-              if (!placed || !auxWorkspace) return null;
-              return (
-                <div className="cobrowser-remote-empty" data-native-viewport-surface="aux-detached" role="status">
-                  <Globe size={22} strokeWidth={1.5} aria-hidden />
-                  <p>此标签页已在独立辅助窗口打开</p>
-                  <p className="cobrowser-remote-empty-hint">原页面会话与所属对话保持不变；可聚焦辅助窗口继续浏览，或无损收回主窗口。</p>
-                  <div className="cobrowser-shared-choice__actions">
-                    <button type="button" onClick={() => void auxWorkspace.focusWindow(placed.hostWindowId)}>聚焦辅助窗口</button>
-                    <button type="button" onClick={() => void auxWorkspace.reclaimItem({ kind: "cobrowser", itemId: currentLocalId, activateInMain: true })}>收回主窗口</button>
-                  </div>
-                </div>
-              );
-            })()}
             {/* 没有活标签：显示空态而不是自动开一个页面（UI 不创建资源）。
                 虚线标签＝服务端有记录但当前无活 session，点它就地恢复。 */}
             {selectedSharedTab && !selectedSharedLocalTab ? (() => {
@@ -6121,11 +6293,11 @@ function OrdinaryCobrowserPane({
                 type="button"
                 role="menuitem"
                 className="webpage-header-subtab-dropdown__item"
-                disabled={allTabs.length <= 1}
+                disabled={mainVisibleAllTabs.length <= 1}
                 onClick={() => {
                   const t = tabMenu.tab;
                   setTabMenu(null);
-                  void closeTabs(allTabs.filter((x) => x.globalId !== t.globalId && !(x.localId && auxPlacementForLocalId(x.localId))));
+                  void closeTabs(mainVisibleAllTabs.filter((x) => x.globalId !== t.globalId));
                 }}
               >
                 <XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭其他标签页
@@ -6134,10 +6306,10 @@ function OrdinaryCobrowserPane({
                 type="button"
                 role="menuitem"
                 className="webpage-header-subtab-dropdown__item"
-                disabled={tabMenuIndex < 0 || tabMenuIndex >= allTabs.length - 1}
+                disabled={tabMenuIndex < 0 || tabMenuIndex >= mainVisibleAllTabs.length - 1}
                 onClick={() => {
                   setTabMenu(null);
-                  void closeTabs(allTabs.slice(tabMenuIndex + 1).filter((x) => !(x.localId && auxPlacementForLocalId(x.localId))));
+                  void closeTabs(mainVisibleAllTabs.slice(tabMenuIndex + 1));
                 }}
               >
                 <ChevronRight size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭右侧标签页
@@ -6149,7 +6321,7 @@ function OrdinaryCobrowserPane({
                 disabled={tabMenuIndex <= 0}
                 onClick={() => {
                   setTabMenu(null);
-                  void closeTabs(allTabs.slice(0, Math.max(0, tabMenuIndex)).filter((x) => !(x.localId && auxPlacementForLocalId(x.localId))));
+                  void closeTabs(mainVisibleAllTabs.slice(0, Math.max(0, tabMenuIndex)));
                 }}
               >
                 <ChevronLeft size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭左侧标签页
@@ -6160,7 +6332,7 @@ function OrdinaryCobrowserPane({
                 className="webpage-header-subtab-dropdown__item"
                 onClick={() => {
                   setTabMenu(null);
-                  void closeTabs(allTabs.filter((x) => !(x.localId && auxPlacementForLocalId(x.localId))));
+                  void closeTabs(mainVisibleAllTabs);
                 }}
               >
                 <XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 全部关闭
