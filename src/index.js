@@ -54,6 +54,7 @@ import {
   getCobrowserShowDocHost,
   handleAuxPrepareShowDocument,
   handleAuxDeliverShowDocument,
+  scrubComposerDraftCoordinatorMemory,
 } from "./lib/cobrowserShowDocBridge.js";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
@@ -3234,10 +3235,11 @@ function App() {
       runStateRef.current.reset();
       setAwaitingUserBucket({ accountKey: "", value: EMPTY_AWAITING_USER });
       setSelectedProject(null);
-      // 登出清掉本机 K_user 与内存 K_agent / K_conv 缓存，避免下次登录/切账号前小锁误亮或跨用户串用密钥
+      // 登出清掉本机 K_user 与内存 K_agent / K_conv / 草稿冲突内存缓存（不未经核实删除本地持久化草稿）
       try { window.localStorage?.removeItem("flowuser_kUser"); } catch {}
       try { clearCachedKAgent(); } catch {}
       try { clearCachedKConv(); } catch {}
+      try { scrubComposerDraftCoordinatorMemory(); } catch {}
       setRuntimeControlError("");
       setConversationId("");
       setShowTokenUsageInChat(true);

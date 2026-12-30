@@ -9,9 +9,10 @@
 
 const showDocHostsByConv = new Map();
 const composerDraftHosts = new Set();
-const latestFlushedDraftByConv = new Map(); // cid -> { value, updatedAt }
-const conflictBackupByConv = new Map(); // cid -> { value, updatedAt, sourceLabel, preview, snapshotKey }
-const draftWriteChainByConv = new Map(); // cid -> Promise
+const latestFlushedDraftByConv = new Map(); // bucketKey -> { value, updatedAt }
+const conflictBackupsByConv = new Map(); // bucketKey -> Array<{ id, conversationId, accountScope, value, updatedAt, sourceLabel, preview, snapshotKey }>
+const backupMutationEpochByConv = new Map(); // bucketKey -> monotonic number
+const draftWriteChainByConv = new Map(); // bucketKey -> Promise
 let lastAllocatedDraftStamp = 0;
 
 const CONFLICT_BACKUP_DISK_PREFIX = "__conflict_backup__:";
@@ -21,14 +22,42 @@ function cleanConvKey(cid) {
   return String(cid == null ? "" : cid).trim();
 }
 
-export function getConflictBackupDiskKey(conversationId) {
+export function normalizeDraftAccountScope(accountScope) {
+  return String(accountScope == null ? "" : accountScope).trim();
+}
+
+function makeDraftBucketKey(conversationId, accountScope = "") {
+  const cid = cleanConvKey(conversationId);
+  if (!cid) return "";
+  const scope = normalizeDraftAccountScope(accountScope);
+  return scope ? `${scope}::${cid}` : cid;
+}
+
+export function getConflictBackupDiskKey(conversationId, accountScope = "") {
+  const cid = cleanConvKey(conversationId);
+  if (!cid) return "";
+  const scope = normalizeDraftAccountScope(accountScope);
+  return scope ? `${CONFLICT_BACKUP_DISK_PREFIX}${scope}:${cid}` : `${CONFLICT_BACKUP_DISK_PREFIX}${cid}`;
+}
+
+export function getLegacyConflictBackupDiskKey(conversationId) {
   const cid = cleanConvKey(conversationId);
   return cid ? `${CONFLICT_BACKUP_DISK_PREFIX}${cid}` : "";
 }
 
-function getConflictBackupLsKey(conversationId) {
+function getLegacyConflictBackupLsKey(conversationId) {
   const cid = cleanConvKey(conversationId);
   return cid ? `${CONFLICT_BACKUP_LS_PREFIX}${cid}` : "";
+}
+
+function getBackupEpoch(bucketKey) {
+  return backupMutationEpochByConv.get(bucketKey) || 0;
+}
+
+function bumpBackupEpoch(bucketKey) {
+  const next = getBackupEpoch(bucketKey) + 1;
+  backupMutationEpochByConv.set(bucketKey, next);
+  return next;
 }
 
 export function extractComposerDraftPreviewText(value, maxLen = 72) {
@@ -54,183 +83,495 @@ export function extractComposerDraftPreviewText(value, maxLen = 72) {
   return "";
 }
 
-/**
- * Per-conversation async serialization lock (R2-1).
- * Guarantees at most ONE disk write transaction is in flight for a given conversationId at a time,
- * eliminating out-of-order re-entrant flushes and false stale-timestamp conflicts.
- */
-export function runSerializedComposerDraftWrite(conversationId, taskFn) {
-  const cid = cleanConvKey(conversationId);
-  if (!cid || typeof taskFn !== "function") {
-    return Promise.resolve().then(() => (typeof taskFn === "function" ? taskFn() : undefined));
-  }
-  const prev = draftWriteChainByConv.get(cid) || Promise.resolve();
-  const next = prev.catch(() => {}).then(() => taskFn());
-  const tracked = next.finally(() => {
-    if (draftWriteChainByConv.get(cid) === tracked) {
-      draftWriteChainByConv.delete(cid);
-    }
-  });
-  draftWriteChainByConv.set(cid, tracked);
-  return next;
-}
-
-/**
- * Persist a recoverable conflict backup across unmount, dock close, project switch, and reload (R1).
- * Writes synchronously to in-memory map + localStorage mirror, and asynchronously to real disk
- * (`__conflict_backup__:${cid}` via standard `setComposerDraft`, compatible with BOTH new & old main).
- */
-export function stashComposerDraftConflictBackup({
-  conversationId,
-  value,
-  updatedAt = 0,
-  sourceLabel = "另一视图",
-  coreApi = null,
-} = {}) {
-  const cid = cleanConvKey(conversationId);
-  if (!cid || value == null) return null;
+function normalizeConflictBackupEntry(rawEntry, { conversationId, accountScope = "" } = {}) {
+  if (!rawEntry || typeof rawEntry !== "object") return null;
+  const val = Object.prototype.hasOwnProperty.call(rawEntry, "value") ? rawEntry.value : rawEntry;
+  if (val == null) return null;
   let snapshotKey = "";
   try {
-    snapshotKey = JSON.stringify(value);
+    snapshotKey = typeof rawEntry.snapshotKey === "string" && rawEntry.snapshotKey
+      ? rawEntry.snapshotKey
+      : JSON.stringify(val);
   } catch (_e) {
     return null;
   }
   if (!snapshotKey || snapshotKey === "null") return null;
-  const stamp = allocateComposerDraftTimestamp(Number(updatedAt) || 0);
-  const rec = {
-    conversationId: cid,
-    value,
+  const stamp = Number(rawEntry.updatedAt) || 0;
+  return {
+    id: typeof rawEntry.id === "string" && rawEntry.id ? rawEntry.id : `bk-${stamp || Date.now()}-${snapshotKey.length}`,
+    conversationId: cleanConvKey(conversationId || rawEntry.conversationId),
+    accountScope: normalizeDraftAccountScope(accountScope || rawEntry.accountScope),
+    value: val,
     updatedAt: stamp,
-    sourceLabel: String(sourceLabel || "另一视图"),
-    preview: extractComposerDraftPreviewText(value),
+    sourceLabel: String(rawEntry.sourceLabel || "另一视图"),
+    preview: String(rawEntry.preview || extractComposerDraftPreviewText(val)),
     snapshotKey,
   };
-  conflictBackupByConv.set(cid, rec);
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(getConflictBackupLsKey(cid), JSON.stringify(rec));
+}
+
+function parseConflictBackupEnvelope(raw, { conversationId, accountScope = "" } = {}) {
+  if (!raw) return [];
+  const scope = normalizeDraftAccountScope(accountScope);
+  if (raw && typeof raw === "object" && raw.conflictBackups === true && Array.isArray(raw.entries)) {
+    const rawScope = normalizeDraftAccountScope(raw.accountScope);
+    if (scope && rawScope && rawScope !== scope) return [];
+    const out = [];
+    for (const item of raw.entries) {
+      const norm = normalizeConflictBackupEntry(item, { conversationId, accountScope: scope || rawScope });
+      if (norm) out.push(norm);
     }
-  } catch (_e) {}
-  const diskKey = getConflictBackupDiskKey(cid);
-  if (diskKey && typeof coreApi?.setComposerDraft === "function") {
-    void Promise.resolve(coreApi.setComposerDraft(diskKey, value, stamp)).catch(() => {});
+    return out;
   }
+  const single = normalizeConflictBackupEntry(raw, { conversationId, accountScope: scope });
+  return single ? [single] : [];
+}
+
+/**
+ * Deduplicate conflict backup entries by `snapshotKey` WITHOUT truncating or evicting older entries.
+ */
+function mergeConflictBackupEntries(existingList, incomingList) {
+  const byKey = new Map();
+  for (const item of [...(Array.isArray(existingList) ? existingList : []), ...(Array.isArray(incomingList) ? incomingList : [])]) {
+    if (!item || typeof item.snapshotKey !== "string" || !item.snapshotKey || item.snapshotKey === "null") continue;
+    const prev = byKey.get(item.snapshotKey);
+    if (!prev || (Number(item.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) {
+      byKey.set(item.snapshotKey, item);
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+}
+
+function isWriteResultOk(res) {
+  return res === true || (Boolean(res) && typeof res === "object" && res.ok === true);
+}
+
+/**
+ * Verified disk write helper for conflict backup keys (P1-3 #1).
+ * Uses `setComposerDraftDetailed` when available (with `No handler registered` fallback to
+ * legacy boolean `setComposerDraft`), handles a single future-clock `stale-timestamp` retry,
+ * and NEVER swallows I/O or rejection failures.
+ */
+async function writeDiskKeyVerified(coreApi, diskKey, payloadValue, stamp) {
+  if (!diskKey) return { ok: false, reason: "draft-flush-failed" };
+  if (typeof coreApi?.setComposerDraftDetailed !== "function" && typeof coreApi?.setComposerDraft !== "function") {
+    return { ok: true, updatedAt: stamp };
+  }
+  const writeOnce = async (writeStamp) => {
+    if (typeof coreApi?.setComposerDraftDetailed === "function") {
+      try {
+        return await coreApi.setComposerDraftDetailed(diskKey, payloadValue, writeStamp);
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (/No handler registered/i.test(msg) && typeof coreApi?.setComposerDraft === "function") {
+          return await coreApi.setComposerDraft(diskKey, payloadValue, writeStamp);
+        }
+        throw err;
+      }
+    }
+    return await coreApi.setComposerDraft(diskKey, payloadValue, writeStamp);
+  };
+
+  let res;
+  try {
+    res = await writeOnce(stamp);
+  } catch (_e) {
+    return { ok: false, reason: "draft-flush-rejected" };
+  }
+  if (isWriteResultOk(res)) {
+    return { ok: true, updatedAt: stamp };
+  }
+  if (res && typeof res === "object" && res.reason === "stale-timestamp") {
+    const currentStamp = Number(res.currentStamp) || 0;
+    if (currentStamp > 0) {
+      const retryStamp = allocateComposerDraftTimestamp(Math.max(stamp, currentStamp));
+      try {
+        res = await writeOnce(retryStamp);
+      } catch (_e) {
+        return { ok: false, reason: "draft-flush-rejected" };
+      }
+      if (isWriteResultOk(res)) {
+        return { ok: true, updatedAt: retryStamp };
+      }
+    }
+  }
+  if (res && typeof res === "object" && res.reason === "io-error") {
+    return { ok: false, reason: "draft-io-error" };
+  }
+  if (res && typeof res === "object" && res.reason === "stale-timestamp") {
+    return { ok: false, reason: "draft-timestamp-conflict", currentStamp: Number(res.currentStamp) || 0 };
+  }
+  return { ok: false, reason: "draft-flush-failed" };
+}
+
+function notifyHostsBackupsChanged(conversationId, accountScope, entries) {
+  const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
+  const snapshot = Array.isArray(entries) ? entries.slice() : [];
   for (const host of composerDraftHosts) {
     if (!host) continue;
     try {
-      if (cleanConvKey(host.getConversationId?.()) === cid) {
-        host.onConflictBackupChanged?.(rec);
-      }
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
+      host.onConflictBackupsChanged?.(snapshot);
     } catch (_e) {}
   }
-  return rec;
 }
 
-export function getComposerDraftConflictBackup(conversationId) {
+/**
+ * Per-(accountScope, conversationId) async serialization lock (R2-1 + P1-3).
+ * Guarantees at most ONE disk write transaction (primary or conflict backup) is in flight
+ * for a given conversation at a time.
+ */
+export function runSerializedComposerDraftWrite(conversationId, taskFn, accountScope = "") {
+  const bucketKey = makeDraftBucketKey(conversationId, accountScope);
+  if (!bucketKey || typeof taskFn !== "function") {
+    return Promise.resolve().then(() => (typeof taskFn === "function" ? taskFn() : undefined));
+  }
+  const prev = draftWriteChainByConv.get(bucketKey) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => taskFn());
+  const tracked = next.finally(() => {
+    if (draftWriteChainByConv.get(bucketKey) === tracked) {
+      draftWriteChainByConv.delete(bucketKey);
+    }
+  });
+  draftWriteChainByConv.set(bucketKey, tracked);
+  return next;
+}
+
+/**
+ * Persist one or more conflicting drafts into the conversation's unlimited deduplicated
+ * disk backup list inside `composer-drafts.json` (P1-1 + P1-2 + P1-3 + P2-1).
+ *
+ * - Writes ZERO new plaintext to `localStorage`.
+ * - Preserves ALL existing deduplicated entries (NEVER truncates/evicts older drafts).
+ * - Runs inside `runSerializedComposerDraftWrite` (unless `alreadySerialized: true`),
+ *   verifies disk write result, and NEVER swallows I/O errors.
+ */
+export async function stashComposerDraftConflictBackups({
+  conversationId,
+  accountScope = "",
+  items = [],
+  coreApi = null,
+  alreadySerialized = false,
+} = {}) {
   const cid = cleanConvKey(conversationId);
-  if (!cid) return null;
-  const mem = conflictBackupByConv.get(cid);
-  if (mem) return mem;
-  try {
-    if (typeof localStorage !== "undefined") {
-      const raw = localStorage.getItem(getConflictBackupLsKey(cid));
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && parsed.value != null) {
-          const rec = {
-            conversationId: cid,
-            value: parsed.value,
-            updatedAt: Number(parsed.updatedAt) || 0,
-            sourceLabel: String(parsed.sourceLabel || "另一视图"),
-            preview: String(parsed.preview || extractComposerDraftPreviewText(parsed.value)),
-            snapshotKey: String(parsed.snapshotKey || JSON.stringify(parsed.value)),
-          };
-          conflictBackupByConv.set(cid, rec);
-          return rec;
+  const scope = normalizeDraftAccountScope(accountScope);
+  const bucketKey = makeDraftBucketKey(cid, scope);
+  if (!bucketKey) return { ok: true, entries: [] };
+
+  const incoming = [];
+  for (const rawItem of Array.isArray(items) ? items : []) {
+    if (!rawItem || rawItem.value == null) continue;
+    const stamp = allocateComposerDraftTimestamp(Number(rawItem.updatedAt) || 0);
+    const norm = normalizeConflictBackupEntry(
+      { ...rawItem, updatedAt: stamp, conversationId: cid, accountScope: scope },
+      { conversationId: cid, accountScope: scope },
+    );
+    if (norm) incoming.push(norm);
+  }
+  if (incoming.length === 0) {
+    return { ok: true, entries: getComposerDraftConflictBackups(cid, scope) };
+  }
+
+  const exec = async () => {
+    const diskKey = getConflictBackupDiskKey(cid, scope);
+    let diskExisting = [];
+    if (diskKey && typeof coreApi?.getComposerDraft === "function") {
+      try {
+        const rawDisk = await coreApi.getComposerDraft(diskKey);
+        diskExisting = parseConflictBackupEnvelope(rawDisk, { conversationId: cid, accountScope: scope });
+      } catch (_e) {}
+    }
+    const memExisting = conflictBackupsByConv.get(bucketKey) || [];
+    const merged = mergeConflictBackupEntries(mergeConflictBackupEntries(diskExisting, memExisting), incoming);
+    const writeStamp = allocateComposerDraftTimestamp();
+    const envelope = {
+      version: 2,
+      conflictBackups: true,
+      accountScope: scope,
+      entries: merged,
+    };
+    bumpBackupEpoch(bucketKey);
+    conflictBackupsByConv.set(bucketKey, merged);
+    notifyHostsBackupsChanged(cid, scope, merged);
+
+    const writeRes = await writeDiskKeyVerified(coreApi, diskKey, envelope, writeStamp);
+    if (!writeRes.ok) {
+      return { ok: false, reason: writeRes.reason || "draft-io-error", entries: merged };
+    }
+    return { ok: true, updatedAt: writeRes.updatedAt, entries: merged };
+  };
+
+  return alreadySerialized ? exec() : runSerializedComposerDraftWrite(cid, exec, scope);
+}
+
+export function stashComposerDraftConflictBackup({
+  conversationId,
+  accountScope = "",
+  value,
+  updatedAt = 0,
+  sourceLabel = "另一视图",
+  coreApi = null,
+  alreadySerialized = false,
+} = {}) {
+  return stashComposerDraftConflictBackups({
+    conversationId,
+    accountScope,
+    items: value != null ? [{ value, updatedAt, sourceLabel }] : [],
+    coreApi,
+    alreadySerialized,
+  });
+}
+
+export function getComposerDraftConflictBackups(conversationId, accountScope = "") {
+  const bucketKey = makeDraftBucketKey(conversationId, accountScope);
+  if (!bucketKey) return [];
+  const mem = conflictBackupsByConv.get(bucketKey);
+  return Array.isArray(mem) ? mem.slice() : [];
+}
+
+/**
+ * Load conflict backups for `(accountScope, conversationId)` from real disk (and read-only
+ * migration of any pre-existing legacy `localStorage` entry from older builds).
+ *
+ * - Guards against zombie resurrection via `backupMutationEpochByConv` (P1-3 #2).
+ * - NEVER deletes a legacy `localStorage` entry unless verified durable migration to
+ *   `composer-drafts.json` succeeded (user constraint).
+ */
+export async function loadComposerDraftConflictBackups(conversationId, coreApi = null, accountScope = "") {
+  const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
+  const bucketKey = makeDraftBucketKey(cid, scope);
+  if (!bucketKey) return { ok: true, entries: [] };
+
+  return runSerializedComposerDraftWrite(cid, async () => {
+    const startEpoch = getBackupEpoch(bucketKey);
+    const diskKey = getConflictBackupDiskKey(cid, scope);
+    const legacyDiskKey = getLegacyConflictBackupDiskKey(cid);
+    const collected = [...(conflictBackupsByConv.get(bucketKey) || [])];
+
+    if (typeof coreApi?.getComposerDraft === "function") {
+      if (diskKey) {
+        try {
+          const raw = await coreApi.getComposerDraft(diskKey);
+          collected.push(...parseConflictBackupEnvelope(raw, { conversationId: cid, accountScope: scope }));
+        } catch (_e) {}
+      }
+      if (legacyDiskKey && legacyDiskKey !== diskKey) {
+        try {
+          const rawLegacy = await coreApi.getComposerDraft(legacyDiskKey);
+          if (rawLegacy) {
+            const legacyRawScope =
+              rawLegacy && typeof rawLegacy === "object" ? normalizeDraftAccountScope(rawLegacy.accountScope) : "";
+            if (!legacyRawScope || !scope || legacyRawScope === scope) {
+              collected.push(...parseConflictBackupEnvelope(rawLegacy, { conversationId: cid, accountScope: scope }));
+            }
+          }
+        } catch (_e) {}
+      }
+    }
+
+    // Read-only check for pre-existing legacy localStorage backup from prior builds (NEVER write new localStorage!).
+    let legacyLsEntries = [];
+    const legacyLsKey = getLegacyConflictBackupLsKey(cid);
+    try {
+      if (legacyLsKey && typeof localStorage !== "undefined") {
+        const rawLs = localStorage.getItem(legacyLsKey);
+        if (rawLs) {
+          const parsed = JSON.parse(rawLs);
+          const parsedScope = parsed && typeof parsed === "object" ? normalizeDraftAccountScope(parsed.accountScope) : "";
+          if (!parsedScope || !scope || parsedScope === scope) {
+            legacyLsEntries = parseConflictBackupEnvelope(parsed, { conversationId: cid, accountScope: scope });
+            collected.push(...legacyLsEntries);
+          }
         }
       }
-    }
-  } catch (_e) {}
-  return null;
-}
+    } catch (_e) {}
 
-export async function loadComposerDraftConflictBackup(conversationId, coreApi = null) {
-  const cid = cleanConvKey(conversationId);
-  if (!cid) return null;
-  const existing = getComposerDraftConflictBackup(cid);
-  if (existing) return existing;
-  const diskKey = getConflictBackupDiskKey(cid);
-  if (!diskKey || typeof coreApi?.getComposerDraft !== "function") return null;
-  try {
-    const raw = await coreApi.getComposerDraft(diskKey);
-    if (!raw) return null;
-    const snapshotKey = JSON.stringify(raw);
-    if (!snapshotKey || snapshotKey === "null") return null;
-    const rec = {
-      conversationId: cid,
-      value: raw,
-      updatedAt: 0,
-      sourceLabel: "另一视图",
-      preview: extractComposerDraftPreviewText(raw),
-      snapshotKey,
+    if (getBackupEpoch(bucketKey) !== startEpoch) {
+      return { ok: true, entries: getComposerDraftConflictBackups(cid, scope) };
+    }
+
+    const merged = mergeConflictBackupEntries([], collected);
+    let migrationWriteFailed = false;
+    if (legacyLsEntries.length > 0 && merged.length > 0) {
+      const envelope = {
+        version: 2,
+        conflictBackups: true,
+        accountScope: scope,
+        entries: merged,
+      };
+      const writeRes = await writeDiskKeyVerified(coreApi, diskKey, envelope, allocateComposerDraftTimestamp());
+      if (writeRes.ok) {
+        try {
+          if (typeof localStorage !== "undefined") localStorage.removeItem(legacyLsKey);
+        } catch (_e) {}
+      } else {
+        migrationWriteFailed = true;
+      }
+    }
+
+    if (getBackupEpoch(bucketKey) !== startEpoch) {
+      return { ok: true, entries: getComposerDraftConflictBackups(cid, scope) };
+    }
+
+    if (merged.length > 0) {
+      conflictBackupsByConv.set(bucketKey, merged);
+    } else {
+      conflictBackupsByConv.delete(bucketKey);
+    }
+    notifyHostsBackupsChanged(cid, scope, merged);
+    return {
+      ok: !migrationWriteFailed,
+      reason: migrationWriteFailed ? "draft-io-error" : undefined,
+      entries: merged,
     };
-    conflictBackupByConv.set(cid, rec);
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(getConflictBackupLsKey(cid), JSON.stringify(rec));
-      }
-    } catch (_e) {}
-    return rec;
-  } catch (_e) {
-    return null;
-  }
+  }, scope);
 }
 
-export function clearComposerDraftConflictBackup(conversationId, coreApi = null) {
+/**
+ * Remove specific `snapshotKeys` (or ALL entries when `snapshotKeys == null`) from a conversation's
+ * conflict backup list.
+ *
+ * - Runs inside `runSerializedComposerDraftWrite` and verifies disk write/clear result (P1-3 #1).
+ * - NEVER clears in-memory entries or legacy localStorage if disk write fails.
+ */
+export async function removeComposerDraftConflictBackups({
+  conversationId,
+  accountScope = "",
+  snapshotKeys = null,
+  coreApi = null,
+  alreadySerialized = false,
+} = {}) {
   const cid = cleanConvKey(conversationId);
-  if (!cid) return;
-  conflictBackupByConv.delete(cid);
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.removeItem(getConflictBackupLsKey(cid));
+  const scope = normalizeDraftAccountScope(accountScope);
+  const bucketKey = makeDraftBucketKey(cid, scope);
+  if (!bucketKey) return { ok: true, entries: [] };
+
+  const exec = async () => {
+    const diskKey = getConflictBackupDiskKey(cid, scope);
+    const legacyDiskKey = getLegacyConflictBackupDiskKey(cid);
+    const current = conflictBackupsByConv.get(bucketKey) || [];
+    const removeAll = snapshotKeys == null;
+    const keySet = removeAll ? null : new Set(Array.from(snapshotKeys).filter(Boolean));
+    const remaining = removeAll ? [] : current.filter((item) => !keySet.has(item.snapshotKey));
+
+    const writeStamp = allocateComposerDraftTimestamp();
+    const nextPayload = remaining.length > 0
+      ? { version: 2, conflictBackups: true, accountScope: scope, entries: remaining }
+      : null;
+
+    const writeRes = await writeDiskKeyVerified(coreApi, diskKey, nextPayload, writeStamp);
+    if (!writeRes.ok) {
+      return { ok: false, reason: writeRes.reason || "draft-io-error", entries: current };
     }
-  } catch (_e) {}
-  const diskKey = getConflictBackupDiskKey(cid);
-  if (diskKey && typeof coreApi?.setComposerDraft === "function") {
-    const stamp = allocateComposerDraftTimestamp();
-    void Promise.resolve(coreApi.setComposerDraft(diskKey, null, stamp)).catch(() => {});
+    if (remaining.length === 0 && legacyDiskKey && legacyDiskKey !== diskKey && typeof coreApi?.getComposerDraft === "function") {
+      try {
+        const legacyRaw = await coreApi.getComposerDraft(legacyDiskKey);
+        if (legacyRaw) {
+          const legacyClearRes = await writeDiskKeyVerified(coreApi, legacyDiskKey, null, allocateComposerDraftTimestamp());
+          if (!legacyClearRes.ok) {
+            return { ok: false, reason: legacyClearRes.reason || "draft-io-error", entries: current };
+          }
+        }
+      } catch (_e) {}
+    }
+
+    if (remaining.length === 0) {
+      const legacyLsKey = getLegacyConflictBackupLsKey(cid);
+      try {
+        if (legacyLsKey && typeof localStorage !== "undefined") {
+          const rawLs = localStorage.getItem(legacyLsKey);
+          if (rawLs) {
+            const parsed = JSON.parse(rawLs);
+            const parsedScope = parsed && typeof parsed === "object" ? normalizeDraftAccountScope(parsed.accountScope) : "";
+            if (!parsedScope || !scope || parsedScope === scope) {
+              localStorage.removeItem(legacyLsKey);
+            }
+          }
+        }
+      } catch (_e) {}
+    }
+
+    bumpBackupEpoch(bucketKey);
+    if (remaining.length > 0) {
+      conflictBackupsByConv.set(bucketKey, remaining);
+    } else {
+      conflictBackupsByConv.delete(bucketKey);
+    }
+    notifyHostsBackupsChanged(cid, scope, remaining);
+    return { ok: true, entries: remaining };
+  };
+
+  return alreadySerialized ? exec() : runSerializedComposerDraftWrite(cid, exec, scope);
+}
+
+export function clearComposerDraftConflictBackup(conversationId, coreApi = null, accountScope = "") {
+  return removeComposerDraftConflictBackups({
+    conversationId,
+    accountScope,
+    snapshotKeys: null,
+    coreApi,
+  });
+}
+
+/**
+ * Scrubs in-memory coordinator state on lock or logout (P2-1).
+ * NEVER blindly deletes unverified pre-existing `localStorage` entries or `composer-drafts.json` files.
+ */
+export function scrubComposerDraftCoordinatorMemory(accountScope = "") {
+  const scope = normalizeDraftAccountScope(accountScope);
+  if (!scope) {
+    for (const bucketKey of conflictBackupsByConv.keys()) bumpBackupEpoch(bucketKey);
+    for (const bucketKey of backupMutationEpochByConv.keys()) bumpBackupEpoch(bucketKey);
+    conflictBackupsByConv.clear();
+    latestFlushedDraftByConv.clear();
+    return;
   }
-  for (const host of composerDraftHosts) {
-    if (!host) continue;
-    try {
-      if (cleanConvKey(host.getConversationId?.()) === cid) {
-        host.onConflictBackupChanged?.(null);
-      }
-    } catch (_e) {}
+  const prefix = `${scope}::`;
+  for (const key of Array.from(conflictBackupsByConv.keys())) {
+    if (key.startsWith(prefix)) {
+      bumpBackupEpoch(key);
+      conflictBackupsByConv.delete(key);
+    }
+  }
+  for (const key of Array.from(latestFlushedDraftByConv.keys())) {
+    if (key.startsWith(prefix)) {
+      latestFlushedDraftByConv.delete(key);
+    }
+  }
+  for (const key of Array.from(backupMutationEpochByConv.keys())) {
+    if (key.startsWith(prefix)) {
+      bumpBackupEpoch(key);
+    }
   }
 }
 
-export function hasComposingSiblingForConversation(conversationId, sourceToken) {
+export function hasComposingSiblingForConversation(conversationId, sourceToken, accountScope = "") {
   const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
   if (!cid) return false;
   for (const host of composerDraftHosts) {
     if (!host || (sourceToken && host.token === sourceToken)) continue;
     try {
-      if (cleanConvKey(host.getConversationId?.()) === cid && host.isComposing?.()) {
-        return true;
-      }
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
+      if (host.isComposing?.()) return true;
     } catch (_e) {}
   }
   return false;
 }
 
-export function getConflictingSiblingDraft(conversationId, sourceToken, currentSnapshotKey) {
+export function getConflictingSiblingDrafts(conversationId, sourceToken, currentSnapshotKey, accountScope = "") {
   const cid = cleanConvKey(conversationId);
-  if (!cid) return null;
+  const scope = normalizeDraftAccountScope(accountScope);
+  if (!cid) return [];
+  const results = [];
   for (const host of composerDraftHosts) {
     if (!host || (sourceToken && host.token === sourceToken)) continue;
     try {
       if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
       if (!host.hasDirtyDraft?.()) continue;
       const peerKey = typeof host.getDraftSnapshotKey === "function" ? host.getDraftSnapshotKey() : undefined;
       if (typeof currentSnapshotKey === "string" && typeof peerKey === "string" && peerKey === currentSnapshotKey) {
@@ -238,28 +579,34 @@ export function getConflictingSiblingDraft(conversationId, sourceToken, currentS
       }
       const value = typeof host.getDraftValue === "function" ? host.getDraftValue() : null;
       if (value != null) {
-        return {
+        results.push({
           value,
+          snapshotKey: typeof peerKey === "string" ? peerKey : JSON.stringify(value),
           preview: extractComposerDraftPreviewText(value),
           sourceLabel: String(host.getSourceLabel?.() || "另一视图"),
           updatedAt: Number(host.getDraftChangedAt?.()) || 0,
           fromBackup: false,
-        };
+        });
       }
     } catch (_e) {}
   }
-  return null;
+  return results;
 }
 
-export function hasAnyDirtySiblingForConversation(conversationId, sourceToken) {
+export function getConflictingSiblingDraft(conversationId, sourceToken, currentSnapshotKey, accountScope = "") {
+  return getConflictingSiblingDrafts(conversationId, sourceToken, currentSnapshotKey, accountScope)[0] || null;
+}
+
+export function hasAnyDirtySiblingForConversation(conversationId, sourceToken, accountScope = "") {
   const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
   if (!cid) return false;
   for (const host of composerDraftHosts) {
     if (!host || (sourceToken && host.token === sourceToken)) continue;
     try {
-      if (cleanConvKey(host.getConversationId?.()) === cid && (host.hasDirtyDraft?.() || host.isComposing?.())) {
-        return true;
-      }
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
+      if (host.hasDirtyDraft?.() || host.isComposing?.()) return true;
     } catch (_e) {}
   }
   return false;
@@ -302,24 +649,28 @@ export function registerComposerDraftHost(host) {
 
 export function recordFlushedComposerDraft({
   conversationId,
+  accountScope = "",
   value,
   updatedAt,
   sourceInstance = null,
   forceAdopt = false,
 } = {}) {
-  const key = cleanConvKey(conversationId);
+  const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
+  const bucketKey = makeDraftBucketKey(cid, scope);
   const stamp = Number(updatedAt) || 0;
-  if (!key || stamp <= 0) return;
+  if (!bucketKey || stamp <= 0) return;
   if (stamp > lastAllocatedDraftStamp) lastAllocatedDraftStamp = stamp;
-  const prev = latestFlushedDraftByConv.get(key);
+  const prev = latestFlushedDraftByConv.get(bucketKey);
   if (prev && stamp <= prev.updatedAt) return;
-  latestFlushedDraftByConv.set(key, { value: value ?? null, updatedAt: stamp });
+  latestFlushedDraftByConv.set(bucketKey, { value: value ?? null, updatedAt: stamp });
   for (const host of composerDraftHosts) {
     if (!host || (sourceInstance && host.token === sourceInstance)) continue;
     try {
-      if (cleanConvKey(host.getConversationId?.()) === key) {
-        host.syncFromPeer?.({ value: value ?? null, updatedAt: stamp, forceAdopt: Boolean(forceAdopt) });
-      }
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      const hostScope = normalizeDraftAccountScope(host.getAccountScope?.());
+      if (scope && hostScope && hostScope !== scope) continue;
+      host.syncFromPeer?.({ value: value ?? null, updatedAt: stamp, forceAdopt: Boolean(forceAdopt) });
     } catch (_e) {}
   }
 }
@@ -330,7 +681,7 @@ export function recordFlushedComposerDraft({
 export function formatComposerDraftErrorNotice(reason) {
   switch (reason) {
     case "draft-conflict":
-      return "同一对话在多个视图存在不同的未保存草稿，已暂停自动覆盖并保留两份内容";
+      return "同一对话存在多份不同的未保存草稿，已立即备份并保留全部内容";
     case "draft-io-error":
       return "草稿写入磁盘失败，当前内容已保留在输入框中，请稍后重试";
     case "draft-timestamp-conflict":
@@ -357,8 +708,9 @@ export function formatComposerDraftErrorNotice(reason) {
  * (`imePaused: true`), so typing Chinese in one view never pops a false conflict banner
  * or kills auto-save timers.
  */
-export function inspectComposerDraftConflict(conversationId, sourceToken, currentSnapshotKey) {
+export function inspectComposerDraftConflict(conversationId, sourceToken, currentSnapshotKey, accountScope = "") {
   const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
   if (!cid) return { conflict: false, imePaused: false, reason: null, conflictingHosts: [] };
   const conflictingHosts = [];
   let imePaused = false;
@@ -366,6 +718,7 @@ export function inspectComposerDraftConflict(conversationId, sourceToken, curren
     if (!host || (sourceToken && host.token === sourceToken)) continue;
     try {
       if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
       if (host.isComposing?.()) {
         imePaused = true;
         continue;
@@ -404,39 +757,41 @@ export function inspectComposerDraftConflict(conversationId, sourceToken, curren
 }
 
 /**
- * Notify all mounted panels for `conversationId` about a draft conflict so every instance
+ * Notify all mounted panels for `(accountScope, conversationId)` about a draft conflict so every instance
  * cancels pending auto-debounce timers and displays an explicit non-blocking warning (B1 + M1).
  */
-export function notifyComposerDraftConflict(conversationId, reason = "draft-conflict") {
+export function notifyComposerDraftConflict(conversationId, reason = "draft-conflict", accountScope = "") {
   const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
   if (!cid) return;
   for (const host of composerDraftHosts) {
     if (!host) continue;
     try {
-      if (cleanConvKey(host.getConversationId?.()) === cid) {
-        host.onDraftConflict?.(reason);
-      }
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
+      host.onDraftConflict?.(reason);
     } catch (_e) {}
   }
 }
 
-export function clearComposerDraftConflictForConversation(conversationId) {
+export function clearComposerDraftConflictForConversation(conversationId, accountScope = "") {
   const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
   if (!cid) return;
   for (const host of composerDraftHosts) {
     if (!host) continue;
     try {
-      if (cleanConvKey(host.getConversationId?.()) === cid) {
-        host.clearDraftNotice?.();
-      }
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (normalizeDraftAccountScope(host.getAccountScope?.()) !== scope) continue;
+      host.clearDraftNotice?.();
     } catch (_e) {}
   }
 }
 
-export function getLatestFlushedComposerDraft(conversationId) {
-  const key = cleanConvKey(conversationId);
-  if (!key) return null;
-  return latestFlushedDraftByConv.get(key) || null;
+export function getLatestFlushedComposerDraft(conversationId, accountScope = "") {
+  const bucketKey = makeDraftBucketKey(conversationId, accountScope);
+  if (!bucketKey) return null;
+  return latestFlushedDraftByConv.get(bucketKey) || null;
 }
 
 export function hasActiveImeComposition() {
@@ -480,31 +835,33 @@ export async function flushAllPendingComposerDrafts() {
       };
     }
 
-    const byConv = new Map();
+    const byBucket = new Map();
     const ungrouped = [];
     for (const host of hosts) {
       if (!host || typeof host.flush !== "function") continue;
       const cid = cleanConvKey(host.getConversationId?.());
-      if (!cid) {
+      const scope = normalizeDraftAccountScope(host.getAccountScope?.());
+      const bucketKey = makeDraftBucketKey(cid, scope);
+      if (!bucketKey) {
         ungrouped.push(host);
         continue;
       }
-      let list = byConv.get(cid);
-      if (!list) {
-        list = [];
-        byConv.set(cid, list);
+      let entry = byBucket.get(bucketKey);
+      if (!entry) {
+        entry = { cid, scope, list: [] };
+        byBucket.set(bucketKey, entry);
       }
-      list.push(host);
+      entry.list.push(host);
     }
 
-    const conflictCids = [];
+    const conflictBuckets = [];
     const flushPlans = []; // { cid, winner, identicalSiblings }
 
     for (const host of ungrouped) {
       flushPlans.push({ cid: "", winner: host, identicalSiblings: [] });
     }
 
-    for (const [cid, group] of byConv.entries()) {
+    for (const { cid, scope, list: group } of byBucket.values()) {
       const dirtyHosts = group.filter((host) => {
         if (typeof host.hasDirtyDraft !== "function") return true;
         try {
@@ -519,9 +876,10 @@ export async function flushAllPendingComposerDrafts() {
         continue;
       }
 
-      // Multiple instances of the SAME conversation are simultaneously dirty!
+      // Multiple instances of the SAME (accountScope, conversationId) are simultaneously dirty!
       // Only deduplicate when ALL dirty instances hold the exact same canonical draft snapshot;
-      // if two dirty instances hold DIFFERENT edits, abort safely without discarding either draft.
+      // if two dirty instances hold DIFFERENT edits, persist ALL conflicting copies immediately
+      // and abort safely without discarding either draft.
       let allIdentical = true;
       let firstKey = undefined;
       for (const host of dirtyHosts) {
@@ -544,7 +902,7 @@ export async function flushAllPendingComposerDrafts() {
       }
 
       if (!allIdentical) {
-        conflictCids.push(cid);
+        conflictBuckets.push({ cid, scope, dirtyHosts });
         continue;
       }
 
@@ -573,14 +931,41 @@ export async function flushAllPendingComposerDrafts() {
       });
     }
 
-    if (conflictCids.length > 0) {
-      for (const cid of conflictCids) {
-        notifyComposerDraftConflict(cid, "draft-conflict");
+    if (conflictBuckets.length > 0) {
+      // P1-1: Persist ALL conflicting copies to real disk immediately (crash-safe!)
+      for (const { cid, scope, dirtyHosts } of conflictBuckets) {
+        const coreApi = dirtyHosts.map((h) => h.getCoreApi?.()).find(Boolean) || null;
+        const items = dirtyHosts
+          .map((h) => {
+            try {
+              const value = typeof h.getDraftValue === "function" ? h.getDraftValue() : null;
+              if (value == null) return null;
+              return {
+                value,
+                updatedAt: Number(h.getDraftChangedAt?.()) || 0,
+                sourceLabel: String(h.getSourceLabel?.() || "另一视图"),
+              };
+            } catch (_e) {
+              return null;
+            }
+          })
+          .filter(Boolean);
+        if (items.length > 0) {
+          const stashRes = await stashComposerDraftConflictBackups({
+            conversationId: cid,
+            accountScope: scope,
+            items,
+            coreApi,
+          });
+          notifyComposerDraftConflict(cid, stashRes.ok ? "draft-conflict" : stashRes.reason || "draft-io-error", scope);
+        } else {
+          notifyComposerDraftConflict(cid, "draft-conflict", scope);
+        }
       }
       return {
         ok: false,
         reason: "draft-conflict",
-        failedConversationIds: conflictCids,
+        failedConversationIds: conflictBuckets.map((b) => b.cid),
       };
     }
 
@@ -668,19 +1053,10 @@ export function isUserActivelyEditingInMain() {
 
 export function resetComposerDraftCoordinatorForTests() {
   latestFlushedDraftByConv.clear();
-  conflictBackupByConv.clear();
+  conflictBackupsByConv.clear();
+  backupMutationEpochByConv.clear();
   draftWriteChainByConv.clear();
   lastAllocatedDraftStamp = 0;
-  try {
-    if (typeof localStorage !== "undefined") {
-      const toRemove = [];
-      for (let i = 0; i < localStorage.length; i += 1) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith(CONFLICT_BACKUP_LS_PREFIX)) toRemove.push(k);
-      }
-      for (const k of toRemove) localStorage.removeItem(k);
-    }
-  } catch (_e) {}
 }
 
 export function registerCobrowserShowDocHost(conversationId, host) {
