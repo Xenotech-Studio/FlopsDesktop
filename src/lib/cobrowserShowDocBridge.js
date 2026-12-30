@@ -8,9 +8,101 @@
  */
 
 const showDocHostsByConv = new Map();
+const composerDraftHosts = new Set();
+const latestFlushedDraftByConv = new Map(); // cid -> { value, updatedAt }
 
 function cleanConvKey(cid) {
   return String(cid == null ? "" : cid).trim();
+}
+
+export function registerComposerDraftHost(host) {
+  if (!host || typeof host !== "object") return () => {};
+  composerDraftHosts.add(host);
+  return () => {
+    composerDraftHosts.delete(host);
+  };
+}
+
+export function recordFlushedComposerDraft({
+  conversationId,
+  value,
+  updatedAt,
+  sourceInstance = null,
+} = {}) {
+  const key = cleanConvKey(conversationId);
+  const stamp = Number(updatedAt) || 0;
+  if (!key || stamp <= 0) return;
+  const prev = latestFlushedDraftByConv.get(key);
+  if (prev && stamp < prev.updatedAt) return;
+  latestFlushedDraftByConv.set(key, { value: value ?? null, updatedAt: stamp });
+  for (const host of composerDraftHosts) {
+    if (!host || (sourceInstance && host.token === sourceInstance)) continue;
+    try {
+      if (cleanConvKey(host.getConversationId?.()) === key) {
+        host.syncFromPeer?.({ value: value ?? null, updatedAt: stamp });
+      }
+    } catch (_e) {}
+  }
+}
+
+export function getLatestFlushedComposerDraft(conversationId) {
+  const key = cleanConvKey(conversationId);
+  if (!key) return null;
+  return latestFlushedDraftByConv.get(key) || null;
+}
+
+export async function flushAllPendingComposerDrafts() {
+  const tasks = [];
+  for (const host of Array.from(composerDraftHosts)) {
+    if (!host || typeof host.flush !== "function") continue;
+    try {
+      const p = host.flush();
+      if (p && typeof p.then === "function") tasks.push(p);
+    } catch (_e) {}
+  }
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+}
+
+function isEditableDomElement(el) {
+  if (!el || typeof el !== "object") return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const t = String(el.type || "text").toLowerCase();
+    return !["button", "submit", "reset", "checkbox", "radio", "file", "range", "color"].includes(t);
+  }
+  if (el.isContentEditable) return true;
+  try {
+    if (typeof el.getAttribute === "function" && el.getAttribute("contenteditable") === "true") return true;
+    if (typeof el.closest === "function" && el.closest('[contenteditable="true"]')) return true;
+  } catch (_e) {}
+  return false;
+}
+
+/**
+ * Returns true if the user is actively typing or IME-composing inside the main window right now.
+ * Used to prevent unconfirmed permanent-grant webpage scripts from yanking focus/unmounting
+ * ProjectChatDock mid-keystroke without altering permanent grant semantics when idle or visible.
+ */
+export function isUserActivelyEditingInMain() {
+  for (const host of composerDraftHosts) {
+    try {
+      if (host?.isComposing?.()) return true;
+    } catch (_e) {}
+  }
+  if (typeof document === "undefined") return false;
+  let focused = false;
+  try {
+    focused = typeof document.hasFocus === "function" ? Boolean(document.hasFocus()) : false;
+  } catch (_e) {}
+  if (!focused) return false;
+  return isEditableDomElement(document.activeElement);
+}
+
+export function resetComposerDraftCoordinatorForTests() {
+  latestFlushedDraftByConv.clear();
 }
 
 export function registerCobrowserShowDocHost(conversationId, host) {
@@ -136,6 +228,18 @@ export async function handleAuxDeliverShowDocument({
   let visible = isShowDocHostVisibleAndInteractive(host);
 
   if ((!host || !visible) && typeof revealConversation === "function") {
+    // Permanent-grant scripts (`autoGranted`) must NEVER silently yank the user away from an
+    // active typing/IME session in the main window (e.g. typing inside ProjectChatDock or another
+    // conversation). When the user is not actively typing in main (e.g. focused in the aux window
+    // clicking on the webpage, or explicitly clicked "打开" on the confirmation card), flush & await
+    // every pending debounced composer draft BEFORE switching/unmounting so zero input is lost.
+    const isUnconfirmedAutoGrant =
+      payload?.autoGranted === true || (payload?.autoGranted === undefined && payload?.expose === true);
+    if (isUnconfirmedAutoGrant && isUserActivelyEditingInMain()) {
+      return { success: false, reason: "conversation-inactive" };
+    }
+    await flushAllPendingComposerDrafts();
+
     let revealAllowed = true;
     try {
       const res = await revealConversation(cid);

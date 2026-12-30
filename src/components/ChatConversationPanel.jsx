@@ -152,7 +152,13 @@ import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootMod
 // core CocoderPane 不再自 import 左区模式胶囊（宿主 chrome，含全部 sidebar 模式），由宿主注入。
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
-import { registerCobrowserShowDocHost, resolveCobrowserShowDocPath } from "../lib/cobrowserShowDocBridge.js";
+import {
+  registerCobrowserShowDocHost,
+  resolveCobrowserShowDocPath,
+  registerComposerDraftHost,
+  recordFlushedComposerDraft,
+  getLatestFlushedComposerDraft,
+} from "../lib/cobrowserShowDocBridge.js";
 import {
   formatCocoderOpenErrorMessage,
   isUnknownStatToolError,
@@ -1462,9 +1468,12 @@ function ChatConversationPanel({
   const latestComposerDocumentRef = useRef([{ type: "paragraph", children: [{ text: "" }] }]);
   const pendingAttachmentsForDraftRef = useRef([]);
   const draftChangedAtRef = useRef(0);
+  const lastFlushedDraftAtRef = useRef(0);
   const draftWriteTimerRef = useRef(null);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
+  const composerIsComposingRef = useRef(false);
+  const draftHostTokenRef = useRef(Symbol("draft-host"));
   const protectedRecommendationDraftRef = useRef(false);
   const {
     dictationState,
@@ -1506,7 +1515,7 @@ function ChatConversationPanel({
     });
   }, [resumeAccount]);
 
-  /** 防抖结束、切对话或卸载时，再整理并写入最新的编辑器内容。 */
+  /** 防抖结束、切对话、跨视图切换前或卸载时，整理并写入最新的编辑器内容，返回落盘 Promise 并同步同会话兄弟实例。 */
   const flushComposerDraft = useCallback((empty = false) => {
     if (draftWriteTimerRef.current) {
       window.clearTimeout(draftWriteTimerRef.current);
@@ -1514,14 +1523,23 @@ function ChatConversationPanel({
     }
     if (!panelId || !draftPersistEnabledRef.current || !draftChangedAtRef.current ||
         protectedRecommendationDraftRef.current ||
-        shouldSuppressDraftPersistForContinuation(draftContinuationRef.current)) return;
+        shouldSuppressDraftPersistForContinuation(draftContinuationRef.current)) return Promise.resolve();
+    const stamp = draftChangedAtRef.current || Date.now();
+    if (!empty && stamp <= lastFlushedDraftAtRef.current) return Promise.resolve();
+    lastFlushedDraftAtRef.current = stamp;
     const draft = empty ? null : createComposerDraft({
       document: latestComposerDocumentRef.current,
       refs: Array.from(refDataByKeyRef.current.values()),
       attachments: pendingAttachmentsForDraftRef.current,
     });
     const value = isComposerDraftEmpty(draft) ? null : draft;
-    coreApi?.setComposerDraft?.(panelId, value, draftChangedAtRef.current || Date.now()).catch(() => {});
+    recordFlushedComposerDraft({
+      conversationId: panelId,
+      value,
+      updatedAt: stamp,
+      sourceInstance: draftHostTokenRef.current,
+    });
+    return Promise.resolve(coreApi?.setComposerDraft?.(panelId, value, stamp)).catch(() => {});
   }, [panelId, coreApi]);
 
   const scheduleComposerDraft = useCallback(() => {
@@ -1590,6 +1608,7 @@ function ChatConversationPanel({
       }
       const isPlain = !snap.pendingRefCount && !snap.refKeys?.length && !snap.skillSlug;
       const isComposing = Boolean(snap.isComposing);
+      composerIsComposingRef.current = isComposing;
       const linked = linkedRecommendationRef.current;
       if (snap.isEmpty) {
         if (linked) {
@@ -11623,15 +11642,66 @@ function ChatConversationPanel({
     return () => { cancelled = true; };
   }, [composerConversationAccessible, composerScope, panelId, isActive, coreApi, replacePendingAttachments]);
 
-  /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿。 */
+  const syncDraftFromPeer = useCallback(({ value, updatedAt } = {}) => {
+    const stamp = Number(updatedAt) || 0;
+    if (!panelId || stamp <= 0 || stamp <= draftChangedAtRef.current) return;
+    if (!composerAccessRef.current?.scope) return;
+    draftChangedAtRef.current = stamp;
+    lastFlushedDraftAtRef.current = stamp;
+    if (value) {
+      const draft = restoreComposerDraft(value);
+      if (draft && !isComposerDraftEmpty(draft)) {
+        refDataByKeyRef.current = new Map(draft.refs.map((ref) => [ref.key, ref]));
+        latestComposerDocumentRef.current = draft.document;
+        pendingAttachmentsForDraftRef.current = draft.attachments;
+        replacePendingAttachments(draft.attachments);
+        composerRef.current?.setDraftDocument?.(draft.document);
+        composerWasEmptyForDraftRef.current = false;
+        return;
+      }
+    }
+    refDataByKeyRef.current = new Map();
+    latestComposerDocumentRef.current = [{ type: "paragraph", children: [{ text: "" }] }];
+    pendingAttachmentsForDraftRef.current = [];
+    replacePendingAttachments([]);
+    composerRef.current?.clear?.();
+    composerWasEmptyForDraftRef.current = true;
+  }, [panelId, replacePendingAttachments]);
+
+  const flushComposerDraftRef = useRef(flushComposerDraft);
+  flushComposerDraftRef.current = flushComposerDraft;
+  const syncDraftFromPeerRef = useRef(syncDraftFromPeer);
+  syncDraftFromPeerRef.current = syncDraftFromPeer;
+
+  /** 注册到渲染层草稿协调器：showDocument 跨视图切回（可能卸载 ProjectChatDock）前可先 await 全部防抖草稿落盘，
+   *  并把更新同步给同对话的其他实例（如后台已挂载的 ChatTab 副本），避免末尾字符丢失或被旧副本覆盖。 */
+  useEffect(() => {
+    if (!panelId) return undefined;
+    return registerComposerDraftHost({
+      token: draftHostTokenRef.current,
+      getConversationId: () => panelId,
+      flush: () => flushComposerDraftRef.current?.(),
+      syncFromPeer: (peer) => syncDraftFromPeerRef.current?.(peer),
+      isComposing: () => Boolean(composerIsComposingRef.current),
+    });
+  }, [panelId]);
+
+  /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿；切回（false→true）时若兄弟实例刚 flush 了更新草稿则同步接管。 */
   const wasActiveForDraftRef = useRef(isActive);
   useEffect(() => {
-    if (wasActiveForDraftRef.current && !isActive) flushComposerDraft();
+    if (wasActiveForDraftRef.current && !isActive) {
+      void flushComposerDraft();
+    } else if (!wasActiveForDraftRef.current && isActive && panelId && composerConversationAccessible) {
+      const peer = getLatestFlushedComposerDraft(panelId);
+      if (peer && peer.updatedAt > draftChangedAtRef.current) {
+        syncDraftFromPeer(peer);
+      }
+    }
     wasActiveForDraftRef.current = isActive;
-  }, [isActive, flushComposerDraft]);
+  }, [isActive, panelId, composerConversationAccessible, flushComposerDraft, syncDraftFromPeer]);
 
   /** 卸载时把待写草稿落盘（也清掉 debounce 计时器）。 */
-  useEffect(() => () => flushComposerDraft(), [flushComposerDraft]);
+  useEffect(() => () => { void flushComposerDraft(); }, [flushComposerDraft]);
 
   /**
    * 「跟随贴底」意图的唯一翻转处（读者是上面那个贴底 useLayoutEffect 里的 autoFollowRef）。

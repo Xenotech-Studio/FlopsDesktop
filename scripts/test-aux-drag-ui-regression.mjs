@@ -2660,3 +2660,796 @@ test("REAL ChatTab + ProjectChatDock + ChatConversationPanel + App routing: D1/D
     globalThis.fetch = prevGlobals.fetch;
   }
 });
+
+test("REAL draft debounce/flush/async-order + permanent-grant typing guard + REAL WelcomeDialog & EncryptionReloginOverlay blocking", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const ReactDOM = require("react-dom");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:4000/" });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  // Seed K_user initially so EncryptionReloginOverlay stays hidden until we explicitly test it
+  dom.window.localStorage.setItem("flowuser_kUser", "mock-k-user");
+  let mainWindowHasFocus = false;
+  dom.window.document.hasFocus = () => mainWindowHasFocus;
+
+  const pendingRafs = new Set();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => { pendingRafs.delete(id); try { fn(Date.now()); } catch {} }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.MutationObserver = dom.window.MutationObserver;
+  globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+  dom.window.matchMedia = globalThis.matchMedia;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  // Realistic monotonic disk draft store mirroring main/settings.js (with real 35ms async IPC write delay!)
+  const draftDiskStore = new Map(); // cid -> { updatedAt, draft }
+  const timeline = [];
+  const lsStore = new Map();
+  const baseLayout = {
+    active_mode: "cobrowser",
+    cowriter: { doc_ids: ["doc-1"], active_doc_id: "doc-1" },
+    cocoder: { project_ids: ["dev1:/work"], active_project_id: "dev1:/work" },
+    cobrowser: { open: true },
+  };
+  dom.window.flopsCore = {
+    patchCowriterLayout: async () => ({ ok: true }),
+    getComposerDraft: async (cid) => {
+      timeline.push(`getDraft:${cid}`);
+      const rec = draftDiskStore.get(cid);
+      return rec ? rec.draft : null;
+    },
+    setComposerDraft: async (cid, draft, updatedAt) => {
+      timeline.push(`setDraftStart:${cid}`);
+      // Simulate real async IPC disk write latency so fire-and-forget flush would lose the race!
+      await new Promise((r) => setTimeout(r, 35));
+      const stamp = Number(updatedAt) || Date.now();
+      const prev = draftDiskStore.get(cid);
+      if (!prev || stamp >= prev.updatedAt) {
+        draftDiskStore.set(cid, { updatedAt: stamp, draft: draft ?? null });
+      }
+      timeline.push(`setDraftDone:${cid}`);
+      return true;
+    },
+    getConversation: async (id) => ({
+      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      messages: [],
+    }),
+    getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
+    listConversations: async () => ({ conversations: [] }),
+    listMessages: async () => ({ messages: [], has_more: false }),
+    browser: {
+      command: async (cmd, args) => {
+        if (cmd === "showdoc.resolve") {
+          const p = String(args?.path || "");
+          const roots = Array.isArray(args?.roots) ? args.roots : [];
+          const hit = roots.find((r) => p === r || p.startsWith(`${r}/`)) || null;
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              exists: true,
+              kind: "file",
+              realPath: p,
+              matchedRoot: hit ? { path: hit, realPath: hit } : null,
+              openPath: hit ? p : "",
+            },
+          };
+        }
+        return { ok: true };
+      },
+    },
+    auxWorkspace: { onGlobalState: () => () => {} },
+  };
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const compileFile = (rel) => {
+    const abs = path.join(repoRoot, rel);
+    return babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: ["@babel/preset-react"],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+  };
+
+  // Load REAL production modules: composerDraft, useComposerReferences, cobrowserShowDocBridge, WelcomeDialog, EncryptionReloginOverlay!
+  const composerDraftMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerDraft.js"))(
+    (id) => require(id),
+    composerDraftMod,
+    composerDraftMod.exports,
+  );
+
+  const useComposerRefsMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/useComposerReferences.js"))(
+    (id) => (id === "react" ? React : id.endsWith("conversationReferences.js") ? {} : require(id)),
+    useComposerRefsMod,
+    useComposerRefsMod.exports,
+  );
+
+  const showDocBridgeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))(
+    (id) => require(id),
+    showDocBridgeMod,
+    showDocBridgeMod.exports,
+  );
+  const {
+    handleAuxPrepareShowDocument,
+    handleAuxDeliverShowDocument,
+    resetComposerDraftCoordinatorForTests,
+  } = showDocBridgeMod.exports;
+  resetComposerDraftCoordinatorForTests();
+
+  const StubComp = () => null;
+  const PassThroughProvider = ({ children }) => React.createElement(React.Fragment, null, children);
+  const EmptyContext = React.createContext({});
+
+  // Track every live MiniSlateComposer instance so the test drives REAL handleComposerChange -> scheduleComposerDraft (600ms debounce)
+  // and inspects REAL setDraftDocument calls on restore / peer sync!
+  const composersByInstance = new Set();
+  const FakeDraftComposer = (props) => {
+    const textRef = React.useRef("");
+    const docRef = React.useRef([{ type: "paragraph", children: [{ text: "" }] }]);
+    const restoredDocsRef = React.useRef([]);
+    const inputRef = React.useRef(null);
+    const propsRef = React.useRef(props);
+    propsRef.current = props;
+
+    React.useLayoutEffect(() => {
+      const handle = {
+        beginRefPill: () => ({ active: true, resolve: () => true, reject() {} }),
+        getRefKeys: () => [],
+        getSkillSlug: () => "",
+        getPendingRefCount: () => 0,
+        isEmpty: () => textRef.current.length === 0,
+        focus() { inputRef.current?.focus?.(); },
+        getText: () => textRef.current,
+        setText(t) { textRef.current = String(t || ""); },
+        setDraftDocument(doc) {
+          docRef.current = doc;
+          const txt = Array.isArray(doc)
+            ? doc.map((p) => (p.children || []).map((c) => c.text || "").join("")).join("\n")
+            : "";
+          textRef.current = txt;
+          restoredDocsRef.current.push(txt);
+        },
+        clear() {
+          textRef.current = "";
+          docRef.current = [{ type: "paragraph", children: [{ text: "" }] }];
+        },
+        cancelPendingRefs() {},
+      };
+      if (props.composerRef && typeof props.composerRef === "object") {
+        props.composerRef.current = handle;
+      }
+      return () => {
+        if (props.composerRef && typeof props.composerRef === "object" && props.composerRef.current === handle) {
+          props.composerRef.current = null;
+        }
+      };
+    }, [props.composerRef]);
+
+    React.useEffect(() => {
+      const entry = {
+        getDisabled: () => Boolean(propsRef.current.textareaDisabled),
+        getText: () => textRef.current,
+        getRestoredDocs: () => restoredDocsRef.current.slice(),
+        getInputEl: () => inputRef.current,
+        type(text, { isComposing = false } = {}) {
+          textRef.current = text;
+          const doc = [{ type: "paragraph", children: [{ text }] }];
+          docRef.current = doc;
+          propsRef.current.onComposerChange?.({
+            text,
+            document: doc,
+            isEmpty: text.length === 0,
+            isComposing,
+            refKeys: [],
+            pendingRefCount: 0,
+            skillSlug: "",
+          });
+        },
+      };
+      composersByInstance.add(entry);
+      return () => { composersByInstance.delete(entry); };
+    }, []);
+
+    return React.createElement("textarea", {
+      ref: inputRef,
+      "data-testid": "composer-input",
+      readOnly: Boolean(props.textareaDisabled),
+      defaultValue: "",
+    });
+  };
+
+  const STABLE_EMPTY_ARR = [];
+  const STABLE_EMPTY_OBJ = {};
+  const STABLE_EMPTY_SET = new Set();
+  const STABLE_DEVICES = [{ deviceId: "dev1", name: "Mac", online: true }];
+  const STABLE_DEVICE_HOOK = { devices: STABLE_DEVICES, devicesLoaded: true, refresh: () => {} };
+  const STABLE_ATTACHMENTS_HOOK = {
+    pendingAttachments: STABLE_EMPTY_ARR,
+    attachmentInputRef: { current: null },
+    handleAttachmentSelected: () => {},
+    handleAttachmentFiles: () => {},
+    handleUpdateAnnotatedAttachment: () => {},
+    handleRemoveAttachment: () => {},
+    clearPendingAttachments: () => {},
+    replacePendingAttachments: () => {},
+    removePendingAttachmentsByIds: () => {},
+  };
+  const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
+  const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
+  const STABLE_DICTATION = { state: "idle", active: false };
+  const STABLE_REPLY_RECS = { items: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_TOP_WIDGETS = { widgets: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_SUBAGENT_HOOK = { mode: "off", setMode: () => {}, reset: () => {} };
+  const STABLE_REALTIME_CALL = {
+    isCallLive: false, isViewingBoundConversation: false, boundConversationId: "", boundConversationTitle: "",
+    callState: "idle", elapsedSeconds: 0, panelOpen: false, setPanelOpen: () => {}, returnToBoundConversation: () => {},
+    toggleMute: () => {}, endCall: () => {}, startCall: () => {}, redial: () => {}, refreshStatus: () => {},
+    selectProvider: () => {}, selectModel: () => {}, selectVoice: () => {}, interrupt: () => {}, sendText: () => {},
+    unlockAudioPlayback: () => {}, clearError: () => {}, statusLoading: false, statusSnapshot: null, statusError: "",
+    remoteStopNotice: "", selectedProvider: "", selectedModel: "", selectedVoice: "",
+  };
+  const STABLE_USE_NOOP = () => STABLE_EMPTY_OBJ;
+  const noopFnProxy = new Proxy(function noop() { return () => {}; }, {
+    get(_t, p) { return p === "then" ? undefined : noopFnProxy; },
+  });
+  const genericExportProxy = new Proxy(
+    { __esModule: true, default: StubComp },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        if (typeof prop === "string" && prop.startsWith("use")) return STABLE_USE_NOOP;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Context")) return EmptyContext;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Provider")) return PassThroughProvider;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop)) return StubComp;
+        return noopFnProxy;
+      },
+    },
+  );
+  const localSettingsStub = {
+    LS_KEYS: new Proxy({}, { get: (_t, k) => `ls:${String(k)}` }),
+    lsGet: (k, d = null) => (lsStore.has(k) ? lsStore.get(k) : d),
+    lsSet: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, v); },
+    lsGetJSON: (k, d = null) => {
+      if (!lsStore.has(k)) return d;
+      try { return JSON.parse(lsStore.get(k)); } catch { return d; }
+    },
+    lsSetJSON: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, JSON.stringify(v)); },
+    lsSubscribe: () => () => {},
+  };
+
+  const sharedResolve = (id) => {
+    if (id === "react") return React;
+    if (id === "react-dom") return ReactDOM;
+    if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
+    if (id.endsWith(".css")) return {};
+    if (id.endsWith("composerDraft.js")) return composerDraftMod.exports;
+    if (id.endsWith("useComposerReferences.js")) return useComposerRefsMod.exports;
+    if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+    if (id.endsWith("CobrowserPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CowriterDocPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderAddRootModal.jsx")) return { __esModule: true, default: () => React.createElement("div", { "data-testid": "cocoder-add-root-modal" }) };
+    if (id.endsWith("DesktopChatComposerPill.jsx") || id.endsWith("MiniSlateComposer.jsx")) {
+      return { __esModule: true, default: FakeDraftComposer };
+    }
+    if (id.endsWith("storage.js") || id.endsWith("localSettings.js")) return localSettingsStub;
+    if (id.endsWith("backdropDismiss.js")) return { backdropDismiss: () => ({}) };
+    if (id.endsWith("cocoderFs.js") || id.endsWith("cocoderClient.js")) {
+      return {
+        rootFromId: (rid) => {
+          const s = String(rid || "");
+          const idx = s.indexOf(":");
+          return idx > 0 ? { id: s, deviceId: s.slice(0, idx), path: s.slice(idx + 1) } : null;
+        },
+        rootIdFor: (d, p) => `${d}:${p}`,
+        parseRootId: (rid) => {
+          const s = String(rid || "");
+          const idx = s.indexOf(":");
+          return idx > 0 ? { deviceId: s.slice(0, idx), path: s.slice(idx + 1) } : null;
+        },
+        pathBasename: (p) => String(p || "").split(/[\\/]/).pop() || "",
+        isPathWithinRoot: (p, r) => p === r || String(p || "").startsWith(`${r}/`),
+        cocoderStatFile: async () => ({ exists: true, size: 12 }),
+        cocoderListDir: async () => ({ entries: [] }),
+        cocoderListDevices: async () => STABLE_DEVICES,
+        cocoderListAgentTerminals: async () => [],
+        cocoderResolveWorkspaceRoot: async () => null,
+      };
+    }
+    if (id.endsWith("cocoderRefWorkspacePick.js")) {
+      return {
+        formatCocoderOpenErrorMessage: () => "err", isUnknownStatToolError: () => false,
+        mergePickModalDevices: (d) => d || [], normalizeRefLineRange: () => ({ lineStart: null, lineEnd: null }),
+        resolvePickedTargetPath: () => ({ ok: true }), showDocReasonFromError: () => "error",
+        suggestRootDirForRef: (p) => String(p || "").replace(/\/[^/]+$/, ""),
+      };
+    }
+    if (id.endsWith("cocoderDevicesCache.js") || id.includes("useCocoderDevice")) return { useCocoderDeviceList: () => STABLE_DEVICE_HOOK };
+    if (id.endsWith("cowriterLayoutStorage.js") || id.endsWith("cowriterLayoutResolve.js")) {
+      return new Proxy(
+        {
+          readChatLayoutMap: () => ({}), writeChatLayoutMap: () => {}, normalizeCowriterLayoutFromSaved: () => null,
+          resolveCowriterLayoutFromServerIds: async (ids, active) => ({ openDocIds: Array.isArray(ids) ? ids : [], activeDocId: active || null }),
+          focusOptionsFromServerFocus: () => null,
+        },
+        { get: (t, p) => (p in t ? t[p] : () => 480) },
+      );
+    }
+    if (id.endsWith("appForeground.js")) return { subscribeAppForeground: () => () => {}, getForegroundEpoch: () => 1 };
+    if (id.endsWith("conversationResumeInbox.js")) return { resumeInboxEvidence: () => null, subscribeResumeInbox: () => () => {} };
+    if (id.endsWith("focusActiveComposer.mjs")) {
+      return { activeComposerFocusRegistry: { register: () => () => {} }, hasBlockingComposerFocusOverlay: () => false, clearComposerPillFocusCue: () => {}, triggerComposerPillFocusCue: () => {} };
+    }
+    if (id.endsWith("externalUrlRouter.js")) return { registerActiveUrlOpener: () => () => {} };
+    if (id.endsWith("remoteMicStore.jsx")) return { useRemoteMicRegistry: () => STABLE_REMOTE_MIC };
+    if (id.endsWith("mergeCallDocumentBlocks.js")) return { mergeDocumentBlocks: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("localDictationStore.jsx")) return { useLocalDictation: () => STABLE_DICTATION };
+    if (id.endsWith("useContextUsage.js")) return { useContextUsage: () => STABLE_CTX_USAGE };
+    if (id.endsWith("useThinkingStrength.js")) return { useThinkingStrength: () => ["medium", () => {}] };
+    if (id.endsWith("useSpeedPreference.js")) return { speedModesForModel: () => STABLE_EMPTY_ARR, useSpeedPreference: () => ["normal", () => {}] };
+    if (id.endsWith("useReplyRecommendations.js")) return { useReplyRecommendations: () => STABLE_REPLY_RECS };
+    if (id.endsWith("useAgentLoopDebug.js")) {
+      const val = { enabledByConversation: STABLE_EMPTY_OBJ, toggle: () => {} };
+      return { useAgentLoopDebug: () => val };
+    }
+    if (id.endsWith("shortcuts/store.js")) {
+      const stableKeymap = { getBinding: () => "", bindings: STABLE_EMPTY_OBJ };
+      return { dispatcher: noopFnProxy, useShortcut: () => {}, useShortcutScope: () => {}, useChatTabCloseSurface: () => {}, useKeymap: () => stableKeymap };
+    }
+    if (id.endsWith("shortcuts/core.mjs")) {
+      return { canonical: (x) => x, createSidebarShortcutController: () => noopFnProxy, eventBinding: () => "", formatBinding: () => "", isMac: () => true, isSidebarSearchFocused: () => false, mountSidebarFindShortcut: () => () => {}, resolveSidebarFindAction: () => null };
+    }
+    if (id.endsWith("escClaimRegistry.js")) return { isEscClaimActive: () => false, hasVisibleAriaModal: () => false, useEscClaim: () => {} };
+    if (id.endsWith("browserOcclusionRegistry.js")) return { useBrowserOcclusionClaim: () => {}, useIsBrowserOccluded: () => false };
+    if (id.endsWith("globalVoiceAudio.js")) return { globalVoiceAudio: noopFnProxy };
+    if (id.endsWith("composerPerfDebug.js")) return noopFnProxy;
+    if (id.endsWith("desktopRealtimeKeys.js")) return { createDesktopRealtimeKeyManager: () => noopFnProxy };
+    if (id.endsWith("agentDisplay.js")) return { formatAgentDisplayLabel: (x) => String(x || "default"), resolveNewConversationAgentId: () => "default" };
+    if (id.endsWith("flowtaskCoreInit.js")) return { buildAuthHeaders: () => ({}), fetchUserProjects: async () => [] };
+    if (id.endsWith("convTitleDecrypt.js")) return { decryptConvListTitles: (x) => (Array.isArray(x) ? x : []) };
+    if (id.endsWith("userTime.js")) return { formatUserDateTime: () => "", userInstantEpoch: () => 0 };
+    if (id.endsWith("conversationTabNavigation.js")) return { adjacentConversation: () => null, conversationTabBadges: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("manualUnreadHold.mjs")) return { shouldShowTabUnread: () => false };
+    if (id.endsWith("flops-chat-ui") || id.endsWith("flops-chat-ui/index.js")) {
+      return new Proxy(
+        {
+          useTopBarWidgets: () => STABLE_TOP_WIDGETS, useDirectSubagentComposer: () => STABLE_SUBAGENT_HOOK,
+          useRealtimeCall: () => STABLE_REALTIME_CALL, RealtimeCallPanel: StubComp, RealtimeCallFloatingBar: StubComp,
+          BranchConfirmModal: StubComp, TAB_DRAG_MIMES: {}, computeTabReorderSlot: () => null, tabDragSession: { subscribe: () => () => {} },
+          FlowDocItemMetaProvider: PassThroughProvider, ChatScrollRootContext: EmptyContext, ConversationAttachmentsContext: EmptyContext,
+          ConversationDefaultExecutorContext: EmptyContext, CocoderRefContext: EmptyContext, CocoderWorkspaceContext: EmptyContext,
+          ModelVisionContext: EmptyContext, RegenerateConfirmModal: StubComp, UsageHoverTooltip: StubComp,
+          ComposerAutoOpenPackagesHint: StubComp, DirectSubagentComposerBar: StubComp, resolveContextCompressDividerPlacement: () => null,
+          latestTaskJump: () => null, readCoplannerFocusWatermark: () => 0, writeCoplannerFocusWatermark: () => {},
+          resolvePendingAutoOpenPackages: () => null, applyToolPackageNavResultToOpened: (x) => x, buildSlashSkillPayload: () => ({}),
+          recordSlashRecentUsage: () => {}, isDirectSubagentQueueItem: () => false, detectDirectSubagentCommand: () => null,
+          DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE: "off", DIRECT_SUBAGENT_SOURCE: "direct", WIDGET_ECHO_EVENT: "e", WIDGET_ECHO_ACK_EVENT: "a",
+          WIDGET_ECHO_MAX_TEXT: 100, WIDGET_ECHO_QUEUE_SOFT_MAX: 5, formatWidgetEcho: () => "",
+        },
+        { get: (t, p) => (p in t ? t[p] : StubComp) },
+      );
+    }
+    if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) {
+      return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
+    }
+    if (id.includes("chatImageAttachments")) {
+      return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
+    }
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.endsWith("draftContinuationState.js")) {
+      return new Proxy(
+        {
+          IDLE_DRAFT_CONTINUATION: { status: "idle" },
+          shouldSuppressDraftPersistForContinuation: () => false,
+          reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }),
+          resolveEffectiveRecommendationDisplay: () => ({ items: [] }),
+        },
+        { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) },
+      );
+    }
+    if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
+    if (id.endsWith("activeRunFollow.js")) return { chatStreamRunId: () => "", classifyActiveRun: () => ({ kind: "none" }), isRunAlreadyActiveError: () => false };
+    if (id.endsWith("injectionIdentity.mjs")) return { injectionBlocks: () => [], reconcileInjections: (m) => (Array.isArray(m) ? m : []), upsertTriggerTaskEventMessage: (m) => (Array.isArray(m) ? m : []) };
+    if (id.endsWith("messageTransform.js")) return { rawMessagesToLocal: () => [], truncateMessagesAfterLastUser: (x) => (Array.isArray(x) ? x : []), mapRawMessageIndexToLocalAssistantIndex: () => -1, resolveLocalAssistantIndexFromRawUsageIndex: () => -1 };
+    if (id.endsWith("bootWorkspaceLayoutHint.js")) return { resolveBootWorkspaceHint: () => null };
+    if (id.endsWith("DocTreeManager.js")) return { DocTreeManager: class { subscribe() { return () => {}; } destroy() {} } };
+    if (id.includes("cocoderTerminal")) {
+      return new Proxy(
+        { splitTerminalKeysAndNames: () => ({ keys: STABLE_EMPTY_ARR, names: STABLE_EMPTY_OBJ }), reconcileTerminalLayoutSync: () => ({ resolvedTerms: STABLE_EMPTY_ARR, resolvedNames: STABLE_EMPTY_OBJ, resolvedActiveTerm: null, nextPending: STABLE_EMPTY_OBJ, droppedPending: STABLE_EMPTY_ARR }), pruneExitedTermKeys: () => STABLE_EMPTY_ARR, pruneTermGoneInfo: () => STABLE_EMPTY_OBJ },
+        { get: (t, p) => (p in t ? t[p] : () => null) },
+      );
+    }
+    if (id.includes("cocoderLayoutPrefs")) return { splitCocoderPrefKeys: (arr) => ({ keys: Array.isArray(arr) ? arr : [], prefs: {} }), cocoderPrefKey: (k, v) => `pref:${k}=${v}` };
+    if (id.endsWith("cocoderIdentity.js")) {
+      const mod = { exports: {} };
+      new Function("require", "module", "exports", compileFile("src/cocoder-ui-core/lib/cocoderIdentity.js"))((sub) => require(sub), mod, mod.exports);
+      return mod.exports;
+    }
+    return genericExportProxy;
+  };
+
+  // Compile REAL WelcomeDialog, REAL EncryptionReloginOverlay, REAL ChatConversationPanel, REAL ProjectChatDock, REAL ChatTab!
+  const welcomeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/WelcomeDialog.jsx"))(sharedResolve, welcomeMod, welcomeMod.exports);
+  const WelcomeDialog = welcomeMod.exports.default;
+
+  const reloginMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/EncryptionReloginOverlay.jsx"))(sharedResolve, reloginMod, reloginMod.exports);
+  const EncryptionReloginOverlay = reloginMod.exports.default;
+
+  const panelMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatConversationPanel.jsx"))(sharedResolve, panelMod, panelMod.exports);
+  const ChatConversationPanel = panelMod.exports.default;
+
+  const dockMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ProjectChatDock.jsx"))(
+    (id) => (id.endsWith("ChatConversationPanel.jsx") ? { __esModule: true, default: ChatConversationPanel } : sharedResolve(id)),
+    dockMod,
+    dockMod.exports,
+  );
+  const ProjectChatDock = dockMod.exports.default;
+
+  const chatTabMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatTab.jsx"))(
+    (id) => {
+      if (id.endsWith("ChatConversationPanel.jsx")) return { __esModule: true, default: ChatConversationPanel };
+      if (id.endsWith("ProjectChatDock.jsx")) return { __esModule: true, default: ProjectChatDock };
+      return sharedResolve(id);
+    },
+    chatTabMod,
+    chatTabMod.exports,
+  );
+  const ChatTab = chatTabMod.exports.default;
+
+  const initialSession = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1", user_id: "u1" };
+  let ctrl = null;
+  function DraftAndOverlayAppShell() {
+    const [session, setSession] = React.useState(initialSession);
+    const [selectedProject, setSelectedProject] = React.useState(null);
+    const [projectChatOpen, setProjectChatOpen] = React.useState(false);
+    const [welcomeDialogOpen, setWelcomeDialogOpen] = React.useState(false);
+    const [encryptionReloginVisible, setEncryptionReloginVisible] = React.useState(false);
+    const [conversationId, setConversationId] = React.useState("conv-A");
+    const [conversationList, setConversationList] = React.useState([
+      { id: "conv-A", title: "Conv A", cowriter_layout: baseLayout },
+      { id: "conv-B", title: "Conv B", cowriter_layout: baseLayout },
+    ]);
+    const clearBlockersRef = React.useRef(null);
+    const appOverlayBlocked = Boolean(welcomeDialogOpen || encryptionReloginVisible);
+    const overlayBlockedRef = React.useRef(appOverlayBlocked);
+    overlayBlockedRef.current = appOverlayBlocked;
+
+    const openOrSelectConversation = React.useCallback((id) => {
+      if (!id) return;
+      setConversationId(id);
+      setConversationList((prev) =>
+        prev.some((c) => c.id === id) ? prev : [...prev, { id, title: `Conv ${id}` }],
+      );
+    }, []);
+    const openRef = React.useRef(openOrSelectConversation);
+    openRef.current = openOrSelectConversation;
+
+    const canReveal = React.useCallback((cid) => {
+      const clean = String(cid || "").trim();
+      return Boolean(clean && clean !== "__global__" && !overlayBlockedRef.current);
+    }, []);
+
+    const revealConversation = React.useCallback((cid) => {
+      const clean = String(cid || "").trim();
+      if (!canReveal(clean)) return false;
+      timeline.push(`reveal:${clean}`);
+      clearBlockersRef.current?.();
+      setSelectedProject(null);
+      openRef.current?.(clean);
+      return true;
+    }, [canReveal]);
+
+    ctrl = {
+      getState: () => ({ selectedProject, projectChatOpen, welcomeDialogOpen, encryptionReloginVisible, appOverlayBlocked, conversationId, conversationList }),
+      setSession,
+      setSelectedProject,
+      setProjectChatOpen,
+      setWelcomeDialogOpen,
+      setConversationId,
+      canReveal,
+      revealConversation,
+    };
+
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement(ChatTab, {
+        hidden: false,
+        session,
+        coreApi: dom.window.flopsCore,
+        conversationList,
+        conversationId,
+        selectConversation: setConversationId,
+        openOrSelectConversation,
+        selectedProject,
+        setSelectedProject,
+        projectChatOpen,
+        setProjectChatOpen,
+        clearShowDocBlockersRef: clearBlockersRef,
+        appOverlayBlocked,
+        localDeviceId: "dev1",
+        historyList: STABLE_EMPTY_ARR,
+        archivedIds: STABLE_EMPTY_SET,
+        unconfirmedArchiveIds: STABLE_EMPTY_SET,
+        panelStreamingById: STABLE_EMPTY_OBJ,
+        panelUnreadById: STABLE_EMPTY_OBJ,
+        panelAwaitingUserById: STABLE_EMPTY_OBJ,
+        manualUnreadHoldById: STABLE_EMPTY_OBJ,
+        panelRunningTasksById: STABLE_EMPTY_OBJ,
+        effectiveModelOptions: STABLE_EMPTY_ARR,
+        agentPickerOptions: STABLE_EMPTY_ARR,
+      }),
+      React.createElement(WelcomeDialog, {
+        open: welcomeDialogOpen,
+        onClose: () => setWelcomeDialogOpen(false),
+        kind: "upgrade",
+        prevVersion: "0.9.0",
+        displayVersion: "1.0.0",
+        appVersion: "1.0.0",
+        changelogByVersion: STABLE_EMPTY_OBJ,
+      }),
+      React.createElement(EncryptionReloginOverlay, {
+        session,
+        onLogout: () => {},
+        onVisibleChange: setEncryptionReloginVisible,
+      }),
+    );
+  }
+
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const flush = async (ms = 40) => {
+    await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+  };
+  const revealInAct = (cid) => {
+    let ok = false;
+    act(() => { ok = ctrl.revealConversation(cid); });
+    return ok;
+  };
+  const findComposerForPanel = (cid) => {
+    // Active non-disabled composer inside .project-chat-dock or .chat-panel-layer.is-active
+    const all = Array.from(composersByInstance);
+    return all;
+  };
+  const extractDraftText = (draftObj) => {
+    const doc = draftObj?.document;
+    if (!Array.isArray(doc)) return "";
+    return doc.map((p) => (p.children || []).map((c) => c.text || "").join("")).join("\n");
+  };
+
+  try {
+    await act(async () => { root.render(React.createElement(DraftAndOverlayAppShell)); });
+    await flush(80);
+
+    // ── 1. REAL 600ms debounce + async IPC write ordering on DOCK-ONLY conversation reveal! ──
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-draft-1`,
+      JSON.stringify({ convs: [{ id: "conv-dock-draft", title: "Dock Draft" }], activeId: "conv-dock-draft" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-draft-1", name: "Proj Draft 1" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+
+    // Find the REAL ProjectChatDock composer (the newest mounted instance inside .project-chat-dock)
+    const dockTextarea = dom.window.document.querySelector('.project-chat-dock textarea[data-testid="composer-input"]');
+    assert.ok(dockTextarea, "REAL ProjectChatDock mounted its composer");
+    const dockComposer = findComposerForPanel().find((c) => c.getInputEl() === dockTextarea);
+    assert.ok(dockComposer, "Located ProjectChatDock composer handle");
+
+    // Type inside ProjectChatDock -> triggers REAL handleComposerChange -> scheduleComposerDraft (600ms debounce!)
+    await act(async () => { dockComposer.type("tail typed 50ms before reveal"); });
+    // Confirm we are genuinely inside the 600ms debounce window (nothing written to disk yet!)
+    assert.equal(draftDiskStore.has("conv-dock-draft"), false, "Before reveal, draft is still inside 600ms debounce window (not yet on disk)");
+
+    timeline.length = 0;
+    // Trigger approved reveal -> MUST flush & await setComposerDraft (35ms async IPC!) BEFORE calling revealConversation & BEFORE ChatTab getComposerDraft!
+    const dockDraftRevealP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-dock-draft", req: { path: "/work/dock-draft.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+      waitForVisibleHostMs: 1200,
+    });
+    await flush(60);
+    await flush(80);
+    await flush(80);
+    const dockDraftRevealRes = await dockDraftRevealP;
+    assert.equal(dockDraftRevealRes.success, true, `Dock-only reveal failed: ${JSON.stringify(dockDraftRevealRes)}`);
+
+    // Verify STRICT async ordering: setDraftDone:conv-dock-draft MUST happen BEFORE reveal:conv-dock-draft AND BEFORE getDraft:conv-dock-draft!
+    const idxSetDone = timeline.indexOf("setDraftDone:conv-dock-draft");
+    const idxReveal = timeline.indexOf("reveal:conv-dock-draft");
+    const idxGetAfterReveal = timeline.indexOf("getDraft:conv-dock-draft", idxReveal);
+    assert.ok(idxSetDone >= 0 && idxReveal > idxSetDone, `setComposerDraft MUST complete before revealConversation (timeline=${JSON.stringify(timeline)})`);
+    assert.ok(idxGetAfterReveal > idxSetDone, `ChatTab getComposerDraft MUST read AFTER setComposerDraft completed (timeline=${JSON.stringify(timeline)})`);
+    assert.equal(
+      extractDraftText(draftDiskStore.get("conv-dock-draft")?.draft),
+      "tail typed 50ms before reveal",
+      "600ms-debounced draft persisted cleanly under exact owner conv-dock-draft",
+    );
+    // Verify newly mounted ChatTab composer restored the exact draft!
+    const chatTabTextarea = dom.window.document.querySelector('.chat-panel-layer.is-active textarea[data-testid="composer-input"]');
+    const chatTabComposer = findComposerForPanel().find((c) => c.getInputEl() === chatTabTextarea);
+    assert.ok(chatTabComposer, "ChatTab mounted new composer for conv-dock-draft");
+    assert.equal(chatTabComposer.getText(), "tail typed 50ms before reveal", "ChatTab composer restored the exact flushed tail with ZERO loss!");
+
+    // ── 2. Dual-mounted peer sync + cross-conversation attribution (conv-A typed in ProjectChatDock while ChatTab conv-A already mounted!) ──
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-draft-2`,
+      JSON.stringify({ convs: [{ id: "conv-A", title: "Conv A" }, { id: "conv-B", title: "Conv B" }], activeId: "conv-A" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-draft-2", name: "Proj Draft 2" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+
+    const dualDockTextarea = dom.window.document.querySelector('.project-chat-dock .chat-panel-layer.is-active textarea[data-testid="composer-input"]')
+      || dom.window.document.querySelector('.project-chat-dock textarea[data-testid="composer-input"]');
+    const dualDockComposer = findComposerForPanel().find((c) => c.getInputEl() === dualDockTextarea);
+    assert.ok(dualDockComposer);
+
+    // Type inside ProjectChatDock conv-A (within 600ms debounce)
+    await act(async () => { dualDockComposer.type("updated in dock for dual-mounted conv-A"); });
+
+    // ── 3. Permanent-grant (autoGranted: true) MUST NOT yank user while actively typing/IME-composing in main window! ──
+    // Case 3a: main window focused & cursor inside editable dock textarea
+    mainWindowHasFocus = true;
+    dualDockTextarea.focus();
+    const blockedAutoGrantFocused = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/auto.js" }, expose: true, autoGranted: true },
+      revealConversation: revealInAct,
+    });
+    assert.equal(blockedAutoGrantFocused.success, false, "Permanent-grant script MUST NOT yank user while actively editing in main window");
+    assert.equal(blockedAutoGrantFocused.reason, "conversation-inactive");
+    assert.ok(ctrl.getState().selectedProject, "ProjectChatDock stayed mounted — zero disruption to active typing!");
+
+    // Case 3b: even if main loses focus momentarily, active IME composition (`isComposing: true`) STILL blocks auto-grant yank!
+    mainWindowHasFocus = false;
+    await act(async () => { dualDockComposer.type("updated in dock for dual-mounted conv-A 拼", { isComposing: true }); });
+    const blockedAutoGrantIme = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/auto.js" }, expose: true, autoGranted: true },
+      revealConversation: revealInAct,
+    });
+    assert.equal(blockedAutoGrantIme.success, false, "Permanent-grant script MUST NOT yank during active IME composition");
+    assert.equal(blockedAutoGrantIme.reason, "conversation-inactive");
+    assert.ok(ctrl.getState().selectedProject, "ProjectChatDock stayed mounted during IME composition");
+
+    // End IME composition (final committed text still in 600ms debounce) & user clicks in aux window (main unfocused -> autoGranted allowed!)
+    await act(async () => { dualDockComposer.type("updated in dock for dual-mounted conv-A 拼音", { isComposing: false }); });
+    const allowedAutoGrantP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/auto.js" }, expose: true, autoGranted: true },
+      revealConversation: revealInAct,
+    });
+    await flush(60);
+    await flush(80);
+    const allowedAutoGrantRes = await allowedAutoGrantP;
+    assert.equal(allowedAutoGrantRes.success, true, "Permanent-grant still works when user is not actively typing in main (permission semantics preserved!)");
+    assert.equal(ctrl.getState().selectedProject, null);
+
+    // Verify already-mounted ChatTab conv-A synced the exact peer draft ("... 拼音") with ZERO loss & ZERO leak to conv-B!
+    const chatTabConvATextarea = dom.window.document.querySelector('.chat-panel-layer.is-active textarea[data-testid="composer-input"]');
+    const chatTabConvAComposer = findComposerForPanel().find((c) => c.getInputEl() === chatTabConvATextarea);
+    assert.equal(
+      chatTabConvAComposer.getText(),
+      "updated in dock for dual-mounted conv-A 拼音",
+      "Dual-mounted ChatTab conv-A synchronously adopted ProjectChatDock's flushed draft (no stale overwrite!)",
+    );
+    assert.equal(draftDiskStore.get("conv-B"), undefined, "Draft attribution strictly scoped to conv-A (never leaked to conv-B)");
+
+    // ── 4. REAL WelcomeDialog blocks showDocument & reveal cleanly; closing it immediately unblocks! ──
+    await act(async () => { ctrl.setWelcomeDialogOpen(true); });
+    await flush(40);
+    assert.ok(dom.window.document.querySelector(".welcome-dialog-overlay"), "REAL WelcomeDialog rendered");
+    const prepDuringWelcome = await handleAuxPrepareShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/welcome.js" } },
+      canRevealConversation: ctrl.canReveal,
+    });
+    assert.equal(prepDuringWelcome.hostActive, false, "WelcomeDialog blocks hostActive");
+    assert.equal(prepDuringWelcome.canReveal, false, "WelcomeDialog blocks reveal");
+    const deliverDuringWelcome = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/welcome.js" } },
+      revealConversation: revealInAct,
+    });
+    assert.equal(deliverDuringWelcome.success, false, "showDocument blocked cleanly while WelcomeDialog covers screen");
+    assert.equal(deliverDuringWelcome.reason, "conversation-inactive");
+
+    // Dismiss WelcomeDialog -> immediately succeeds!
+    await act(async () => { ctrl.setWelcomeDialogOpen(false); });
+    await flush(40);
+    const deliverAfterWelcome = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/welcome.js" } },
+      revealConversation: revealInAct,
+    });
+    assert.equal(deliverAfterWelcome.success, true, "Dismissing WelcomeDialog restores showDocument immediately");
+
+    // ── 5. REAL EncryptionReloginOverlay blocks showDocument & reveal cleanly; deferring 24h unblocks! ──
+    dom.window.localStorage.removeItem("flowuser_kUser");
+    await act(async () => { ctrl.setSession({ ...initialSession, access_token: "tok-2" }); });
+    await flush(50);
+    assert.ok(dom.window.document.querySelector(".encryption-relogin-overlay"), "REAL EncryptionReloginOverlay rendered when K_user missing");
+    assert.equal(ctrl.getState().encryptionReloginVisible, true, "EncryptionReloginOverlay reported visibility to App");
+
+    const prepDuringRelogin = await handleAuxPrepareShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/relogin.js" } },
+      canRevealConversation: ctrl.canReveal,
+    });
+    assert.equal(prepDuringRelogin.hostActive, false, "EncryptionReloginOverlay blocks hostActive");
+    assert.equal(prepDuringRelogin.canReveal, false, "EncryptionReloginOverlay blocks reveal");
+    const deliverDuringRelogin = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/relogin.js" } },
+      revealConversation: revealInAct,
+    });
+    assert.equal(deliverDuringRelogin.success, false, "showDocument blocked cleanly during EncryptionReloginOverlay");
+    assert.equal(deliverDuringRelogin.reason, "conversation-inactive");
+
+    // Click REAL "24 小时后再提醒" button inside EncryptionReloginOverlay -> immediately unblocks!
+    const deferBtn = dom.window.document.querySelector(".encryption-relogin-btn-ghost");
+    assert.ok(deferBtn, "Found REAL 24h defer button in EncryptionReloginOverlay");
+    await act(async () => { deferBtn.click(); });
+    await flush(50);
+    assert.equal(ctrl.getState().encryptionReloginVisible, false);
+    const deliverAfterReloginDefer = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/relogin.js" } },
+      revealConversation: revealInAct,
+    });
+    assert.equal(deliverAfterReloginDefer.success, true, "Deferring EncryptionReloginOverlay restores showDocument immediately");
+
+    await act(async () => { root.unmount(); });
+  } finally {
+    for (const id of pendingRafs) clearTimeout(id);
+    pendingRafs.clear();
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});

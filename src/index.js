@@ -662,6 +662,7 @@ function App() {
   const [expandedChangelogVersion, setExpandedChangelogVersion] = useState(null);
   /** 欢迎弹窗：检测到版本变化（升级/降级）时展示；或从历史版本双击更新说明打开 */
   const [welcomeDialogOpen, setWelcomeDialogOpen] = useState(false);
+  const [encryptionReloginVisible, setEncryptionReloginVisible] = useState(false);
   const [welcomeDialogKind, setWelcomeDialogKind] = useState("upgrade"); // 'upgrade' | 'downgrade'
   const [welcomeDialogPrevVersion, setWelcomeDialogPrevVersion] = useState("");
   const [welcomeDialogDisplayVersion, setWelcomeDialogDisplayVersion] = useState(""); // 弹窗中展示的版本（changelog）
@@ -2215,6 +2216,9 @@ function App() {
   bootRestoringRef.current = bootRestoring;
   const chatRestoreErrorRef = useRef(chatRestoreError);
   chatRestoreErrorRef.current = chatRestoreError;
+  const appBlockingOverlayOpen = Boolean(welcomeDialogOpen || encryptionReloginVisible);
+  const appBlockingOverlayOpenRef = useRef(appBlockingOverlayOpen);
+  appBlockingOverlayOpenRef.current = appBlockingOverlayOpen;
   const clearChatTabShowDocBlockersRef = useRef(null);
   const prevChatVisibleForUnreadRef = useRef(chatVisible);
   const [passiveAuxUnreadHoldId, setPassiveAuxUnreadHoldId] = useState("");
@@ -2324,7 +2328,12 @@ function App() {
   const canRevealConversationForShowDoc = useCallback((cid) => {
     const clean = String(cid || "").trim();
     if (!clean || clean === "__global__") return false;
-    return Boolean(sessionForShowDocRef.current && !bootRestoringRef.current && !chatRestoreErrorRef.current);
+    return Boolean(
+      sessionForShowDocRef.current &&
+      !bootRestoringRef.current &&
+      !chatRestoreErrorRef.current &&
+      !appBlockingOverlayOpenRef.current,
+    );
   }, []);
 
   const revealConversationForShowDoc = useCallback((cid) => {
@@ -4352,6 +4361,7 @@ function App() {
               onOpenModelSettings={() => handleOpenSettingsSection("models")}
               onReturnToChatTab={() => selectMainTab("chat")}
               clearShowDocBlockersRef={clearChatTabShowDocBlockersRef}
+              appOverlayBlocked={appBlockingOverlayOpen}
               runtimeUp={runtimeUp}
               localDeviceId={runtimeInfo?.device?.device_id || session?.device_id || ""}
               onRefreshRuntimeInfo={stableRefreshRuntimeInfo}
@@ -4544,7 +4554,11 @@ function App() {
         fromDoubleClick={welcomeDialogFromDoubleClick}
         changelogByVersion={changelogByVersion}
       />
-      <EncryptionReloginOverlay session={session} onLogout={handleLogout} />
+      <EncryptionReloginOverlay
+        session={session}
+        onLogout={handleLogout}
+        onVisibleChange={setEncryptionReloginVisible}
+      />
       {auxIncomingReclaimDrag ? (
         <div
           data-testid="app-aux-reclaim-drop-overlay"

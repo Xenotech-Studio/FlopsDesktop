@@ -36,7 +36,7 @@ function hasKUser() {
   }
 }
 
-export default function EncryptionReloginOverlay({ session, onLogout }) {
+export default function EncryptionReloginOverlay({ session, onLogout, onVisibleChange }) {
   const [needsRelogin, setNeedsRelogin] = useState(false);
   const [deferUntil, setDeferUntil] = useState(() => readDeferUntil());
 
@@ -49,9 +49,15 @@ export default function EncryptionReloginOverlay({ session, onLogout }) {
     setNeedsRelogin(!hasKUser());
   }, [session]);
 
-  if (!session) return null;
-  if (!needsRelogin) return null;
-  if (deferUntil && Date.now() < deferUntil) return null;
+  const isVisible = Boolean(session && needsRelogin && !(deferUntil && Date.now() < deferUntil));
+
+  useEffect(() => {
+    if (typeof onVisibleChange !== "function") return undefined;
+    onVisibleChange(isVisible);
+    return () => onVisibleChange(false);
+  }, [isVisible, onVisibleChange]);
+
+  if (!isVisible) return null;
 
   const handleDefer24h = () => {
     const until = Date.now() + DEFER_WINDOW_MS;

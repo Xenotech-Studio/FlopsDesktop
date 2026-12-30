@@ -1883,6 +1883,7 @@ function createAuxWorkspaceManager() {
           requestId,
           req,
           expose,
+          autoGranted: grantChoice === "granted",
         },
         175000,
       );

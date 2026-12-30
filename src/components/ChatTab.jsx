@@ -187,6 +187,8 @@ export default function ChatTab({
   onReturnToChatTab,
   /** 供 App 在用户确认 aux 网页 showDocument 打开时清除 ChatTab 内阻挡可见性的 overlay/pending 创建态 */
   clearShowDocBlockersRef,
+  /** App 顶层全屏阻塞遮罩（如 WelcomeDialog / EncryptionReloginOverlay）覆盖在 ChatTab 之上时为 true */
+  appOverlayBlocked = false,
 }) {
   const selectedProjectId = selectedProject ? String(selectedProject.id) : null;
   /** 任一工作区（项目 / Docs）占据主区时，对话面板让位隐藏 */
@@ -1539,8 +1541,8 @@ export default function ChatTab({
 
   const swipeRootRef = useRef(null);
   const tabPreviewActive = !hidden && !workspaceActive && !overlayActive && !restoreError && !bootRestoring;
-  /** 主对话面板区（.chat-panels-stack）此刻是否真正可见且可交互（未 hidden / 未被项目或 Docs 工作区 display:none / 未被 overlay inert） */
-  const chatPanelsSurfaceVisible = tabPreviewActive;
+  /** 主对话面板区（.chat-panels-stack）此刻是否真正可见且可交互（未 hidden / 未被项目或 Docs 工作区 display:none / 未被 overlay inert / 未被 App 全屏弹窗遮挡） */
+  const chatPanelsSurfaceVisible = tabPreviewActive && !appOverlayBlocked;
   const welcomeSlotVisible =
     chatPanelsSurfaceVisible &&
     welcomeSlotIsActive &&
