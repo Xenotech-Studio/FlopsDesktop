@@ -12076,7 +12076,8 @@ function ChatConversationPanel({
   // Full chat-area webpage tab drop surface (not limited to composer input box):
   // placed AFTER `leftPaneLayoutActive` and `showWelcomeChrome` declarations to avoid TDZ
   // ReferenceErrors when React synchronously evaluates hook dependency arrays during render.
-  const [webTabChatRefHover, setWebTabChatRefHover] = useState(null); // { title, url, overComposer }
+  // Visual feedback during chat-area hover is rendered as a compact cursor-following webpage
+  // tab chip by the floating preview window (zero special chat drop-hint banner/overlay).
   const chatSurfaceOwnerRef = useRef({});
   const handleDropTabRefRef = useRef(handleDropTabRef);
   handleDropTabRefRef.current = handleDropTabRef;
@@ -12117,7 +12118,6 @@ function ChatConversationPanel({
     const eligibleSurface = Boolean(isActive && surfaceVisible && cid && !showWelcomeChrome && !conversationDeleted);
     if (!auxApi || !eligibleSurface) {
       publishMainChatDropSurface(auxApi, owner, null);
-      setWebTabChatRefHover(null);
       composerRef.current?.clearPointerTabDropCaret?.();
       return undefined;
     }
@@ -12129,7 +12129,6 @@ function ChatConversationPanel({
       const rect = serializeClientRect(hostEl);
       if (!rect || !docVisible || domBlocked) {
         publishMainChatDropSurface(auxApi, owner, null);
-        setWebTabChatRefHover((prev) => (prev ? null : prev));
         composerRef.current?.clearPointerTabDropCaret?.();
         return;
       }
@@ -12173,23 +12172,15 @@ function ChatConversationPanel({
         payload.targetConversationId === cid,
       );
       if (!matchesHere) {
-        setWebTabChatRefHover((prev) => (prev ? null : prev));
         composerRef.current?.clearPointerTabDropCaret?.();
         return;
       }
       const cp = payload.clientPoint;
-      const overComposer = Boolean(
-        cp &&
-        composerRef.current?.updatePointerTabDropCaret?.(cp.x, cp.y),
-      );
-      setWebTabChatRefHover((prev) => {
-        const nextTitle = String(payload.title || payload.url || "网页标签页");
-        const nextUrl = String(payload.url || "");
-        if (prev && prev.title === nextTitle && prev.url === nextUrl && prev.overComposer === overComposer) {
-          return prev;
-        }
-        return { title: nextTitle, url: nextUrl, overComposer };
-      });
+      if (cp) {
+        composerRef.current?.updatePointerTabDropCaret?.(cp.x, cp.y);
+      } else {
+        composerRef.current?.clearPointerTabDropCaret?.();
+      }
     });
   }, [coreApi, panelId, isChatDropSurfaceLiveNow]);
 
@@ -14400,9 +14391,7 @@ function ChatConversationPanel({
       <div
         className={`chat-body-main${
           showCowriterChatColumnResizeHandle ? " chat-body-main--cowriter-chat-handle" : ""
-        }${isFileDragging ? " chat-body-main--file-dragging" : ""}${
-          webTabChatRefHover ? " chat-body-main--webtab-ref-target" : ""
-        }`}
+        }${isFileDragging ? " chat-body-main--file-dragging" : ""}`}
         ref={chatBodyMainRef}
         style={
           leftPaneLayoutActive
@@ -14599,16 +14588,6 @@ function ChatConversationPanel({
 
       {!conversationDeleted ? (
         <div className="chat-composer-wrap" ref={composerWrapRef}>
-          {webTabChatRefHover ? (
-            <div
-              className={`chat-webtab-ref-hint${webTabChatRefHover.overComposer ? " is-over-composer" : ""}`}
-              data-testid="chat-webtab-ref-hint"
-              role="status"
-              aria-live="polite"
-            >
-              松手将「{webTabChatRefHover.title}」作为网页引用插入当前对话
-            </div>
-          ) : null}
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">

@@ -6,6 +6,8 @@ const {
   PREVIEW_DEFAULT_WIDTH,
   PREVIEW_DEFAULT_HEIGHT,
   PREVIEW_OPACITY,
+  CHIP_OPACITY,
+  PREVIEW_MODES,
   normalizeRect,
 } = require("./auxDragStateModel");
 
@@ -44,6 +46,7 @@ function createAuxDragPreviewController({
   let ready = false;
   let visible = false;
   let currentDragId = "";
+  let currentMode = PREVIEW_MODES.WINDOW;
   let lastScaleFactor = null;
   let lastBounds = null;
   let pendingPayload = null;
@@ -69,7 +72,7 @@ function createAuxDragPreviewController({
     }
   }
 
-  function enforcePreviewWindowProperties(bw) {
+  function enforcePreviewWindowProperties(bw, mode = currentMode) {
     if (!bw || bw.isDestroyed()) return false;
     try {
       if (typeof bw.setIgnoreMouseEvents === "function") {
@@ -82,7 +85,10 @@ function createAuxDragPreviewController({
     }
     try {
       if (typeof bw.setOpacity === "function") {
-        bw.setOpacity(Math.max(0.1, Math.min(1, Number(opacity) || PREVIEW_OPACITY)));
+        const targetOpacity = mode === PREVIEW_MODES.CHIP
+          ? CHIP_OPACITY
+          : Math.max(0.1, Math.min(1, Number(opacity) || PREVIEW_OPACITY));
+        bw.setOpacity(targetOpacity);
       }
     } catch (_e) {}
     try {
@@ -217,6 +223,7 @@ function createAuxDragPreviewController({
         ready = false;
         visible = false;
         currentDragId = "";
+        currentMode = PREVIEW_MODES.WINDOW;
         lastBounds = null;
         lastScaleFactor = null;
       }
@@ -227,29 +234,45 @@ function createAuxDragPreviewController({
     return bw;
   }
 
-  function show({ dragId, title, url, snapshotDataUrl = undefined, bounds }) {
+  function show({
+    dragId,
+    mode = PREVIEW_MODES.WINDOW,
+    title,
+    url,
+    faviconDataUrl = undefined,
+    snapshotDataUrl = undefined,
+    bounds,
+  }) {
     clearHideTimer();
     const bw = ensureWindow();
     if (!bw || bw.isDestroyed()) return false;
-    if (!enforcePreviewWindowProperties(bw)) return false;
+    const nextMode = mode === PREVIEW_MODES.CHIP ? PREVIEW_MODES.CHIP : PREVIEW_MODES.WINDOW;
+    if (!enforcePreviewWindowProperties(bw, nextMode)) return false;
 
     const nextDragId = String(dragId || "");
     const sessionChanged = nextDragId !== currentDragId;
     currentDragId = nextDragId;
+    currentMode = nextMode;
     const theme = effectiveAppearanceIsDark?.() ? "dark" : "light";
     // Session isolation: whenever a new drag session starts (even inside a prior 240ms
-    // deferred-hide window), ALWAYS force snapshotDataUrl to null if not yet ready so the
-    // preview renderer immediately wipes any previous tab's screenshot from DOM & memory!
+    // deferred-hide window), ALWAYS force snapshotDataUrl & faviconDataUrl to null if not
+    // yet ready so the preview renderer immediately wipes any previous tab's media from DOM & memory!
     const validSnap =
       typeof snapshotDataUrl === "string" && snapshotDataUrl.startsWith("data:image/")
         ? snapshotDataUrl
         : null;
+    const validFavicon =
+      typeof faviconDataUrl === "string" && faviconDataUrl.startsWith("data:image/")
+        ? faviconDataUrl
+        : null;
     const msg = {
       dragId: nextDragId,
+      mode: nextMode,
       theme,
       platform,
       title: String(title || ""),
       url: String(url || ""),
+      ...(sessionChanged || faviconDataUrl !== undefined ? { faviconDataUrl: validFavicon } : {}),
       ...(sessionChanged || snapshotDataUrl !== undefined ? { snapshotDataUrl: validSnap } : {}),
     };
 
@@ -276,6 +299,28 @@ function createAuxDragPreviewController({
       } catch (_e) {
         return false;
       }
+    }
+    return true;
+  }
+
+  function updateFavicon(dragId, faviconDataUrl) {
+    const targetId = String(dragId || "");
+    if (!targetId || targetId !== currentDragId) return false;
+    if (!isAlive()) return false;
+    const validFavicon =
+      typeof faviconDataUrl === "string" && faviconDataUrl.startsWith("data:image/")
+        ? faviconDataUrl
+        : null;
+    if (ready) {
+      try {
+        win.webContents.send("aux-preview:update", {
+          dragId: targetId,
+          faviconOnly: true,
+          faviconDataUrl: validFavicon,
+        });
+      } catch (_e) {}
+    } else if (pendingPayload && pendingPayload.dragId === targetId) {
+      pendingPayload = { ...pendingPayload, faviconDataUrl: validFavicon };
     }
     return true;
   }
@@ -331,6 +376,7 @@ function createAuxDragPreviewController({
       if (clearImage) {
         pendingPayload = null;
         currentDragId = "";
+        currentMode = PREVIEW_MODES.WINDOW;
       }
       if (visible) {
         try {
@@ -370,6 +416,7 @@ function createAuxDragPreviewController({
     warm: ensureWindow,
     show,
     updateSnapshot,
+    updateFavicon,
     move,
     hide,
     destroy,
@@ -378,6 +425,7 @@ function createAuxDragPreviewController({
     getWindow: () => (isAlive() ? win : null),
     getLastBounds: () => (lastBounds ? { ...lastBounds } : null),
     getCurrentDragId: () => currentDragId,
+    getCurrentMode: () => (visible && isAlive() ? currentMode : PREVIEW_MODES.NONE),
   };
 }
 

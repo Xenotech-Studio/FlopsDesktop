@@ -156,44 +156,6 @@
   position: relative;
 }
 
-/* 网页标签拖入任意对话内容区时的克制引用反馈：仅轻高亮输入框 + 底部浮标，不铺满遮挡消息。 */
-.chat-body-main--webtab-ref-target .composer-pill {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent, #3b82f6) 55%, transparent);
-  transition: box-shadow 120ms ease;
-}
-
-.chat-webtab-ref-hint {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
-  transform: translateX(-50%);
-  z-index: 65;
-  max-width: min(420px, calc(100% - 32px));
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--color-accent, #3b82f6) 38%, var(--color-border, #e5e5e5));
-  background: color-mix(in srgb, var(--color-bg, #ffffff) 94%, var(--color-accent, #3b82f6) 6%);
-  color: var(--color-text-strong, #171717);
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.35;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-}
-
-.chat-webtab-ref-hint.is-over-composer {
-  opacity: 0.78;
-}
-
-html[data-theme="dark"] .chat-webtab-ref-hint {
-  background: color-mix(in srgb, var(--dt-bg, #18181b) 92%, #3b82f6 8%);
-  color: #f4f4f5;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
-}
-
 .chat-body--cowriter:not(.chat-body--cowriter-wide-tree) .cowriter-doc-pane-shell {
   margin-left: calc(var(--chat-doc-composer-inline) + var(--cowriter-group-padding-left, 0px));
 }

@@ -6,9 +6,11 @@ const { pathToFileURL } = require("url");
 const { createAuxWorkspaceState, MAIN_HOST_ID } = require("./auxWorkspaceState");
 const {
   DRAG_PHASES,
+  PREVIEW_MODES,
   normalizeRect,
   clientRectToScreenRect,
   computePreviewBounds,
+  computeChipPreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
 } = require("./auxDragStateModel");
@@ -623,12 +625,13 @@ function createAuxWorkspaceManager() {
     });
 
     session.phase = resolved.phase;
+    session.previewMode = resolved.previewMode || PREVIEW_MODES.NONE;
     session.targetWindowId = resolved.targetWindowId;
     session.targetConversationId = resolved.targetConversationId;
     session.lastScreenPoint = screenPoint;
 
     const preview = ensureDragPreview();
-    if (resolved.showPreview) {
+    if (resolved.previewMode === PREVIEW_MODES.WINDOW) {
       const workArea = computeDisplayWorkAreaForPoint(screenPoint);
       const previewBounds = computePreviewBounds({
         screenPoint,
@@ -638,11 +641,17 @@ function createAuxWorkspaceManager() {
       });
       session.lastPreviewBounds = previewBounds;
       if (preview) {
-        if (!preview.isVisible() || preview.getCurrentDragId() !== session.dragId) {
+        const needsShow =
+          !preview.isVisible() ||
+          preview.getCurrentDragId() !== session.dragId ||
+          (typeof preview.getCurrentMode === "function" && preview.getCurrentMode() !== PREVIEW_MODES.WINDOW);
+        if (needsShow) {
           preview.show({
             dragId: session.dragId,
+            mode: PREVIEW_MODES.WINDOW,
             title: session.title,
             url: session.url,
+            faviconDataUrl: session.faviconDataUrl,
             snapshotDataUrl: session.snapshotDataUrl,
             bounds: previewBounds,
           });
@@ -650,9 +659,36 @@ function createAuxWorkspaceManager() {
           preview.move(previewBounds);
         }
       }
+    } else if (resolved.previewMode === PREVIEW_MODES.CHIP) {
+      // Entering valid chat area: collapse expanded window preview into a compact
+      // cursor-following webpage tab/chip pill (never overwrite `lastPreviewBounds`!).
+      const workArea = computeDisplayWorkAreaForPoint(screenPoint);
+      const chipBounds = computeChipPreviewBounds({
+        screenPoint,
+        title: session.title,
+        displayWorkArea: workArea,
+      });
+      if (preview) {
+        const needsShow =
+          !preview.isVisible() ||
+          preview.getCurrentDragId() !== session.dragId ||
+          (typeof preview.getCurrentMode === "function" && preview.getCurrentMode() !== PREVIEW_MODES.CHIP);
+        if (needsShow) {
+          preview.show({
+            dragId: session.dragId,
+            mode: PREVIEW_MODES.CHIP,
+            title: session.title,
+            url: session.url,
+            faviconDataUrl: session.faviconDataUrl,
+            bounds: chipBounds,
+          });
+        } else {
+          preview.move(chipBounds);
+        }
+      }
     } else if (preview && preview.isVisible()) {
-      // Collapse preview immediately when entering chat area or tab strip; keep snapshot
-      // in session memory so leaving chat area restores it instantaneously.
+      // Hide preview when returning to tab strip or entering invalid drop target; keep
+      // snapshot & favicon in session memory so leaving restores instantaneously.
       preview.hide({ clearImage: false });
     }
 
@@ -756,10 +792,12 @@ function createAuxWorkspaceManager() {
       previewSize: payload?.previewSize || null,
       grabOffset: payload?.grabOffset || null,
       phase: DRAG_PHASES.TAB_STRIP,
+      previewMode: PREVIEW_MODES.NONE,
       targetWindowId: sourceWindowId,
       targetConversationId: "",
       lastScreenPoint: resolveScreenPoint(payload?.screenPoint),
       lastPreviewBounds: null,
+      faviconDataUrl: undefined,
       snapshotDataUrl: undefined,
       startedAt: Date.now(),
     };
@@ -767,13 +805,29 @@ function createAuxWorkspaceManager() {
     armPtrDragTimeout(dragId);
     try { getActiveOcclusionChecker()?.onDragStart?.(session.lastScreenPoint); } catch (_e) {}
 
-    // Pre-warm preview window & grab in-memory live snapshot asynchronously (never persisted!).
-    if (eligible && kind === "cobrowser" && itemId) {
+    // Pre-warm preview window whenever tab can show either full window preview OR chat-area chip.
+    if ((eligible || Boolean(refDescriptor)) && kind === "cobrowser" && itemId) {
       try {
         ensureDragPreview()?.warm?.();
       } catch (_e) {}
+      if (typeof deps?.browserView?.resolveAuxPreviewFavicon === "function") {
+        const isDark = Boolean(deps?.effectiveAppearanceIsDark?.());
+        void Promise.resolve(deps.browserView.resolveAuxPreviewFavicon(itemId, { dark: isDark }))
+          .then((dataUrl) => {
+            if (!activePtrDrag || activePtrDrag.dragId !== dragId) return;
+            activePtrDrag.faviconDataUrl = dataUrl || null;
+            if (dragPreview && dragPreview.getCurrentDragId() === dragId) {
+              dragPreview.updateFavicon?.(dragId, activePtrDrag.faviconDataUrl);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+
+    // Grab in-memory live snapshot asynchronously for eligible tear-off tabs (never persisted!).
+    if (eligible && kind === "cobrowser" && itemId) {
       if (typeof deps?.browserView?.captureAuxPreviewSnapshot === "function") {
-        void Promise.resolve(deps.browserView.captureAuxPreviewSnapshot(itemId, 180))
+        void Promise.resolve(deps.browserView.captureAuxPreviewSnapshot(itemId, 350))
           .then((dataUrl) => {
             if (!activePtrDrag || activePtrDrag.dragId !== dragId) return;
             activePtrDrag.snapshotDataUrl = dataUrl || null;
@@ -823,6 +877,7 @@ function createAuxWorkspaceManager() {
       ok: true,
       dragId: cur.dragId,
       phase: resolved.phase,
+      previewMode: resolved.previewMode || PREVIEW_MODES.NONE,
       targetWindowId: resolved.targetWindowId,
       targetConversationId: resolved.targetConversationId,
       showPreview: resolved.showPreview,

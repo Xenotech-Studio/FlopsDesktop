@@ -32,10 +32,15 @@ const { act } = require("react");
 
 const {
   DRAG_PHASES,
+  PREVIEW_MODES,
+  CHIP_MIN_WIDTH,
+  CHIP_MAX_WIDTH,
+  CHIP_HEIGHT,
   TAB_STRIP_DETACH_PAD_Y,
   TAB_STRIP_REATTACH_PAD_Y,
   clientRectToScreenRect,
   computePreviewBounds,
+  computeChipPreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
 } = require("../main/auxDragStateModel.js");
@@ -1647,4 +1652,300 @@ test("Windows release exact-query timeout/crash NEVER falls back to stale move-t
 
   mgr.destroyAll();
   winChecker.destroy();
+});
+
+test("Chat-area compact cursor-following tab chip: enter, follow, leave->restore, drop, Esc cancel, invalid target, favicon/fallback & zero chat drop-hint banner", async () => {
+  // 1. Pure chip geometry: compact sizing, cursor offset, long title cap, and workArea edge clamping
+  const shortChip = computeChipPreviewBounds({
+    screenPoint: { x: 400, y: 300 },
+    title: "Docs",
+    displayWorkArea: { x: 0, y: 0, width: 1440, height: 900 },
+  });
+  assert.equal(shortChip.height, CHIP_HEIGHT);
+  assert.ok(shortChip.width >= CHIP_MIN_WIDTH && shortChip.width < CHIP_MAX_WIDTH);
+  assert.ok(shortChip.x > 400 && shortChip.y > 300, "chip sits cleanly beside cursor");
+
+  const longChip = computeChipPreviewBounds({
+    screenPoint: { x: 1420, y: 888 },
+    title: "这是一个非常非常长的网页标题用于验证胶囊最大宽度与省略号截断逻辑不会撑破屏幕边缘",
+    displayWorkArea: { x: 0, y: 0, width: 1440, height: 900 },
+  });
+  assert.equal(longChip.width, CHIP_MAX_WIDTH, "long title caps chip width at CHIP_MAX_WIDTH");
+  assert.ok(longChip.x + longChip.width <= 1440, "chip flips inside right display edge");
+  assert.ok(longChip.y + longChip.height <= 900, "chip flips inside bottom display edge");
+
+  // 2. State model: CHAT_REF uses previewMode=chip, DETACHED_PREVIEW uses previewMode=window, others use none
+  const baseTargetArgs = {
+    sourceWindowId: "main",
+    sourceTabStripRect: { x: 20, y: 12, width: 320, height: 32 },
+    eligibleForWindowPreview: true,
+    hasRefDescriptor: true,
+    topWindowHit: { windowId: "main" },
+    mainChatArea: { conversationId: "conv-1", canAcceptRef: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  };
+  const chatRes = resolvePointerDragTarget({ ...baseTargetArgs, screenPoint: { x: 760, y: 140 } });
+  assert.equal(chatRes.phase, DRAG_PHASES.CHAT_REF);
+  assert.equal(chatRes.previewMode, PREVIEW_MODES.CHIP);
+  assert.equal(chatRes.showPreview, true);
+  assert.equal(chatRes.showChatRef, true);
+
+  const detachedRes = resolvePointerDragTarget({
+    ...baseTargetArgs,
+    prevPhase: DRAG_PHASES.CHAT_REF,
+    topWindowHit: null,
+    screenPoint: { x: 1400, y: 200 },
+  });
+  assert.equal(detachedRes.phase, DRAG_PHASES.DETACHED_PREVIEW);
+  assert.equal(detachedRes.previewMode, PREVIEW_MODES.WINDOW);
+  assert.equal(detachedRes.showPreview, true);
+
+  // 3. Real bridge/aux-drag-preview.html + aux-drag-preview.js + auxDragPreviewPreload.js in JSDOM:
+  //    favicon display, safe fallback on missing or broken icon, long title ellipsis, window<->chip snapshot retention,
+  //    and cross-drag favicon isolation!
+  const html = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.html"), "utf8");
+  const dom = new JSDOM(html, { url: "file:///preview.html" });
+  const ipcListeners = new Map();
+  const fakeIpcRenderer = {
+    on(ch, fn) {
+      if (!ipcListeners.has(ch)) ipcListeners.set(ch, new Set());
+      ipcListeners.get(ch).add(fn);
+    },
+    removeListener(ch, fn) {
+      ipcListeners.get(ch)?.delete(fn);
+    },
+    emit(ch, data) {
+      for (const fn of ipcListeners.get(ch) || []) fn({}, data);
+    },
+  };
+  let exposedApi = null;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, "bridge", "auxDragPreviewPreload.js"), "utf8"), {
+    require: () => ({
+      contextBridge: { exposeInMainWorld: (name, api) => { if (name === "flopsDragPreview") exposedApi = api; } },
+      ipcRenderer: fakeIpcRenderer,
+    }),
+  });
+  dom.window.flopsDragPreview = exposedApi;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.js"), "utf8"), {
+    window: dom.window,
+    document: dom.window.document,
+    URL: dom.window.URL,
+  });
+
+  const docEl = dom.window.document.documentElement;
+  const chipTitle = dom.window.document.getElementById("pv-chip-title");
+  const chipFav = dom.window.document.getElementById("pv-chip-favicon");
+  const chipFallback = dom.window.document.getElementById("pv-chip-fallback");
+  const snapshotImg = dom.window.document.getElementById("pv-snapshot");
+
+  // Start in window mode with snapshot + missing favicon -> fallback SVG shown
+  fakeIpcRenderer.emit("aux-preview:update", {
+    dragId: "d-1",
+    mode: "window",
+    theme: "dark",
+    title: "Very Long Documentation Page Title — Architecture Specification",
+    url: "https://docs.example.test/arch",
+    faviconDataUrl: null,
+    snapshotDataUrl: "data:image/jpeg;base64,U05BUA==",
+  });
+  assert.equal(docEl.dataset.mode, "window");
+  assert.equal(docEl.dataset.theme, "dark");
+  assert.equal(snapshotImg.getAttribute("src"), "data:image/jpeg;base64,U05BUA==");
+  assert.equal(chipFav.classList.contains("is-ready"), false);
+  assert.equal(chipFallback.classList.contains("is-hidden"), false, "missing favicon uses safe fallback icon");
+
+  // Switch to chip mode (entering chat area) + valid data:image/ favicon arrives -> snapshot preserved in memory!
+  fakeIpcRenderer.emit("aux-preview:update", {
+    dragId: "d-1",
+    mode: "chip",
+    title: "Very Long Documentation Page Title — Architecture Specification",
+    url: "https://docs.example.test/arch",
+    faviconDataUrl: "data:image/png;base64,RkFW",
+  });
+  assert.equal(docEl.dataset.mode, "chip");
+  assert.equal(chipTitle.textContent, "Very Long Documentation Page Title — Architecture Specification");
+  assert.equal(chipFav.getAttribute("src"), "data:image/png;base64,RkFW");
+  assert.equal(chipFav.classList.contains("is-ready"), true);
+  assert.equal(chipFallback.classList.contains("is-hidden"), true);
+  assert.equal(snapshotImg.getAttribute("src"), "data:image/jpeg;base64,U05BUA==", "window snapshot stays cached during chip mode");
+
+  // Corrupt favicon triggers `error` event -> immediately falls back to safe icon!
+  chipFav.dispatchEvent(new dom.window.Event("error"));
+  assert.equal(chipFav.classList.contains("is-ready"), false);
+  assert.equal(chipFav.getAttribute("src"), null);
+  assert.equal(chipFallback.classList.contains("is-hidden"), false, "favicon decode error safely falls back to SVG icon");
+
+  // Late favicon from old dragId MUST be ignored after new dragId starts!
+  fakeIpcRenderer.emit("aux-preview:update", {
+    dragId: "d-2",
+    mode: "chip",
+    title: "Second Tab",
+    url: "https://two.test",
+    faviconDataUrl: null,
+  });
+  fakeIpcRenderer.emit("aux-preview:update", {
+    dragId: "d-1",
+    faviconOnly: true,
+    faviconDataUrl: "data:image/png;base64,U1RBTEU=",
+  });
+  assert.equal(chipFav.getAttribute("src"), null, "stale faviconOnly from previous dragId ignored");
+
+  // Clear wipes both snapshot and favicon
+  fakeIpcRenderer.emit("aux-preview:clear", { dragId: "d-2" });
+  assert.equal(snapshotImg.getAttribute("src"), null);
+  assert.equal(chipFav.getAttribute("src"), null);
+
+  // 4. Full AuxWorkspaceManager + createAuxDragPreviewController lifecycle:
+  //    window -> enter chat (chip) -> follow cursor -> leave chat (restore full window bounds) ->
+  //    re-enter chat -> release (insert-chat-ref only, zero aux) -> Esc cancel -> invalid target!
+  const previewShows = [];
+  const previewMoves = [];
+  let previewHides = 0;
+  let pvVisible = false;
+  let pvMode = PREVIEW_MODES.NONE;
+  let pvDragId = "";
+  let pvLastBounds = null;
+  const mockPreview = {
+    warm() {},
+    show(opts) {
+      pvVisible = true;
+      pvMode = opts.mode || PREVIEW_MODES.WINDOW;
+      pvDragId = opts.dragId || "";
+      pvLastBounds = opts.bounds;
+      previewShows.push(opts);
+      return true;
+    },
+    updateSnapshot() { return true; },
+    updateFavicon() { return true; },
+    move(b) {
+      pvLastBounds = b;
+      previewMoves.push(b);
+      return true;
+    },
+    hide() {
+      pvVisible = false;
+      pvMode = PREVIEW_MODES.NONE;
+      previewHides += 1;
+      return true;
+    },
+    destroy() {},
+    isVisible: () => pvVisible,
+    getCurrentDragId: () => pvDragId,
+    getCurrentMode: () => (pvVisible ? pvMode : PREVIEW_MODES.NONE),
+    getLastBounds: () => pvLastBounds,
+  };
+
+  let curPt = { x: 1400, y: 200 };
+  const sentMain = [];
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1, send: (ch, p) => sentMain.push([ch, p]), on() {} },
+  };
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: class {},
+    appRoot: ROOT,
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    isPointOccludedByExternalApp: () => false,
+    dragPreview: mockPreview,
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "Alpha Docs", url: "https://alpha.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "Alpha Docs", url: "https://alpha.test", live: true }),
+      resolveAuxPreviewFavicon: async () => "data:image/png;base64,RkFW",
+      applyBounds() {},
+    },
+  });
+  mgr.setDropSurfacesForTest({
+    windowId: "main",
+    docVisible: true,
+    tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
+    chatArea: { conversationId: "c1", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  });
+
+  const d1 = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-chip", ownerConversationId: "c1" });
+  await new Promise((r) => setTimeout(r, 10)); // let async favicon resolve
+  // Step 1: outside main -> full window preview
+  curPt = { x: 1500, y: 260 };
+  const mvOut = mgr.movePointerDrag("main", { dragId: d1.dragId });
+  assert.equal(mvOut.phase, DRAG_PHASES.DETACHED_PREVIEW);
+  assert.equal(mvOut.previewMode, PREVIEW_MODES.WINDOW);
+  assert.equal(mockPreview.getCurrentMode(), PREVIEW_MODES.WINDOW);
+  assert.ok(previewShows.at(-1).bounds.width >= 460);
+
+  // Step 2: enter chat area -> switches to compact chip mode with favicon!
+  curPt = { x: 700, y: 180 };
+  const mvChat1 = mgr.movePointerDrag("main", { dragId: d1.dragId });
+  assert.equal(mvChat1.phase, DRAG_PHASES.CHAT_REF);
+  assert.equal(mvChat1.previewMode, PREVIEW_MODES.CHIP);
+  assert.equal(mockPreview.getCurrentMode(), PREVIEW_MODES.CHIP);
+  assert.equal(previewShows.at(-1).mode, PREVIEW_MODES.CHIP);
+  assert.equal(previewShows.at(-1).faviconDataUrl, "data:image/png;base64,RkFW");
+  assert.ok(previewShows.at(-1).bounds.width <= CHIP_MAX_WIDTH);
+  const chipPos1 = { ...mockPreview.getLastBounds() };
+
+  // Step 3: move inside chat area -> chip smoothly follows pointer without re-showing!
+  const showsBeforeFollow = previewShows.length;
+  curPt = { x: 840, y: 310 };
+  const mvChat2 = mgr.movePointerDrag("main", { dragId: d1.dragId });
+  assert.equal(mvChat2.previewMode, PREVIEW_MODES.CHIP);
+  assert.equal(previewShows.length, showsBeforeFollow, "following cursor inside chat moves existing chip instead of flickering show()");
+  assert.ok(mockPreview.getLastBounds().x > chipPos1.x && mockPreview.getLastBounds().y > chipPos1.y, "chip follows cursor smoothly");
+
+  // Step 4: leave chat area -> restores full window preview (bounds NOT corrupted by chip size!)
+  curPt = { x: 1520, y: 280 };
+  const mvLeave = mgr.movePointerDrag("main", { dragId: d1.dragId });
+  assert.equal(mvLeave.phase, DRAG_PHASES.DETACHED_PREVIEW);
+  assert.equal(mvLeave.previewMode, PREVIEW_MODES.WINDOW);
+  assert.equal(mockPreview.getCurrentMode(), PREVIEW_MODES.WINDOW);
+  assert.ok(previewShows.at(-1).bounds.width >= 460 && previewShows.at(-1).bounds.height >= 360);
+
+  // Step 5: re-enter chat area & release -> insert-chat-ref only, no aux window, preview hidden!
+  curPt = { x: 760, y: 220 };
+  mgr.movePointerDrag("main", { dragId: d1.dragId });
+  const endChat = mgr.endPointerDrag("main", { dragId: d1.dragId });
+  assert.equal(endChat.action, "insert-chat-ref");
+  assert.equal(endChat.targetConversationId, "c1");
+  assert.equal(mockPreview.isVisible(), false, "chip preview hides on release");
+  assert.equal(mgr.getGlobalSnapshot().auxWindows.length, 0, "no webpage migration on chat drop");
+  assert.equal(sentMain.filter(([ch]) => ch === "aux:ptr-drag-commit-chat-ref").length, 1);
+
+  // Step 6: enter chat area & Esc cancel -> hides preview, zero ref inserted!
+  const d2 = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-chip", ownerConversationId: "c1" });
+  curPt = { x: 760, y: 220 };
+  assert.equal(mgr.movePointerDrag("main", { dragId: d2.dragId }).previewMode, PREVIEW_MODES.CHIP);
+  assert.equal(mockPreview.isVisible(), true);
+  mgr.cancelPointerDrag(d2.dragId, "escape");
+  assert.equal(mockPreview.isVisible(), false, "Esc cancel immediately hides chip preview");
+  assert.equal(sentMain.filter(([ch]) => ch === "aux:ptr-drag-commit-chat-ref").length, 1);
+
+  // Step 7: invalid/unauthorized chat target (canAcceptRef=false) -> NEVER shows chip mode!
+  mgr.setDropSurfacesForTest({
+    windowId: "main",
+    docVisible: true,
+    chatArea: { conversationId: "c1", canAcceptRef: false, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  });
+  const d3 = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-chip", ownerConversationId: "c1" });
+  curPt = { x: 760, y: 220 };
+  const mvInvalid = mgr.movePointerDrag("main", { dragId: d3.dragId });
+  assert.notEqual(mvInvalid.phase, DRAG_PHASES.CHAT_REF, "unauthorized chat never enters CHAT_REF");
+  assert.notEqual(mvInvalid.previewMode, PREVIEW_MODES.CHIP, "unauthorized chat never shows chip mode");
+  mgr.cancelPointerDrag(d3.dragId, "test");
+
+  // 5. Verify ChatConversationPanel.jsx renders ZERO special chat-webtab-ref-hint banner or target ring!
+  const chatPanelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "ChatConversationPanel.jsx"), "utf8");
+  assert.equal(chatPanelSrc.includes("chat-webtab-ref-hint"), false, "special chat drop-hint banner removed from ChatConversationPanel");
+  assert.equal(chatPanelSrc.includes("chat-body-main--webtab-ref-target"), false, "special chat target highlight class removed from ChatConversationPanel");
+
+  mgr.destroyAll();
 });

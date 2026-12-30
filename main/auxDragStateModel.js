@@ -35,6 +35,19 @@ const PREVIEW_OPACITY = 0.84;
 const PREVIEW_ANCHOR_X_RATIO = 0.22;
 const PREVIEW_ANCHOR_Y_PX = 20;
 
+const CHIP_HEIGHT = 30;
+const CHIP_MIN_WIDTH = 116;
+const CHIP_MAX_WIDTH = 240;
+const CHIP_OPACITY = 0.96;
+const CHIP_CURSOR_OFFSET_X = 14;
+const CHIP_CURSOR_OFFSET_Y = 14;
+
+const PREVIEW_MODES = Object.freeze({
+  NONE: "none",
+  WINDOW: "window",
+  CHIP: "chip",
+});
+
 const DRAG_PHASES = Object.freeze({
   TAB_STRIP: "tab-strip",
   CHAT_REF: "chat-ref",
@@ -150,6 +163,46 @@ function computePreviewBounds({
 }
 
 /**
+ * Compute screen-space bounds for the compact cursor-following webpage tab/chip
+ * shown when hovering over a valid chat content area (replaces expanded window
+ * preview with zero extra drop-hint banners).
+ */
+function computeChipPreviewBounds({
+  screenPoint,
+  title = "",
+  displayWorkArea = null,
+} = {}) {
+  const ptX = Number(screenPoint?.x);
+  const ptY = Number(screenPoint?.y);
+  const rawTitle = String(title || "").trim() || "浏览器标签页";
+  let textWidth = 0;
+  for (let i = 0; i < Math.min(rawTitle.length, 48); i += 1) {
+    const code = rawTitle.charCodeAt(i);
+    textWidth += code > 0xff ? 12 : 7;
+  }
+  const width = Math.max(CHIP_MIN_WIDTH, Math.min(CHIP_MAX_WIDTH, Math.round(textWidth + 46)));
+  const height = CHIP_HEIGHT;
+
+  let x = Number.isFinite(ptX) ? Math.round(ptX + CHIP_CURSOR_OFFSET_X) : 120;
+  let y = Number.isFinite(ptY) ? Math.round(ptY + CHIP_CURSOR_OFFSET_Y) : 100;
+
+  if (isFiniteRect(displayWorkArea) && Number.isFinite(ptX) && Number.isFinite(ptY)) {
+    const maxX = displayWorkArea.x + displayWorkArea.width - width;
+    const maxY = displayWorkArea.y + displayWorkArea.height - height;
+    if (x > maxX) {
+      x = Math.round(ptX - width - CHIP_CURSOR_OFFSET_X);
+    }
+    if (y > maxY) {
+      y = Math.round(ptY - height - CHIP_CURSOR_OFFSET_Y);
+    }
+    x = Math.max(displayWorkArea.x, Math.min(x, maxX));
+    y = Math.max(displayWorkArea.y, Math.min(y, maxY));
+  }
+
+  return { x, y, width, height };
+}
+
+/**
  * Resolve the current drag hover phase from authoritative screen coordinates,
  * Z-order topmost app window, source/target tab strip rects, and main chat area rect.
  */
@@ -180,14 +233,15 @@ function resolvePointerDragTarget({
         targetWindowId: srcId,
         targetConversationId: "",
         showPreview: false,
+        previewMode: PREVIEW_MODES.NONE,
         showChatRef: false,
       };
     }
   }
 
   // 2. Active visible conversation content area (ANYWHERE in `.chat-body-main`,
-  //    not limited to composer input). Checked BEFORE detached-preview so direct
-  //    horizontal drag from CoBrowser into adjacent chat never flashes preview!
+  //    not limited to composer input). Collapses expanded window preview into a
+  //    compact cursor-following webpage tab/chip pill (zero special drop-hint banner).
   const chatConvId = String(mainChatArea?.conversationId || "").trim();
   const chatCanAccept = Boolean(
     hasRefDescriptor &&
@@ -203,7 +257,8 @@ function resolvePointerDragTarget({
         phase: DRAG_PHASES.CHAT_REF,
         targetWindowId: MAIN_HOST_ID,
         targetConversationId: chatConvId,
-        showPreview: false,
+        showPreview: true,
+        previewMode: PREVIEW_MODES.CHIP,
         showChatRef: true,
       };
     }
@@ -223,6 +278,7 @@ function resolvePointerDragTarget({
         targetWindowId: topId,
         targetConversationId: "",
         showPreview: false,
+        previewMode: PREVIEW_MODES.NONE,
         showChatRef: false,
       };
     }
@@ -250,6 +306,7 @@ function resolvePointerDragTarget({
           targetConversationId: "",
           reclaimFallback: true,
           showPreview: false,
+          previewMode: PREVIEW_MODES.NONE,
           showChatRef: false,
         };
       }
@@ -263,6 +320,7 @@ function resolvePointerDragTarget({
       targetWindowId: "",
       targetConversationId: "",
       showPreview: true,
+      previewMode: PREVIEW_MODES.WINDOW,
       showChatRef: false,
     };
   }
@@ -274,6 +332,7 @@ function resolvePointerDragTarget({
     targetWindowId: "",
     targetConversationId: "",
     showPreview: false,
+    previewMode: PREVIEW_MODES.NONE,
     showChatRef: false,
   };
 }
@@ -347,6 +406,13 @@ module.exports = {
   PREVIEW_MIN_WIDTH,
   PREVIEW_MIN_HEIGHT,
   PREVIEW_OPACITY,
+  CHIP_HEIGHT,
+  CHIP_MIN_WIDTH,
+  CHIP_MAX_WIDTH,
+  CHIP_OPACITY,
+  CHIP_CURSOR_OFFSET_X,
+  CHIP_CURSOR_OFFSET_Y,
+  PREVIEW_MODES,
   DRAG_PHASES,
   isFiniteRect,
   normalizeRect,
@@ -354,6 +420,7 @@ module.exports = {
   pointInRect,
   normalizePreviewSize,
   computePreviewBounds,
+  computeChipPreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
 };

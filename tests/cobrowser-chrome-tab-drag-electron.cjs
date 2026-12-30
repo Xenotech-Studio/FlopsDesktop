@@ -290,7 +290,6 @@ function MainHarness() {
         <div style={{ flex: 1 }} />
       </div>
       <div ref={chatRef} data-testid="main-chat-area" style={{ flex: 1, height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", padding: 16 }}>
-        {chatHover ? <div data-testid="chat-webtab-ref-hint">松手将「{chatHover.title}」作为网页引用插入当前对话</div> : null}
         <div className="composer-pill">
           <MiniSlateComposer
             ref={composerRef}
@@ -556,22 +555,61 @@ app.whenReady().then(async () => {
       "preview DOM received in-memory capturePage JPEG",
     );
 
-    // Move pointer into UPPER message area of chat (not composer input!) -> preview collapses & restrained hint shows!
+    // Move pointer into UPPER message area of chat (not composer input!) ->
+    // expanded window preview collapses into compact cursor-following tab chip (NO chat drop-hint banner)!
     await mainWin.webContents.executeJavaScript(`
       window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
     `);
-    await until(() => !previewCtrl.isVisible(), 4000, "preview collapsed over chat area");
-    const hintText = await until(
-      () => mainWin.webContents.executeJavaScript(`document.querySelector('[data-testid="chat-webtab-ref-hint"]')?.textContent || ""`),
+    await until(() => previewCtrl.isVisible() && previewCtrl.getCurrentMode() === "chip", 4000, "preview switched to compact cursor-following chip over chat area");
+    const chipDomState = await until(
+      () =>
+        previewWin.webContents
+          .executeJavaScript(`({
+            mode: document.documentElement.dataset.mode,
+            title: document.getElementById('pv-chip-title')?.textContent || "",
+            fallbackVisible: !document.getElementById('pv-chip-fallback')?.classList.contains('is-hidden'),
+            hasSnapshotCached: Boolean(document.getElementById('pv-snapshot')?.src?.startsWith('data:image/jpeg;base64,')),
+          })`)
+          .then((st) => (st.mode === "chip" ? st : null))
+          .catch(() => null),
       4000,
-      "restrained chat-webtab-ref-hint visible",
+      "preview DOM rendered compact chip mode",
     );
-    assert.match(hintText, /Synthetic-alpha/);
+    assert.equal(chipDomState.title, "Synthetic-alpha");
+    assert.equal(chipDomState.hasSnapshotCached, true, "snapshot stays cached in memory during chip mode");
+    const chipBounds1 = previewWin.getBounds();
+    assert.ok(chipBounds1.width <= 280 && chipBounds1.height <= 64, `real chip BrowserWindow is compact (${chipBounds1.width}x${chipBounds1.height})`);
+    const hasOldChatHint = await mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('[data-testid="chat-webtab-ref-hint"]'))`);
+    assert.equal(hasOldChatHint, false, "NO special chat-webtab-ref-hint banner rendered in chat area");
 
-    // Release over chat area -> REAL MiniSlateComposer receives browser_tab_full ref; live page stays untouched!
+    // Follow pointer inside chat area -> real chip BrowserWindow moves smoothly with cursor!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 880, clientY: 220, screenX: ${mainContent.x} + 880, screenY: ${mainContent.y} + 220 }));
+    `);
+    await until(() => {
+      const b = previewWin.getBounds();
+      return b.x > chipBounds1.x && b.y > chipBounds1.y;
+    }, 4000, "real chip BrowserWindow follows pointer inside chat area");
+
+    // Leave chat area (outside main) -> restores expanded translucent full-page window preview with snapshot intact!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 200, clientY: 260, screenX: ${mainContent.x} + 200, screenY: ${mainContent.y} + 260 }));
+    `);
+    await until(() => previewCtrl.isVisible() && previewCtrl.getCurrentMode() === "window", 4000, "leaving chat area restores expanded window preview");
+    const restoredBounds = previewWin.getBounds();
+    assert.ok(restoredBounds.width >= 460 && restoredBounds.height >= 360, `restored full window preview (${restoredBounds.width}x${restoredBounds.height})`);
+    const restoredSnap = await previewWin.webContents.executeJavaScript(`document.getElementById('pv-snapshot')?.src?.startsWith('data:image/jpeg;base64,')`);
+    assert.equal(restoredSnap, true, "restored window preview keeps cached JPEG snapshot immediately");
+
+    // Re-enter chat area & release -> REAL MiniSlateComposer receives browser_tab_full ref; chip hides; live page untouched!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 1, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
+    `);
+    await until(() => previewCtrl.getCurrentMode() === "chip", 4000, "re-entering chat area switches back to chip");
     await mainWin.webContents.executeJavaScript(`
       window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, buttons: 0, pointerId: 1, clientX: 760, clientY: 120, screenX: ${mainContent.x} + 760, screenY: ${mainContent.y} + 120 }));
     `);
+    await until(() => !previewCtrl.isVisible(), 4000, "chip hides after chat ref drop");
     const refsAfterDrop = await until(
       async () => {
         const list = await mainWin.webContents.executeJavaScript("window.__harness.getInsertedRefs()");

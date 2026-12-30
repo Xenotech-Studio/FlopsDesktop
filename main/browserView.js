@@ -1058,6 +1058,36 @@ async function captureAuxPreviewSnapshot(rawWid, timeoutMs = 180) {
   }
 }
 
+async function resolveAuxPreviewFavicon(rawWid, { dark = false } = {}) {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  if (!win) return null;
+  const scopeEpoch = getIconAccountScopeEpoch();
+  if (
+    win._iconScopeRevoked ||
+    getIconAccountScope() === "signed-out" ||
+    win._ownerIconScopeEpoch !== scopeEpoch ||
+    win._iconScopeEpoch !== scopeEpoch
+  ) {
+    return null;
+  }
+  const pageUrl = publicPageUrl(win._faviconPageUrl || win.url || "");
+  if (!pageUrl) return null;
+  try {
+    const cached = await iconAsset({
+      pageUrl,
+      dark: Boolean(dark),
+      purpose: "tab",
+      cacheOnly: true,
+    });
+    const firstCached = cached?.candidates?.find(
+      (c) => typeof c?.data === "string" && c.data.startsWith("data:image/"),
+    );
+    if (firstCached) return firstCached.data;
+  } catch (_e) {}
+  return null;
+}
+
 function resolveSafeAuxNavUrl(rawInput) {
   const s = String(rawInput || "").trim();
   if (!s) return { ok: false, error: "empty_url" };
@@ -13761,6 +13791,7 @@ module.exports = {
   getAuxWindowSummary,
   isWindowAuxEligible,
   captureAuxPreviewSnapshot,
+  resolveAuxPreviewFavicon,
   operateAuxWindow,
   getClaimedExternalReference: (id, conversationId) => externalRequests.getClaimedRef(id, conversationId),
   getPendingExternalReference: (id) => externalRequests.getPendingById(id),

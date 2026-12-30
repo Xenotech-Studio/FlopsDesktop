@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-mode="window">
 <head>
   <meta charset="utf-8" />
   <meta
@@ -14,22 +14,28 @@
       --pv-bar: #f3f4f6;
       --pv-tab: #ffffff;
       --pv-border: rgba(15, 23, 42, 0.14);
-      --pv-text: #111827;
+      --pv-text: #171717;
       --pv-muted: #6b7280;
       --pv-addr-bg: rgba(15, 23, 42, 0.055);
       --pv-viewport: #f8fafc;
       --pv-shadow: 0 18px 44px rgba(15, 23, 42, 0.24), 0 4px 12px rgba(15, 23, 42, 0.12);
+      --pv-chip-bg: #ffffff;
+      --pv-chip-border: rgba(23, 23, 23, 0.14);
+      --pv-chip-shadow: 0 4px 14px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08);
     }
     html[data-theme="dark"] {
       --pv-bg: #18181b;
       --pv-bar: #222226;
-      --pv-tab: #2d2d33;
+      --pv-tab: #27272a;
       --pv-border: rgba(255, 255, 255, 0.14);
       --pv-text: #f4f4f5;
       --pv-muted: #a1a1aa;
       --pv-addr-bg: rgba(255, 255, 255, 0.08);
       --pv-viewport: #111114;
       --pv-shadow: 0 20px 48px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.34);
+      --pv-chip-bg: #27272a;
+      --pv-chip-border: rgba(255, 255, 255, 0.16);
+      --pv-chip-shadow: 0 6px 18px rgba(0, 0, 0, 0.52), 0 1px 3px rgba(0, 0, 0, 0.42);
     }
     * {
       box-sizing: border-box;
@@ -50,6 +56,10 @@
       height: 100%;
       padding: 12px;
       display: flex;
+      align-items: stretch;
+    }
+    html[data-mode="chip"] .pv-stage {
+      align-items: center;
     }
     .pv-window {
       flex: 1;
@@ -62,6 +72,9 @@
       background: var(--pv-bg);
       border: 1px solid var(--pv-border);
       box-shadow: var(--pv-shadow);
+    }
+    html[data-mode="chip"] .pv-window {
+      display: none;
     }
     .pv-header {
       height: 40px;
@@ -95,32 +108,48 @@
       height: 28px;
       max-width: 280px;
       min-width: 110px;
-      padding: 0 12px;
+      padding: 0 11px 0 8px;
       border-radius: 999px;
       background: var(--pv-tab);
       border: 1px solid var(--pv-border);
       display: inline-flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
       color: var(--pv-text);
       font-size: 12px;
-      font-weight: 500;
+      font-weight: 600;
       overflow: hidden;
     }
-    .pv-tab-badge {
-      width: 14px;
-      height: 14px;
-      border-radius: 4px;
-      background: rgba(59, 130, 246, 0.16);
-      color: #3b82f6;
-      font-size: 9px;
-      font-weight: 700;
+    .pv-icon-slot {
+      width: 15px;
+      height: 15px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       flex: 0 0 auto;
+      color: var(--pv-muted);
+    }
+    .pv-favicon {
+      width: 14px;
+      height: 14px;
+      border-radius: 3px;
+      object-fit: contain;
+      display: none;
+    }
+    .pv-favicon.is-ready {
+      display: block;
+    }
+    .pv-fallback-icon {
+      width: 14px;
+      height: 14px;
+      display: block;
+      flex: 0 0 auto;
+    }
+    .pv-fallback-icon.is-hidden {
+      display: none;
     }
     .pv-tab-title {
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -197,11 +226,39 @@
       white-space: nowrap;
       max-width: 100%;
     }
+    /* Compact cursor-following webpage tab pill shown over chat area (mirrors .cobrowser-bar .browser-tab.is-active) */
+    .pv-floating-chip {
+      display: none;
+      width: 100%;
+      height: 28px;
+      padding: 0 11px 0 8px;
+      border-radius: 999px;
+      background: var(--pv-chip-bg);
+      border: 1px solid var(--pv-chip-border);
+      box-shadow: var(--pv-chip-shadow);
+      color: var(--pv-text);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1;
+      align-items: center;
+      gap: 6px;
+      overflow: hidden;
+    }
+    html[data-mode="chip"] .pv-floating-chip {
+      display: flex;
+    }
+    .pv-chip-title {
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
   <div class="pv-stage">
-    <div class="pv-window">
+    <div id="pv-window" class="pv-window">
       <div class="pv-header">
         <div id="pv-dots" class="pv-dots">
           <span class="pv-dot pv-dot--red"></span>
@@ -209,7 +266,14 @@
           <span class="pv-dot pv-dot--green"></span>
         </div>
         <div class="pv-tab-chip">
-          <span id="pv-badge" class="pv-tab-badge">W</span>
+          <span class="pv-icon-slot">
+            <img id="pv-win-favicon" class="pv-favicon" alt="" draggable="false" />
+            <svg id="pv-win-fallback" class="pv-fallback-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5"></circle>
+              <path d="M2.5 12h19"></path>
+              <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z"></path>
+            </svg>
+          </span>
           <span id="pv-title" class="pv-tab-title">浏览器标签页</span>
         </div>
       </div>
@@ -223,6 +287,17 @@
           <div id="pv-skel-url" class="pv-skeleton-url"></div>
         </div>
       </div>
+    </div>
+    <div id="pv-floating-chip" class="pv-floating-chip" data-testid="pv-floating-chip">
+      <span class="pv-icon-slot">
+        <img id="pv-chip-favicon" class="pv-favicon" alt="" draggable="false" />
+        <svg id="pv-chip-fallback" class="pv-fallback-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5"></circle>
+          <path d="M2.5 12h19"></path>
+          <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z"></path>
+        </svg>
+      </span>
+      <span id="pv-chip-title" class="pv-chip-title">浏览器标签页</span>
     </div>
   </div>
   <script src="./aux-drag-preview.js"></script>
