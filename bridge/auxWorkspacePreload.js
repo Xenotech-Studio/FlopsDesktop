@@ -1,0 +1,44 @@
+"use strict";
+
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("flopsAuxWindow", {
+  platform: process.platform,
+  ready: () => ipcRenderer.invoke("aux:ready"),
+  getState: () => ipcRenderer.invoke("aux:get-state"),
+  setViewportBounds: (bounds) => ipcRenderer.invoke("aux:set-viewport-bounds", bounds),
+  syncConversation: (conversationId) =>
+    ipcRenderer.invoke("aux:sync-conversation", { conversationId, userInitiated: true }),
+  selectInnerTab: (itemKey) => ipcRenderer.invoke("aux:select-inner-tab", { itemKey }),
+  reorderInnerTab: (conversationId, itemKey, toIndex) =>
+    ipcRenderer.invoke("aux:reorder-inner-tab", { conversationId, itemKey, toIndex }),
+  reclaimItem: (itemKey, activateInMain = true) =>
+    ipcRenderer.invoke("aux:reclaim-item", { itemKey, activateInMain }),
+  browserAction: (itemId, action, args = {}) =>
+    ipcRenderer.invoke("aux:browser-action", { itemId, action, args }),
+  dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),
+  dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
+  dragCancel: (dragId) => ipcRenderer.invoke("aux:drag-cancel", { dragId }),
+  windowMinimize: () => ipcRenderer.invoke("app:window:minimize"),
+  windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
+  windowClose: () => ipcRenderer.invoke("app:window:close"),
+  windowGetMaximized: () => ipcRenderer.invoke("app:window:getMaximized"),
+  onState: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:state", handler);
+    return () => ipcRenderer.removeListener("aux:state", handler);
+  },
+  onDragState: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:drag-state", handler);
+    return () => ipcRenderer.removeListener("aux:drag-state", handler);
+  },
+  onMaximizedState: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:window-maximized-state", handler);
+    return () => ipcRenderer.removeListener("app:window-maximized-state", handler);
+  },
+});

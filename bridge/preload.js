@@ -290,6 +290,53 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return () => ipcRenderer.removeListener("browser:agent-activity", listener);
     },
   },
+  /** VS Code 式独立辅助窗口与跨窗对话同步（非主窗口，保留页面逻辑归属）。 */
+  auxWorkspace: {
+    getState: (auxWindowId) =>
+      ipcRenderer.invoke("aux:get-state", auxWindowId ? { auxWindowId } : {}),
+    setConversationTitles: (titleMap) =>
+      ipcRenderer.invoke("aux:set-conversation-titles", titleMap),
+    syncConversation: (conversationId, { userInitiated = true } = {}) =>
+      ipcRenderer.invoke("aux:sync-conversation", { conversationId, userInitiated }),
+    detachItem: (payload) => ipcRenderer.invoke("aux:detach-item", payload),
+    reclaimItem: (payload) => ipcRenderer.invoke("aux:reclaim-item", payload),
+    focusWindow: (auxWindowId) => ipcRenderer.invoke("aux:focus-window", { auxWindowId }),
+    selectInnerTab: (auxWindowId, itemKey) =>
+      ipcRenderer.invoke("aux:select-inner-tab", { auxWindowId, itemKey }),
+    dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),
+    dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
+    dragCancel: (dragId) => ipcRenderer.invoke("aux:drag-cancel", { dragId }),
+    onGlobalState: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:global-state", listener);
+      return () => ipcRenderer.removeListener("aux:global-state", listener);
+    },
+    onConversationSync: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:conversation-sync", listener);
+      return () => ipcRenderer.removeListener("aux:conversation-sync", listener);
+    },
+    onDragState: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:drag-state", listener);
+      return () => ipcRenderer.removeListener("aux:drag-state", listener);
+    },
+  },
   // Return the plain structured IPC result across contextBridge; throwing an Error
   // from an isolated preload strips custom properties such as err.loginDiagnostic.
   // The renderer unwraps `{ __flopsLoginError: true, message, loginDiagnostic }`.

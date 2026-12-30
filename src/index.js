@@ -2198,6 +2198,55 @@ function App() {
   const chatVisibleRef = useRef(chatVisible);
   chatVisibleRef.current = chatVisible;
   const prevChatVisibleForUnreadRef = useRef(chatVisible);
+  const passiveAuxUnreadHoldRef = useRef("");
+  const incomingAuxConvSyncRef = useRef("");
+
+  // 被动同步（辅助窗口切换对话、主窗口未聚焦）不提前清未读；主窗重新获焦后释放保护。
+  useEffect(() => {
+    const onWinFocus = () => {
+      passiveAuxUnreadHoldRef.current = "";
+    };
+    window.addEventListener("focus", onWinFocus);
+    return () => window.removeEventListener("focus", onWinFocus);
+  }, []);
+
+  // 主/辅窗口当前对话双向联动（接收端不抢焦点、未聚焦时不提前清未读）。
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onConversationSync !== "function") return undefined;
+    return auxApi.onConversationSync((ev) => {
+      const nextId = String(ev?.conversationId || "").trim();
+      if (!nextId || nextId === String(conversationIdRef.current || "").trim()) return;
+      if (ev?.clearUnread === false && (typeof document === "undefined" || !document.hasFocus())) {
+        passiveAuxUnreadHoldRef.current = nextId;
+      }
+      incomingAuxConvSyncRef.current = nextId;
+      setConversationId(nextId);
+    });
+  }, [coreApi]);
+
+  useEffect(() => {
+    const cid = String(conversationId || "").trim();
+    const auxApi = coreApi?.auxWorkspace;
+    if (!cid || !auxApi || typeof auxApi.syncConversation !== "function") return;
+    if (incomingAuxConvSyncRef.current === cid) {
+      incomingAuxConvSyncRef.current = "";
+      return;
+    }
+    void auxApi.syncConversation(cid, { userInitiated: true }).catch(() => {});
+  }, [conversationId, coreApi]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.setConversationTitles !== "function") return;
+    const map = {};
+    for (const item of [...(historyList || []), ...(conversationList || [])]) {
+      if (item && item.id && item.title) map[item.id] = item.title;
+    }
+    if (Object.keys(map).length > 0) {
+      void auxApi.setConversationTitles(map).catch(() => {});
+    }
+  }, [conversationList, historyList, coreApi]);
 
   // 切离曾被手动标未读的活跃会话（换 tab 或离开聊天页去文档/项目/设置）时释放保护态，
   // 确保用户下一次切回该会话或返回聊天页时恢复正常自动已读。
@@ -2228,6 +2277,9 @@ function App() {
   // 例外：manualUnreadHoldById[id] 为真表示刚在当前会话手动标了未读，暂缓自动清直至用户切离或重新点击。
   useEffect(() => {
     const id = String(conversationId || "").trim();
+    if (passiveAuxUnreadHoldRef.current === id && (typeof document === "undefined" || !document.hasFocus())) {
+      return;
+    }
     if (!shouldAutoClearActiveUnread(id, panelUnreadById, manualUnreadHoldById, chatVisible)) return;
     clearPanelUnread(id);
     if (coreApi && typeof coreApi.getConversation === "function") {
@@ -2237,6 +2289,7 @@ function App() {
 
   const selectConversation = useCallback((id) => {
     if (!id) return;
+    passiveAuxUnreadHoldRef.current = "";
     setHistoryDropdownOpen(false);
     setConversationId(id);
     // 显式点击 tab（含再次点击当前手动标未读的 tab）：释放保护并本地立即灭点。

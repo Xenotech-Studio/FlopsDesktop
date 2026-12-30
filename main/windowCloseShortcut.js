@@ -42,6 +42,7 @@ function installWindowCloseShortcut({
   BrowserWindow,
   getMainWindow,
   isIgnoredWindow = () => false,
+  onSecondaryWindowModW = null,
   platform = process.platform,
 }) {
   if (!app?.on) return () => {};
@@ -55,7 +56,12 @@ function installWindowCloseShortcut({
       if (ownerWin && isIgnoredWindow(ownerWin)) return;
       if (ownerWin && ownerWin !== mainWin) {
         event.preventDefault();
-        try { ownerWin.close(); } catch {}
+        try {
+          if (typeof onSecondaryWindowModW === 'function' && onSecondaryWindowModW(ownerWin, wc) === true) {
+            return;
+          }
+          ownerWin.close();
+        } catch {}
         return;
       }
       if (!ownerWin && wc.getType?.() === 'devtools') {

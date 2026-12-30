@@ -1,0 +1,671 @@
+"use strict";
+
+/**
+ * Pure state machine for VS Code-style Auxiliary Workspace Windows.
+ *
+ * Architectural invariants:
+ * 1. Logical conversation ownership (`ownerConversationId`) is NEVER mutated by
+ *    detaching, moving between windows, switching active conversation, or
+ *    reclaiming back to main. Only physical placement (`hostWindowId`) changes.
+ * 2. Layer-1 active conversation (`activeConversationId`) is bidirectionally
+ *    synced across main and all auxiliary windows with monotonic `seq` +
+ *    `sourceWindowId` anti-loop. Passive sync targets NEVER steal OS focus and
+ *    NEVER prematurely clear unread state.
+ * 3. Layer-2 inner selection (`activeItemByConv`) is strictly independent per
+ *    `(hostWindowId, conversationId)` so main and auxiliary windows can view
+ *    different inner tabs of the same conversation without fighting each other
+ *    or corrupting cross-device/server layouts.
+ * 4. Single-conversation auxiliary windows suppress the Layer-1 conversation
+ *    tab row (`showConversationBar === false`). Multi-conversation auxiliary
+ *    windows show only the conversations that hold items in that window.
+ *
+ * Temporary safe defaults (explicitly flagged in snapshots as changeable
+ * defaults, NOT finalized user decisions):
+ * - When global `activeConversationId` has no items in an aux window: show an
+ *   explicit empty state (`displayMode: 'empty-for-active-conversation'`) while
+ *   preserving all existing conversation groups intact. Never pretend old
+ *   pages belong to the newly active conversation.
+ * - Closing an aux window reclaims all its live items back to `main` under
+ *   their original `ownerConversationId` instead of destroying them.
+ * - Items that cannot be losslessly transferred (e.g. non-live/remote/private
+ *   or unsaved/live-terminal items without a verified lossless path) are
+ *   explicitly blocked with a structured reason and never silently recreated.
+ */
+
+const MAIN_HOST_ID = "main";
+const VALID_KINDS = new Set(["cobrowser", "cowriter", "cocoder", "coplanner"]);
+
+const TEMPORARY_DEFAULTS = Object.freeze({
+  emptyConversationBehavior: "show-empty-preserve-groups",
+  closeAuxWindowBehavior: "reclaim-to-main",
+  passiveSyncUnreadBehavior: "preserve-unread-when-unfocused",
+});
+
+function cleanId(raw) {
+  return String(raw == null ? "" : raw).trim();
+}
+
+function makeItemKey(kind, itemId) {
+  const k = cleanId(kind).toLowerCase();
+  const id = cleanId(itemId);
+  if (!VALID_KINDS.has(k) || !id) return "";
+  return `${k}:${id}`;
+}
+
+function createAuxWorkspaceState() {
+  let nextAuxSeq = 1;
+  let nextDragSeq = 1;
+
+  // Authoritative Layer-1 active conversation across main + aux windows.
+  let activeConversationId = "";
+  let activeConversationSeq = 0;
+  let lastSyncSourceWindowId = "";
+
+  // Best-effort conversation title cache (published from main renderer).
+  const conversationTitles = new Map();
+
+  // itemKey -> ItemRecord
+  // Only items currently placed in an aux window live here; items in `main` are
+  // NOT duplicated here (reclaiming removes placement without touching logical ownership).
+  const items = new Map();
+
+  // auxWindowId -> AuxWindowRecord
+  // {
+  //   id: string,
+  //   convOrder: string[],
+  //   itemsByConv: Map<convId, string[]>, // ordered itemKeys
+  //   activeItemByConv: Map<convId, string>, // itemKey
+  //   lastVisibleConvId: string,
+  //   createdAt: number,
+  // }
+  const auxWindows = new Map();
+
+  // Active cross-window drag session (at most one at a time).
+  let dragSession = null;
+
+  function conversationTitleOf(convId) {
+    const cid = cleanId(convId);
+    if (!cid) return "";
+    return conversationTitles.get(cid) || (cid === "__global__" ? "独立浏览" : cid);
+  }
+
+  function setConversationTitles(titleMap) {
+    if (!titleMap || typeof titleMap !== "object") return false;
+    let changed = false;
+    for (const [rawId, rawTitle] of Object.entries(titleMap)) {
+      const cid = cleanId(rawId);
+      const title = String(rawTitle == null ? "" : rawTitle).trim();
+      if (!cid || !title) continue;
+      if (conversationTitles.get(cid) !== title) {
+        conversationTitles.set(cid, title);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function setActiveConversation({ conversationId, sourceWindowId = MAIN_HOST_ID, userInitiated = true } = {}) {
+    const cid = cleanId(conversationId);
+    const src = cleanId(sourceWindowId) || MAIN_HOST_ID;
+    if (!cid) {
+      return { ok: false, changed: false, reason: "invalid_conversation_id" };
+    }
+    if (cid === activeConversationId) {
+      return {
+        ok: true,
+        changed: false,
+        activeConversationId,
+        seq: activeConversationSeq,
+        sourceWindowId: src,
+        targets: [],
+      };
+    }
+    activeConversationId = cid;
+    activeConversationSeq += 1;
+    lastSyncSourceWindowId = src;
+
+    const targets = [];
+    if (src !== MAIN_HOST_ID) {
+      targets.push({
+        windowId: MAIN_HOST_ID,
+        stealFocus: false,
+        clearUnread: false,
+      });
+    }
+    for (const auxId of auxWindows.keys()) {
+      if (auxId === src) continue;
+      targets.push({
+        windowId: auxId,
+        stealFocus: false,
+        clearUnread: false,
+      });
+    }
+    return {
+      ok: true,
+      changed: true,
+      activeConversationId,
+      seq: activeConversationSeq,
+      sourceWindowId: src,
+      userInitiated: Boolean(userInitiated),
+      targets,
+    };
+  }
+
+  function ensureAuxWindowRecord(auxWindowId) {
+    const id = cleanId(auxWindowId) || `aux-${nextAuxSeq++}`;
+    let rec = auxWindows.get(id);
+    if (!rec) {
+      rec = {
+        id,
+        convOrder: [],
+        itemsByConv: new Map(),
+        activeItemByConv: new Map(),
+        lastVisibleConvId: "",
+        createdAt: Date.now(),
+      };
+      auxWindows.set(id, rec);
+    }
+    return rec;
+  }
+
+  function removeItemFromAuxRecord(aux, itemKey, ownerConvId) {
+    const list = aux.itemsByConv.get(ownerConvId);
+    if (!list) return;
+    const idx = list.indexOf(itemKey);
+    if (idx < 0) return;
+    const nextList = list.filter((k) => k !== itemKey);
+    if (nextList.length === 0) {
+      aux.itemsByConv.delete(ownerConvId);
+      aux.activeItemByConv.delete(ownerConvId);
+      aux.convOrder = aux.convOrder.filter((c) => c !== ownerConvId);
+      if (aux.lastVisibleConvId === ownerConvId) {
+        aux.lastVisibleConvId = aux.convOrder[0] || "";
+      }
+    } else {
+      aux.itemsByConv.set(ownerConvId, nextList);
+      if (aux.activeItemByConv.get(ownerConvId) === itemKey) {
+        const fallbackIdx = Math.max(0, Math.min(idx - 1, nextList.length - 1));
+        aux.activeItemByConv.set(ownerConvId, nextList[fallbackIdx]);
+      }
+    }
+  }
+
+  function pruneEmptyAuxWindows() {
+    const emptied = [];
+    for (const [auxId, aux] of Array.from(auxWindows.entries())) {
+      if (aux.convOrder.length === 0) {
+        auxWindows.delete(auxId);
+        emptied.push(auxId);
+      }
+    }
+    return emptied;
+  }
+
+  /**
+   * Place (or move) an item into a target auxiliary window (or create a new one).
+   * Never mutates logical `ownerConversationId`!
+   */
+  function placeItemInAux({
+    kind,
+    itemId,
+    ownerConversationId,
+    targetAuxWindowId = "",
+    title = "",
+    url = "",
+    meta = null,
+    canLosslessTransfer = true,
+    blockedReason = "",
+    insertIndex = -1,
+    activateInAux = true,
+  } = {}) {
+    const itemKey = makeItemKey(kind, itemId);
+    const ownerConv = cleanId(ownerConversationId);
+    if (!itemKey) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "invalid_item",
+        userMessage: "无法迁移：无效的标签页标识。",
+      };
+    }
+    if (!ownerConv) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "missing_owner_conversation",
+        userMessage: "无法迁移：缺少该标签页的所属对话标识，已阻止操作以防止归属丢失。",
+      };
+    }
+    if (canLosslessTransfer === false) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: cleanId(blockedReason) || "lossless_transfer_unavailable",
+        userMessage:
+          cleanId(blockedReason) ||
+          "当前标签页尚不支持无损跨窗口迁移，已阻止拖出以避免丢失未保存内容或会话状态。",
+      };
+    }
+
+    const existing = items.get(itemKey);
+    // Strict invariant: if item is already tracked, keep its original logical owner!
+    if (existing && existing.ownerConversationId !== ownerConv) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "owner_mismatch",
+        userMessage: "已阻止操作：迁移不得改变页面的所属对话。",
+      };
+    }
+
+    const targetId = cleanId(targetAuxWindowId);
+    if (targetId && !auxWindows.has(targetId)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "target_aux_not_found",
+        userMessage: "目标辅助窗口已不存在，原页面保留在原位置。",
+      };
+    }
+
+    const previousHostId = existing ? existing.hostWindowId : MAIN_HOST_ID;
+    const isNewWindow = !targetId;
+    const targetAux = ensureAuxWindowRecord(targetId);
+
+    if (existing && existing.hostWindowId === targetAux.id) {
+      // Same aux window: optionally reorder / activate, never mutate owner.
+      if (title) existing.title = String(title);
+      if (url !== undefined && url !== null) existing.url = String(url);
+      if (meta && typeof meta === "object") existing.meta = { ...existing.meta, ...meta };
+      const list = targetAux.itemsByConv.get(ownerConv) || [];
+      if (Number.isInteger(insertIndex) && insertIndex >= 0 && list.length > 1) {
+        const curIdx = list.indexOf(itemKey);
+        if (curIdx >= 0) {
+          const filtered = list.filter((k) => k !== itemKey);
+          const bounded = Math.max(0, Math.min(insertIndex, filtered.length));
+          filtered.splice(bounded, 0, itemKey);
+          targetAux.itemsByConv.set(ownerConv, filtered);
+        }
+      }
+      if (activateInAux) {
+        targetAux.activeItemByConv.set(ownerConv, itemKey);
+        targetAux.lastVisibleConvId = ownerConv;
+      }
+      return {
+        ok: true,
+        itemKey,
+        ownerConversationId: ownerConv,
+        previousHostId,
+        targetAuxWindowId: targetAux.id,
+        isNewWindow: false,
+        emptiedAuxWindowIds: [],
+      };
+    }
+
+    // Detach from previous aux window if moving aux1 -> aux2.
+    if (existing && existing.hostWindowId !== MAIN_HOST_ID) {
+      const prevAux = auxWindows.get(existing.hostWindowId);
+      if (prevAux) removeItemFromAuxRecord(prevAux, itemKey, ownerConv);
+    }
+
+    const rec = existing
+      ? {
+          ...existing,
+          hostWindowId: targetAux.id,
+          title: title ? String(title) : existing.title,
+          url: url !== undefined && url !== null && url !== "" ? String(url) : existing.url,
+          meta: meta && typeof meta === "object" ? { ...existing.meta, ...meta } : existing.meta,
+        }
+      : {
+          itemKey,
+          kind: cleanId(kind).toLowerCase(),
+          itemId: cleanId(itemId),
+          ownerConversationId: ownerConv,
+          hostWindowId: targetAux.id,
+          title: String(title || ""),
+          url: String(url || ""),
+          meta: meta && typeof meta === "object" ? { ...meta } : {},
+        };
+
+    items.set(itemKey, rec);
+
+    if (!targetAux.convOrder.includes(ownerConv)) {
+      targetAux.convOrder.push(ownerConv);
+    }
+    const bucket = targetAux.itemsByConv.get(ownerConv) || [];
+    if (!bucket.includes(itemKey)) {
+      if (Number.isInteger(insertIndex) && insertIndex >= 0 && insertIndex <= bucket.length) {
+        bucket.splice(insertIndex, 0, itemKey);
+      } else {
+        bucket.push(itemKey);
+      }
+      targetAux.itemsByConv.set(ownerConv, bucket);
+    }
+    if (activateInAux || !targetAux.activeItemByConv.has(ownerConv)) {
+      targetAux.activeItemByConv.set(ownerConv, itemKey);
+      targetAux.lastVisibleConvId = ownerConv;
+    }
+
+    // If global activeConversationId was unset, seed it with the item's owner conversation.
+    if (!activeConversationId) {
+      activeConversationId = ownerConv;
+      activeConversationSeq += 1;
+      lastSyncSourceWindowId = MAIN_HOST_ID;
+    }
+
+    const emptiedAuxWindowIds = pruneEmptyAuxWindows();
+    return {
+      ok: true,
+      itemKey,
+      ownerConversationId: ownerConv,
+      previousHostId,
+      targetAuxWindowId: targetAux.id,
+      isNewWindow,
+      emptiedAuxWindowIds,
+    };
+  }
+
+  /**
+   * Reclaim a single item back to main window under its original `ownerConversationId`.
+   * Does NOT destroy the item or mutate logical ownership.
+   */
+  function reclaimItemToMain({ kind, itemId, itemKey: rawKey } = {}) {
+    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId);
+    const rec = items.get(itemKey);
+    if (!rec) {
+      return { ok: false, reason: "item_not_in_aux" };
+    }
+    const prevHostId = rec.hostWindowId;
+    const prevAux = auxWindows.get(prevHostId);
+    if (prevAux) {
+      removeItemFromAuxRecord(prevAux, itemKey, rec.ownerConversationId);
+    }
+    items.delete(itemKey);
+    const emptiedAuxWindowIds = pruneEmptyAuxWindows();
+    return {
+      ok: true,
+      itemKey,
+      kind: rec.kind,
+      itemId: rec.itemId,
+      ownerConversationId: rec.ownerConversationId,
+      previousHostId: prevHostId,
+      emptiedAuxWindowIds,
+    };
+  }
+
+  /**
+   * Safe temporary default: closing an auxiliary window reclaims ALL items back
+   * to `main` under their original `ownerConversationId` — zero destruction.
+   */
+  function reclaimAuxWindow(auxWindowId) {
+    const auxId = cleanId(auxWindowId);
+    const aux = auxWindows.get(auxId);
+    if (!aux) return { ok: false, reason: "aux_not_found", reclaimed: [] };
+    const reclaimed = [];
+    for (const convId of aux.convOrder) {
+      const list = aux.itemsByConv.get(convId) || [];
+      for (const itemKey of list) {
+        const rec = items.get(itemKey);
+        if (rec) {
+          reclaimed.push({
+            itemKey: rec.itemKey,
+            kind: rec.kind,
+            itemId: rec.itemId,
+            ownerConversationId: rec.ownerConversationId,
+          });
+          items.delete(itemKey);
+        }
+      }
+    }
+    auxWindows.delete(auxId);
+    return { ok: true, auxWindowId: auxId, reclaimed };
+  }
+
+  /**
+   * Remove placement when the underlying resource was genuinely closed/destroyed
+   * externally (e.g. webpage called `window.close()` or explicit tab close).
+   */
+  function removeDestroyedItem({ kind, itemId, itemKey: rawKey } = {}) {
+    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId);
+    const rec = items.get(itemKey);
+    if (!rec) return { ok: false, emptiedAuxWindowIds: [] };
+    const prevHostId = rec.hostWindowId;
+    const prevAux = auxWindows.get(prevHostId);
+    if (prevAux) {
+      removeItemFromAuxRecord(prevAux, itemKey, rec.ownerConversationId);
+    }
+    items.delete(itemKey);
+    const emptiedAuxWindowIds = pruneEmptyAuxWindows();
+    return {
+      ok: true,
+      itemKey,
+      ownerConversationId: rec.ownerConversationId,
+      previousHostId: prevHostId,
+      emptiedAuxWindowIds,
+    };
+  }
+
+  /**
+   * Select an inner tab within a specific auxiliary window without affecting
+   * other windows' inner selection or logical conversation ownership.
+   */
+  function selectInnerTabInAux(auxWindowId, itemKey) {
+    const aux = auxWindows.get(cleanId(auxWindowId));
+    const rec = items.get(cleanId(itemKey));
+    if (!aux || !rec || rec.hostWindowId !== aux.id) {
+      return { ok: false, reason: "item_not_in_aux" };
+    }
+    aux.activeItemByConv.set(rec.ownerConversationId, rec.itemKey);
+    aux.lastVisibleConvId = rec.ownerConversationId;
+    return {
+      ok: true,
+      auxWindowId: aux.id,
+      ownerConversationId: rec.ownerConversationId,
+      itemKey: rec.itemKey,
+    };
+  }
+
+  function reorderInnerTabInAux(auxWindowId, conversationId, itemKey, toIndex) {
+    const aux = auxWindows.get(cleanId(auxWindowId));
+    const cid = cleanId(conversationId);
+    const key = cleanId(itemKey);
+    if (!aux || !cid || !key) return { ok: false, reason: "invalid_args" };
+    const list = aux.itemsByConv.get(cid);
+    if (!list || !list.includes(key)) return { ok: false, reason: "not_found" };
+    const rest = list.filter((k) => k !== key);
+    const bounded = Math.max(0, Math.min(Math.floor(Number(toIndex) || 0), rest.length));
+    rest.splice(bounded, 0, key);
+    aux.itemsByConv.set(cid, rest);
+    return { ok: true, order: rest.slice() };
+  }
+
+  function updateItemMetadata({ kind, itemId, itemKey: rawKey, patch } = {}) {
+    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId);
+    const rec = items.get(itemKey);
+    if (!rec || !patch || typeof patch !== "object") return false;
+    let changed = false;
+    if (patch.title !== undefined && String(patch.title) !== rec.title) {
+      rec.title = String(patch.title);
+      changed = true;
+    }
+    if (patch.url !== undefined && String(patch.url) !== rec.url) {
+      rec.url = String(patch.url);
+      changed = true;
+    }
+    if (patch.meta && typeof patch.meta === "object") {
+      const nextMeta = { ...rec.meta, ...patch.meta };
+      if (JSON.stringify(nextMeta) !== JSON.stringify(rec.meta)) {
+        rec.meta = nextMeta;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function getItemPlacement(kind, itemId) {
+    const rec = items.get(makeItemKey(kind, itemId));
+    return rec ? { ...rec, meta: { ...rec.meta } } : null;
+  }
+
+  function getAuxWindowSnapshot(auxWindowId) {
+    const aux = auxWindows.get(cleanId(auxWindowId));
+    if (!aux) return null;
+
+    const conversations = aux.convOrder.map((cid) => {
+      const keys = aux.itemsByConv.get(cid) || [];
+      return {
+        conversationId: cid,
+        title: conversationTitleOf(cid),
+        itemCount: keys.length,
+        activeItemKey: aux.activeItemByConv.get(cid) || keys[0] || "",
+      };
+    });
+
+    const hasActiveConv = Boolean(activeConversationId) && aux.itemsByConv.has(activeConversationId);
+    const displayedConversationId = hasActiveConv ? activeConversationId : "";
+    const displayMode = hasActiveConv ? "active" : "empty-for-active-conversation";
+    const visibleKeys = hasActiveConv ? aux.itemsByConv.get(activeConversationId) || [] : [];
+    const activeItemKey = hasActiveConv
+      ? aux.activeItemByConv.get(activeConversationId) || visibleKeys[0] || ""
+      : "";
+
+    const visibleItems = visibleKeys
+      .map((k) => items.get(k))
+      .filter(Boolean)
+      .map((r) => ({
+        itemKey: r.itemKey,
+        kind: r.kind,
+        itemId: r.itemId,
+        ownerConversationId: r.ownerConversationId,
+        title: r.title,
+        url: r.url,
+        meta: { ...r.meta },
+      }));
+
+    // Single conversation MUST NOT force an extra empty conversation tab bar!
+    // Show Layer-1 conversation bar when:
+    // - aux holds items from >= 2 conversations, OR
+    // - main switched to a conversation absent here (so user sees their existing
+    //   conversation group(s) clearly and can click back without confusion).
+    const showConversationBar = aux.convOrder.length > 1;
+
+    return {
+      auxWindowId: aux.id,
+      activeConversationId,
+      activeConversationTitle: conversationTitleOf(activeConversationId),
+      activeConversationSeq,
+      displayedConversationId,
+      displayMode,
+      showConversationBar,
+      conversations,
+      items: visibleItems,
+      activeItemKey,
+      presentedItemKey: displayMode === "active" ? activeItemKey : "",
+      temporaryDefaults: TEMPORARY_DEFAULTS,
+      dragActive: Boolean(dragSession),
+    };
+  }
+
+  function getGlobalSnapshot() {
+    const auxList = [];
+    for (const auxId of auxWindows.keys()) {
+      const snap = getAuxWindowSnapshot(auxId);
+      if (snap) auxList.push(snap);
+    }
+    const placements = {};
+    for (const [key, rec] of items.entries()) {
+      placements[key] = {
+        itemKey: rec.itemKey,
+        kind: rec.kind,
+        itemId: rec.itemId,
+        ownerConversationId: rec.ownerConversationId,
+        hostWindowId: rec.hostWindowId,
+        title: rec.title,
+        url: rec.url,
+      };
+    }
+    return {
+      activeConversationId,
+      activeConversationSeq,
+      lastSyncSourceWindowId,
+      placements,
+      auxWindows: auxList,
+      temporaryDefaults: TEMPORARY_DEFAULTS,
+      dragSession: dragSession ? { ...dragSession } : null,
+    };
+  }
+
+  function startDragSession({
+    kind,
+    itemId,
+    ownerConversationId,
+    sourceWindowId = MAIN_HOST_ID,
+    title = "",
+    url = "",
+    canLosslessTransfer = true,
+    blockedReason = "",
+    meta = null,
+  } = {}) {
+    const itemKey = makeItemKey(kind, itemId);
+    const ownerConv = cleanId(ownerConversationId);
+    if (!itemKey || !ownerConv) {
+      return { ok: false, reason: "invalid_drag_item" };
+    }
+    dragSession = {
+      dragId: `drag-${nextDragSeq++}`,
+      itemKey,
+      kind: cleanId(kind).toLowerCase(),
+      itemId: cleanId(itemId),
+      ownerConversationId: ownerConv,
+      sourceWindowId: cleanId(sourceWindowId) || MAIN_HOST_ID,
+      title: String(title || ""),
+      url: String(url || ""),
+      canLosslessTransfer: canLosslessTransfer !== false,
+      blockedReason: cleanId(blockedReason),
+      meta: meta && typeof meta === "object" ? { ...meta } : {},
+      startedAt: Date.now(),
+    };
+    return { ok: true, dragSession: { ...dragSession } };
+  }
+
+  function getDragSession() {
+    return dragSession ? { ...dragSession } : null;
+  }
+
+  function clearDragSession(dragId = "") {
+    if (!dragSession) return false;
+    if (dragId && dragSession.dragId !== dragId) return false;
+    dragSession = null;
+    return true;
+  }
+
+  return {
+    MAIN_HOST_ID,
+    TEMPORARY_DEFAULTS,
+    makeItemKey,
+    setConversationTitles,
+    setActiveConversation,
+    placeItemInAux,
+    reclaimItemToMain,
+    reclaimAuxWindow,
+    removeDestroyedItem,
+    selectInnerTabInAux,
+    reorderInnerTabInAux,
+    updateItemMetadata,
+    getItemPlacement,
+    getAuxWindowSnapshot,
+    getGlobalSnapshot,
+    startDragSession,
+    getDragSession,
+    clearDragSession,
+    hasAuxWindows: () => auxWindows.size > 0,
+    listAuxWindowIds: () => Array.from(auxWindows.keys()),
+  };
+}
+
+module.exports = {
+  MAIN_HOST_ID,
+  TEMPORARY_DEFAULTS,
+  makeItemKey,
+  createAuxWorkspaceState,
+};

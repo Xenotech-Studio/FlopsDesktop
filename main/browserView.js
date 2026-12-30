@@ -889,6 +889,130 @@ function viewAttached(host, view) {
 }
 
 let embeddedPrivateBrowser = null;
+let auxHostBridge = null;
+function setAuxHostBridge(bridge) {
+  auxHostBridge = bridge && typeof bridge === "object" ? bridge : null;
+}
+function getAuxPresentation(wid) {
+  try {
+    return auxHostBridge?.getPresentation?.(wid) || null;
+  } catch (_e) {
+    return null;
+  }
+}
+function isAuxHosted(wid) {
+  try {
+    return Boolean(auxHostBridge?.isHosted?.(wid));
+  } catch (_e) {
+    return false;
+  }
+}
+function getAuxWindowSummary(rawWid) {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  if (!win || !win.view || !win.view.webContents || win.view.webContents.isDestroyed()) return null;
+  const wc = win.view.webContents;
+  let canGoBack = false;
+  let canGoForward = false;
+  let liveUrl = win.url || "";
+  let liveTitle = win.title || "";
+  let loading = Boolean(win.documentLoading);
+  try {
+    canGoBack = Boolean(wc.navigationHistory?.canGoBack?.());
+    canGoForward = Boolean(wc.navigationHistory?.canGoForward?.());
+    liveUrl = publicPageUrl(wc.getURL() || win.url || "");
+    liveTitle = wc.getTitle() || win.title || "";
+    loading = loading || wc.isLoading() || wc.isLoadingMainFrame();
+  } catch (_e) {}
+  return {
+    id: win.id,
+    globalId: globalWindowId(win.id),
+    ownerConversationId: groupKeyOf(win.ownerConversationId),
+    sharedTabId: win.sharedTabId || "",
+    special: win.special || "",
+    localOnly: Boolean(win._localOnly),
+    title: liveTitle,
+    url: navigationAddress(win.navigation?.snapshot(), liveUrl) || liveUrl,
+    loading,
+    canGoBack,
+    canGoForward,
+    faviconUrls: Array.isArray(win.faviconUrls) ? win.faviconUrls.slice() : [],
+    iconScopeEpoch: win._iconScopeEpoch || 0,
+    iconDocSeq: win._iconDocGen || 0,
+    pendingDialog: win.pendingDialog || null,
+    devtoolsOpen: isWindowDevToolsOpen(win),
+    live: true,
+  };
+}
+function isWindowAuxEligible(rawWid) {
+  const wid = normalizeObjectId(rawWid);
+  if (!wid) {
+    return { ok: false, blockedReason: "缺少浏览器标签标识，无法无损迁移。" };
+  }
+  const win = getWindow(wid);
+  if (!win || !win.view || !win.view.webContents || win.view.webContents.isDestroyed()) {
+    return {
+      ok: false,
+      blockedReason: "该标签页目前没有本机存活的浏览器实例（可能处于休眠态或位于远端设备），已阻止拖出以避免重建丢失上下文。",
+    };
+  }
+  return { ok: true, summary: getAuxWindowSummary(wid) };
+}
+async function operateAuxWindow(rawWid, action, args = {}) {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  if (!win || !win.view || !win.view.webContents || win.view.webContents.isDestroyed()) {
+    return { ok: false, error: "window_not_live" };
+  }
+  const wc = win.view.webContents;
+  try {
+    switch (String(action || "")) {
+      case "back":
+        if (wc.navigationHistory?.canGoBack?.()) wc.navigationHistory.goBack();
+        return { ok: true };
+      case "forward":
+        if (wc.navigationHistory?.canGoForward?.()) wc.navigationHistory.goForward();
+        return { ok: true };
+      case "reload":
+        reloadPage(win, Boolean(args?.hard));
+        return { ok: true };
+      case "stop":
+        wc.stop();
+        return { ok: true };
+      case "navigate": {
+        const rawUrl = String(args?.url || "").trim();
+        if (!rawUrl) return { ok: false, error: "empty_url" };
+        const validated = validateNavigateArgs({ url: rawUrl });
+        if (!validated.ok) return { ok: false, error: validated.error || "invalid_url" };
+        grantIconProductNavigation(win, { source: "aux-addressbar" });
+        await requestNavigation(win, validated.url, { origin: "user" });
+        return { ok: true };
+      }
+      case "devtools":
+        toggleWindowDevTools(win);
+        return { ok: true, devtoolsOpen: isWindowDevToolsOpen(win) };
+      case "focus":
+        wc.focus();
+        return { ok: true };
+      case "dialog.answer": {
+        if (!win.pendingDialog || !win.dialogs) return { ok: false, error: "no_pending_dialog" };
+        const reqId = String(args?.requestId || win.pendingDialog.requestId || "");
+        const answered = win.dialogs.answer({
+          requestId: reqId,
+          accept: Boolean(args?.accept),
+          promptText: args?.promptText,
+          reason: "answer",
+        });
+        applyBounds();
+        return { ok: Boolean(answered) };
+      }
+      default:
+        return { ok: false, error: "unsupported_action" };
+    }
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
 function pageBounds(win, bounds, reason) {
   // Delayed ordinary mount/recovery callbacks must not cover a private surface.
   // Off-screen casting retains its own geometry and ordinary capture target.
@@ -915,8 +1039,18 @@ function schedulePageRepaint(win) {
     try {
       if (windows.get(win.id) !== win || win.view.webContents.isDestroyed() ||
           embeddedPrivateBrowser?.blocksOrdinary() || navigationOverlay(win.navigation?.snapshot())) return;
-      const conv = presentingConvForWindow(win.id);
-      if (!conv || !hasArea(conv.bounds) || !viewAttached(getMainWindow(), win.view) || !win.view.getVisible()) return;
+      const auxPres = getAuxPresentation(win.id);
+      const auxVisible = Boolean(
+        auxPres &&
+        auxPres.visible &&
+        auxPres.hostWindow &&
+        !auxPres.hostWindow.isDestroyed() &&
+        hasArea(auxPres.bounds) &&
+        viewAttached(auxPres.hostWindow, win.view) &&
+        win.view.getVisible(),
+      );
+      const conv = auxVisible ? null : presentingConvForWindow(win.id);
+      if (!auxVisible && (!conv || !hasArea(conv.bounds) || !viewAttached(getMainWindow(), win.view) || !win.view.getVisible())) return;
       const wc = win.view.webContents;
       if (typeof wc.invalidate === "function") {
         wc.invalidate();
@@ -4518,6 +4652,20 @@ function applyBounds() {
   // any new WebContentsView is made visible (including bootstrap about:blank).
   for (const [wid, win] of windows) {
     if (navigationOverlay(win.navigation?.snapshot())) { pageFirstPaint.cancel(win); continue; }
+    if (isAuxHosted(wid)) {
+      const auxPres = getAuxPresentation(wid);
+      const auxOnscreen = Boolean(
+        auxPres &&
+        auxPres.visible &&
+        !win.pendingDialog &&
+        auxPres.hostWindow &&
+        !auxPres.hostWindow.isDestroyed() &&
+        hasArea(auxPres.bounds),
+      );
+      noteMemoryVisibility(win, auxOnscreen);
+      pageFirstPaint.cancel(win);
+      continue;
+    }
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
     noteMemoryVisibility(win, onscreen && !privatePresented);
@@ -4525,6 +4673,55 @@ function applyBounds() {
     pageFirstPaint.prepare(win, onscreen ? roundRect(deviceFrameRect(page, win)) : hiddenBoundsFor(win), onscreen);
   }
   for (const [wid, win] of windows) {
+    if (isAuxHosted(wid)) {
+      const auxPres = getAuxPresentation(wid);
+      const blockedByOverlay = Boolean(navigationOverlay(win.navigation?.snapshot()) || win.pendingDialog);
+      const auxOnscreen = Boolean(
+        !blockedByOverlay &&
+        auxPres &&
+        auxPres.visible &&
+        auxPres.hostWindow &&
+        !auxPres.hostWindow.isDestroyed() &&
+        hasArea(auxPres.bounds),
+      );
+      if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
+      const agentBusy = [...convs.values()].some(c => c._agentCmdInFlight > 0 && c.windowIds.includes(wid));
+      const throttle = !(auxOnscreen || win._frameStream || agentBusy);
+      try {
+        const wc = win.view.webContents;
+        if (wc.getBackgroundThrottling() !== throttle) {
+          wc.setBackgroundThrottling(throttle);
+        }
+      } catch (_e) {}
+      if (!auxOnscreen && (win._frameStream || agentBusy)) {
+        moveToCastHost(win);
+        continue;
+      }
+      if (auxOnscreen) {
+        if (win._castHosted || castHosted.has(wid)) {
+          castHosted.delete(wid);
+          win._castHosted = false;
+          destroyCastHostIfIdle();
+        }
+        if (mountPage(win, auxPres.hostWindow, "aux-layout")) {
+          const rect = roundRect(auxPres.bounds);
+          const boundsChanged = pageBounds(win, rect, "aux-layout");
+          if (typeof win.view.setBorderRadius === "function" && win._radius !== 0) {
+            win.view.setBorderRadius(0);
+            win._radius = 0;
+          }
+          if (typeof win.view.setVisible === "function") win.view.setVisible(true);
+          if (win._shown !== true || boundsChanged) schedulePageRepaint(win);
+          win._shown = true;
+        }
+      } else {
+        if (typeof win.view.setVisible === "function") win.view.setVisible(false);
+        try { pageBounds(win, hiddenBoundsFor(win), "aux-hidden"); } catch (_e) {}
+        win._shown = false;
+      }
+      if (normalizeDock(win._devtoolsDock) !== "undock") applyDevToolsBounds(win, null);
+      continue;
+    }
     if (navigationOverlay(win.navigation?.snapshot())) {
       htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
       pageFirstPaint.cancel(win);
@@ -4838,6 +5035,11 @@ function broadcastConvState(gkey) {
 /** 某窗口状态变化时，广播给所有引用它的对话列（导航/标题变化会影响它们的标签条）。 */
 function broadcastWindowConvs(wid) {
   for (const cid of convsReferencingWindow(wid)) broadcastConvState(cid);
+  if (auxHostBridge && isAuxHosted(wid)) {
+    try {
+      auxHostBridge.onWindowStateChanged?.(wid, getAuxWindowSummary(wid));
+    } catch (_e) {}
+  }
 }
 
 /** 广播 agent 操作事件（协同可视化）：command/label/ref/tabId/phase(start|end)。 */
@@ -5931,12 +6133,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         win._dialogStill = null;
         if (pending) {
           // Publish immediately: capture must never gate an answer to a blocked page.
-          try { getMainWindow()?.webContents.focus(); } catch {}
+          if (!isAuxHosted(win.id)) {
+            try { getMainWindow()?.webContents.focus(); } catch {}
+          }
           void captureViewportStill(win).then(still => {
             if (win.pendingDialog?.requestId !== pending.requestId) return;
             win._dialogStill = still;
             broadcastWindowConvs(win.id);
           });
+        }
+        if (isAuxHosted(win.id)) {
+          try { auxHostBridge?.onDialogChanged?.(win.id, pending || null); } catch {}
+          applyBounds();
         }
         broadcastWindowConvs(win.id);
       },
@@ -6202,7 +6410,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       try {
         if (externalApps.windowOpen(details)) return { action: "deny" };
         const { url: openUrl } = details;
-        if (!getMainWindow() || wc.isDestroyed()) return { action: "deny" };
+        if ((!getMainWindow() && !isAuxHosted(win.id)) || wc.isDestroyed()) return { action: "deny" };
         if (isDefaultPageWindow(win) && openUrl && openUrl !== "about:blank") {
           // The local home replica is consumed; preserve that explicit search path.
           openFromNewtab(win, openUrl);
@@ -7281,6 +7489,11 @@ function destroyWindow(wid, { forget = false, alreadyClosed = false } = {}) {
     } catch (_e) {}
   }
   windows.delete(wid);
+  if (auxHostBridge) {
+    try {
+      auxHostBridge.onWindowDestroyed?.(wid, win.ownerConversationId);
+    } catch (_e) {}
+  }
   // 从所有引用它的对话里摘除，修活动，广播。
   //
   // **调用方注意：别在调用本函数之前先把 wid 从 conv.windowIds 里摘掉。** 下面这个 affected
@@ -7318,6 +7531,11 @@ function pruneDeadWindows() {
     }
     if (dead) {
       windows.delete(wid);
+  if (auxHostBridge) {
+    try {
+      auxHostBridge.onWindowDestroyed?.(wid, win.ownerConversationId);
+    } catch (_e) {}
+  }
       for (const [, conv] of convs) {
         if (conv.windowIds.includes(wid)) {
           const wasActive = conv.activeWindowId === wid;
@@ -7605,7 +7823,7 @@ function snapshotMemoryCandidate(win, inspection = {}, { ignoreCurrentRelease = 
   // activeWindowId is only a selection remembered inside a conversation. A
   // selected tab in a hidden conversation is still a background tab. Protect
   // only the tab actually presented on screen; Agent work has its own guard.
-  const active = !!presentingConvForWindow(win.id);
+  const active = !!presentingConvForWindow(win.id) || isAuxHosted(win.id);
   const history = memoryHistoryFor(win.id);
   const currentPublicUrl = publicPageUrl(url);
   let currentOrigin = '';
@@ -7771,6 +7989,7 @@ function gcSweep() {
     // 有 UI 在看**不延长**寿命判据之外的东西，没有 UI 也**绝不缩短**寿命（hadUI 分档已删除）。
     if ((conv.uiRefs || 0) > 0) continue;
     if (conv.visible) continue;
+    if (auxHostBridge?.isConversationHosted?.(gkey)) continue;
     // 判据是最后一次**真实使用**——agent 工具调用或用户操作，与「有没有人看过」无关。
     const lastUse = Math.max(conv.lastAgentAt || 0, conv.lastActivity || 0);
     if (now - lastUse <= IDLE_TTL_MS) continue;
@@ -12730,7 +12949,8 @@ function registerIpcHandlers(ipcMain) {
   });
   ipcMain.handle('browser:iconAsset', (event, payload) => {
     if (event.senderFrame !== event.sender.mainFrame ||
-        ![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender)) return null;
+        (![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender) &&
+         !auxHostBridge?.isTrustedHostWebContents?.(event.sender))) return null;
     if (payload && typeof payload === 'object' && payload.windowId && payload.docSeq != null && !payload.cacheOnly && payload.action !== 'commit') {
       const targetId = normalizeObjectId(payload.windowId);
       const expectedDocSeq = Number(payload.docSeq);
@@ -13233,5 +13453,10 @@ module.exports = {
    *  main.js 的「隐藏所有窗口到后台」「有没有可见窗口」要排除它：hide 掉它等于掐断远端画面，
    *  把它算进"可见窗口"又会让托盘逻辑以为用户还开着界面。 */
   isCastHostWindow,
+  setAuxHostBridge,
+  applyBounds,
+  getAuxWindowSummary,
+  isWindowAuxEligible,
+  operateAuxWindow,
   ...(memorySaverTestApi ? { __memorySaverTest: memorySaverTestApi } : {}),
 };

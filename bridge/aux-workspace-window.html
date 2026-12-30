@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https: http:;" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flops 辅助窗口</title>
+  <link rel="stylesheet" href="./aux-workspace-window.css" />
+</head>
+<body>
+  <div id="app" class="aux-shell">
+    <header id="chrome-top" class="aux-chrome">
+      <!-- Layer 1: Conversation tabs (rendered ONLY when this aux window holds >= 2 conversations) -->
+      <div id="conv-bar" class="aux-conv-bar is-hidden" role="tablist" aria-label="对话切换">
+        <div id="conv-tabs" class="aux-conv-tabs"></div>
+        <div id="win-controls-layer1" class="aux-win-controls is-hidden"></div>
+      </div>
+
+      <!-- Layer 2: Inner collaborative editor tabs for the active conversation -->
+      <div id="inner-bar" class="aux-inner-bar">
+        <div id="single-conv-badge" class="aux-single-conv-badge is-hidden" title="页面所属对话"></div>
+        <div id="inner-tabs" class="aux-inner-tabs" role="tablist" aria-label="辅助窗口页面标签"></div>
+        <div class="aux-inner-actions">
+          <button id="btn-reclaim-active" type="button" class="aux-pill-btn" title="将当前页面无损收回主窗口（不关闭页面、不改变对话归属）">收回主窗</button>
+        </div>
+        <div id="win-controls-layer2" class="aux-win-controls is-hidden"></div>
+      </div>
+
+      <!-- Compact CoBrowser navigation bar -->
+      <div id="browser-toolbar" class="aux-browser-toolbar is-hidden">
+        <button id="btn-back" type="button" class="aux-icon-btn" title="后退" aria-label="后退">←</button>
+        <button id="btn-forward" type="button" class="aux-icon-btn" title="前进" aria-label="前进">→</button>
+        <button id="btn-reload" type="button" class="aux-icon-btn" title="刷新" aria-label="刷新">↻</button>
+        <form id="address-form" class="aux-address-form">
+          <input id="address-input" type="text" class="aux-address-input" placeholder="输入网址" autocomplete="off" spellcheck="false" />
+        </form>
+        <button id="btn-devtools" type="button" class="aux-icon-btn" title="开发者工具" aria-label="开发者工具">{ }</button>
+      </div>
+
+      <!-- Subtle cross-window drop banner -->
+      <div id="drop-banner" class="aux-drop-banner is-hidden" role="status">
+        松手将标签放入此辅助窗口（保留原对话归属）
+      </div>
+    </header>
+
+    <main id="viewport" class="aux-viewport">
+      <!-- Explicit empty state when main switches to a conversation with no pages in this aux window -->
+      <section id="empty-state" class="aux-empty-state is-hidden" role="status">
+        <div class="aux-empty-card">
+          <div id="empty-title" class="aux-empty-title">当前对话在此辅助窗口暂无页面</div>
+          <p id="empty-desc" class="aux-empty-desc">
+            已保留此辅助窗口中原有对话的页面与状态，未将其归入当前对话。
+          </p>
+          <div id="empty-conv-links" class="aux-empty-links"></div>
+        </div>
+      </section>
+
+      <!-- Inline JS dialog card for alert / confirm / prompt -->
+      <section id="dialog-layer" class="aux-dialog-layer is-hidden" role="alertdialog" aria-modal="true">
+        <div class="aux-dialog-card">
+          <div id="dialog-title" class="aux-dialog-title">网页提示</div>
+          <p id="dialog-message" class="aux-dialog-message"></p>
+          <input id="dialog-prompt-input" type="text" class="aux-dialog-input is-hidden" />
+          <div class="aux-dialog-actions">
+            <button id="dialog-cancel" type="button" class="aux-btn">取消</button>
+            <button id="dialog-ok" type="button" class="aux-btn aux-btn--primary">确定</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="./aux-workspace-window.js"></script>
+</body>
+</html>

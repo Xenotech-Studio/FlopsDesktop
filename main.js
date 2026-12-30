@@ -135,6 +135,8 @@ try {
 const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
 const { installWindowCloseShortcut } = require("./main/windowCloseShortcut");
+const { createAuxWorkspaceManager } = require("./main/auxWorkspaceManager");
+const auxWorkspace = createAuxWorkspaceManager();
 const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
 
 const DEFAULT_SERVER_URL = "https://flops.xenotech.studio";
@@ -1391,7 +1393,7 @@ function createWindow(options = {}) {
       if (!destroyWindowOnClose) {
         event.preventDefault();
         mainWindow.hide();
-        if (process.platform === "darwin" && app.dock) {
+        if (process.platform === "darwin" && app.dock && !auxWorkspace.hasVisibleWindows()) {
           app.dock.hide();
         }
       }
@@ -1402,7 +1404,7 @@ function createWindow(options = {}) {
     macosBrowserOpenUrl.onMainWindowClosed();
     mainWindowStateTracker = null;
     mainWindow = null;
-    if (process.platform === "darwin" && app.dock && !isQuitting) {
+    if (process.platform === "darwin" && app.dock && !isQuitting && !auxWorkspace.hasVisibleWindows()) {
       app.dock.hide();
     }
   });
@@ -1450,6 +1452,7 @@ app.whenReady().then(async () => {
     BrowserWindow,
     getMainWindow,
     isIgnoredWindow: (win) => floatBall.isDeskPetFloatingFamilyWindow(win),
+    onSecondaryWindowModW: (win) => auxWorkspace.handleSecondaryWindowModW(win),
   });
   nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });
   nativeWorkspaceKeys = registerNativeWorkspaceKeys({ app, getMainWindow });
@@ -1457,6 +1460,18 @@ app.whenReady().then(async () => {
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
   // 端口/token 才能随 env 继承给 Core。
   browserView.configure({ getMainWindow, app, appRoot: __dirname });
+  auxWorkspace.configure({
+    app,
+    BrowserWindow,
+    screen,
+    ipcMain,
+    nativeTheme,
+    getMainWindow,
+    browserView,
+    appRoot: __dirname,
+    getSelectedIconPath,
+    effectiveAppearanceIsDark,
+  });
   await browserView.startBridgeServer();
   computerUse = createComputerUseController({
     app,
@@ -1563,6 +1578,7 @@ app.whenReady().then(async () => {
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
+    auxWorkspace.registerIpcHandlers(ipcMain);
     conversationAudioRegistry.registerIpcHandlers(ipcMain, { getMainWindow });
     setupMainMenu();
     registerGlobalQuickOpenShortcut();
@@ -1609,6 +1625,7 @@ app.whenReady().then(async () => {
   macosBrowserOpenUrl.registerIpcHandlers(ipcMain);
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
+  auxWorkspace.registerIpcHandlers(ipcMain);
   conversationAudioRegistry.registerIpcHandlers(ipcMain, { getMainWindow });
   setupMainMenu();
   setupSystemResumeBroadcast();
@@ -1627,6 +1644,7 @@ app.on("will-quit", () => {
   computerUse?.destroy();
   conversationAudioRegistry.clear();
   globalShortcut.unregisterAll();
+  auxWorkspace.destroyAll();
   browserView.destroyAll();
 });
 

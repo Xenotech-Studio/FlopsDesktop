@@ -477,8 +477,8 @@ function registerIpcHandlers(opts) {
     return { ok: true };
   });
 
-  ipcMain.handle("app:window:minimize", () => {
-    const w = getMainWindow();
+  ipcMain.handle("app:window:minimize", (event) => {
+    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
     if (!w || w.isDestroyed()) return { ok: false };
     try {
       w.minimize();
@@ -487,8 +487,8 @@ function registerIpcHandlers(opts) {
       return { ok: false };
     }
   });
-  ipcMain.handle("app:window:toggleMaximize", () => {
-    const w = getMainWindow();
+  ipcMain.handle("app:window:toggleMaximize", (event) => {
+    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
     if (!w || w.isDestroyed()) return { ok: false, isMaximized: false };
     try {
       if (w.isMaximized()) w.unmaximize();
@@ -498,8 +498,8 @@ function registerIpcHandlers(opts) {
       return { ok: false, isMaximized: false };
     }
   });
-  ipcMain.handle("app:window:close", () => {
-    const w = getMainWindow();
+  ipcMain.handle("app:window:close", (event) => {
+    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
     if (!w || w.isDestroyed()) return { ok: false };
     try {
       w.close();
@@ -508,8 +508,8 @@ function registerIpcHandlers(opts) {
       return { ok: false };
     }
   });
-  ipcMain.handle("app:window:getMaximized", () => {
-    const w = getMainWindow();
+  ipcMain.handle("app:window:getMaximized", (event) => {
+    const w = BrowserWindow.fromWebContents(event.sender) || getMainWindow();
     if (!w || w.isDestroyed()) return { isMaximized: false };
     try {
       return { isMaximized: w.isMaximized() };
