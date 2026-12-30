@@ -368,3 +368,142 @@ test("R2 (IPC defense): main-process mutateComposerDraftConflictBackups enforces
   assert.equal(failUnscoped.reason, "scope-mismatch");
   assert.equal(realSettings.readComposerDraft(unscopedOnDiskKey).entries[0].snapshotKey, '"u"');
 });
+
+test("B-3 / B-4 / Sec #3a / Sec #4: cross-renderer load never resurrects peer-deleted entry, single-conv lock scrub isolates sibling convs, unpersisted retry & cross-renderer send prune", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-probe-b3b4-"));
+  const realSettings = loadRealSettings(tmpDir);
+  const bridgeR1 = loadFreshBridgeModule();
+  const bridgeR2 = loadFreshBridgeModule();
+  const scopeA = JSON.stringify(["https://isolated.test", "fake-user-A"]);
+
+  let writeCalls = 0;
+  const makeCore = ({ failWrites = false } = {}) => ({
+    getComposerDraft: async (key) => realSettings.readComposerDraft(key),
+    getComposerDraftMeta: async (key) => realSettings.readComposerDraftMeta(key),
+    setComposerDraft: async (key, draft, updatedAt) => {
+      writeCalls += 1;
+      if (failWrites) return false;
+      return realSettings.writeComposerDraft(key, draft, updatedAt);
+    },
+    setComposerDraftDetailed: async (key, draft, updatedAt) => {
+      writeCalls += 1;
+      if (failWrites) return { ok: false, reason: "io-error" };
+      return realSettings.writeComposerDraftDetailed(key, draft, updatedAt);
+    },
+    mutateComposerDraftConflictBackups: async (payload) => {
+      writeCalls += 1;
+      if (failWrites) return { ok: false, reason: "io-error" };
+      return realSettings.mutateComposerDraftConflictBackups(payload);
+    },
+  });
+  const okCore = makeCore();
+  const failCore = makeCore({ failWrites: true });
+
+  // ── B-3: Cross-renderer `load` MUST NOT resurrect entry deleted by peer renderer! ──
+  await bridgeR1.stashComposerDraftConflictBackups({
+    conversationId: "conv-b3-load",
+    accountScope: scopeA,
+    items: [
+      { value: makeDraftObj("LOAD_A"), updatedAt: 100 },
+      { value: makeDraftObj("LOAD_B_DELETED_BY_R1"), updatedAt: 200 },
+      { value: makeDraftObj("LOAD_C"), updatedAt: 300 },
+    ],
+    coreApi: okCore,
+  });
+  const r2InitLoad = await bridgeR2.loadComposerDraftConflictBackups("conv-b3-load", okCore, scopeA);
+  assert.equal(r2InitLoad.entries.length, 3);
+  // Renderer 1 removes B on disk
+  await bridgeR1.removeComposerDraftConflictBackups({
+    conversationId: "conv-b3-load",
+    accountScope: scopeA,
+    snapshotKeys: [JSON.stringify(makeDraftObj("LOAD_B_DELETED_BY_R1"))],
+    coreApi: okCore,
+  });
+  // Renderer 2 reloads -> MUST see ONLY [A, C], NEVER resurrecting B from stale conflictBackupsByConv!
+  const r2Reload = await bridgeR2.loadComposerDraftConflictBackups("conv-b3-load", okCore, scopeA);
+  assert.deepEqual(
+    r2Reload.entries.map((e) => extractText(e.value)).sort(),
+    ["LOAD_A", "LOAD_C"],
+    "B-3: loadComposerDraftConflictBackups MUST NOT resurrect peer-deleted entry from stale memory!",
+  );
+
+  // ── B-4: Single-conversation scrub MUST NOT wipe other unlocked conversations of the same account! ──
+  await bridgeR1.stashComposerDraftConflictBackups({
+    conversationId: "conv-unlocked-A",
+    accountScope: scopeA,
+    items: [{ value: makeDraftObj("UNLOCKED_A_UNPERSISTED"), updatedAt: 100 }],
+    coreApi: failCore,
+  });
+  await bridgeR1.stashComposerDraftConflictBackups({
+    conversationId: "conv-locked-B",
+    accountScope: scopeA,
+    items: [{ value: makeDraftObj("LOCKED_B_SECRET"), updatedAt: 200 }],
+    coreApi: okCore,
+  });
+  assert.equal(bridgeR1.hasUnpersistedConflictBackups("conv-unlocked-A", scopeA), true);
+  // Lock ONLY conv-locked-B!
+  bridgeR1.scrubComposerDraftCoordinatorMemory(scopeA, "conv-locked-B");
+  assert.equal(bridgeR1.getComposerDraftConflictBackups("conv-locked-B", scopeA).length, 0, "B-4: locked conv B scrubbed");
+  assert.deepEqual(
+    bridgeR1.getComposerDraftConflictBackups("conv-unlocked-A", scopeA).map((e) => extractText(e.value)),
+    ["UNLOCKED_A_UNPERSISTED"],
+    "B-4: unlocked conv A memory backup MUST survive single-conv lock on conv B!",
+  );
+  assert.equal(
+    bridgeR1.hasUnpersistedConflictBackups("conv-unlocked-A", scopeA),
+    true,
+    "B-4: unlocked conv A unpersisted backup MUST survive single-conv lock on conv B!",
+  );
+
+  // ── Sec #3a: retryUnpersistedConflictBackups flushes pending unpersisted draft once disk recovers ──
+  const retryRes = await bridgeR1.retryUnpersistedConflictBackups("conv-unlocked-A", okCore, scopeA);
+  assert.equal(retryRes.ok, true);
+  assert.equal(bridgeR1.hasUnpersistedConflictBackups("conv-unlocked-A", scopeA), false);
+  assert.deepEqual(
+    realSettings
+      .readComposerDraft(bridgeR1.getConflictBackupDiskKey("conv-unlocked-A", scopeA))
+      ?.entries?.map((e) => extractText(e.value)),
+    ["UNLOCKED_A_UNPERSISTED"],
+  );
+
+  // ── Sec #4: Cross-renderer `onlyIfPresentOnDisk: true` prunes remote backup AND does 0 writes when no backup exists ──
+  await bridgeR2.stashComposerDraftConflictBackups({
+    conversationId: "conv-sec4-xsend",
+    accountScope: scopeA,
+    items: [
+      { value: makeDraftObj("CROSS_SENT_A"), updatedAt: 100 },
+      { value: makeDraftObj("CROSS_KEEP_B"), updatedAt: 200 },
+    ],
+    coreApi: okCore,
+  });
+  // Renderer 1 has NEVER loaded backups for conv-sec4-xsend
+  assert.equal(bridgeR1.getComposerDraftConflictBackups("conv-sec4-xsend", scopeA).length, 0);
+  const pruneX = await bridgeR1.removeComposerDraftConflictBackups({
+    conversationId: "conv-sec4-xsend",
+    accountScope: scopeA,
+    snapshotKeys: [JSON.stringify(makeDraftObj("CROSS_SENT_A"))],
+    coreApi: okCore,
+    onlyIfPresentOnDisk: true,
+  });
+  assert.equal(pruneX.ok, true);
+  assert.deepEqual(
+    realSettings
+      .readComposerDraft(bridgeR1.getConflictBackupDiskKey("conv-sec4-xsend", scopeA))
+      ?.entries?.map((e) => extractText(e.value)),
+    ["CROSS_KEEP_B"],
+    "Sec #4: Window A sending draft written by Window B prunes sent A and keeps unsent B!",
+  );
+  // Ordinary conversation with ZERO backups -> onlyIfPresentOnDisk performs 0 disk writes!
+  const writesBefore = writeCalls;
+  const noopPrune = await bridgeR1.removeComposerDraftConflictBackups({
+    conversationId: "conv-no-backups-ever",
+    accountScope: scopeA,
+    snapshotKeys: [JSON.stringify(makeDraftObj("NORMAL_MSG"))],
+    coreApi: okCore,
+    onlyIfPresentOnDisk: true,
+  });
+  assert.equal(noopPrune.ok, true);
+  assert.equal(noopPrune.skipped, true);
+  assert.equal(writeCalls, writesBefore, "Sec #4: ordinary send without disk backups performs ZERO disk writes!");
+});
+

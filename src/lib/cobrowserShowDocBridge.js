@@ -531,7 +531,9 @@ export async function loadComposerDraftConflictBackups(conversationId, coreApi =
     const startEpoch = getBackupEpoch(bucketKey);
     const diskKey = getConflictBackupDiskKey(cid, scope);
     const legacyDiskKey = getLegacyConflictBackupDiskKey(cid);
-    const collected = [...(conflictBackupsByConv.get(bucketKey) || [])];
+    // B-3: NEVER seed from stale `conflictBackupsByConv` (which could resurrect entries deleted by another renderer!).
+    // Only include genuinely unpersisted local entries (`unpersistedBackupsByConv`) alongside authoritative disk state.
+    const collected = [...(unpersistedBackupsByConv.get(bucketKey) || [])];
 
     // B3: Verified disk read — NEVER silently treat an I/O/parse failure as an empty backup list!
     const primaryRead = await readDiskKeyVerified(coreApi, diskKey);
@@ -671,6 +673,7 @@ export async function removeComposerDraftConflictBackups({
   snapshotKeys = null,
   coreApi = null,
   alreadySerialized = false,
+  onlyIfPresentOnDisk = false,
 } = {}) {
   const cid = cleanConvKey(conversationId);
   const scope = normalizeDraftAccountScope(accountScope);
@@ -684,6 +687,19 @@ export async function removeComposerDraftConflictBackups({
     const removeAll = snapshotKeys == null;
     const normalizedKeys = removeAll ? null : Array.from(snapshotKeys).filter(Boolean);
     const keySet = removeAll ? null : new Set(normalizedKeys);
+    // Sec #4: Cross-renderer fast-check when caller had no in-memory backups yet — avoid unnecessary disk writes
+    // on ordinary sends while still pruning backups created by another renderer window!
+    if (onlyIfPresentOnDisk && !removeAll && keySet && keySet.size > 0) {
+      const probeRead = await readDiskKeyVerified(coreApi, diskKey);
+      if (!probeRead.ok) {
+        return { ok: true, skipped: true, entries: current };
+      }
+      const probeEntries = parseConflictBackupEnvelope(probeRead.value, { conversationId: cid, accountScope: scope });
+      const hasMatchOnDisk = probeEntries.some((item) => keySet.has(item.snapshotKey));
+      if (!hasMatchOnDisk) {
+        return { ok: true, skipped: true, entries: current.length > 0 ? current : probeEntries };
+      }
+    }
     // R1 (P1): Any locally unpersisted backups from a prior disk I/O failure that are NOT being removed
     // must be persisted onto disk and preserved in UI/memory rather than dropped when disk recovers!
     const pendingUnpersistedToKeep = removeAll
@@ -837,18 +853,60 @@ export function clearComposerDraftConflictBackup(conversationId, coreApi = null,
   });
 }
 
+export function hasUnpersistedConflictBackups(conversationId, accountScope = "") {
+  const bucketKey = makeDraftBucketKey(conversationId, accountScope);
+  if (!bucketKey) return false;
+  const list = unpersistedBackupsByConv.get(bucketKey);
+  return Array.isArray(list) && list.length > 0;
+}
+
 /**
- * Scrubs in-memory coordinator state on lock or logout (P2-1).
+ * Retries persisting any locally unpersisted conflict backup entries after a prior disk I/O error (Sec #3a).
+ */
+export async function retryUnpersistedConflictBackups(conversationId, coreApi = null, accountScope = "") {
+  const cid = cleanConvKey(conversationId);
+  const scope = normalizeDraftAccountScope(accountScope);
+  const bucketKey = makeDraftBucketKey(cid, scope);
+  if (!cid || !scope || !bucketKey) return { ok: true, skipped: true, entries: [] };
+  const pending = unpersistedBackupsByConv.get(bucketKey);
+  if (!Array.isArray(pending) || pending.length === 0) {
+    return { ok: true, skipped: true, entries: getComposerDraftConflictBackups(cid, scope) };
+  }
+  return stashComposerDraftConflictBackups({
+    conversationId: cid,
+    accountScope: scope,
+    items: pending.slice(),
+    coreApi,
+  });
+}
+
+/**
+ * Scrubs in-memory coordinator state on lock or logout (P2-1 + B-4).
+ * - When BOTH `accountScope` and `conversationId` are provided: scrubs ONLY that single conversation bucket
+ *   (used when a single encrypted conversation locks via `receiptAccess.locked`, NEVER wiping other unlocked
+ *   conversations of the same account!).
+ * - When only `accountScope` is provided: scrubs all buckets for that account (used on `k_user` lock or account switch).
+ * - When both are empty: scrubs all buckets (used on logout).
  * NEVER blindly deletes unverified pre-existing `localStorage` entries or `composer-drafts.json` files.
  */
-export function scrubComposerDraftCoordinatorMemory(accountScope = "") {
+export function scrubComposerDraftCoordinatorMemory(accountScope = "", conversationId = "") {
   const scope = normalizeDraftAccountScope(accountScope);
-  if (!scope) {
+  const cid = cleanConvKey(conversationId);
+  if (!scope && !cid) {
     for (const bucketKey of conflictBackupsByConv.keys()) bumpBackupEpoch(bucketKey);
     for (const bucketKey of backupMutationEpochByConv.keys()) bumpBackupEpoch(bucketKey);
     conflictBackupsByConv.clear();
     unpersistedBackupsByConv.clear();
     latestFlushedDraftByConv.clear();
+    return;
+  }
+  if (scope && cid) {
+    const bucketKey = makeDraftBucketKey(cid, scope);
+    if (!bucketKey) return;
+    bumpBackupEpoch(bucketKey);
+    conflictBackupsByConv.delete(bucketKey);
+    unpersistedBackupsByConv.delete(bucketKey);
+    latestFlushedDraftByConv.delete(bucketKey);
     return;
   }
   const prefix = `${scope}::`;

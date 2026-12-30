@@ -2877,7 +2877,13 @@ test("REAL draft debounce/flush/async-order + permanent-grant typing guard + REA
       return true;
     },
     getConversation: async (id) => ({
-      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: baseLayout,
+        messages: [],
+        ...(id === "conv-b4-enc-locked" ? { encrypted: true, locked_reason: "missing_agent_key" } : {}),
+      },
       messages: [],
     }),
     getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
@@ -3717,7 +3723,13 @@ test("C1–C5 REAL MiniSlateComposer + REAL main/settings.js disk persistence: w
       return realSettings.writeComposerDraft(cid, draft, updatedAt);
     },
     getConversation: async (id) => ({
-      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: baseLayout,
+        messages: [],
+        ...(id === "conv-b4-enc-locked" ? { encrypted: true, locked_reason: "missing_agent_key" } : {}),
+      },
       messages: [],
     }),
     getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
@@ -3983,7 +3995,7 @@ test("C1–C5 REAL MiniSlateComposer + REAL main/settings.js disk persistence: w
     }
     if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
     if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
-    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: (opts) => { opts?.clearComposer?.(); return {}; }, projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
     if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
     if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
     if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
@@ -4501,7 +4513,13 @@ test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty confl
       return res;
     },
     getConversation: async (id) => ({
-      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: baseLayout,
+        messages: [],
+        ...(id === "conv-b4-enc-locked" ? { encrypted: true, locked_reason: "missing_agent_key" } : {}),
+      },
       messages: [],
     }),
     getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
@@ -4604,12 +4622,23 @@ test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty confl
   const RealMiniSlateComposer = slateComposerMod.exports.default;
 
   const mountedRealComposers = new Map();
+  const mountedRealSubmitters = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
+    const submitRef = React.useRef(props.onSubmit);
+    submitRef.current = props.onSubmit;
     React.useEffect(() => {
       const el = wrapRef.current;
-      if (el) mountedRealComposers.set(el, props.composerRef);
-      return () => { if (el) mountedRealComposers.delete(el); };
+      if (el) {
+        mountedRealComposers.set(el, props.composerRef);
+        mountedRealSubmitters.set(el, () => submitRef.current?.());
+      }
+      return () => {
+        if (el) {
+          mountedRealComposers.delete(el);
+          mountedRealSubmitters.delete(el);
+        }
+      };
     }, [props.composerRef]);
     return React.createElement(
       "div",
@@ -4633,6 +4662,42 @@ test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty confl
     pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
     handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
     handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const activeAttachmentSetters = new Set();
+  const useStatefulAttachmentsHook = () => {
+    const [pendingAttachments, setPendingAttachments] = React.useState(STABLE_EMPTY_ARR);
+    const attachmentInputRef = React.useRef(null);
+    React.useEffect(() => {
+      activeAttachmentSetters.add(setPendingAttachments);
+      return () => { activeAttachmentSetters.delete(setPendingAttachments); };
+    }, []);
+    const clearPendingAttachments = React.useCallback(() => setPendingAttachments(STABLE_EMPTY_ARR), []);
+    const replacePendingAttachments = React.useCallback(
+      (list) => setPendingAttachments(Array.isArray(list) && list.length > 0 ? list : STABLE_EMPTY_ARR),
+      [],
+    );
+    const removePendingAttachmentsByIds = React.useCallback((ids) => {
+      const idSet = new Set(Array.isArray(ids) ? ids : []);
+      if (idSet.size === 0) return;
+      setPendingAttachments((prev) => {
+        const next = prev.filter((a) => !idSet.has(a?.id));
+        return next.length > 0 ? next : STABLE_EMPTY_ARR;
+      });
+    }, []);
+    return React.useMemo(
+      () => ({
+        pendingAttachments,
+        attachmentInputRef,
+        handleAttachmentSelected: () => {},
+        handleAttachmentFiles: () => {},
+        handleUpdateAnnotatedAttachment: () => {},
+        handleRemoveAttachment: () => {},
+        clearPendingAttachments,
+        replacePendingAttachments,
+        removePendingAttachmentsByIds,
+      }),
+      [pendingAttachments, clearPendingAttachments, replacePendingAttachments, removePendingAttachmentsByIds],
+    );
   };
   const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
   const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
@@ -4786,8 +4851,15 @@ test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty confl
       );
     }
     if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
-    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
-    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.includes("chatImageAttachments")) {
+      return {
+        useChatImageAttachments: useStatefulAttachmentsHook,
+        getReadyAttachmentsForSend: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        getQueueableImageAttachments: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        buildChatOutboundMessage: (text, atts) => (Array.isArray(atts) && atts.length > 0 ? [{ type: "text", text }, ...atts] : text),
+      };
+    }
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: (opts) => { opts?.clearComposer?.(); return {}; }, projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
     if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
     if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
     if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
@@ -5277,7 +5349,13 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
       return res;
     },
     getConversation: async (id) => ({
-      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: baseLayout,
+        messages: [],
+        ...(id === "conv-b4-enc-locked" ? { encrypted: true, locked_reason: "missing_agent_key" } : {}),
+      },
       messages: [],
     }),
     getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
@@ -5378,12 +5456,23 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
   const RealMiniSlateComposer = slateComposerMod.exports.default;
 
   const mountedRealComposers = new Map();
+  const mountedRealSubmitters = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
+    const submitRef = React.useRef(props.onSubmit);
+    submitRef.current = props.onSubmit;
     React.useEffect(() => {
       const el = wrapRef.current;
-      if (el) mountedRealComposers.set(el, props.composerRef);
-      return () => { if (el) mountedRealComposers.delete(el); };
+      if (el) {
+        mountedRealComposers.set(el, props.composerRef);
+        mountedRealSubmitters.set(el, () => submitRef.current?.());
+      }
+      return () => {
+        if (el) {
+          mountedRealComposers.delete(el);
+          mountedRealSubmitters.delete(el);
+        }
+      };
     }, [props.composerRef]);
     return React.createElement(
       "div",
@@ -5407,6 +5496,42 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
     pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
     handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
     handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const activeAttachmentSetters = new Set();
+  const useStatefulAttachmentsHook = () => {
+    const [pendingAttachments, setPendingAttachments] = React.useState(STABLE_EMPTY_ARR);
+    const attachmentInputRef = React.useRef(null);
+    React.useEffect(() => {
+      activeAttachmentSetters.add(setPendingAttachments);
+      return () => { activeAttachmentSetters.delete(setPendingAttachments); };
+    }, []);
+    const clearPendingAttachments = React.useCallback(() => setPendingAttachments(STABLE_EMPTY_ARR), []);
+    const replacePendingAttachments = React.useCallback(
+      (list) => setPendingAttachments(Array.isArray(list) && list.length > 0 ? list : STABLE_EMPTY_ARR),
+      [],
+    );
+    const removePendingAttachmentsByIds = React.useCallback((ids) => {
+      const idSet = new Set(Array.isArray(ids) ? ids : []);
+      if (idSet.size === 0) return;
+      setPendingAttachments((prev) => {
+        const next = prev.filter((a) => !idSet.has(a?.id));
+        return next.length > 0 ? next : STABLE_EMPTY_ARR;
+      });
+    }, []);
+    return React.useMemo(
+      () => ({
+        pendingAttachments,
+        attachmentInputRef,
+        handleAttachmentSelected: () => {},
+        handleAttachmentFiles: () => {},
+        handleUpdateAnnotatedAttachment: () => {},
+        handleRemoveAttachment: () => {},
+        clearPendingAttachments,
+        replacePendingAttachments,
+        removePendingAttachmentsByIds,
+      }),
+      [pendingAttachments, clearPendingAttachments, replacePendingAttachments, removePendingAttachmentsByIds],
+    );
   };
   const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
   const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
@@ -5557,8 +5682,15 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
       );
     }
     if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
-    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
-    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.includes("chatImageAttachments")) {
+      return {
+        useChatImageAttachments: useStatefulAttachmentsHook,
+        getReadyAttachmentsForSend: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        getQueueableImageAttachments: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        buildChatOutboundMessage: (text, atts) => (Array.isArray(atts) && atts.length > 0 ? [{ type: "text", text }, ...atts] : text),
+      };
+    }
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: (opts) => { opts?.clearComposer?.(); return {}; }, projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
     if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
     if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
     if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
@@ -6169,7 +6301,13 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
       return res;
     },
     getConversation: async (id) => ({
-      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: baseLayout,
+        messages: [],
+        ...(id === "conv-b4-enc-locked" ? { encrypted: true, locked_reason: "missing_agent_key" } : {}),
+      },
       messages: [],
     }),
     getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
@@ -6253,12 +6391,23 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
   const RealMiniSlateComposer = slateComposerMod.exports.default;
 
   const mountedRealComposers = new Map();
+  const mountedRealSubmitters = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
+    const submitRef = React.useRef(props.onSubmit);
+    submitRef.current = props.onSubmit;
     React.useEffect(() => {
       const el = wrapRef.current;
-      if (el) mountedRealComposers.set(el, props.composerRef);
-      return () => { if (el) mountedRealComposers.delete(el); };
+      if (el) {
+        mountedRealComposers.set(el, props.composerRef);
+        mountedRealSubmitters.set(el, () => submitRef.current?.());
+      }
+      return () => {
+        if (el) {
+          mountedRealComposers.delete(el);
+          mountedRealSubmitters.delete(el);
+        }
+      };
     }, [props.composerRef]);
     return React.createElement(
       "div",
@@ -6282,6 +6431,42 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
     pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
     handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
     handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const activeAttachmentSetters = new Set();
+  const useStatefulAttachmentsHook = () => {
+    const [pendingAttachments, setPendingAttachments] = React.useState(STABLE_EMPTY_ARR);
+    const attachmentInputRef = React.useRef(null);
+    React.useEffect(() => {
+      activeAttachmentSetters.add(setPendingAttachments);
+      return () => { activeAttachmentSetters.delete(setPendingAttachments); };
+    }, []);
+    const clearPendingAttachments = React.useCallback(() => setPendingAttachments(STABLE_EMPTY_ARR), []);
+    const replacePendingAttachments = React.useCallback(
+      (list) => setPendingAttachments(Array.isArray(list) && list.length > 0 ? list : STABLE_EMPTY_ARR),
+      [],
+    );
+    const removePendingAttachmentsByIds = React.useCallback((ids) => {
+      const idSet = new Set(Array.isArray(ids) ? ids : []);
+      if (idSet.size === 0) return;
+      setPendingAttachments((prev) => {
+        const next = prev.filter((a) => !idSet.has(a?.id));
+        return next.length > 0 ? next : STABLE_EMPTY_ARR;
+      });
+    }, []);
+    return React.useMemo(
+      () => ({
+        pendingAttachments,
+        attachmentInputRef,
+        handleAttachmentSelected: () => {},
+        handleAttachmentFiles: () => {},
+        handleUpdateAnnotatedAttachment: () => {},
+        handleRemoveAttachment: () => {},
+        clearPendingAttachments,
+        replacePendingAttachments,
+        removePendingAttachmentsByIds,
+      }),
+      [pendingAttachments, clearPendingAttachments, replacePendingAttachments, removePendingAttachmentsByIds],
+    );
   };
   const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
   const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
@@ -6410,8 +6595,15 @@ test("REAL R1/R2/R3 + M1/M2: unmount/reload dual-draft recovery (swap & merge), 
       return new Proxy({ __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) }, { get: (t, p) => (p in t ? t[p] : StubComp) });
     }
     if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
-    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
-    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.includes("chatImageAttachments")) {
+      return {
+        useChatImageAttachments: useStatefulAttachmentsHook,
+        getReadyAttachmentsForSend: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        getQueueableImageAttachments: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        buildChatOutboundMessage: (text, atts) => (Array.isArray(atts) && atts.length > 0 ? [{ type: "text", text }, ...atts] : text),
+      };
+    }
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: (opts) => { opts?.clearComposer?.(); return {}; }, projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
     if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
     if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
     if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
@@ -7975,7 +8167,13 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       return target.mutateComposerDraftConflictBackups(payload);
     },
     getConversation: async (id) => ({
-      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      conversation: {
+        id,
+        title: `Conv ${id}`,
+        cowriter_layout: baseLayout,
+        messages: [],
+        ...(id === "conv-b4-enc-locked" ? { encrypted: true, locked_reason: "missing_agent_key" } : {}),
+      },
       messages: [],
     }),
     getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
@@ -8066,12 +8264,23 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
   const RealMiniSlateComposer = slateComposerMod.exports.default;
 
   const mountedRealComposers = new Map();
+  const mountedRealSubmitters = new Map();
   const RealSlateComposerPillWrapper = (props) => {
     const wrapRef = React.useRef(null);
+    const submitRef = React.useRef(props.onSubmit);
+    submitRef.current = props.onSubmit;
     React.useEffect(() => {
       const el = wrapRef.current;
-      if (el) mountedRealComposers.set(el, props.composerRef);
-      return () => { if (el) mountedRealComposers.delete(el); };
+      if (el) {
+        mountedRealComposers.set(el, props.composerRef);
+        mountedRealSubmitters.set(el, () => submitRef.current?.());
+      }
+      return () => {
+        if (el) {
+          mountedRealComposers.delete(el);
+          mountedRealSubmitters.delete(el);
+        }
+      };
     }, [props.composerRef]);
     return React.createElement(
       "div",
@@ -8095,6 +8304,42 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
     pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
     handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
     handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const activeAttachmentSetters = new Set();
+  const useStatefulAttachmentsHook = () => {
+    const [pendingAttachments, setPendingAttachments] = React.useState(STABLE_EMPTY_ARR);
+    const attachmentInputRef = React.useRef(null);
+    React.useEffect(() => {
+      activeAttachmentSetters.add(setPendingAttachments);
+      return () => { activeAttachmentSetters.delete(setPendingAttachments); };
+    }, []);
+    const clearPendingAttachments = React.useCallback(() => setPendingAttachments(STABLE_EMPTY_ARR), []);
+    const replacePendingAttachments = React.useCallback(
+      (list) => setPendingAttachments(Array.isArray(list) && list.length > 0 ? list : STABLE_EMPTY_ARR),
+      [],
+    );
+    const removePendingAttachmentsByIds = React.useCallback((ids) => {
+      const idSet = new Set(Array.isArray(ids) ? ids : []);
+      if (idSet.size === 0) return;
+      setPendingAttachments((prev) => {
+        const next = prev.filter((a) => !idSet.has(a?.id));
+        return next.length > 0 ? next : STABLE_EMPTY_ARR;
+      });
+    }, []);
+    return React.useMemo(
+      () => ({
+        pendingAttachments,
+        attachmentInputRef,
+        handleAttachmentSelected: () => {},
+        handleAttachmentFiles: () => {},
+        handleUpdateAnnotatedAttachment: () => {},
+        handleRemoveAttachment: () => {},
+        clearPendingAttachments,
+        replacePendingAttachments,
+        removePendingAttachmentsByIds,
+      }),
+      [pendingAttachments, clearPendingAttachments, replacePendingAttachments, removePendingAttachmentsByIds],
+    );
   };
   const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
   const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
@@ -8223,8 +8468,15 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       return new Proxy({ __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) }, { get: (t, p) => (p in t ? t[p] : StubComp) });
     }
     if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
-    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
-    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.includes("chatImageAttachments")) {
+      return {
+        useChatImageAttachments: useStatefulAttachmentsHook,
+        getReadyAttachmentsForSend: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        getQueueableImageAttachments: (list) => (Array.isArray(list) ? list.filter((a) => a?.status === "ready" && a?.cosUrl) : STABLE_EMPTY_ARR),
+        buildChatOutboundMessage: (text, atts) => (Array.isArray(atts) && atts.length > 0 ? [{ type: "text", text }, ...atts] : text),
+      };
+    }
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: (opts) => { opts?.clearComposer?.(); return {}; }, projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
     if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
     if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
     if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
@@ -8296,6 +8548,11 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       { id: "conv-b4-merge", title: "Conv B4 Merge", cowriter_layout: baseLayout },
       { id: "conv-b4-concurrent", title: "Conv B4 Concurrent", cowriter_layout: baseLayout },
       { id: "conv-armed-reset", title: "Conv Armed Reset", cowriter_layout: baseLayout },
+      { id: "conv-b4-unlocked-keep", title: "Conv B4 Unlocked Keep", cowriter_layout: baseLayout },
+      { id: "conv-b4-enc-locked", title: "Conv B4 Enc Locked", cowriter_layout: baseLayout },
+      { id: "conv-b5-dual", title: "Conv B5 Dual", cowriter_layout: baseLayout },
+      { id: "conv-b5-text-att", title: "Conv B5 Text+Att", cowriter_layout: baseLayout },
+      { id: "conv-b5-merge-idem", title: "Conv B5 Merge Idem", cowriter_layout: baseLayout },
     ]);
     const openOrSelectConversation = React.useCallback((id) => {
       if (!id) return;
@@ -9032,6 +9289,174 @@ test("REAL P1-1/P1-2/P1-3 + P2-1/P2-2: crash-safe immediate conflict persistence
       true,
       "Armed-confirm: unseen conflict C MUST NOT be deleted by single click!",
     );
+
+    // ── B-4 Real UI: Single-conversation `receiptAccess.locked` MUST NOT scrub another unlocked conversation of same account! ──
+    await act(async () => { ctrl.setConversationId("conv-b4-unlocked-keep"); });
+    await flush(100);
+    failBackupWriteOnly = true;
+    const unpResB4 = await stashComposerDraftConflictBackups({
+      conversationId: "conv-b4-unlocked-keep",
+      accountScope: scopeA,
+      items: [{ value: makeDraftObj("UNLOCKED_CONV_A_KEEP_ME"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" }],
+      coreApi: dom.window.flopsCore,
+    });
+    failBackupWriteOnly = false;
+    assert.equal(unpResB4.ok, false);
+    // Open single encrypted locked conversation `conv-b4-enc-locked` (receiptAccess.locked = true, session k_user still unlocked!)
+    await act(async () => { ctrl.setConversationId("conv-b4-enc-locked"); });
+    await flush(120);
+    assert.deepEqual(
+      getComposerDraftConflictBackups("conv-b4-unlocked-keep", scopeA).map((b) => extractDraftText(b.value)),
+      ["UNLOCKED_CONV_A_KEEP_ME"],
+      "B-4 Real UI: opening single locked conv B MUST NOT wipe unlocked conv A's coordinator memory/unpersisted backup!",
+    );
+
+    // ── B-5 Path 1 Real UI: Dual-live dirty panels (ChatTab A + ProjectChatDock B) -> direct send A prunes A & preserves B! ──
+    await act(async () => { ctrl.setConversationId("conv-b5-dual"); });
+    await flush(100);
+    const tabB5Ref = getComposerRefIn(".chat-panel-layer.is-active");
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-b5-dual`,
+      JSON.stringify({ convs: [{ id: "conv-b5-dual", title: "Conv B5 Dual" }], activeId: "conv-b5-dual" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-b5-dual", name: "Proj B5 Dual" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(100);
+    const dockB5Ref = getComposerRefIn(".project-chat-dock");
+    assert.notEqual(tabB5Ref, dockB5Ref, "B-5 Path 1 setup: ChatTab and ProjectChatDock hold distinct real composer instances");
+    await act(async () => {
+      tabB5Ref.current.setPlainText("DUAL_LIVE_SEND_A");
+      dockB5Ref.current.setPlainText("DUAL_LIVE_KEEP_B");
+    });
+    await flush(720); // Conflict persists [A, B]
+    const b5BeforeDisk = realSettings.readComposerDraft(getConflictBackupDiskKey("conv-b5-dual", scopeA));
+    assert.ok(
+      b5BeforeDisk?.entries?.length === 2,
+      `B-5 Path 1 setup: conflict persisted [A, B] (got disk=${JSON.stringify(b5BeforeDisk)}, primary=${JSON.stringify(realSettings.readComposerDraft("conv-b5-dual"))}, tab=${tabB5Ref?.current?.getText?.()}, dock=${dockB5Ref?.current?.getText?.()})`,
+    );
+    // User directly sends/clears A in ChatTab WHILE ProjectChatDock is STILL mounted and dirty with B!
+    await act(async () => { tabB5Ref.current.clear(); });
+    await flush(150);
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-b5-dual", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["DUAL_LIVE_KEEP_B"],
+      "B-5 Path 1: dual-live direct send A MUST prune sent A from disk backups and preserve unsent B!",
+    );
+    assert.equal(
+      realSettings.readComposerDraft("conv-b5-dual"),
+      null,
+      "B-5 Path 1: primary disk slot cleared so sent A cannot resurrect on reload!",
+    );
+    assert.equal(
+      dockB5Ref.current.getText(),
+      "DUAL_LIVE_KEEP_B",
+      "B-5 Path 1: dirty ProjectChatDock editor keeps unsent B completely untouched!",
+    );
+    await act(async () => {
+      ctrl.setProjectChatOpen(false);
+      ctrl.setSelectedProject(null);
+    });
+    await flush(80);
+
+    // ── B-5 Path 2 Real UI: Text + ready attachment REAL `handleSendMessage` prunes exact `key(text+att)` backup! ──
+    await act(async () => { ctrl.setConversationId("conv-b5-text-att"); });
+    await flush(100);
+    const b5AttRef = getComposerRefIn(".chat-panel-layer.is-active");
+    const readyAtt = {
+      id: "att-b5-1",
+      status: "ready",
+      cosUrl: "https://cdn.isolated.test/b5-shot.png",
+      name: "b5-shot.png",
+      mimeType: "image/png",
+      size: 1024,
+    };
+    const draftWithAtt = createComposerDraft({
+      document: [{ type: "paragraph", children: [{ text: "SEND_TEXT_WITH_ATT" }] }],
+      refs: [],
+      attachments: [readyAtt],
+    });
+    await act(async () => {
+      b5AttRef.current.setPlainText("SEND_TEXT_WITH_ATT");
+      for (const setter of activeAttachmentSetters) setter([readyAtt]);
+    });
+    await flush(80);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b5-text-att",
+      accountScope: scopeA,
+      items: [
+        { value: draftWithAtt, updatedAt: Date.now() + 20, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("KEEP_UNSENT_OTHER_ATT"), updatedAt: Date.now() + 10, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    const activePillEl = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="real-slate-pill"]');
+    const activeSubmit = activePillEl ? mountedRealSubmitters.get(activePillEl) : null;
+    assert.equal(typeof activeSubmit, "function", "B-5 Path 2: real handleSendMessage submitter mounted");
+    await act(async () => { try { await activeSubmit(); } catch {} });
+    await flush(180);
+    assert.deepEqual(
+      realSettings
+        .readComposerDraft(getConflictBackupDiskKey("conv-b5-text-att", scopeA))
+        ?.entries?.map((e) => extractDraftText(e.value)),
+      ["KEEP_UNSENT_OTHER_ATT"],
+      "B-5 Path 2: real handleSendMessage (text + ready attachment) MUST prune exact key(text+att) and keep unsent backup!",
+    );
+    await act(async () => {
+      for (const setter of activeAttachmentSetters) setter(STABLE_EMPTY_ARR);
+    });
+    await flush(40);
+
+    // ── Sec #2a & #2b Real UI: Rapid double-click merge (no false re-entry conflict) + cross-switch idempotent merge retry! ──
+    await act(async () => { ctrl.setConversationId("conv-b5-merge-idem"); });
+    await flush(100);
+    const mergeIdemRef = getComposerRefIn(".chat-panel-layer.is-active");
+    await act(async () => { mergeIdemRef.current.setPlainText("IDEM_PART_ONE"); });
+    await flush(50);
+    await stashComposerDraftConflictBackups({
+      conversationId: "conv-b5-merge-idem",
+      accountScope: scopeA,
+      items: [
+        { value: makeDraftObj("IDEM_PART_ONE"), updatedAt: Date.now() + 10, sourceLabel: "主对话窗口" },
+        { value: makeDraftObj("IDEM_PART_TWO"), updatedAt: Date.now() + 20, sourceLabel: "项目侧边对话" },
+      ],
+      coreApi: dom.window.flopsCore,
+    });
+    await flush(60);
+    // Simulate primary merge succeeding while backup delete fails (and test rapid double-click at the same time!)
+    failBackupWriteOnly = true;
+    await act(async () => {
+      const btn = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]');
+      btn.click();
+      btn.click(); // Rapid 2nd click while 1st merge is in flight -> MUST be ignored by mergeInFlightRef!
+    });
+    await flush(120);
+    const textAfterDoubleClick = mergeIdemRef.current.getText();
+    assert.equal(textAfterDoubleClick.split("IDEM_PART_ONE").length - 1, 1, "Sec #2a: rapid double-click merge produces single PART_ONE");
+    assert.equal(textAfterDoubleClick.split("IDEM_PART_TWO").length - 1, 1, "Sec #2a: rapid double-click merge produces single PART_TWO");
+    assert.equal(
+      dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-conflict-preview"]')?.textContent.includes("合并结果") || false,
+      false,
+      "Sec #2a: rapid double-click MUST NOT spawn false '合并结果' conflict!",
+    );
+    // Now switch away to another conversation and switch back (wipes in-memory pendingMergedBackupCleanupRef!), then recover disk & retry merge!
+    failBackupWriteOnly = false;
+    await act(async () => { ctrl.setConversationId("conv-armed-reset"); });
+    await flush(80);
+    await act(async () => { ctrl.setConversationId("conv-b5-merge-idem"); });
+    await flush(140);
+    const retryAfterSwitchBtn = dom.window.document.querySelector('.chat-panel-layer.is-active [data-testid="composer-draft-action-merge"]');
+    assert.ok(retryAfterSwitchBtn, "Sec #2b: merge button still available after switch-back with leftover backups");
+    await act(async () => { retryAfterSwitchBtn.click(); });
+    await flush(120);
+    const textAfterSwitchRetry = getComposerRefIn(".chat-panel-layer.is-active").current.getText();
+    assert.equal(textAfterSwitchRetry.split("IDEM_PART_ONE").length - 1, 1, "Sec #2b: cross-switch merge retry MUST NOT double-append PART_ONE!");
+    assert.equal(textAfterSwitchRetry.split("IDEM_PART_TWO").length - 1, 1, "Sec #2b: cross-switch merge retry MUST NOT double-append PART_TWO!");
+    assert.equal(realSettings.readComposerDraft(getConflictBackupDiskKey("conv-b5-merge-idem", scopeA)), null);
 
     await act(async () => { root.unmount(); });
   } finally {
