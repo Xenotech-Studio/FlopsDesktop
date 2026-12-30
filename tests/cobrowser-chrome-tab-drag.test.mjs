@@ -1418,3 +1418,225 @@ test("P2-3: real IPC handler negative security tests (iframe sender, untrusted W
   assert.equal((await handlers.get("aux:ptr-drag-cancel")(mainEvent, { dragId: startMain.dragId })).cancelled, true);
   mgr.destroyAll();
 });
+
+test("Windows release exact-query timeout/crash NEVER falls back to stale move-time Z-order snapshot + macOS high-layer (102..1500) coverage", async () => {
+  const ownPid = 5151;
+  const mainHwndBuf = Buffer.alloc(8);
+  mainHwndBuf.writeBigUInt64LE(0x111100n, 0);
+  const auxHwndBuf = Buffer.alloc(8);
+  auxHwndBuf.writeBigUInt64LE(0x222200n, 0);
+
+  let mode = "ok"; // "ok" | "timeout-hit" | "exit-on-hit"
+  let zorderWindows = [
+    // Move-time snapshot shows main unobstructed at (0..1200, 0..800)!
+    { pid: ownPid, windowId: 0x111100, x: 0, y: 0, width: 1200, height: 800 },
+  ];
+  let exactHitReply = { ok: true, valid: true, ambiguous: false, onEmptyDesktop: false, pid: ownPid, windowId: 0x111100 };
+  let spawnCount = 0;
+
+  const fakeSpawn = () => {
+    spawnCount += 1;
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      if (proc.killed) return;
+      proc.killed = true;
+      proc.emit("exit", 1);
+      proc.emit("close", 1);
+    };
+    proc.stdin.on("data", (chunk) => {
+      const lines = String(chunk).split("\n").filter(Boolean);
+      for (const line of lines) {
+        const [reqId, cmd] = line.split("\t");
+        if (cmd === "zorder-snapshot") {
+          proc.stdout.write(`${JSON.stringify({ id: reqId, result: { ok: true, abiVersion: 1, windows: zorderWindows } })}\n`);
+        } else if (cmd === "hit-test-point") {
+          if (mode === "timeout-hit") {
+            // Intentionally drop reply to trigger timeout!
+            return;
+          }
+          if (mode === "exit-on-hit") {
+            proc.kill();
+            return;
+          }
+          proc.stdout.write(`${JSON.stringify({ id: reqId, result: exactHitReply })}\n`);
+        } else if (cmd === "shutdown") {
+          proc.killed = true;
+          proc.emit("exit", 0);
+        }
+      }
+    });
+    return proc;
+  };
+
+  const winChecker = createAuxWindowOcclusionChecker({
+    platform: "win32",
+    ownPid,
+    screen: { dipToScreenPoint: (p) => ({ x: p.x, y: p.y }) },
+    resolveWindowsHelper: () => ({ exists: true, path: "C:\\fake\\window-hit-test.exe" }),
+    spawnImpl: fakeSpawn,
+    coldQueryTimeoutMs: 50,
+    warmQueryTimeoutMs: 35,
+  });
+
+  const sentMain = [];
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getNativeWindowHandle: () => mainHwndBuf,
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1, send: (ch, p) => sentMain.push([ch, p]), on() {} },
+  };
+  class FakeWinAux {
+    constructor(opts) {
+      this._b = { x: opts.x || 1300, y: opts.y || 100, width: opts.width || 600, height: opts.height || 500 };
+      this._destroyed = false;
+      this.webContents = { id: Math.floor(Math.random() * 10000) + 10, isDestroyed: () => this._destroyed, send() {}, on() {}, once() {}, setWindowOpenHandler() {} };
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return !this._destroyed; }
+    isMinimized() { return false; }
+    isFocused() { return true; }
+    getBounds() { return this._b; }
+    getContentBounds() { return this._b; }
+    getNativeWindowHandle() { return auxHwndBuf; }
+    setBounds(b) { this._b = b; }
+    show() {}
+    showInactive() {}
+    focus() {}
+    on() {}
+    once(ev, fn) { if (ev === "ready-to-show") queueMicrotask(fn); }
+    destroy() { this._destroyed = true; }
+    loadURL() { return Promise.resolve(); }
+    loadFile() { return Promise.resolve(); }
+  }
+
+  let curPt = { x: 700, y: 200 };
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: FakeWinAux,
+    appRoot: ROOT,
+    platform: "win32",
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    occlusionChecker: winChecker,
+    dragPreview: { warm() {}, show() {}, updateSnapshot() {}, move() {}, hide() {}, destroy() {}, isVisible: () => false, getCurrentDragId: () => "" },
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "T", url: "https://a.test", live: true }),
+      applyBounds() {},
+    },
+  });
+  mgr.setDropSurfacesForTest({
+    windowId: "main",
+    docVisible: true,
+    tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
+    chatArea: { conversationId: "c1", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
+  });
+
+  const det = mgr.detachOrMoveItem({
+    kind: "cobrowser",
+    itemId: "w-win-1",
+    ownerConversationId: "c1",
+    dropPoint: { x: 1900, y: 300 },
+  });
+  assert.equal(det.ok, true);
+
+  // Scenario A: Smooth move gets fresh snapshot (main unobstructed -> CHAT_REF), then external app pops up
+  // AND release exact hit-test TIMES OUT -> MUST NOT fall back to <500ms old snapshot!
+  const dA = mgr.startPointerDrag(det.auxWindowId, { kind: "cobrowser", itemId: "w-win-1", ownerConversationId: "c1" });
+  await new Promise((r) => setTimeout(r, 15)); // let initial zorder-snapshot arrive
+  curPt = { x: 700, y: 200 };
+  const mvA = mgr.movePointerDrag(det.auxWindowId, { dragId: dA.dragId });
+  assert.equal(mvA.phase, DRAG_PHASES.CHAT_REF, "move phase stays smooth using fresh zorder-snapshot");
+  // Now simulate external occlusion appearing + exact hit-test timing out on release:
+  mode = "timeout-hit";
+  const endA = await mgr.endPointerDrag(det.auxWindowId, { dragId: dA.dragId });
+  assert.equal(endA.ok, false);
+  assert.equal(endA.blocked, true);
+  assert.equal(endA.reason, "occlusion_check_unavailable");
+  assert.equal(endA.detail, "win32_final_hit_test_failed");
+  assert.ok(endA.userMessage && endA.userMessage.length > 0);
+  assert.equal(sentMain.filter(([ch]) => ch === "aux:ptr-drag-commit-chat-ref").length, 0, "MUST NOT write to occluded chat from stale move snapshot on timeout");
+  assert.equal(mgr.getGlobalSnapshot().placements["cobrowser:w-win-1"].hostWindowId, det.auxWindowId, "tab remains untouched in source aux");
+
+  // Scenario B: Smooth move over main tab strip (TARGET_TAB_STRIP), then helper child EXITS during release exact query ->
+  // MUST NOT fall back to old snapshot or falsely reclaim!
+  mode = "ok";
+  const dB = mgr.startPointerDrag(det.auxWindowId, { kind: "cobrowser", itemId: "w-win-1", ownerConversationId: "c1" });
+  await new Promise((r) => setTimeout(r, 15));
+  curPt = { x: 100, y: 22 }; // main tab strip
+  const mvB = mgr.movePointerDrag(det.auxWindowId, { dragId: dB.dragId });
+  assert.equal(mvB.phase, DRAG_PHASES.TARGET_TAB_STRIP, "move phase smoothly targets main tab strip via fresh snapshot");
+  mode = "exit-on-hit";
+  const endB = await mgr.endPointerDrag(det.auxWindowId, { dragId: dB.dragId });
+  assert.equal(endB.ok, false);
+  assert.equal(endB.blocked, true);
+  assert.equal(endB.reason, "occlusion_check_unavailable");
+  assert.equal(mgr.getGlobalSnapshot().placements["cobrowser:w-win-1"].hostWindowId, det.auxWindowId, "helper exit on release MUST NOT reclaim tab using stale snapshot");
+
+  // Scenario C: Same-window main -> main chat drop with exact query timeout -> cancels safely instead of writing!
+  mode = "ok";
+  const dC = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-win-main", ownerConversationId: "c1" });
+  await new Promise((r) => setTimeout(r, 15));
+  curPt = { x: 700, y: 200 };
+  assert.equal(mgr.movePointerDrag("main", { dragId: dC.dragId }).phase, DRAG_PHASES.CHAT_REF);
+  mode = "timeout-hit";
+  const endC = await mgr.endPointerDrag("main", { dragId: dC.dragId });
+  assert.equal(endC.ok, false);
+  assert.equal(endC.blocked, true);
+  assert.equal(endC.reason, "occlusion_check_unavailable");
+  assert.equal(sentMain.filter(([ch]) => ch === "aux:ptr-drag-commit-chat-ref").length, 0, "same-window drop cancels safely when final exact query times out");
+
+  // Scenario D: Recovery — next drag when exact query succeeds commits chat ref normally!
+  mode = "ok";
+  const dD = mgr.startPointerDrag(det.auxWindowId, { kind: "cobrowser", itemId: "w-win-1", ownerConversationId: "c1" });
+  await new Promise((r) => setTimeout(r, 15));
+  curPt = { x: 700, y: 200 };
+  assert.equal(mgr.movePointerDrag(det.auxWindowId, { dragId: dD.dragId }).phase, DRAG_PHASES.CHAT_REF);
+  const endD = await mgr.endPointerDrag(det.auxWindowId, { dragId: dD.dragId });
+  assert.equal(endD.ok, true);
+  assert.equal(endD.action, "insert-chat-ref");
+  assert.equal(sentMain.filter(([ch]) => ch === "aux:ptr-drag-commit-chat-ref").length, 1);
+  assert.ok(spawnCount >= 2, "helper automatically respawned cleanly after prior exit");
+
+  // macOS high-layer (102 overlay, 200 help, 500 dragging, 1000 screen-saver, 1500 assistive-high) check
+  const macMmSrc = fs.readFileSync(path.join(ROOT, "native", "window-hit-test", "macos.mm"), "utf8");
+  assert.match(macMmSrc, /CGWindowLevelForKey\(kCGAssistiveTechHighWindowLevelKey\)/, "macOS hit-tester covers layers up to kCGAssistiveTechHighWindowLevelKey (1500)");
+  assert.match(macMmSrc, /ownerName == "Window Server"/, "macOS backdrop filter matches real 'Window Server' owner name with space");
+  for (const highLayer of [102, 200, 500, 1000, 1500]) {
+    const chk = createAuxWindowOcclusionChecker({
+      platform: "darwin",
+      ownPid,
+      macosAddonOverride: {
+        hitTestPoint: () => ({
+          ok: true,
+          valid: true,
+          ambiguous: false,
+          sessionLocked: false,
+          onEmptyDesktop: false,
+          pid: 9999,
+          windowId: 8000 + highLayer,
+          layer: highLayer,
+        }),
+      },
+    });
+    const res = chk.evaluateOcclusion({ x: 300, y: 300 }, { isDestroyed: () => false, getMediaSourceId: () => "window:7001:0" }, "main");
+    assert.deepEqual(res, { occluded: true, authoritative: true, reason: "macos_external_app_on_top" }, `layer ${highLayer} external window marks occluded`);
+    chk.destroy();
+  }
+
+  mgr.destroyAll();
+  winChecker.destroy();
+});

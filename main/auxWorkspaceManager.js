@@ -560,9 +560,9 @@ function createAuxWorkspaceManager() {
       };
     }
 
-    if (isCrossWindow) {
-      // Query unavailable / timed out / failed: NEVER silently write to hidden chat AND NEVER
-      // silently convert a cross-window drop over a Flops window into a surprise tear-off!
+    if (isCrossWindow || res?.finalQueryFailed === true) {
+      // Query unavailable / final exact query failed or timed out: NEVER silently write to hidden
+      // chat AND NEVER silently convert a drop over a Flops window into a surprise tear-off!
       return {
         occluded: true,
         unavailable: true,

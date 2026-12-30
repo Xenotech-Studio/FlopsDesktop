@@ -71,13 +71,17 @@ bool IsGuiSessionActiveAndUnlocked() {
 }
 
 bool LooksLikeSystemBackdropOverlay(const std::string& ownerName, int32_t layer, const CGRect& rect) {
-  // macOS WindowServer / Dock / Wallpaper sometimes place full-display transparent or
-  // non-interactive backing windows at layer >= 20; skip those while keeping real
-  // third-party floating/always-on-top windows (Spotlight, PiP, Raycast, Zoom/Lark/WeChat bars, menus).
+  // macOS Dock / Control Center / Window Server / Wallpaper place full-display
+  // non-interactive backing surfaces at layer >= 20; skip those while preserving real
+  // third-party floating/overlay/help/dragging/screen-saver/assistive windows (layer 1..1500)
+  // and non-fullscreen system UI (such as the top menu bar at layer=24, height ~24-40px).
   if (layer < 20) return false;
-  if (ownerName == "WindowServer") return true;
-  if ((ownerName == "Dock" || ownerName == "Control Center") &&
-      rect.size.width >= 900.0 && rect.size.height >= 600.0) {
+  const bool isFullscreenLike = (rect.size.width >= 900.0 && rect.size.height >= 600.0);
+  if ((ownerName == "Window Server" || ownerName == "WindowServer") && isFullscreenLike) {
+    return true;
+  }
+  if ((ownerName == "Dock" || ownerName == "Control Center" || ownerName == "Wallpaper") &&
+      isFullscreenLike) {
     return true;
   }
   return false;
@@ -163,6 +167,7 @@ napi_value HitTestPointApi(napi_env env, napi_callback_info info) {
   }
 
   const int32_t ownPid = static_cast<int32_t>(getpid());
+  const int32_t maxOccluderLayer = CGWindowLevelForKey(kCGAssistiveTechHighWindowLevelKey);
   const CGPoint targetPt = CGPointMake(x, y);
   bool matched = false;
   bool ambiguous = false;
@@ -211,9 +216,10 @@ napi_value HitTestPointApi(napi_env env, napi_callback_info info) {
 
     // 1. Always skip caller-excluded windows (our own transient click-through drag preview).
     if (wnum > 0 && excludeIds.count(wnum) > 0) continue;
-    // 2. Skip below-normal desktop layers (< 0) and extreme system shield/cursor layers (> 101).
-    if (layer < 0 || layer > 101) continue;
-    // 3. Always skip our own process's floating/overlay layers (layer > 0) such as preview/HUD overlays,
+    // 2. Skip below-normal desktop layers (< 0) and extreme system cursor/shield layers (> 1500).
+    //    Includes overlay (102), help (200), dragging (500), screen-saver (1000), and assistive-high (1500)!
+    if (layer < 0 || layer > maxOccluderLayer) continue;
+    // 3. Always skip our own process's floating/overlay layers (layer > 0) such as preview/HUD/border overlays,
     //    while keeping our normal app windows (layer == 0).
     if (wpid == ownPid && layer > 0) continue;
 
@@ -230,9 +236,10 @@ napi_value HitTestPointApi(napi_env env, napi_callback_info info) {
       break;
     }
 
-    // 5. Visible floating / always-on-top / modal / menu windows (layer 1..101) of OTHER apps:
-    //    match them so Spotlight, Raycast, PiP, Zoom/WeChat/Lark floating bars, and menus
-    //    accurately count as occluders instead of letting drags drill through into Flops!
+    // 5. Visible floating / always-on-top / modal / menu / overlay / help / screen-saver windows
+    //    (layer 1..maxOccluderLayer) of OTHER apps: match them so Spotlight, Raycast, PiP,
+    //    Zoom/WeChat/Lark floating bars, tooltips, and screen-saver-level overlays accurately count
+    //    as occluders (fail-closed, since CoreGraphics does not expose ignoresMouseEvents for other PIDs).
     if (wpid > 0 && wnum > 0) {
       std::string ownerName;
       CFStringRef ownerRef = static_cast<CFStringRef>(CFDictionaryGetValue(w, kCGWindowOwnerName));

@@ -215,6 +215,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
   let winZOrderInFlight = null;
   let winZOrderLastStartedMs = 0;
   let winLastExactHit = null; // { atMs, physX, physY, valid, ambiguous, onEmptyDesktop, pid, windowId }
+  let winFinalEvalActive = false;
+  let winFinalEvalSucceeded = false;
+  let winFinalEvalFailureReason = "";
 
   function collectExcludeWindowIds(plat) {
     const out = [];
@@ -320,6 +323,8 @@ function createAuxWindowOcclusionChecker(options = {}) {
     winProcWarm = false;
     winStdoutBuf = "";
     winZOrderInFlight = null;
+    winZOrderSnapshot = null;
+    winLastExactHit = null;
     settleAllWinPending(null);
     if (!proc) return;
     try {
@@ -397,6 +402,8 @@ function createAuxWindowOcclusionChecker(options = {}) {
           winProcWarm = false;
           winStdoutBuf = "";
           winZOrderInFlight = null;
+          winZOrderSnapshot = null;
+          winLastExactHit = null;
           settleAllWinPending(null);
         }
       };
@@ -422,7 +429,6 @@ function createAuxWindowOcclusionChecker(options = {}) {
         winPending.delete(reqId);
         resolve(null);
       }, budget);
-      if (timer.unref) timer.unref();
       winPending.set(reqId, {
         timer,
         resolve: (result) => {
@@ -462,7 +468,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
   }
 
   function refreshWinZOrderSnapshot(force = false) {
-    if (destroyed || platform !== "win32" || winHelperMissingOrBroken) return Promise.resolve(null);
+    if (destroyed || platform !== "win32" || winHelperMissingOrBroken || winFinalEvalActive) {
+      return Promise.resolve(null);
+    }
     const t = now();
     if (winZOrderInFlight) return winZOrderInFlight;
     if (!force && t - winZOrderLastStartedMs < WIN32_ZORDER_REFRESH_MIN_MS) {
@@ -473,7 +481,7 @@ function createAuxWindowOcclusionChecker(options = {}) {
     const timeout = winProcWarm ? warmQueryTimeoutMs : coldQueryTimeoutMs;
     winZOrderInFlight = sendWinDaemonCommand(`zorder-snapshot\t${excludeCsv}`, timeout)
       .then((res) => {
-        if (destroyed) return null;
+        if (destroyed || winFinalEvalActive) return null;
         if (res && res.ok === true && Array.isArray(res.windows)) {
           winZOrderSnapshot = {
             atMs: now(),
@@ -491,13 +499,33 @@ function createAuxWindowOcclusionChecker(options = {}) {
   }
 
   async function queryWinExactHitPoint(screenPoint) {
-    if (destroyed || platform !== "win32" || winHelperMissingOrBroken) return null;
+    winFinalEvalActive = true;
+    winFinalEvalSucceeded = false;
+    winFinalEvalFailureReason = "";
+    winLastExactHit = null;
+    if (destroyed || platform !== "win32" || winHelperMissingOrBroken) {
+      winZOrderSnapshot = null;
+      winFinalEvalFailureReason = "win32_helper_unavailable";
+      return null;
+    }
     const phys = toWin32PhysicalPoint(screenPoint);
-    if (!phys) return null;
+    if (!phys) {
+      winZOrderSnapshot = null;
+      winFinalEvalFailureReason = "win32_invalid_point";
+      return null;
+    }
     const excludeCsv = collectExcludeWindowIds("win32").join(",") || "0";
     const timeout = winProcWarm ? warmQueryTimeoutMs : coldQueryTimeoutMs;
     const res = await sendWinDaemonCommand(`hit-test-point\t${phys.x}\t${phys.y}\t${excludeCsv}`, timeout);
-    if (!res || res.ok !== true) return null;
+    if (!res || res.ok !== true) {
+      // Critical fail-closed invariant: invalidate stale move-time Z-order snapshot on final query
+      // failure/timeout/crash so finalizeEndPointerDrag NEVER falls back to an outdated snapshot!
+      winZOrderSnapshot = null;
+      winLastExactHit = null;
+      winFinalEvalSucceeded = false;
+      winFinalEvalFailureReason = "win32_final_hit_test_failed";
+      return null;
+    }
     winLastExactHit = {
       atMs: now(),
       physX: phys.x,
@@ -508,6 +536,7 @@ function createAuxWindowOcclusionChecker(options = {}) {
       pid: Number(res.pid || 0),
       windowId: Number(res.windowId || 0),
     };
+    winFinalEvalSucceeded = true;
     return winLastExactHit;
   }
 
@@ -523,14 +552,20 @@ function createAuxWindowOcclusionChecker(options = {}) {
     const t = now();
 
     // 1. If we just ran an exact live hit-test for this point (e.g. during endPointerDrag),
-    //    always prefer the exact live result.
-    if (
+    //    always evaluate strictly against that exact live result.
+    const hasFreshExactHit = Boolean(
       winLastExactHit &&
       t - winLastExactHit.atMs <= WIN32_EXACT_HIT_MAX_AGE_MS &&
-      Math.hypot(phys.x - winLastExactHit.physX, phys.y - winLastExactHit.physY) <= 2
-    ) {
+      Math.hypot(phys.x - winLastExactHit.physX, phys.y - winLastExactHit.physY) <= 2,
+    );
+    if (hasFreshExactHit) {
       if (!winLastExactHit.valid || winLastExactHit.ambiguous) {
-        return { occluded: true, authoritative: false, reason: "win32_hit_ambiguous" };
+        return {
+          occluded: true,
+          authoritative: false,
+          finalQueryFailed: winFinalEvalActive,
+          reason: "win32_hit_ambiguous",
+        };
       }
       if (winLastExactHit.onEmptyDesktop || winLastExactHit.pid <= 0 || winLastExactHit.windowId <= 0) {
         return { occluded: true, authoritative: true, reason: "win32_empty_desktop" };
@@ -542,6 +577,16 @@ function createAuxWindowOcclusionChecker(options = {}) {
         return { occluded: false, authoritative: true, reason: "win32_target_window_on_top" };
       }
       return { occluded: true, authoritative: true, reason: "win32_other_own_window_on_top" };
+    }
+
+    // 1b. During final drop commit evaluation, NEVER fall back to move-time winZOrderSnapshot!
+    if (winFinalEvalActive) {
+      return {
+        occluded: true,
+        authoritative: false,
+        finalQueryFailed: true,
+        reason: winFinalEvalFailureReason || "win32_final_hit_test_failed",
+      };
     }
 
     // 2. During continuous pointer movement: evaluate synchronously against fresh Z-order snapshot
@@ -574,6 +619,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
     if (destroyed) return;
     if (platform === "win32") {
       winLastExactHit = null;
+      winFinalEvalActive = false;
+      winFinalEvalSucceeded = false;
+      winFinalEvalFailureReason = "";
       winZOrderLastStartedMs = 0;
       ensureWinDaemon();
       void refreshWinZOrderSnapshot(true);
@@ -597,6 +645,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
   function onDragEnd() {
     if (platform === "win32") {
       winLastExactHit = null;
+      winFinalEvalActive = false;
+      winFinalEvalSucceeded = false;
+      winFinalEvalFailureReason = "";
       scheduleWinIdleShutdown();
     }
   }
@@ -618,6 +669,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
     destroyed = true;
     winZOrderSnapshot = null;
     winLastExactHit = null;
+    winFinalEvalActive = false;
+    winFinalEvalSucceeded = false;
+    winFinalEvalFailureReason = "";
     stopWinDaemon();
   }
 

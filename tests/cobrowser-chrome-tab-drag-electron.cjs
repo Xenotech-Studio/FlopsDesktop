@@ -823,11 +823,16 @@ app.whenReady().then(async () => {
     });
     assert.equal(prodWiringMgr.hasProductionOcclusionChecker(), true, "production configure() wires dedicated zero-hook OS occlusion checker");
     if (process.platform === "darwin") {
-      // Create two small unfocusable overlapping test windows to verify real CoreGraphics Z-order & excludeWindowIds!
+      // Create two small unfocusable overlapping test windows to verify real CoreGraphics Z-order,
+      // excludeWindowIds, own high-layer overlay skip, AND third-party layer=1000 (screen-saver) occlusion!
       const zWinBottom = new NonIntrusiveAuxWindow({ x: 80, y: 80, width: 220, height: 180, show: false, frame: false });
       const zWinTop = new NonIntrusiveAuxWindow({ x: 80, y: 80, width: 220, height: 180, show: false, frame: false });
+      const zOwnHighOverlay = new NonIntrusiveAuxWindow({ x: 80, y: 80, width: 220, height: 180, show: false, frame: false });
+      zOwnHighOverlay.setAlwaysOnTop(true, "screen-saver"); // layer 1000, SAME PID (like own preview/HUD/border!)
+      zOwnHighOverlay.setIgnoreMouseEvents(true);
       zWinBottom.showInactive();
       zWinTop.showInactive();
+      zOwnHighOverlay.showInactive();
       await wait(120);
       const probePt = { x: 160, y: 150 };
       const macOcc = createAuxWindowOcclusionChecker({ appRoot: ROOT, platform: "darwin", screen });
@@ -840,8 +845,8 @@ app.whenReady().then(async () => {
       assert.equal(rBottom.authoritative, true);
       assert.equal(rBottom.occluded, true, "bottom window occluded by overlapping top window");
       assert.ok(dt < 10, `real macOS window_hit_test.node hot latency (${dt.toFixed(2)}ms) < 10ms`);
-      // Excluding zWinTop (simulating click-through preview exclusion) sees straight through to zWinBottom
-      // whenever zWinTop itself was the unobstructed topmost window at probePt!
+      // Own high-layer (layer=1000) overlay MUST be skipped so zWinTop underneath is NOT falsely occluded!
+      // And excluding zWinTop (simulating click-through preview exclusion) sees straight through to zWinBottom!
       if (rTop.occluded === false) {
         const macOccExcl = createAuxWindowOcclusionChecker({
           appRoot: ROOT,
@@ -850,10 +855,66 @@ app.whenReady().then(async () => {
           getPreviewWindow: () => zWinTop,
         });
         const rSeeThrough = macOccExcl.evaluateOcclusion(probePt, zWinBottom, "aux-bottom");
-        assert.equal(rSeeThrough.occluded, false, "excluding preview CGWindowNumber sees through to target window underneath");
+        assert.equal(rSeeThrough.occluded, false, "excluding preview CGWindowNumber + skipping own layer=1000 overlay sees through to target underneath");
         macOccExcl.destroy();
       }
+
+      // Now verify a REAL separate-PID third-party layer=1000 (screen-saver) overlay IS detected as occluded!
+      const { spawn } = require("node:child_process");
+      const childScript = path.join(profile, "third-party-layer1000-probe.cjs");
+      const childProfile = `${profile}-ext1000`;
+      fs.writeFileSync(
+        childScript,
+        `
+const { app, BrowserWindow } = require("electron");
+if (app.dock) { try { app.dock.hide(); } catch {} }
+app.whenReady().then(() => {
+  const w = new BrowserWindow({ x: 80, y: 80, width: 220, height: 180, frame: false, focusable: false, show: false });
+  w.setAlwaysOnTop(true, "screen-saver");
+  w.showInactive();
+  setTimeout(() => {
+    process.stdout.write("READY:" + process.pid + "\\n");
+  }, 80);
+});
+setTimeout(() => app.exit(0), 10000).unref();
+`,
+        "utf8",
+      );
+      const extChild = spawn(process.execPath, [childScript, `--user-data-dir=${childProfile}`], {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      try {
+        const extPid = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("timeout waiting for external layer=1000 probe child")), 6000);
+          let buf = "";
+          extChild.stdout.on("data", (d) => {
+            buf += String(d);
+            const m = buf.match(/READY:(\d+)/);
+            if (m) {
+              clearTimeout(timer);
+              resolve(Number(m[1]));
+            }
+          });
+          extChild.on("exit", () => { clearTimeout(timer); reject(new Error("external probe child exited early")); });
+        });
+        const rawAddon = require(path.join(ROOT, "native", "window-hit-test", "bin", process.arch, "window_hit_test.node"));
+        const rawHit = rawAddon.hitTestPoint(probePt.x, probePt.y, []);
+        assert.equal(rawHit.ok, true);
+        assert.equal(rawHit.valid, true);
+        assert.equal(rawHit.pid, extPid, `real macOS hitTestPoint catches separate-PID layer=1000 overlay (got pid=${rawHit.pid}, layer=${rawHit.layer})`);
+        assert.ok(rawHit.layer >= 1000, `separate-PID screen-saver overlay reported at layer >= 1000 (got ${rawHit.layer})`);
+        const rOcclByExtHigh = macOcc.evaluateOcclusion(probePt, zWinTop, "aux-top");
+        assert.deepEqual(rOcclByExtHigh, {
+          occluded: true,
+          authoritative: true,
+          reason: "macos_external_app_on_top",
+        }, "separate-PID layer=1000 overlay authoritatively occludes target Flops window");
+      } finally {
+        try { extChild.kill(); } catch {}
+      }
+
       macOcc.destroy();
+      zOwnHighOverlay.destroy();
       zWinTop.destroy();
       zWinBottom.destroy();
     }
