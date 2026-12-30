@@ -5418,7 +5418,8 @@ function OrdinaryCobrowserPane({
                 const sharedSelected = !activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, sharedTabId: shared.shared_tab_id });
                 const sharedNeedsRecovery = Boolean(
                   followPresenting ||
-                  (sharedRestoreState?.sharedTabId === shared.shared_tab_id && sharedRestoreState?.status === "failed") ||
+                  sharedRestoreState?.sharedTabId === shared.shared_tab_id ||
+                  (!isCross && Boolean(local) && !localTab) ||
                   (!isCross && localTab && activeId !== localTab.id) ||
                   (isCross && tabs.some((tab) => tab?.sharedTabId === shared.shared_tab_id && tab?.special !== "newtab" && activeId !== tab.id)),
                 );

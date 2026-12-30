@@ -748,3 +748,359 @@ test("K1 + M1 (StrictMode): StandaloneCobrowserPane Enter/Space toggles active t
     await act(async () => { root.unmount(); });
   });
 });
+
+test("StandaloneCobrowserPane: uncommitted address draft survives hide/show without navigating, and syncs on URL change or tab switch while hidden", async () => {
+  const StandaloneCobrowserPane = loadModule(
+    path.join(ROOT, "src", "components", "StandaloneCobrowserPane.jsx"),
+    {
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+    },
+  ).default;
+
+  await withDom(async ({ win, doc, flushRaf }) => {
+    const calls = { navigate: [], activate: [] };
+    let stateCb = null;
+    let tabs = [
+      { id: "s-1", title: "S1", url: "https://s1.example.com/" },
+      { id: "s-2", title: "S2", url: "https://s2.example.com/" },
+    ];
+    let activeId = "s-1";
+
+    win.browser = {
+      attachUI: async () => ({ ok: true }),
+      detachUI: async () => ({ ok: true }),
+      setVisible: async () => ({ ok: true }),
+      setBounds: async () => ({ ok: true }),
+      onState: (cb) => { stateCb = cb; return () => { stateCb = null; }; },
+      onWebAuthnWaiting: () => () => {},
+      getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+      command: async (cmd, args) => {
+        if (cmd === "tab.list") return { ok: true, result: { tabs, activeId } };
+        if (cmd === "navigate") { calls.navigate.push(args); return { ok: true, result: { tabs, activeId } }; }
+        if (cmd === "tab.activate") {
+          calls.activate.push(args.id);
+          activeId = args.id;
+          return { ok: true, result: { tabs, activeId } };
+        }
+        return { ok: true, result: { tabs, activeId } };
+      },
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    await act(async () => {
+      root.render(React.createElement(StrictMode, null, React.createElement(StandaloneCobrowserPane, { active: true })));
+    });
+    await act(async () => { flushRaf(); });
+
+    const getTabs = () => Array.from(doc.querySelectorAll(".standalone-cobrowser__tab"));
+    const setInputValue = async (val) => {
+      const input = doc.querySelector(".standalone-cobrowser__address-input");
+      const nativeSetter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value").set;
+      await act(async () => {
+        input.dispatchEvent(new win.FocusEvent("focus", { bubbles: true }));
+        nativeSetter.call(input, val);
+        input.dispatchEvent(new win.Event("input", { bubbles: true }));
+      });
+    };
+
+    // 1. Type uncommitted draft -> hide -> show on same tab -> draft preserved & 0 navigate commands
+    await setInputValue("https://uncommitted-draft.example");
+    assert.equal(doc.querySelector(".standalone-cobrowser__address-input").value, "https://uncommitted-draft.example");
+
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.equal(doc.querySelector(".standalone-cobrowser__toolbar"), null);
+
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "Spacebar", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.equal(
+      doc.querySelector(".standalone-cobrowser__address-input").value,
+      "https://uncommitted-draft.example",
+      "uncommitted draft must be preserved across hide/show (matching original blur semantics)",
+    );
+    assert.equal(calls.navigate.length, 0, "hide/show must never trigger navigation");
+
+    // 2. While hidden, page URL updates via onState -> re-show displays updated page URL
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+      flushRaf();
+    });
+    assert.equal(doc.querySelector(".standalone-cobrowser__toolbar"), null);
+
+    await act(async () => {
+      tabs = [
+        { id: "s-1", title: "S1 Navigated", url: "https://s1-updated.example.com/" },
+        { id: "s-2", title: "S2", url: "https://s2.example.com/" },
+      ];
+      stateCb?.({ groupKey: "__global__", tabs, activeId });
+      flushRaf();
+    });
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+      flushRaf();
+    });
+    assert.equal(
+      doc.querySelector(".standalone-cobrowser__address-input").value,
+      "https://s1-updated.example.com/",
+      "URL change while toolbar hidden must sync cleanly",
+    );
+
+    // 3. Type another draft -> hide -> switch to tab 2 -> re-show displays tab 2 URL
+    await setInputValue("unsaved-tab1-query");
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+      flushRaf();
+    });
+    assert.equal(doc.querySelector(".standalone-cobrowser__toolbar"), null);
+
+    await act(async () => {
+      getTabs()[1].dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+      flushRaf();
+    });
+    assert.deepEqual(calls.activate, ["s-2"]);
+
+    await act(async () => {
+      getTabs()[1].dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+      flushRaf();
+    });
+    assert.equal(
+      doc.querySelector(".standalone-cobrowser__address-input").value,
+      "https://s2.example.com/",
+      "tab switch while toolbar hidden must sync to newly active tab URL",
+    );
+    assert.equal(calls.navigate.length, 0);
+
+    await act(async () => { root.unmount(); });
+  });
+});
+
+test("K1 shared v2 sleeping/restoring/failed tab: Enter/Space preserves recovery behavior instead of toggling address bar", async () => {
+  const realTabDragMod = loadModule(path.join(ROOT, "src", "flops-chat-ui", "tabDragSession.js"));
+  const CobrowserPane = loadModule(
+    path.join(ROOT, "src", "components", "CobrowserPane.jsx"),
+    {
+      "src/flops-chat-ui/index.js": {
+        __esModule: true,
+        TAB_DRAG_MIMES: realTabDragMod.TAB_DRAG_MIMES,
+        tabDragSession: realTabDragMod.tabDragSession,
+        applyTabReorder: (ids) => ids,
+        computeTabReorderSlot: () => null,
+      },
+      "src/components/CobrowserPrivatePane.jsx": {
+        __esModule: true,
+        default: () => null,
+        usePrivateGroup: () => ({
+          state: { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } },
+          ready: true,
+          error: "",
+          command: async () => ({ ok: true }),
+          hostRef: { current: null },
+          viewportRef: { current: null },
+          syncLayout: () => {},
+        }),
+        PrivateGroupToggle: () => null,
+      },
+      "src/components/CobrowserSettingsModal.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDeviceBar.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalReferenceCard.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalWaitCard.jsx": { __esModule: true, default: () => null },
+      "src/components/LeftPaneLeadControls.jsx": { __esModule: true, default: () => null },
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
+      "src/cocoder-ui-core/lib/cocoderFs.js": {
+        __esModule: true,
+        cocoderListDevices: async () => [
+          {
+            deviceId: "dev-1",
+            device_id: "dev-1",
+            name: "Local Mac",
+            online: true,
+            capabilities: ["executor.browser", "executor.browser.shared_tabs.v2"],
+          },
+        ],
+        cocoderStatFile: async () => ({ exists: false }),
+        isPathWithinRoot: () => false,
+        pathDirname: (p) => p,
+      },
+    },
+  ).default;
+
+  await withDom(async ({ win, doc, flushRaf }) => {
+    let browserStateCb = null;
+    let openAttempts = 0;
+    let pendingOpenFail = null;
+
+    const sharedTabs = [
+      {
+        shared_tab_id: "st-sleep",
+        title: "Sleeping Shared Page",
+        canonical_url: "https://sleep.example.com/",
+        generation: 1,
+        instances: [{ device_id: "dev-1", window_id: "w-sleep" }],
+      },
+    ];
+    let localTabs = [];
+    let activeId = null;
+
+    const prevFetch = globalThis.fetch;
+    const mockFetch = async (rawUrl, init) => {
+      const url = String(rawUrl || "");
+      if (url.includes("/shared_tabs/instances/open") || url.includes("/shared_tabs/open")) {
+        openAttempts += 1;
+        if (openAttempts === 1) {
+          return new Promise((resolve) => {
+            pendingOpenFail = () => {
+              resolve({ ok: false, status: 503, json: async () => ({ error: "offline" }), text: async () => '{"error":"offline"}' });
+            };
+          });
+        }
+        const payload = { ok: true, shared_tab: sharedTabs[0] };
+        return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      if (url.includes("/shared_tabs")) {
+        const payload = { shared_tabs: sharedTabs, shared_selection: { shared_tab_id: "st-sleep", revision: 1 } };
+        return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      if (url.includes("/api/cobrowser/exec")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        const result = body.command === "get_state" ? { ok: true, tabs: localTabs, activeId } : { ok: true };
+        const payload = { ok: true, result };
+        return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      if (url.includes("/api/cobrowser/windows")) {
+        return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+      }
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
+    };
+    win.fetch = mockFetch;
+    globalThis.fetch = mockFetch;
+
+    win.flopsCore = {
+      getCobrowserZoom: async () => ({ zoom: 1 }),
+      browser: {
+        identify: () => {},
+        attachUI: () => {},
+        detachUI: () => {},
+        setBounds: async () => ({ ok: true }),
+        setVisible: async () => ({ ok: true }),
+        onState: (cb) => { browserStateCb = cb; return () => { browserStateCb = null; }; },
+        onZoom: () => () => {},
+        onActivity: () => () => {},
+        onBookmarksChanged: () => () => {},
+        onBookmarkOpened: () => () => {},
+        onWebAuthnWaiting: () => () => {},
+        getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+        command: async (cmd) => {
+          if (cmd === "bookmarks.list") return { ok: true, result: { bookmarks: [] } };
+          return { ok: true, result: {} };
+        },
+      },
+    };
+
+    const waitTicks = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            StrictMode,
+            null,
+            React.createElement(CobrowserPane, {
+              conversationId: "conv-sleep",
+              paneActive: true,
+              hideModeSwitcher: true,
+              session: {
+                device_id: "dev-1",
+                server_base_url: "https://api.example.invalid",
+                access_token: "tok-sleep",
+                user_id: "u-1",
+              },
+            }),
+          ),
+        );
+        await waitTicks();
+        flushRaf();
+      });
+
+      const sleepTab = () => doc.querySelector('[data-cobrowser-tab="st-sleep"]');
+      assert.ok(sleepTab()?.classList.contains("is-active"), "shared v2 sleeping/restoring tab is active");
+      assert.ok(doc.querySelector(".cobrowser-addressbar"), "address bar visible while restoring");
+      assert.ok(openAttempts >= 1, "initial restore request started");
+
+      // 1. While restoring (localTab not yet materialized): Enter & Space MUST NOT hide address bar
+      await act(async () => {
+        sleepTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        sleepTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.ok(
+        doc.querySelector(".cobrowser-addressbar"),
+        "Enter/Space on restoring shared v2 tab must NOT hide address bar",
+      );
+
+      // 2. Fail the first open -> sharedRestoreState becomes "failed";
+      //    Enter on active failed tab MUST retry recovery (strictly incrementing openAttempts) instead of hiding address bar!
+      await act(async () => {
+        pendingOpenFail?.();
+        pendingOpenFail = null;
+        await waitTicks();
+        flushRaf();
+      });
+      const attemptsBeforeEnter = openAttempts;
+      await act(async () => {
+        sleepTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        await waitTicks();
+        flushRaf();
+      });
+      assert.ok(
+        doc.querySelector(".cobrowser-addressbar"),
+        "Enter on failed shared v2 tab must NOT hide address bar",
+      );
+      assert.equal(
+        openAttempts,
+        attemptsBeforeEnter + 1,
+        "Enter on failed shared v2 tab must strictly retry recovery via /shared_tabs/open",
+      );
+
+      // 3. Once live localTab materializes and becomes active -> Enter NOW toggles address bar normally!
+      await act(async () => {
+        localTabs = [
+          {
+            id: "w-sleep",
+            sharedTabId: "st-sleep",
+            title: "Sleeping Shared Page",
+            url: "https://sleep.example.com/",
+            ownerConversationId: "conv-sleep",
+          },
+        ];
+        activeId = "w-sleep";
+        browserStateCb?.({ groupKey: "conv-sleep", tabs: localTabs, activeId });
+        await waitTicks();
+        flushRaf();
+      });
+      await act(async () => {
+        sleepTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.equal(
+        doc.querySelector(".cobrowser-addressbar"),
+        null,
+        "once shared v2 tab is live & active, Enter toggles address bar",
+      );
+    } finally {
+      pendingOpenFail?.();
+      await act(async () => { root.unmount(); });
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
