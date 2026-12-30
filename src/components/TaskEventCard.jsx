@@ -133,6 +133,8 @@ export default function TaskEventCard({
   const isDownload = kind === 'browser_download';
   /** 子 agent 一轮跑完（异步档 track=notify）。三种执行体共用一张卡，靠 subagent_kind 分标签。 */
   const isSubagentDone = kind === 'subagent_done';
+  /** 跨对话续接接管（superseded）：告知原发起对话控制权已交接，不冒充完成。 */
+  const isSubagentHandoff = kind === 'subagent_handoff';
   /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
   const isWechat = kind === 'wechat_message';
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
@@ -207,8 +209,17 @@ export default function TaskEventCard({
    *  从前是「不是 completed / exited 就算失败」——那是照"进程已退出"写的判据，它的世界里
    *  只有终态。浏览器下载带进来一个 running 中间态，于是「下载已开始」被整条染成红色，
    *  用户看到"一个失败一个成功"。反过来写之后，将来再加事件种类也不会被误伤。 */
+  // 子 agent 完成/交接事件字段（三种执行体同构：flops=云端对话，claude/cursor=执行端 CLI）
+  const saKind = String(ev.subagent_kind || ev.agent_type || '').trim().toLowerCase();
+  const isAgyReceiptUnknown =
+    isSubagentDone &&
+    saKind === 'agy' &&
+    (status.toLowerCase() === 'unknown' || ev.execution_status === 'unknown' || ev.result_state === 'receipt_unknown');
+
   const failed =
     !isWechat && // 微信消息不是"任务"，永远中性
+    !isSubagentHandoff &&
+    !isAgyReceiptUnknown &&
     (['interrupted', 'cancelled', 'canceled', 'failed', 'error'].includes(status.toLowerCase()) ||
       (typeof exitCode === 'number' && exitCode !== 0) ||
       // CLI 型子 agent 完成事件带 agent_ok（false = 没跑成，含被超时/打断掐掉）
@@ -220,8 +231,6 @@ export default function TaskEventCard({
   const dlTotal = formatTaskBytes(ev.download_total_bytes);
   const dlReceived = formatTaskBytes(ev.download_received_bytes);
 
-  // 子 agent 完成事件字段（三种执行体同构：flops=云端对话，claude/cursor=执行端 CLI）
-  const saKind = String(ev.subagent_kind || ev.agent_type || '').trim().toLowerCase();
   const isCloudAgent = isSubagentDone && ['grok','flops'].includes(saKind);
   const saLabel = SUBAGENT_KIND_LABEL[saKind] || '子 agent';
   const saSession = String(ev.session_id || ev.child_conversation_id || '').trim();
@@ -238,10 +247,6 @@ export default function TaskEventCard({
   const saSubject =
     String(ev.title || ev.prompt_preview || ev.description || '').trim() ||
     (encryptedSaParsed?.title || '');
-  const isAgyReceiptUnknown =
-    isSubagentDone &&
-    saKind === 'agy' &&
-    (ev.execution_status === 'unknown' || ev.result_state === 'receipt_unknown');
   const saErrorText =
     (ev.terminal_error && typeof ev.terminal_error === 'object'
       ? String(ev.terminal_error.message || ev.terminal_error.code || '').trim()
@@ -263,13 +268,15 @@ export default function TaskEventCard({
         : '浏览器下载完成'
     : isWechat
       ? wxSender || wxSession || '微信消息'
-      : isSubagentDone
-        ? isAgyReceiptUnknown
-          ? `子 agent 回执未知 · ${saLabel}`
-          : `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
-        : isExternalWait
-          ? (notificationTitle || xwTitle)
-          : '后台任务完成';
+      : isSubagentHandoff
+        ? `子 agent 已由其他对话续接 · ${saLabel}`
+        : isSubagentDone
+          ? isAgyReceiptUnknown
+            ? `子 agent 回执未知 · ${saLabel}`
+            : `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
+          : isExternalWait
+            ? (notificationTitle || xwTitle)
+            : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，
   // 子 agent 显示它接的活（标题 / 委托 prompt 开头）——那是这类事件里最该一眼看到的东西。
@@ -277,13 +284,15 @@ export default function TaskEventCard({
     ? dlFilename
     : isWechat
       ? wxBody.replace(/\s+/g, ' ')
-      : isSubagentDone
-        ? saSubject
-        : isExternalWait
-          ? (notificationSubtitle || String(ev.origin || '') + (ev.title ? ' · ' + String(ev.title) : ''))
-        : typeof ev.description === 'string'
-          ? ev.description.trim()
-          : '';
+      : isSubagentHandoff
+        ? '后续结果将发往新对话'
+        : isSubagentDone
+          ? saSubject
+          : isExternalWait
+            ? (notificationSubtitle || String(ev.origin || '') + (ev.title ? ' · ' + String(ev.title) : ''))
+          : typeof ev.description === 'string'
+            ? ev.description.trim()
+            : '';
   const runtime = formatTaskRuntime(ev.runtime_seconds);
   const tail = !isCloudAgent && typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
   // 右侧摘要：下载看字节数（exit_code / runtime 对它没有意义），子 agent 看会话短号 + 耗时。
@@ -295,7 +304,7 @@ export default function TaskEventCard({
         : dlReceived || dlTotal || status
     : isWechat
       ? '' // 折叠头不显示群名/会话名（只在展开详情的字段组里给），保留发信人名+正文
-      : isSubagentDone
+      : (isSubagentDone || isSubagentHandoff)
         ? [saSession ? `会话 ${saSession.slice(0, 8)}` : '', runtime].filter(Boolean).join(' · ')
         : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
             .filter(Boolean)
@@ -333,7 +342,7 @@ export default function TaskEventCard({
   // 「查看对话」：完成事件带 session_id + agent_type，够打开同一个弹窗
   // （flops 加密 child 的结论不随事件明文带出，点开弹窗由父对话解密补足查看体验）。
   const canOpenView =
-    isSubagentDone && saSession && SUBAGENT_KIND_LABEL[saKind] && typeof onOpenSubagentView === 'function';
+    (isSubagentDone || isSubagentHandoff) && saSession && SUBAGENT_KIND_LABEL[saKind] && typeof onOpenSubagentView === 'function';
   const viewBtn = canOpenView ? (
     <button
       type="button"
@@ -398,7 +407,7 @@ export default function TaskEventCard({
     </button>
   );
 
-  const primaryStatus = runStatus || (!isSubagentDone ? summary : '');
+  const primaryStatus = runStatus || (!(isSubagentDone || isSubagentHandoff) ? summary : '');
   const secondaryStatus = primaryStatus === summary ? '' : summary;
   const cloudLabel = isCloudAgent ? '云端 Agent' : '';
   const headLabel = [title, cloudLabel, desc, secondaryStatus, primaryStatus].filter(Boolean).join(' · ');
@@ -477,6 +486,15 @@ export default function TaskEventCard({
       <TaskEventField label="发信人" value={wxSender} />
       <TaskEventField label="时间" value={wxObservedAt} />
     </>
+  ) : isSubagentHandoff ? (
+    <>
+      <TaskEventField label="子 agent" value={saLabel} />
+      <TaskEventField label="session_id" value={saSession} mono />
+      <TaskEventField label="task_id" value={ev.task_id} mono />
+      <TaskEventField label="状态" value="已由其他对话续接，后续结果将发往新对话" />
+      <TaskEventField label="device_id" value={ev.device_id} mono />
+      <TaskEventField label="交接时间" value={ev.observed_at || ev.ended_at} />
+    </>
   ) : isSubagentDone ? (
     <>
       <TaskEventField label="子 agent" value={saLabel} />
@@ -507,13 +525,15 @@ export default function TaskEventCard({
       : '文件已经在执行端本机，可直接用 local_read_file 处理它。'
     : isWechat
       ? '这条来自你挂的微信监听器。要回复用 resource_node_wechat_send；不再监听用 resource_node_wechat_unwatch。'
-      : isSubagentDone
+      : isSubagentHandoff
+        ? '该子 agent 会话已由其他对话续接，后续结果将发往新对话（不代表任务已完成）。'
+        : isSubagentDone
         ? `看完整过程用 subagent_get_session(agent_type="${saKind || '…'}", session_id="${saSession || '…'}")；要它接着做用 subagent_continue。`
         : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
 
   /** 兜底：将来出现我们还没写字段组的新 kind 时，直接把正文原样显示出来，
    *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的几类不走这条。 */
-  const unknownKind = !!kind && !isDownload && !isSubagentDone && !isWechat;
+  const unknownKind = !!kind && !isDownload && !isSubagentDone && !isSubagentHandoff && !isWechat;
 
   async function revokeWait() {
     setRevokeState('pending');
