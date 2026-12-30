@@ -31,9 +31,9 @@ export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 29; // 1 (tree margin-right) 
  * Workspace auto-expand defaults:
  *   - Show hanging expand capsule when visible content span is strictly < 60% of visible window row width.
  *   - In 3-column mode, allocate directory tree to 1/6 of the assignable content budget (clamped to [120, 600],
- *     preserving doc/chat floors) and split the remaining visible width 5 : 4 between doc/code pane and chat
+ *     preserving doc/chat floors) and split the remaining visible width 6 : 5 between doc/code pane and chat
  *     content — independent of prior sidebar width so repeated expand/shrink cycles never accumulate tree bloat.
- *   - In 2-column mode (no external tree, e.g., CoBrowser / narrow panes), split visible width 5 : 4 between
+ *   - In 2-column mode (no external tree, e.g., CoBrowser / narrow panes), split visible width 6 : 5 between
  *     pane and chat content.
  *   - Stops at:
  *       1) available window inner span (`layoutRowWidthPx - 16 - 19`), OR
@@ -47,8 +47,8 @@ export const WORKSPACE_EXPAND_HANGING_GAP_PX = 22;
 export const WORKSPACE_EXPAND_MIN_HANGING_SLOT_PX = 64;
 export const WORKSPACE_EXPAND_TREE_WEIGHT = 1;
 export const WORKSPACE_EXPAND_THREE_COL_WEIGHT_SUM = 6; // directory = 1/6 of assignable 3-col content budget
-export const WORKSPACE_EXPAND_PANE_WEIGHT = 5;
-export const WORKSPACE_EXPAND_CHAT_WEIGHT = 4; // doc/code/browser pane : chat visible content = 5 : 4
+export const WORKSPACE_EXPAND_PANE_WEIGHT = 6;
+export const WORKSPACE_EXPAND_CHAT_WEIGHT = 5; // doc/code/browser pane : chat visible content = 6 : 5
 
 /**
  * Parse a persisted external tree width value from localSettings.
@@ -125,8 +125,8 @@ function splitWeightedPairWithBounds(
  *   - Directory tree ignores prior saved width and targets a fixed 1/6 share of the assignable
  *     3-column content budget `B`, clamped to `[120, 600]` while always reserving at least
  *     `minPane + minChat` (320 + 360) for the two main columns.
- *   - Remaining content width (`B - treeWidth`) is split 5 : 4 between visible doc/code pane width
- *     and visible chat content width (`paneWidth : chatContentMaxPx ≈ 5 : 4`, clamped cleanly by
+ *   - Remaining content width (`B - treeWidth`) is split 6 : 5 between visible doc/code pane width
+ *     and visible chat content width (`paneWidth : chatContentMaxPx ≈ 6 : 5`, clamped cleanly by
  *     physical floors/caps without overflowing).
  */
 export function computeNormalThreeColFit({

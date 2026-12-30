@@ -12540,8 +12540,8 @@ function ChatConversationPanel({
               : undefined
           }
           onClick={applyWorkspaceProportionalExpand}
-          aria-label={`按比例拉宽工作区内容（当前约占窗口 ${Math.round(workspaceProportionalExpand.occupancyRatio * 100)}%）`}
-          title={`当前内容占窗口 ${Math.round(workspaceProportionalExpand.occupancyRatio * 100)}%，点击拉宽至 ${workspaceProportionalExpand.targetSpanPx}px（内容区与对话区约 5:4）`}
+          aria-label={`按比例拉宽工作区内容（当前约占窗口 ${Math.round(workspaceProportionalExpand.occupancyRatio * 100)}%，内容区与对话区约 6:5）`}
+          title={`当前内容占窗口 ${Math.round(workspaceProportionalExpand.occupancyRatio * 100)}%，点击拉宽至 ${workspaceProportionalExpand.targetSpanPx}px（内容区与对话区约 6:5）`}
           data-testid="workspace-proportional-expand-btn"
           data-occupancy-pct={Math.round(workspaceProportionalExpand.occupancyRatio * 100)}
           data-stop-reason={workspaceProportionalExpand.stopReason}
