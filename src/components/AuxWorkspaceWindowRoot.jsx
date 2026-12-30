@@ -323,12 +323,14 @@ export default function AuxWorkspaceWindowRoot() {
   );
 
   const toggleAddressBar = useCallback(() => {
-    setAddressBarHidden((prev) => {
-      const next = !prev;
-      if (next) setEditingAddress(false);
-      return next;
-    });
+    setAddressBarHidden((prev) => !prev);
   }, []);
+
+  useEffect(() => {
+    if (addressBarHidden) {
+      setEditingAddress(false);
+    }
+  }, [addressBarHidden]);
 
   // Keep address bar synchronized when user is not editing
   useEffect(() => {

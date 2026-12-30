@@ -56,7 +56,7 @@ import {
   tabDragSession,
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
-import { CobrowserAddressBar, CobrowserTabItem, shouldToggleAddressBarOnTabClick } from "./CobrowserChromeShared.jsx";
+import { CobrowserAddressBar, CobrowserTabItem, isTabActivationKey, shouldToggleAddressBarOnTabClick } from "./CobrowserChromeShared.jsx";
 
 let relayTimingSequence = 0;
 
@@ -2074,21 +2074,20 @@ function OrdinaryCobrowserPane({
   const [chromeMenuOpen, setChromeMenuOpen] = useState(false);
   chromeMenuOpenRef.current = chromeMenuOpen;
   const toggleAddressBar = useCallback(() => {
-    setAddressBarHidden((prev) => {
-      const next = !prev;
-      if (next) {
-        addressBlurRef.current?.();
-        setMoreMenu(null);
-        if (chromeMenuOpenRef.current) {
-          try {
-            window.cobrowserChrome?.dismiss?.();
-          } catch (_e) {}
-          setChromeMenuOpen(false);
-        }
-      }
-      return next;
-    });
+    setAddressBarHidden((prev) => !prev);
   }, []);
+  useEffect(() => {
+    if (!addressBarHidden) return;
+    addressBlurRef.current?.();
+    setMoreMenu(null);
+    if (chromeMenuOpenRef.current) {
+      chromeMenuOpenRef.current = false;
+      try {
+        window.cobrowserChrome?.dismiss?.();
+      } catch (_e) {}
+      setChromeMenuOpen(false);
+    }
+  }, [addressBarHidden]);
   useEscClaim(!!paneActive && !!moreMenu);
   // 菜单从地址栏往下弹，压在网页视口上；不认领遮挡就会被原生 WebContentsView 整个吃掉。
   // 仅**降级路径**（跨机）会用外壳下拉，那时才认领遮挡。本机 ⋮ 菜单与设置弹窗都已搬进独立的
@@ -5617,6 +5616,7 @@ function OrdinaryCobrowserPane({
                     className={`browser-tab browser-tab--internal${isSelected ? " is-active" : ""}`}
                     data-cobrowser-tab={item.id}
                     role="tab"
+                    tabIndex={0}
                     aria-selected={isSelected}
                     onClick={(e) => {
                       if (isSelected) {
@@ -5626,6 +5626,15 @@ function OrdinaryCobrowserPane({
                         return;
                       }
                       if (e && typeof e.button === "number" && e.button !== 0) return;
+                      setActiveInternalTabId(item.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (!isTabActivationKey(e)) return;
+                      e.preventDefault();
+                      if (isSelected) {
+                        toggleAddressBar();
+                        return;
+                      }
                       setActiveInternalTabId(item.id);
                     }}
                     onContextMenu={(e) => {

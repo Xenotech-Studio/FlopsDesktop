@@ -26,6 +26,19 @@ function isStandaloneActiveTabToggleClick(e) {
   return !(interactive && interactive !== e.currentTarget);
 }
 
+function isStandaloneTabActivationKey(e) {
+  if (!e || e.defaultPrevented || e.repeat || e.isComposing) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+  if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return false;
+  const rawTarget = e.target;
+  const el = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ""))) return false;
+  const interactive = el && typeof el.closest === "function"
+    ? el.closest("button, a, input, select, textarea, [data-no-tab-toggle]")
+    : null;
+  return !(interactive && interactive !== e.currentTarget);
+}
+
 /**
  * Local-only standalone CoBrowser surface bound strictly to `GLOBAL_GROUP` ("__global__")
  * with `localOnly: true`.
@@ -193,12 +206,14 @@ export default function StandaloneCobrowserPane({
   }, [active, browser, visibleTabs.length, pendingDialog, occluded, sendBounds]);
 
   const toggleAddressBar = useCallback(() => {
-    setAddressBarHidden((prev) => {
-      const next = !prev;
-      if (next) editingAddressRef.current = false;
-      return next;
-    });
+    setAddressBarHidden((prev) => !prev);
   }, []);
+
+  useEffect(() => {
+    if (addressBarHidden) {
+      editingAddressRef.current = false;
+    }
+  }, [addressBarHidden]);
 
   const showToolbar = !addressBarHidden || visibleTabs.length === 0;
 
@@ -309,6 +324,7 @@ export default function StandaloneCobrowserPane({
             <div
               key={tab.id}
               role="tab"
+              tabIndex={0}
               aria-selected={isCurrent}
               className={`standalone-cobrowser__tab${isCurrent ? " is-active" : ""}`}
               onClick={(e) => {
@@ -317,6 +333,15 @@ export default function StandaloneCobrowserPane({
                   return;
                 }
                 if (e && typeof e.button === "number" && e.button !== 0) return;
+                void selectTab(tab.id);
+              }}
+              onKeyDown={(e) => {
+                if (!isStandaloneTabActivationKey(e)) return;
+                e.preventDefault();
+                if (isCurrent) {
+                  toggleAddressBar();
+                  return;
+                }
                 void selectTab(tab.id);
               }}
               title={tab.title || tab.url || "新标签页"}

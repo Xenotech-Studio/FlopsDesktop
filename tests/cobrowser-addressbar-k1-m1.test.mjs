@@ -1,0 +1,750 @@
+/**
+ * Independent real-component regression tests for:
+ *   - K1: Consistent keyboard accessibility (Enter / Space when focus is on a browser tab)
+ *         across AuxWorkspaceWindowRoot, CobrowserPane (webpage + internal tabs),
+ *         CobrowserPrivatePane, and StandaloneCobrowserPane.
+ *   - M1: Pure setState updaters with zero side effects (blur / other setState / IPC)
+ *         verified under `<React.StrictMode>` so no side effect double-fires.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { JSDOM } from "jsdom";
+
+const require = createRequire(import.meta.url);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, "..");
+
+const babel = require("@babel/core");
+const React = require("react");
+const { act, StrictMode } = React;
+
+{
+  const bootDom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  globalThis.window = bootDom.window;
+  globalThis.document = bootDom.window.document;
+  require("react-dom/client");
+  globalThis.window = prevWin;
+  globalThis.document = prevDoc;
+  bootDom.window.close();
+}
+const { createRoot } = require("react-dom/client");
+
+const moduleCache = new Map();
+
+function loadModule(absPath, overrides = {}) {
+  const cacheKey = `${absPath}::${Object.keys(overrides).sort().join(",")}`;
+  if (moduleCache.has(cacheKey)) return moduleCache.get(cacheKey).exports;
+
+  const source = fs.readFileSync(absPath, "utf8");
+  const transformed = babel.transformSync(source, {
+    filename: absPath,
+    configFile: false,
+    babelrc: false,
+    presets: [
+      ["@babel/preset-env", { targets: { node: "current" }, modules: "commonjs" }],
+      ["@babel/preset-react", { runtime: "classic" }],
+    ],
+  }).code;
+
+  const mod = { exports: {} };
+  moduleCache.set(cacheKey, mod);
+
+  const dir = path.dirname(absPath);
+  const localRequire = (spec) => {
+    if (spec.endsWith(".css")) return {};
+    if (spec in overrides) return overrides[spec];
+    if (spec.startsWith(".")) {
+      const candidates = [
+        path.resolve(dir, spec),
+        path.resolve(dir, `${spec}.jsx`),
+        path.resolve(dir, `${spec}.js`),
+        path.resolve(dir, `${spec}.mjs`),
+        path.resolve(dir, `${spec}.cjs`),
+      ];
+      const hit = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+      if (!hit) throw new Error(`Cannot resolve ${spec} from ${absPath}`);
+      const rel = path.relative(ROOT, hit).replace(/\\/g, "/");
+      if (rel in overrides) return overrides[rel];
+      if (rel.startsWith("main/")) return require(hit);
+      return loadModule(hit, overrides);
+    }
+    return require(spec);
+  };
+
+  vm.runInThisContext(`(function(exports, require, module, __filename, __dirname) {\n${transformed}\n})`, {
+    filename: absPath,
+  })(mod.exports, localRequire, mod, absPath, dir);
+
+  return mod.exports;
+}
+
+function withDom(fn, url = "http://localhost:4000/") {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url });
+  const win = dom.window;
+  const doc = win.document;
+
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    MouseEvent: globalThis.MouseEvent,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    FocusEvent: globalThis.FocusEvent,
+    Event: globalThis.Event,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    getComputedStyle: globalThis.getComputedStyle,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  class FakeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() {
+      return [];
+    }
+  }
+
+  let rafSeq = 0;
+  const rafQueue = new Map();
+  const fakeRaf = (cb) => {
+    const id = ++rafSeq;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  const fakeCancelRaf = (id) => rafQueue.delete(id);
+  const flushRaf = () => {
+    const batch = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, cb] of batch) cb(Date.now());
+  };
+
+  win.ResizeObserver = FakeObserver;
+  win.MutationObserver = FakeObserver;
+  win.IntersectionObserver = FakeObserver;
+  win.requestAnimationFrame = fakeRaf;
+  win.cancelAnimationFrame = fakeCancelRaf;
+  if (typeof win.HTMLElement.prototype.checkVisibility !== "function") {
+    win.HTMLElement.prototype.checkVisibility = () => true;
+  }
+
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.HTMLElement = win.HTMLElement;
+  globalThis.Element = win.Element;
+  globalThis.Node = win.Node;
+  globalThis.MouseEvent = win.MouseEvent;
+  globalThis.KeyboardEvent = win.KeyboardEvent;
+  globalThis.FocusEvent = win.FocusEvent;
+  globalThis.Event = win.Event;
+  globalThis.ResizeObserver = FakeObserver;
+  globalThis.MutationObserver = FakeObserver;
+  globalThis.IntersectionObserver = FakeObserver;
+  globalThis.requestAnimationFrame = fakeRaf;
+  globalThis.cancelAnimationFrame = fakeCancelRaf;
+  globalThis.getComputedStyle = win.getComputedStyle.bind(win);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const cleanup = () => {
+    Object.assign(globalThis, prev);
+    win.close();
+  };
+
+  return Promise.resolve()
+    .then(() => fn({ dom, win, doc, flushRaf }))
+    .finally(cleanup);
+}
+
+const { isTabActivationKey } = loadModule(
+  path.join(ROOT, "src", "components", "CobrowserChromeShared.jsx"),
+);
+
+test("K1 pure guard: isTabActivationKey accepts plain Enter/Space on tab and rejects modifiers, repeat, prevented, inputs, and child buttons", () => {
+  const tabRoot = { tagName: "DIV", closest: () => null };
+  assert.equal(isTabActivationKey({ key: "Enter", target: tabRoot, currentTarget: tabRoot }), true);
+  assert.equal(isTabActivationKey({ key: " ", target: tabRoot, currentTarget: tabRoot }), true);
+  assert.equal(isTabActivationKey({ key: "Spacebar", target: tabRoot, currentTarget: tabRoot }), true);
+
+  assert.equal(isTabActivationKey({ key: "Escape", target: tabRoot, currentTarget: tabRoot }), false);
+  assert.equal(isTabActivationKey({ key: "ArrowRight", target: tabRoot, currentTarget: tabRoot }), false);
+  assert.equal(isTabActivationKey({ key: "Enter", repeat: true, target: tabRoot, currentTarget: tabRoot }), false);
+  assert.equal(isTabActivationKey({ key: "Enter", defaultPrevented: true, target: tabRoot, currentTarget: tabRoot }), false);
+  assert.equal(isTabActivationKey({ key: "Enter", isComposing: true, target: tabRoot, currentTarget: tabRoot }), false);
+  for (const mod of ["metaKey", "ctrlKey", "altKey", "shiftKey"]) {
+    assert.equal(
+      isTabActivationKey({ key: "Enter", [mod]: true, target: tabRoot, currentTarget: tabRoot }),
+      false,
+      `${mod}+Enter rejected`,
+    );
+  }
+  assert.equal(
+    isTabActivationKey({ key: "Enter", target: { tagName: "INPUT", closest: () => null }, currentTarget: tabRoot }),
+    false,
+    "input target rejected",
+  );
+  assert.equal(
+    isTabActivationKey({ key: " ", target: { tagName: "DIV", isContentEditable: true, closest: () => null }, currentTarget: tabRoot }),
+    false,
+    "contentEditable target rejected",
+  );
+  const childBtn = { tagName: "BUTTON" };
+  assert.equal(
+    isTabActivationKey({ key: "Enter", target: { tagName: "BUTTON", closest: () => childBtn }, currentTarget: tabRoot }),
+    false,
+    "child button rejected",
+  );
+});
+
+test("K1 + M1 (StrictMode): AuxWorkspaceWindowRoot Enter/Space toggles active tab, switches inactive tab, preserves shortcuts & input keys", async () => {
+  const AuxWorkspaceWindowRoot = loadModule(
+    path.join(ROOT, "src", "components", "AuxWorkspaceWindowRoot.jsx"),
+    {
+      "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalReferenceCard.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalWaitCard.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+    },
+  ).default;
+
+  await withDom(async ({ win, doc, flushRaf }) => {
+    const calls = { selectInnerTab: [], reclaimItem: [], bounds: [] };
+    let stateCb = null;
+    let currentState = {
+      auxWindowId: "aux-k1",
+      displayMode: "active",
+      showConversationBar: false,
+      matchesMainConversation: true,
+      displayedConversationId: "conv-A",
+      displayedConversationTitle: "对话 A",
+      activeConversationId: "conv-A",
+      activeItemKey: "cobrowser:a1",
+      conversations: [{ conversationId: "conv-A", title: "对话 A", itemCount: 2, active: true }],
+      items: [
+        { itemKey: "cobrowser:a1", itemId: "a1", kind: "cobrowser", ownerConversationId: "conv-A", title: "A1", url: "https://a1.example.com/", meta: {} },
+        { itemKey: "cobrowser:a2", itemId: "a2", kind: "cobrowser", ownerConversationId: "conv-A", title: "A2", url: "https://a2.example.com/", meta: {} },
+      ],
+    };
+
+    const origRect = win.HTMLElement.prototype.getBoundingClientRect;
+    win.HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.id === "viewport") {
+        const top = doc.getElementById("browser-toolbar") ? 96 : 46;
+        return { x: 0, y: top, left: 0, top, right: 800, bottom: 600, width: 800, height: 600 - top, toJSON() { return this; } };
+      }
+      return origRect.call(this);
+    };
+
+    win.flopsAuxWindow = {
+      platform: "darwin",
+      ready: async () => ({ ok: true, state: currentState }),
+      onState: (cb) => { stateCb = cb; return () => { stateCb = null; }; },
+      onDragState: () => () => {},
+      onThemeChanged: () => () => {},
+      setViewportBounds: async (b) => { calls.bounds.push(b); return { ok: true }; },
+      selectInnerTab: async (itemKey) => {
+        calls.selectInnerTab.push(itemKey);
+        currentState = { ...currentState, activeItemKey: itemKey };
+        stateCb?.(currentState);
+        return { ok: true };
+      },
+      reclaimItem: async (itemKey) => { calls.reclaimItem.push(itemKey); return { ok: true }; },
+      browserAction: async () => ({ ok: true }),
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    await act(async () => {
+      root.render(React.createElement(StrictMode, null, React.createElement(AuxWorkspaceWindowRoot)));
+    });
+    await act(async () => { flushRaf(); });
+
+    const tab1 = () => doc.querySelector('[data-item-key="cobrowser:a1"]');
+    const tab2 = () => doc.querySelector('[data-item-key="cobrowser:a2"]');
+    assert.equal(tab1().getAttribute("tabindex"), "0", "active aux tab is keyboard focusable");
+    assert.equal(tab2().getAttribute("tabindex"), "0", "inactive aux tab is keyboard focusable");
+
+    // Address input typing Enter/Space does not hijack or toggle
+    const addrInput = doc.querySelector(".browser-address-input");
+    await act(async () => {
+      addrInput.dispatchEvent(new win.FocusEvent("focus", { bubbles: true }));
+      addrInput.dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    assert.ok(doc.getElementById("browser-toolbar"), "Space in address input must not hide toolbar");
+
+    // Capture-phase existing shortcut preventing Enter must retain priority over tab activation
+    const shortcutBlocker = (ev) => { ev.preventDefault(); };
+    win.addEventListener("keydown", shortcutBlocker, true);
+    await act(async () => {
+      tab1().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    win.removeEventListener("keydown", shortcutBlocker, true);
+    assert.ok(doc.getElementById("browser-toolbar"), "already-prevented shortcut must keep priority");
+
+    // Enter on active tab1 -> hides address bar once (StrictMode safe!) & expands viewport bounds
+    await act(async () => {
+      tab1().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.equal(doc.getElementById("browser-toolbar"), null, "Enter on active aux tab hides address bar");
+    assert.equal(calls.bounds.at(-1).y, 46);
+    assert.equal(calls.selectInnerTab.length, 0);
+
+    // Enter on inactive tab2 -> switches tab ONLY, keeps address bar hidden
+    await act(async () => {
+      tab2().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.deepEqual(calls.selectInnerTab, ["cobrowser:a2"]);
+    assert.equal(doc.getElementById("browser-toolbar"), null, "Enter on inactive tab must only switch tab");
+
+    // Enter on child reclaim button inside active tab2 -> does NOT toggle address bar
+    await act(async () => {
+      tab2().querySelector(".browser-tab-close").dispatchEvent(
+        new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+      flushRaf();
+    });
+    assert.equal(doc.getElementById("browser-toolbar"), null, "Enter on child reclaim button must not toggle address bar");
+
+    // Repeat Space or Cmd+Space on active tab2 -> ignored
+    await act(async () => {
+      tab2().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true }));
+      tab2().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", metaKey: true, bubbles: true, cancelable: true }));
+    });
+    assert.equal(doc.getElementById("browser-toolbar"), null);
+
+    // Space on active tab2 -> restores address bar & refreshes URL (editingAddress cleanly reset via effect!)
+    await act(async () => {
+      tab2().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.ok(doc.getElementById("browser-toolbar"), "Space on active aux tab restores address bar");
+    assert.equal(doc.querySelector(".browser-address-input").value, "https://a2.example.com/");
+    assert.equal(calls.bounds.at(-1).y, 96);
+
+    await act(async () => { root.unmount(); });
+  }, "http://localhost:4000/?auxId=aux-k1&platform=darwin&theme=light#/aux-workspace");
+});
+
+test("K1 + M1 (StrictMode): CobrowserPane (webpage + internal tabs) Enter/Space works and dismisses chrome menu STRICTLY ONCE under StrictMode", async () => {
+  const realTabDragMod = loadModule(path.join(ROOT, "src", "flops-chat-ui", "tabDragSession.js"));
+  const CobrowserPane = loadModule(
+    path.join(ROOT, "src", "components", "CobrowserPane.jsx"),
+    {
+      "src/flops-chat-ui/index.js": {
+        __esModule: true,
+        TAB_DRAG_MIMES: realTabDragMod.TAB_DRAG_MIMES,
+        tabDragSession: realTabDragMod.tabDragSession,
+        applyTabReorder: (ids) => ids,
+        computeTabReorderSlot: () => null,
+      },
+      "src/components/CobrowserPrivatePane.jsx": {
+        __esModule: true,
+        default: () => null,
+        usePrivateGroup: () => ({
+          state: { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } },
+          ready: true,
+          error: "",
+          command: async () => ({ ok: true }),
+          hostRef: { current: null },
+          viewportRef: { current: null },
+          syncLayout: () => {},
+        }),
+        PrivateGroupToggle: () => null,
+      },
+      "src/components/CobrowserSettingsModal.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDeviceBar.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalReferenceCard.jsx": { __esModule: true, default: () => null },
+      "src/components/ExternalWaitCard.jsx": { __esModule: true, default: () => null },
+      "src/components/LeftPaneLeadControls.jsx": { __esModule: true, default: () => null },
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
+    },
+  ).default;
+
+  await withDom(async ({ win, doc, flushRaf }) => {
+    const calls = { bounds: [], passwordSurface: [], chromeDismiss: 0, tabActivate: [] };
+    let onOpenTabCb = null;
+    let browserStateCb = null;
+    const tabs = [
+      { id: "w-1", globalId: "dev-1:w-1", title: "One", url: "https://one.example.com/", executorId: "dev-1", ownerConversationId: "conv-km", live: true },
+      { id: "w-2", globalId: "dev-1:w-2", title: "Two", url: "https://two.example.com/", executorId: "dev-1", ownerConversationId: "conv-km", live: true },
+    ];
+    let activeId = "w-1";
+
+    const origRect = win.HTMLElement.prototype.getBoundingClientRect;
+    win.HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.classList?.contains("cobrowser-viewport-anchor") || this.classList?.contains("cobrowser-viewport-wrap")) {
+        const top = doc.querySelector(".cobrowser-addressbar") ? 100 : 50;
+        return { x: 10, y: top, left: 10, top, right: 710, bottom: 650, width: 700, height: 650 - top, toJSON() { return this; } };
+      }
+      return origRect.call(this);
+    };
+    doc.elementsFromPoint = () => [doc.querySelector(".cobrowser-viewport-anchor") || doc.body];
+
+    win.cobrowserChrome = {
+      dismiss: () => { calls.chromeDismiss += 1; },
+    };
+    win.cobrowserManagement = {
+      onOpenTab: (cb) => { onOpenTabCb = cb; return () => { onOpenTabCb = null; }; },
+      passwordSurface: async (p) => { calls.passwordSurface.push(p); return { ok: true }; },
+    };
+
+    const prevFetch = globalThis.fetch;
+    const mockFetch = async (rawUrl, init) => {
+      const url = String(rawUrl || "");
+      if (url.includes("/api/cobrowser/exec")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (body.command === "get_state") {
+          const payload = { ok: true, result: { ok: true, tabs, activeId } };
+          return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }), text: async () => '{"ok":true,"result":{}}' };
+      }
+      if (url.includes("/api/cobrowser/windows")) {
+        return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+      }
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
+    };
+    win.fetch = mockFetch;
+    globalThis.fetch = mockFetch;
+
+    win.flopsCore = {
+      getCobrowserZoom: async () => ({ zoom: 1 }),
+      browser: {
+        identify: () => {},
+        attachUI: () => {},
+        detachUI: () => {},
+        setBounds: (b) => { calls.bounds.push(b); return Promise.resolve({ ok: true }); },
+        setVisible: () => Promise.resolve({ ok: true }),
+        onState: (cb) => { browserStateCb = cb; return () => { browserStateCb = null; }; },
+        onZoom: () => () => {},
+        onActivity: () => () => {},
+        onBookmarksChanged: () => () => {},
+        onBookmarkOpened: () => () => {},
+        onWebAuthnWaiting: () => () => {},
+        getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+        command: async (cmd, args) => {
+          if (cmd === "tab.activate") {
+            calls.tabActivate.push(args.id);
+            activeId = args.id;
+            browserStateCb?.({ groupKey: "conv-km", tabs, activeId });
+            return { ok: true, result: { ok: true, tabs, activeId } };
+          }
+          if (cmd === "chrome.toggle") return { ok: true, result: { visible: true } };
+          if (cmd === "bookmarks.list") return { ok: true, result: { bookmarks: [] } };
+          return { ok: true, result: {} };
+        },
+      },
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            StrictMode,
+            null,
+            React.createElement(CobrowserPane, {
+              conversationId: "conv-km",
+              paneActive: true,
+              hideModeSwitcher: true,
+              session: {
+                device_id: "dev-1",
+                server_base_url: "https://api.example.invalid",
+                access_token: "tok-km",
+                user_id: "u-1",
+              },
+            }),
+          ),
+        );
+      });
+      await act(async () => {
+        browserStateCb?.({ groupKey: "conv-km", tabs, activeId });
+        flushRaf();
+      });
+
+      const tabW1 = () => doc.querySelector('[data-cobrowser-tab="dev-1:w-1"]');
+      const tabW2 = () => doc.querySelector('[data-cobrowser-tab="dev-1:w-2"]');
+      assert.equal(tabW1().getAttribute("tabindex"), "0");
+      assert.equal(tabW2().getAttribute("tabindex"), "0");
+
+      // Open chrome ⋮ menu, then hide address bar via Enter on active tab w-1 under StrictMode
+      await act(async () => {
+        doc.querySelector(".cobrowser-more-btn").dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
+      });
+      await act(async () => {
+        tabW1().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "Enter on active webpage tab hides address bar under StrictMode");
+      assert.equal(calls.chromeDismiss, 1, "M1: cobrowserChrome.dismiss() MUST fire strictly ONCE under React.StrictMode");
+      assert.equal(calls.bounds.at(-1).y, 50);
+
+      // Space on inactive tab w-2 -> switches tab ONLY, keeps address bar hidden
+      await act(async () => {
+        tabW2().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.deepEqual(calls.tabActivate, ["w-2"]);
+      assert.equal(doc.querySelector(".cobrowser-addressbar"), null);
+
+      // Space on active tab w-2 -> restores address bar
+      await act(async () => {
+        tabW2().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.ok(doc.querySelector(".cobrowser-addressbar"));
+      assert.equal(calls.bounds.at(-1).y, 100);
+
+      // Internal management tab (flops://passwords): keyboard focusable + Enter/Space toggles address bar & updates passwordSurface bounds
+      await act(async () => {
+        onOpenTabCb?.({ kind: "passwords", conversationId: "conv-km", targetWindowId: "w-2" });
+        flushRaf();
+      });
+      const pwdTab = () => doc.querySelector(".browser-tab--internal.is-active");
+      assert.equal(pwdTab().getAttribute("tabindex"), "0", "internal tab is keyboard focusable");
+
+      await act(async () => {
+        pwdTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.equal(doc.querySelector(".cobrowser-addressbar"), null, "Enter on active internal tab hides address bar");
+      assert.equal(calls.passwordSurface.filter((p) => p.action === "layout" && p.active).at(-1).bounds.y, 50);
+
+      // Enter on close button inside internal tab must not toggle address bar
+      await act(async () => {
+        pwdTab().querySelector(".browser-tab-close").dispatchEvent(
+          new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+        );
+      });
+      assert.equal(doc.querySelector(".cobrowser-addressbar"), null);
+
+      // Space on active internal tab restores address bar
+      await act(async () => {
+        pwdTab().dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+        flushRaf();
+      });
+      assert.ok(doc.querySelector(".cobrowser-addressbar"));
+      assert.equal(calls.passwordSurface.filter((p) => p.action === "layout" && p.active).at(-1).bounds.y, 100);
+    } finally {
+      await act(async () => { root.unmount(); });
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+test("K1 + M1 (StrictMode): CobrowserPrivatePane Enter/Space toggles active tab, switches inactive tab, guards close & input", async () => {
+  const privateMod = loadModule(
+    path.join(ROOT, "src", "components", "CobrowserPrivatePane.jsx"),
+    {
+      "src/components/LeftPaneLeadControls.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+      "src/components/CobrowserProxyFailures.jsx": { __esModule: true, default: () => null, failureEntryLabel: () => "" },
+    },
+  );
+  const CobrowserPrivatePane = privateMod.default;
+  const { usePrivateGroup } = privateMod;
+
+  await withDom(async ({ win, doc, flushRaf }) => {
+    const calls = { activate: [], layouts: [] };
+    let stateCb = null;
+    let privState = {
+      conversationId: "conv-priv-k1",
+      revision: 1,
+      selected: true,
+      active: "p-1",
+      tabs: [
+        { id: "p-1", title: "P1", url: "https://p1.example.com/" },
+        { id: "p-2", title: "P2", url: "https://p2.example.com/" },
+      ],
+      permissions: { requests: [], labels: {} },
+    };
+
+    const origRect = win.HTMLElement.prototype.getBoundingClientRect;
+    win.HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.classList?.contains("cobrowser-viewport-wrap")) {
+        const top = doc.querySelector(".cobrowser-private-pane .cobrowser-addressbar") ? 120 : 70;
+        return { x: 0, y: top, left: 0, top, right: 700, bottom: 620, width: 700, height: 620 - top, toJSON() { return this; } };
+      }
+      return origRect.call(this);
+    };
+    doc.elementsFromPoint = () => [doc.querySelector(".cobrowser-group-host") || doc.body];
+
+    win.cobrowserPrivate = {
+      onState: (cb) => { stateCb = cb; return () => { stateCb = null; }; },
+      command: async (payload) => {
+        if (payload.action === "layout") { calls.layouts.push(payload.bounds); return { ok: true }; }
+        if (payload.action === "bind") return { ok: true, state: privState };
+        if (payload.action === "activate") {
+          calls.activate.push(payload.id);
+          privState = { ...privState, revision: privState.revision + 1, active: payload.id };
+          stateCb?.(privState);
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    };
+
+    function Harness() {
+      const group = usePrivateGroup("conv-priv-k1", true, 0);
+      return React.createElement(
+        "div",
+        { className: "cobrowser-group-host", ref: group.hostRef },
+        React.createElement(CobrowserPrivatePane, {
+          group,
+          paneProps: { paneActive: true, hideModeSwitcher: true },
+          toggle: null,
+        }),
+      );
+    }
+
+    const root = createRoot(doc.getElementById("root"));
+    await act(async () => {
+      root.render(React.createElement(StrictMode, null, React.createElement(Harness)));
+    });
+    await act(async () => { flushRaf(); });
+
+    const getTabs = () => Array.from(doc.querySelectorAll(".cobrowser-private-pane .browser-tab"));
+
+    // Enter on active private tab 1 -> hides address bar & expands layout bounds
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.equal(doc.querySelector(".cobrowser-private-pane .cobrowser-addressbar"), null);
+    assert.equal(calls.layouts.at(-1).y, 70);
+    assert.equal(calls.activate.length, 0);
+
+    // Space on inactive private tab 2 -> switches ONLY, address bar stays hidden
+    await act(async () => {
+      getTabs()[1].dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.deepEqual(calls.activate, ["p-2"]);
+    assert.equal(doc.querySelector(".cobrowser-private-pane .cobrowser-addressbar"), null);
+
+    // Enter on close button inside active private tab 2 -> ignored for address bar toggle
+    await act(async () => {
+      getTabs()[1].querySelector(".browser-tab-close").dispatchEvent(
+        new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    assert.equal(doc.querySelector(".cobrowser-private-pane .cobrowser-addressbar"), null);
+
+    // Space on active private tab 2 -> restores address bar & shrinks layout bounds
+    await act(async () => {
+      getTabs()[1].dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.ok(doc.querySelector(".cobrowser-private-pane .cobrowser-addressbar"));
+    assert.equal(calls.layouts.at(-1).y, 120);
+
+    await act(async () => { root.unmount(); });
+  });
+});
+
+test("K1 + M1 (StrictMode): StandaloneCobrowserPane Enter/Space toggles active tab, switches inactive tab, guards close & input", async () => {
+  const StandaloneCobrowserPane = loadModule(
+    path.join(ROOT, "src", "components", "StandaloneCobrowserPane.jsx"),
+    {
+      "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
+    },
+  ).default;
+
+  await withDom(async ({ win, doc, flushRaf }) => {
+    const calls = { bounds: [], activate: [] };
+    const tabs = [
+      { id: "s-1", title: "S1", url: "https://s1.example.com/" },
+      { id: "s-2", title: "S2", url: "https://s2.example.com/" },
+    ];
+    let activeId = "s-1";
+
+    const origRect = win.HTMLElement.prototype.getBoundingClientRect;
+    win.HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.classList?.contains("standalone-cobrowser__viewport")) {
+        const top = doc.querySelector(".standalone-cobrowser__toolbar") ? 88 : 40;
+        return { x: 0, y: top, left: 0, top, right: 800, bottom: 600, width: 800, height: 600 - top, toJSON() { return this; } };
+      }
+      return origRect.call(this);
+    };
+
+    win.browser = {
+      attachUI: async () => ({ ok: true }),
+      detachUI: async () => ({ ok: true }),
+      setVisible: async () => ({ ok: true }),
+      setBounds: async (b) => { calls.bounds.push(b); return { ok: true }; },
+      onState: () => () => {},
+      onWebAuthnWaiting: () => () => {},
+      getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+      command: async (cmd, args) => {
+        if (cmd === "tab.list") return { ok: true, result: { tabs, activeId } };
+        if (cmd === "tab.activate") {
+          calls.activate.push(args.id);
+          activeId = args.id;
+          return { ok: true, result: { tabs, activeId } };
+        }
+        return { ok: true, result: { tabs, activeId } };
+      },
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    await act(async () => {
+      root.render(React.createElement(StrictMode, null, React.createElement(StandaloneCobrowserPane, { active: true })));
+    });
+    await act(async () => { flushRaf(); });
+
+    const getTabs = () => Array.from(doc.querySelectorAll(".standalone-cobrowser__tab"));
+    assert.equal(getTabs()[0].getAttribute("tabindex"), "0");
+    assert.equal(getTabs()[1].getAttribute("tabindex"), "0");
+
+    // Enter on active standalone tab 1 -> hides toolbar & expands bounds
+    await act(async () => {
+      getTabs()[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.equal(doc.querySelector(".standalone-cobrowser__toolbar"), null);
+    assert.equal(calls.bounds.at(-1).y, 40);
+    assert.equal(calls.activate.length, 0);
+
+    // Space on inactive standalone tab 2 -> switches ONLY
+    await act(async () => {
+      getTabs()[1].dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.deepEqual(calls.activate, ["s-2"]);
+    assert.equal(doc.querySelector(".standalone-cobrowser__toolbar"), null);
+
+    // Enter on close button inside active tab 2 -> does NOT toggle
+    await act(async () => {
+      getTabs()[1].querySelector(".standalone-cobrowser__tab-close").dispatchEvent(
+        new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    assert.equal(doc.querySelector(".standalone-cobrowser__toolbar"), null);
+
+    // Space on active standalone tab 2 -> restores toolbar & shrinks bounds
+    await act(async () => {
+      getTabs()[1].dispatchEvent(new win.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      flushRaf();
+    });
+    assert.ok(doc.querySelector(".standalone-cobrowser__toolbar"));
+    assert.equal(calls.bounds.at(-1).y, 88);
+
+    await act(async () => { root.unmount(); });
+  });
+});

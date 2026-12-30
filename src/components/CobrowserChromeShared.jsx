@@ -17,6 +17,26 @@ function isTabInteractiveDescendant(event) {
 }
 
 /**
+ * Shared pure guard deciding whether a keyboard event on a browser tab should
+ * activate/toggle it (Enter / Space while focus is on the tab itself).
+ * Never hijacks editable elements, child controls, modified shortcuts, IME
+ * composition, key repeats, or already-prevented events.
+ */
+export function isTabActivationKey(event) {
+  if (!event || event.defaultPrevented || event.repeat || event.isComposing) return false;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
+  const key = event.key;
+  if (key !== "Enter" && key !== " " && key !== "Spacebar") return false;
+  const rawTarget = event.target;
+  const el = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ""))) {
+    return false;
+  }
+  if (isTabInteractiveDescendant(event)) return false;
+  return true;
+}
+
+/**
  * Shared pure guard deciding whether a click on a browser tab should toggle
  * the address bar row. Reusable across ordinary/private/standalone CoBrowser
  * panes and auxiliary workspace windows.
@@ -83,6 +103,7 @@ export function CobrowserTabItem({
   style = undefined,
   title = "",
   role = "tab",
+  tabIndex = undefined,
   draggable = true,
   icon = null,
   iconProps = null,
@@ -96,6 +117,7 @@ export function CobrowserTabItem({
   onClick = null,
   onActiveClick = null,
   canToggleActiveClick = true,
+  onKeyDown = null,
   onClose = null,
   onContextMenu = null,
   onDragStart = null,
@@ -150,6 +172,31 @@ export function CobrowserTabItem({
       }
     : onClick || undefined;
 
+  const handleKeyDown =
+    onKeyDown || hasActiveClick || (role === "tab" && typeof onClick === "function")
+      ? (e) => {
+          onKeyDown?.(e);
+          if (!isTabActivationKey(e)) return;
+          if (hasActiveClick) {
+            const dragSuppressed = Boolean(dragging) || dragSuppressorRef.current.isSuppressed();
+            if (dragSuppressed) return;
+            e.preventDefault();
+            if (active && canToggleActiveClick) {
+              onActiveClick(e);
+              return;
+            }
+            onClick?.(e);
+            return;
+          }
+          if (typeof onClick === "function") {
+            e.preventDefault();
+            onClick(e);
+          }
+        }
+      : undefined;
+
+  const resolvedTabIndex = tabIndex !== undefined ? tabIndex : role === "tab" ? 0 : undefined;
+
   const cls = [
     "browser-tab",
     active ? "is-active" : "",
@@ -164,6 +211,7 @@ export function CobrowserTabItem({
       className={cls}
       data-cobrowser-tab={tabId || undefined}
       role={role || undefined}
+      tabIndex={resolvedTabIndex}
       aria-selected={role === "tab" ? Boolean(active) : undefined}
       style={style}
       draggable={draggable}
@@ -172,6 +220,7 @@ export function CobrowserTabItem({
       onDrop={onDrop || undefined}
       onDragEnd={handleDragEnd}
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
       onContextMenu={onContextMenu || undefined}
       title={title || undefined}
       {...(dataAttributes || {})}

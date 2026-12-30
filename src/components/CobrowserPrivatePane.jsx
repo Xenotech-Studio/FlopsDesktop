@@ -134,6 +134,19 @@ function isPrivateActiveTabToggleClick(e) {
   return !(interactive && interactive !== e.currentTarget);
 }
 
+function isPrivateTabActivationKey(e) {
+  if (!e || e.defaultPrevented || e.repeat || e.isComposing) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+  if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return false;
+  const rawTarget = e.target;
+  const el = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ''))) return false;
+  const interactive = el && typeof el.closest === 'function'
+    ? el.closest('button, a, input, select, textarea, [data-no-tab-toggle]')
+    : null;
+  return !(interactive && interactive !== e.currentTarget);
+}
+
 export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
   const { state, command, error, viewportRef, syncLayout } = group;
   const active = state.tabs.find(t => t.id === state.active);
@@ -144,12 +157,13 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
   const addressBlurRef = useRef(null);
   addressBlurRef.current = addressInput.blur;
   const toggleAddressBar = useCallback(() => {
-    setAddressBarHidden(prev => {
-      const next = !prev;
-      if (next) addressBlurRef.current?.();
-      return next;
-    });
+    setAddressBarHidden(prev => !prev);
   }, []);
+  useEffect(() => {
+    if (addressBarHidden) {
+      addressBlurRef.current?.();
+    }
+  }, [addressBarHidden]);
   const showAddressBar = !addressBarHidden || state.tabs.length === 0;
   useLayoutEffect(() => {
     syncLayout?.();
@@ -191,7 +205,15 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
               if (e && typeof e.button === 'number' && e.button !== 0) return;
               void command('activate', { id: t.id });
             }}
-            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void command('activate', { id: t.id }); } }}>
+            onKeyDown={e => {
+              if (!isPrivateTabActivationKey(e)) return;
+              e.preventDefault();
+              if (isSelected) {
+                toggleAddressBar();
+                return;
+              }
+              void command('activate', { id: t.id });
+            }}>
             <VenetianMask size={14} /><span className="browser-tab-label">{privateTabTitle(t)}</span>
             <button type="button" className="browser-tab-close" aria-label={`关闭 ${privateTabTitle(t)}`} onClick={e => { e.stopPropagation(); void command('close', { id: t.id }); }}><X size={12} /></button>
           </div>;
