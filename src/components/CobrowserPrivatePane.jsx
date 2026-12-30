@@ -32,7 +32,7 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
   const cid = String(conversationId || '__global__');
   const [state, setState] = useState(EMPTY), [error, setError] = useState('');
   const [ready, setReady] = useState(() => !bridge);
-  const hostRef = useRef(null), viewportRef = useRef(null), binding = useRef(null), sequence = useRef(0);
+  const hostRef = useRef(null), viewportRef = useRef(null), binding = useRef(null), sequence = useRef(0), sendLayoutRef = useRef(null);
   const presence = useNativeViewportPresence(hostRef, { active: !!paneActive, refreshKey: `${state.selected}:${reflowSignal}` });
   const occluded = useIsBrowserOccluded();
   useEffect(() => {
@@ -102,13 +102,15 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
         visible: !!paneActive && presence.onScreen, pageVisible: !presence.occluded && !occluded,
         bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null });
     };
+    sendLayoutRef.current = send;
     send();
     const observer = new ResizeObserver(send);
     if (viewportRef.current) observer.observe(viewportRef.current);
     window.addEventListener('resize', send); window.addEventListener('scroll', send, true);
-    return () => { observer.disconnect(); window.removeEventListener('resize', send); window.removeEventListener('scroll', send, true); };
+    return () => { if (sendLayoutRef.current === send) sendLayoutRef.current = null; observer.disconnect(); window.removeEventListener('resize', send); window.removeEventListener('scroll', send, true); };
   }, [bridge, cid, paneActive, presence.onScreen, presence.occluded, presence.rectKey, occluded, state.selected, state.revision, reflowSignal]);
-  return { state, ready, error, command, hostRef, viewportRef };
+  const syncLayout = useCallback(() => { sendLayoutRef.current?.(); }, []);
+  return { state, ready, error, command, hostRef, viewportRef, syncLayout };
 }
 
 export function PrivateGroupToggle({ available, selected, command }) {
@@ -120,12 +122,40 @@ export function PrivateGroupToggle({ available, selected, command }) {
   </button>;
 }
 
+function isPrivateActiveTabToggleClick(e) {
+  if (!e || e.defaultPrevented) return false;
+  if (typeof e.button === 'number' && e.button !== 0) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+  const rawTarget = e.target;
+  const el = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+  const interactive = el && typeof el.closest === 'function'
+    ? el.closest('button, a, input, select, textarea, [data-no-tab-toggle]')
+    : null;
+  return !(interactive && interactive !== e.currentTarget);
+}
+
 export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
-  const { state, command, error, viewportRef } = group;
+  const { state, command, error, viewportRef, syncLayout } = group;
   const active = state.tabs.find(t => t.id === state.active);
   const addressInput = useBrowserAddress(JSON.stringify([state.conversationId, active?.id]),
     active ? { ...active, url: active.url === 'about:blank' ? '' : active.url } : null);
   const address = addressInput.value;
+  const [addressBarHidden, setAddressBarHidden] = useState(false);
+  const addressBlurRef = useRef(null);
+  addressBlurRef.current = addressInput.blur;
+  const toggleAddressBar = useCallback(() => {
+    setAddressBarHidden(prev => {
+      const next = !prev;
+      if (next) addressBlurRef.current?.();
+      return next;
+    });
+  }, []);
+  const showAddressBar = !addressBarHidden || state.tabs.length === 0;
+  useLayoutEffect(() => {
+    syncLayout?.();
+    const rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => syncLayout?.()) : 0;
+    return () => { if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId); };
+  }, [showAddressBar, syncLayout]);
   const requests = state.permissions.requests;
   const tabsScrollRef = useRef(null), tabsTrackRef = useRef(null);
   const [tabsOverflowing, setTabsOverflowing] = useState(false);
@@ -140,7 +170,7 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
     observer.observe(scroll); observer.observe(track);
     return () => observer.disconnect();
   }, [state.tabs, state.selected, paneProps.hideModeSwitcher, paneProps.leadSwitcher]);
-  return <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser cobrowser-private-pane" aria-label="本对话无痕浏览">
+  return <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser cobrowser-private-pane" data-addressbar-hidden={showAddressBar ? 'false' : 'true'} aria-label="本对话无痕浏览">
     <div className="cowriter-doc-floating-bar cobrowser-bar"><div className="cowriter-doc-tabs" role="tablist" aria-label="无痕标签页">
       <div className="cobrowser-tab-rail">
         <div className="cobrowser-lead-controls">
@@ -149,17 +179,28 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
           {toggle}
         </div>
         <div ref={tabsScrollRef} className={`cowriter-doc-tabs-scroll${tabsOverflowing ? ' cowriter-doc-tabs-scroll--overflowing' : ''}`}><div ref={tabsTrackRef} className="cowriter-doc-tabs-track cobrowser-tabs-track">
-        {state.tabs.map(t => <div key={t.id} role="tab" aria-selected={state.active === t.id} tabIndex={0}
-          className={`browser-tab${state.active === t.id ? ' active is-active' : ''}`} onClick={() => void command('activate', { id: t.id })}
-          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void command('activate', { id: t.id }); } }}>
-          <VenetianMask size={14} /><span className="browser-tab-label">{privateTabTitle(t)}</span>
-          <button type="button" className="browser-tab-close" aria-label={`关闭 ${privateTabTitle(t)}`} onClick={e => { e.stopPropagation(); void command('close', { id: t.id }); }}><X size={12} /></button>
-        </div>)}
+        {state.tabs.map(t => {
+          const isSelected = state.active === t.id;
+          return <div key={t.id} role="tab" aria-selected={isSelected} tabIndex={0}
+            className={`browser-tab${isSelected ? ' active is-active' : ''}`}
+            onClick={e => {
+              if (isSelected) {
+                if (isPrivateActiveTabToggleClick(e)) toggleAddressBar();
+                return;
+              }
+              if (e && typeof e.button === 'number' && e.button !== 0) return;
+              void command('activate', { id: t.id });
+            }}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void command('activate', { id: t.id }); } }}>
+            <VenetianMask size={14} /><span className="browser-tab-label">{privateTabTitle(t)}</span>
+            <button type="button" className="browser-tab-close" aria-label={`关闭 ${privateTabTitle(t)}`} onClick={e => { e.stopPropagation(); void command('close', { id: t.id }); }}><X size={12} /></button>
+          </div>;
+        })}
       </div></div>
         <button type="button" className="browser-tab-new" title="新建无痕标签" aria-label="新建无痕标签" onClick={() => void command('new')}><Plus size={15} /></button>
       </div>
     </div><div className="cowriter-doc-close-slot cobrowser-actions"><MinimizeWorkspaceButton onClick={paneProps.onMinimizePane} /></div></div>
-    <div className="browser-addressbar cobrowser-addressbar">
+    {showAddressBar && <div className="browser-addressbar cobrowser-addressbar">
       <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>
       <button className="browser-nav-btn" aria-label="前进" disabled={!active?.canGoForward} onClick={() => void command('forward')}><ArrowRight size={16} /></button>
       <button className="browser-nav-btn" aria-label="刷新" onClick={() => void command('reload')}><RotateCw size={16} /></button>
@@ -169,7 +210,7 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
         <input className="browser-address-input" value={address} onFocus={() => addressInput.edit(address)} onBlur={addressInput.blur} onChange={e => addressInput.edit(e.target.value)} placeholder="输入网址或搜索" aria-label="无痕网址或搜索" autoComplete="off" spellCheck={false} />
       </form>
       <button className="browser-nav-btn" title="开发者工具" aria-label="开发者工具" onClick={() => void command('devtools')}><Wrench size={16} /></button>
-    </div>
+    </div>}
     <CobrowserNavigationNotice navigation={active?.navigation} onStop={() => void command('stop', { id: active?.id })} />
     <div className="cobrowser-private-notice" role="note">无痕浏览 · 仅本对话本机可见，不记录历史；关闭最后一个无痕标签后丢弃数据。
       <span> 不隐藏网络身份；暂不支持下载、屏幕共享、密码填充和 Web API。</span>

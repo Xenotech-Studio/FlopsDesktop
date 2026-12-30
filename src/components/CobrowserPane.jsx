@@ -56,7 +56,7 @@ import {
   tabDragSession,
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
-import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
+import { CobrowserAddressBar, CobrowserTabItem, shouldToggleAddressBarOnTabClick } from "./CobrowserChromeShared.jsx";
 
 let relayTimingSequence = 0;
 
@@ -1240,6 +1240,9 @@ function OrdinaryCobrowserPane({
   const managementBridge = typeof window !== "undefined" ? window.cobrowserManagement : null;
   const [internalTabs, setInternalTabs] = useState([]);
   const [activeInternalTabId, setActiveInternalTabId] = useState(null);
+  const [addressBarHidden, setAddressBarHidden] = useState(false);
+  const addressBlurRef = useRef(null);
+  const chromeMenuOpenRef = useRef(false);
   const [internalRefreshNonce, setInternalRefreshNonce] = useState(0);
   const internalTabsRef = useRef([]);
   internalTabsRef.current = internalTabs;
@@ -1330,6 +1333,7 @@ function OrdinaryCobrowserPane({
     addressTab,
   );
   const address = addressInput.value;
+  addressBlurRef.current = addressInput.blur;
   const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
   const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
 
@@ -1348,15 +1352,15 @@ function OrdinaryCobrowserPane({
   /** 视口此刻**真的**在屏幕上吗 / 上面压着东西吗 —— 观察 DOM 得出，不枚举页面和浮层。
    *  见 lib/nativeViewportVisibility.js：判据是锚点的 checkVisibility + elementsFromPoint 采样。
    *  跨机时不必探测（那边是 DOM 画布，浮层本来就盖得住）。 */
-  const surfacePresence = useViewportSurfacePresence(viewportWrapRef, { active: !!paneActive && (!isCross || !!activeInternalTab), refreshKey: reflowSignal });
+  const surfacePresence = useViewportSurfacePresence(viewportWrapRef, { active: !!paneActive && (!isCross || !!activeInternalTab), refreshKey: `${reflowSignal}:${addressBarHidden}` });
   const presence = useNativeViewportPresence(anchorRef, {
     active: !!paneActive && !isCross && !activeInternalTab,
-    refreshKey: `${activeId}:${showingSharedChoice}`,
+    refreshKey: `${activeId}:${showingSharedChoice}:${addressBarHidden}`,
     targetKey: `${isCross}:${showingSharedChoice}:${activeInternalTab?.id || ""}`,
   });
   const passwordSurfacePresence = useNativeViewportPresence(viewportWrapRef, {
     active: !!paneActive && activeInternalTab?.kind === "passwords",
-    refreshKey: `${activeInternalTab?.openRevision || 0}:${reflowSignal}`,
+    refreshKey: `${activeInternalTab?.openRevision || 0}:${reflowSignal}:${addressBarHidden}`,
     targetKey: `${activeInternalTab?.id || ""}`,
   });
   /** 显式认领**降级为逃生舱**：几何探测看不见 pointer-events:none 的装饰浮层，也赶不上
@@ -2068,6 +2072,23 @@ function OrdinaryCobrowserPane({
   /** 本机 ⋮ 菜单是否开着（画在独立的 chrome view 里，见 CobrowserChromeRoot）。仅用于外壳补发
    *  dismiss（方案 b）：chrome view 盖住的点击进不了外壳，点外壳其它地方才要外壳这边关它。 */
   const [chromeMenuOpen, setChromeMenuOpen] = useState(false);
+  chromeMenuOpenRef.current = chromeMenuOpen;
+  const toggleAddressBar = useCallback(() => {
+    setAddressBarHidden((prev) => {
+      const next = !prev;
+      if (next) {
+        addressBlurRef.current?.();
+        setMoreMenu(null);
+        if (chromeMenuOpenRef.current) {
+          try {
+            window.cobrowserChrome?.dismiss?.();
+          } catch (_e) {}
+          setChromeMenuOpen(false);
+        }
+      }
+      return next;
+    });
+  }, []);
   useEscClaim(!!paneActive && !!moreMenu);
   // 菜单从地址栏往下弹，压在网页视口上；不认领遮挡就会被原生 WebContentsView 整个吃掉。
   // 仅**降级路径**（跨机）会用外壳下拉，那时才认领遮挡。本机 ⋮ 菜单与设置弹窗都已搬进独立的
@@ -4321,6 +4342,7 @@ function OrdinaryCobrowserPane({
     occludedByClaim,
     stillReason,
     reflowSignal,
+    addressBarHidden,
   ]);
 
   useEffect(() => {
@@ -4374,6 +4396,14 @@ function OrdinaryCobrowserPane({
   useEffect(() => {
     if (paneActive) requestAnimationFrame(sendBounds);
   }, [reflowSignal, paneActive, sendBounds]);
+
+  // 地址栏显隐切换：同步重算原生视口矩形，避免等待 ResizeObserver 批处理。
+  useLayoutEffect(() => {
+    if (!paneActive) return undefined;
+    sendBounds();
+    const rafId = requestAnimationFrame(() => sendBounds());
+    return () => cancelAnimationFrame(rafId);
+  }, [addressBarHidden, paneActive, sendBounds]);
 
   const renderRemoteFrame = useCallback(() => {
     const canvas = canvasRef.current;
@@ -4469,7 +4499,7 @@ function OrdinaryCobrowserPane({
 
   useEffect(() => {
     if (remoteCanvasActive && paneActive) requestAnimationFrame(renderRemoteFrame);
-  }, [reflowSignal, remoteCanvasActive, paneActive, renderRemoteFrame]);
+  }, [reflowSignal, addressBarHidden, remoteCanvasActive, paneActive, renderRemoteFrame]);
 
   /** 跨机看画面：推流（frame.start/next/stop）+ canvas 绘制，并从帧结果同步标签条/接管态。
    *
@@ -5332,8 +5362,14 @@ function OrdinaryCobrowserPane({
     );
   }
 
+  const showAddressBar = !addressBarHidden || (mainVisibleSharedTabs.length === 0 && mainVisibleAllTabs.length === 0 && internalTabs.length === 0);
+
   return (
-    <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser" aria-label="浏览器工作区">
+    <aside
+      className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser"
+      data-addressbar-hidden={showAddressBar ? "false" : "true"}
+      aria-label="浏览器工作区"
+    >
       {/* 顶栏：模式切换器 + 标签条 + 最大化/收起 */}
       <div className="cowriter-doc-floating-bar cobrowser-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
@@ -5377,6 +5413,12 @@ function OrdinaryCobrowserPane({
                 // play the same identity without making this machine audible.
                 const localAudioTab = localTab;
                 const sharedSelected = !activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, sharedTabId: shared.shared_tab_id });
+                const sharedNeedsRecovery = Boolean(
+                  followPresenting ||
+                  (sharedRestoreState?.sharedTabId === shared.shared_tab_id && sharedRestoreState?.status === "failed") ||
+                  (!isCross && localTab && activeId !== localTab.id) ||
+                  (isCross && tabs.some((tab) => tab?.sharedTabId === shared.shared_tab_id && tab?.special !== "newtab" && activeId !== tab.id)),
+                );
                 const sharedIcon = localTab ? (
                   <CobrowserTabIcon local newtab={localTab.special === "newtab"} loading={localTab.loading}
                     urls={localTab.faviconUrls || []} pageUrl={localTab.url || shared.canonical_url}
@@ -5429,7 +5471,14 @@ function OrdinaryCobrowserPane({
                       });
                     }}
                     onDragEnd={clearDrag}
+                    canToggleActiveClick={!sharedNeedsRecovery}
                     onClick={() => selectSharedTab(shared)}
+                    onActiveClick={() => {
+                      toggleAddressBar();
+                      if (!isCross && localTab && activeId === localTab.id) {
+                        void restorePresentationRef.current?.("tab-reclick");
+                      }
+                    }}
                     onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                     onClose={() => void deleteSharedTabs([shared], { presentProgress: false })}
                   />
@@ -5534,7 +5583,9 @@ function OrdinaryCobrowserPane({
                       });
                     }}
                     onDragEnd={clearDrag}
+                    canToggleActiveClick={!sleeping && !followPresenting}
                     onClick={() => onTabClick(t)}
+                    onActiveClick={toggleAddressBar}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -5563,7 +5614,16 @@ function OrdinaryCobrowserPane({
                     data-cobrowser-tab={item.id}
                     role="tab"
                     aria-selected={isSelected}
-                    onClick={() => setActiveInternalTabId(item.id)}
+                    onClick={(e) => {
+                      if (isSelected) {
+                        if (shouldToggleAddressBarOnTabClick({ isActive: true, event: e })) {
+                          toggleAddressBar();
+                        }
+                        return;
+                      }
+                      if (e && typeof e.button === "number" && e.button !== 0) return;
+                      setActiveInternalTabId(item.id);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -5608,6 +5668,7 @@ function OrdinaryCobrowserPane({
       </div>
 
       {/* 地址栏 + 接管状态（与独立辅助窗口共用 CobrowserAddressBar 单源组件） */}
+      {showAddressBar ? (
       <CobrowserAddressBar
         canGoBack={Boolean(navState.canGoBack)}
         canGoForward={Boolean(navState.canGoForward)}
@@ -5712,6 +5773,7 @@ function OrdinaryCobrowserPane({
           </>
         }
       />
+      ) : null}
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}

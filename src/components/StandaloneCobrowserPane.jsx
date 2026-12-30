@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Globe, KeyRound, Plus, RotateCw, X } from "lucide-react";
 import CobrowserDialog from "./CobrowserDialog.jsx";
 import { useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
@@ -12,6 +12,18 @@ function formatDisplayUrl(raw) {
   const s = String(raw || "").trim();
   if (!s || s === "about:blank" || s === "flops://newtab") return "";
   return s;
+}
+
+function isStandaloneActiveTabToggleClick(e) {
+  if (!e || e.defaultPrevented) return false;
+  if (typeof e.button === "number" && e.button !== 0) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+  const rawTarget = e.target;
+  const el = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+  const interactive = el && typeof el.closest === "function"
+    ? el.closest("button, a, input, select, textarea, [data-no-tab-toggle]")
+    : null;
+  return !(interactive && interactive !== e.currentTarget);
 }
 
 /**
@@ -39,6 +51,7 @@ export default function StandaloneCobrowserPane({
   const [pendingDialog, setPendingDialog] = useState(null);
   const [webauthnWaiting, setWebauthnWaiting] = useState(null);
   const [address, setAddress] = useState("");
+  const [addressBarHidden, setAddressBarHidden] = useState(false);
   const editingAddressRef = useRef(false);
   const openingInitialRef = useRef(false);
   const occluded = useIsBrowserOccluded();
@@ -179,6 +192,25 @@ export default function StandaloneCobrowserPane({
     return undefined;
   }, [active, browser, visibleTabs.length, pendingDialog, occluded, sendBounds]);
 
+  const toggleAddressBar = useCallback(() => {
+    setAddressBarHidden((prev) => {
+      const next = !prev;
+      if (next) editingAddressRef.current = false;
+      return next;
+    });
+  }, []);
+
+  const showToolbar = !addressBarHidden || visibleTabs.length === 0;
+
+  useLayoutEffect(() => {
+    if (!active) return undefined;
+    sendBounds();
+    const rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => sendBounds()) : 0;
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    };
+  }, [active, showToolbar, sendBounds]);
+
   useEffect(() => {
     if (!active || !viewportRef.current || typeof ResizeObserver === "undefined") return undefined;
     const ro = new ResizeObserver(() => sendBounds());
@@ -265,7 +297,11 @@ export default function StandaloneCobrowserPane({
   if (!active) return null;
 
   return (
-    <div className="standalone-cobrowser" data-testid="standalone-cobrowser">
+    <div
+      className="standalone-cobrowser"
+      data-testid="standalone-cobrowser"
+      data-addressbar-hidden={showToolbar ? "false" : "true"}
+    >
       <div className="standalone-cobrowser__tabs" role="tablist" aria-label="浏览器标签页">
         {visibleTabs.map((tab) => {
           const isCurrent = tab.id === activeTab?.id;
@@ -275,7 +311,14 @@ export default function StandaloneCobrowserPane({
               role="tab"
               aria-selected={isCurrent}
               className={`standalone-cobrowser__tab${isCurrent ? " is-active" : ""}`}
-              onClick={() => void selectTab(tab.id)}
+              onClick={(e) => {
+                if (isCurrent) {
+                  if (isStandaloneActiveTabToggleClick(e)) toggleAddressBar();
+                  return;
+                }
+                if (e && typeof e.button === "number" && e.button !== 0) return;
+                void selectTab(tab.id);
+              }}
               title={tab.title || tab.url || "新标签页"}
             >
               <Globe size={13} aria-hidden="true" />
@@ -316,6 +359,7 @@ export default function StandaloneCobrowserPane({
         ) : null}
       </div>
 
+      {showToolbar ? (
       <div className="standalone-cobrowser__toolbar">
         <button
           type="button"
@@ -385,6 +429,7 @@ export default function StandaloneCobrowserPane({
           </button>
         ) : null}
       </div>
+      ) : null}
 
       {webauthnWaiting?.active && (!webauthnWaiting.windowId || webauthnWaiting.windowId === activeTab?.id) ? (
         <div className="standalone-cobrowser__notice" role="status">
