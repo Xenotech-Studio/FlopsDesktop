@@ -20,6 +20,20 @@ import { createCobrowserAuxDragGuard } from "../src/lib/cobrowserAuxDragGuard.mj
 
 const require = createRequire(import.meta.url);
 
+// Initialize react-dom while a DOM window with CompositionEvent exists so React enables real
+// `compositionstart`/`compositionend` synthetic event dispatch (not IE fallback) for real Slate IME tests.
+{
+  const bootDom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  globalThis.window = bootDom.window;
+  globalThis.document = bootDom.window.document;
+  require("react-dom/client");
+  globalThis.window = prevWin;
+  globalThis.document = prevDoc;
+  bootDom.window.close();
+}
+
 function makeHarness({ dragStartDelayMs = 0 } = {}) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>");
   const win = dom.window;
@@ -191,12 +205,24 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
   };
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -309,6 +335,9 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
   }
@@ -328,6 +357,9 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
     requestAnimationFrame: globalThis.requestAnimationFrame,
@@ -336,6 +368,15 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const pendingRafs = new Set();
@@ -476,6 +517,9 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
@@ -494,6 +538,9 @@ test("useComposerReferences per-conversation registry isolates conv-A and conv-B
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
     requestAnimationFrame: globalThis.requestAnimationFrame,
@@ -501,6 +548,15 @@ test("useComposerReferences per-conversation registry isolates conv-A and conv-B
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
@@ -634,6 +690,9 @@ test("useComposerReferences per-conversation registry isolates conv-A and conv-B
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
@@ -778,6 +837,9 @@ test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remainin
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
     requestAnimationFrame: globalThis.requestAnimationFrame,
@@ -786,6 +848,15 @@ test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remainin
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
@@ -897,6 +968,9 @@ test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remainin
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
@@ -916,6 +990,9 @@ test("REAL ChatConversationPanel production lifecycle: R1 active target, B2-a/S4
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     localStorage: globalThis.localStorage,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
@@ -931,6 +1008,15 @@ test("REAL ChatConversationPanel production lifecycle: R1 active target, B2-a/S4
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.localStorage = dom.window.localStorage;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -1674,6 +1760,9 @@ test("REAL ChatConversationPanel production lifecycle: R1 active target, B2-a/S4
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
     globalThis.localStorage = prevGlobals.localStorage;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
@@ -1772,6 +1861,9 @@ test("REAL ChatTab + ProjectChatDock + ChatConversationPanel + App routing: D1/D
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     localStorage: globalThis.localStorage,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
@@ -1786,6 +1878,15 @@ test("REAL ChatTab + ProjectChatDock + ChatConversationPanel + App routing: D1/D
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.localStorage = dom.window.localStorage;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -2642,12 +2743,16 @@ test("REAL ChatTab + ProjectChatDock + ChatConversationPanel + App routing: D1/D
     assert.equal(appCtrl.getState().conversationId, "conv-B", "Failed reveal does NOT switch away from conv-B");
 
     await act(async () => { root.unmount(); });
+    await new Promise((r) => setTimeout(r, 25));
   } finally {
     for (const id of pendingRafs) clearTimeout(id);
     pendingRafs.clear();
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
     globalThis.localStorage = prevGlobals.localStorage;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
@@ -2673,6 +2778,9 @@ test("REAL draft debounce/flush/async-order + permanent-grant typing guard + REA
     window: globalThis.window,
     document: globalThis.document,
     HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
     Node: globalThis.Node,
     localStorage: globalThis.localStorage,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
@@ -2687,6 +2795,15 @@ test("REAL draft debounce/flush/async-order + permanent-grant typing guard + REA
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
   globalThis.Node = dom.window.Node;
   globalThis.localStorage = dom.window.localStorage;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -3435,13 +3552,731 @@ test("REAL draft debounce/flush/async-order + permanent-grant typing guard + REA
     assert.equal(deliverAfterReloginDefer.success, true, "Deferring EncryptionReloginOverlay restores showDocument immediately");
 
     await act(async () => { root.unmount(); });
+    await new Promise((r) => setTimeout(r, 25));
   } finally {
     for (const id of pendingRafs) clearTimeout(id);
     pendingRafs.clear();
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
     globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
     globalThis.Node = prevGlobals.Node;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});
+
+test("C1–C5 REAL MiniSlateComposer + REAL main/settings.js disk persistence: write false/reject retry, zero reverse-overwrite on setDraftDocument/clear, real IME compositionstart/end, same-ms timestamps + panelId switch, and C5 expose non-misclassification", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const ReactDOM = require("react-dom");
+  const Module = require("node:module");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:4000/" });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
+    Node: globalThis.Node,
+    Text: globalThis.Text,
+    Range: globalThis.Range,
+    Selection: globalThis.Selection,
+    Event: globalThis.Event,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    CompositionEvent: globalThis.CompositionEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+    DateNow: Date.now,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
+  globalThis.Node = dom.window.Node;
+  globalThis.Text = dom.window.Text;
+  globalThis.Range = dom.window.Range;
+  globalThis.Selection = dom.window.Selection;
+  globalThis.Event = dom.window.Event;
+  globalThis.KeyboardEvent = dom.window.KeyboardEvent;
+  globalThis.CompositionEvent = dom.window.CompositionEvent || dom.window.Event;
+  globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  dom.window.localStorage.setItem("flowuser_kUser", "mock-k-user");
+  let mainWindowHasFocus = false;
+  dom.window.document.hasFocus = () => mainWindowHasFocus;
+
+  const pendingRafs = new Set();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => { pendingRafs.delete(id); try { fn(Date.now()); } catch {} }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.MutationObserver = dom.window.MutationObserver;
+  globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+  dom.window.matchMedia = globalThis.matchMedia;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  // Load REAL main/settings.js backed by a unique isolated /tmp/flops-probe-... directory (never deleted)!
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const probeUserData = `/tmp/flops-probe-drafts-c1c5-${Date.now()}-${process.pid}`;
+  fs.mkdirSync(probeUserData, { recursive: true });
+  const settingsFile = path.join(repoRoot, "main", "settings.js");
+  const settingsMod = new Module(settingsFile);
+  settingsMod.filename = settingsFile;
+  settingsMod.paths = Module._nodeModulePaths(path.dirname(settingsFile));
+  const settingsSrc = fs.readFileSync(settingsFile, "utf8");
+  const realElectronStub = {
+    app: { getPath: () => probeUserData },
+    safeStorage: { isEncryptionAvailable: () => false },
+  };
+  const origLoad = Module._load;
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === "electron") return realElectronStub;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    settingsMod._compile(settingsSrc, settingsFile);
+  } finally {
+    Module._load = origLoad;
+  }
+  const realSettings = settingsMod.exports;
+
+  // Controllable IPC failure mode on top of REAL main/settings.js disk persistence
+  let diskWriteMode = "ok"; // "ok" | "false" | "reject"
+  const setDraftCalls = [];
+  const lsStore = new Map();
+  const baseLayout = {
+    active_mode: "cobrowser",
+    cowriter: { doc_ids: ["doc-1"], active_doc_id: "doc-1" },
+    cocoder: { project_ids: ["dev1:/work"], active_project_id: "dev1:/work" },
+    cobrowser: { open: true },
+  };
+  dom.window.flopsCore = {
+    patchCowriterLayout: async () => ({ ok: true }),
+    getComposerDraft: async (cid) => realSettings.readComposerDraft(cid),
+    setComposerDraft: async (cid, draft, updatedAt) => {
+      setDraftCalls.push({ cid, draft, updatedAt, mode: diskWriteMode });
+      await new Promise((r) => setTimeout(r, 20));
+      if (diskWriteMode === "false") return false;
+      if (diskWriteMode === "reject") throw new Error("EIO: simulated disk write failure");
+      return realSettings.writeComposerDraft(cid, draft, updatedAt);
+    },
+    getConversation: async (id) => ({
+      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      messages: [],
+    }),
+    getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
+    listConversations: async () => ({ conversations: [] }),
+    listMessages: async () => ({ messages: [], has_more: false }),
+    browser: {
+      command: async (cmd, args) => {
+        if (cmd === "showdoc.resolve") {
+          const p = String(args?.path || "");
+          const roots = Array.isArray(args?.roots) ? args.roots : [];
+          const hit = roots.find((r) => p === r || p.startsWith(`${r}/`)) || null;
+          return {
+            ok: true,
+            result: { ok: true, exists: true, kind: "file", realPath: p, matchedRoot: hit ? { path: hit, realPath: hit } : null, openPath: hit ? p : "" },
+          };
+        }
+        return { ok: true };
+      },
+    },
+    auxWorkspace: { onGlobalState: () => () => {} },
+  };
+
+  const compileFile = (rel) => {
+    const abs = path.join(repoRoot, rel);
+    return babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: ["@babel/preset-react"],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+  };
+
+  const composerDraftMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerDraft.js"))(
+    (id) => require(id),
+    composerDraftMod,
+    composerDraftMod.exports,
+  );
+  const useComposerRefsMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/useComposerReferences.js"))(
+    (id) => (id === "react" ? React : id.endsWith("conversationReferences.js") ? {} : require(id)),
+    useComposerRefsMod,
+    useComposerRefsMod.exports,
+  );
+  const showDocBridgeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))(
+    (id) => require(id),
+    showDocBridgeMod,
+    showDocBridgeMod.exports,
+  );
+  const {
+    handleAuxDeliverShowDocument,
+    hasActiveImeComposition,
+    resetComposerDraftCoordinatorForTests,
+  } = showDocBridgeMod.exports;
+  resetComposerDraftCoordinatorForTests();
+
+  const refHistoryMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/composerRefHistory.js"))(
+    (id) => require(id),
+    refHistoryMod,
+    refHistoryMod.exports,
+  );
+  const refLifecycleMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/composerRefLifecycle.js"))(
+    (id) => {
+      if (id.endsWith("composerRefHistory.js")) return refHistoryMod.exports;
+      if (id.endsWith("composerHydrateFromUserMessage.js")) return { refPillJumpFields: () => ({}) };
+      if (id.endsWith("conversationReferences.js")) {
+        return { conversationRefId: () => "", conversationRefMessageRole: () => "", isConversationRef: () => false };
+      }
+      return require(id);
+    },
+    refLifecycleMod,
+    refLifecycleMod.exports,
+  );
+  const multilineMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerMultilineLayout.mjs"))(
+    (id) => require(id),
+    multilineMod,
+    multilineMod.exports,
+  );
+
+  const StubComp = () => null;
+  const PassThroughProvider = ({ children }) => React.createElement(React.Fragment, null, children);
+  const EmptyContext = React.createContext({});
+  const noopFnProxy = new Proxy(function noop() { return () => {}; }, {
+    get(_t, p) { return p === "then" ? undefined : noopFnProxy; },
+  });
+
+  // Compile REAL MiniSlateComposer.jsx (real Slate editor, real reportChange, real setDraftDocument/clear, real IME handlers)!
+  const slateComposerMod = { exports: {} };
+  new Function("require", "module", "exports", "React", compileFile("src/components/MiniSlateComposer.jsx"))(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "react-dom") return ReactDOM;
+      if (id === "slate" || id === "slate-react" || id === "slate-history") return require(id);
+      if (id.endsWith("composerRefLifecycle.js")) return refLifecycleMod.exports;
+      if (id.endsWith("ComposerRefPill.jsx")) return { __esModule: true, default: StubComp };
+      if (id.endsWith("composerHydrateFromUserMessage.js")) return { buildSlateDocumentFromUserMessageContent: () => [], refPillJumpFields: () => ({}) };
+      if (id.endsWith("slashSkills.js")) return { normalizeSkillPillTarget: () => null };
+      if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+      if (id.endsWith("composerDropCaret.js")) return { resolveComposerDropPoint: () => null, measureComposerDropCaret: () => null };
+      if (id.endsWith("composerPerfDebug.js")) return { setImeComposing: () => {}, noteComposerOnChange: () => {} };
+      if (id.endsWith("composerMultilineLayout.mjs")) return multilineMod.exports;
+      return require(id);
+    },
+    slateComposerMod,
+    slateComposerMod.exports,
+    React,
+  );
+  const RealMiniSlateComposer = slateComposerMod.exports.default;
+
+  // Thin DesktopChatComposerPill wrapper that renders the REAL MiniSlateComposer and records composerRef handles by panel container!
+  const mountedRealComposers = new Map(); // containerEl -> composerRef
+  const RealSlateComposerPillWrapper = (props) => {
+    const wrapRef = React.useRef(null);
+    React.useEffect(() => {
+      const el = wrapRef.current;
+      if (el) mountedRealComposers.set(el, props.composerRef);
+      return () => { if (el) mountedRealComposers.delete(el); };
+    }, [props.composerRef]);
+    return React.createElement(
+      "div",
+      { ref: wrapRef, "data-testid": "real-slate-pill" },
+      React.createElement(RealMiniSlateComposer, {
+        ref: props.composerRef,
+        disabled: Boolean(props.textareaDisabled),
+        onChange: props.onComposerChange,
+        onSend: props.onSubmit,
+        onKeyDown: props.onComposerKeyDown,
+      }),
+    );
+  };
+
+  const STABLE_EMPTY_ARR = [];
+  const STABLE_EMPTY_OBJ = {};
+  const STABLE_EMPTY_SET = new Set();
+  const STABLE_DEVICES = [{ deviceId: "dev1", name: "Mac", online: true }];
+  const STABLE_DEVICE_HOOK = { devices: STABLE_DEVICES, devicesLoaded: true, refresh: () => {} };
+  const STABLE_ATTACHMENTS_HOOK = {
+    pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
+    handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
+    handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
+  const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
+  const STABLE_DICTATION = { state: "idle", active: false };
+  const STABLE_REPLY_RECS = { items: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_TOP_WIDGETS = { widgets: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_SUBAGENT_HOOK = { mode: "off", setMode: () => {}, reset: () => {} };
+  const STABLE_REALTIME_CALL = {
+    isCallLive: false, isViewingBoundConversation: false, boundConversationId: "", boundConversationTitle: "",
+    callState: "idle", elapsedSeconds: 0, panelOpen: false, setPanelOpen: () => {}, returnToBoundConversation: () => {},
+    toggleMute: () => {}, endCall: () => {}, startCall: () => {}, redial: () => {}, refreshStatus: () => {},
+    selectProvider: () => {}, selectModel: () => {}, selectVoice: () => {}, interrupt: () => {}, sendText: () => {},
+    unlockAudioPlayback: () => {}, clearError: () => {}, statusLoading: false, statusSnapshot: null, statusError: "",
+    remoteStopNotice: "", selectedProvider: "", selectedModel: "", selectedVoice: "",
+  };
+  const STABLE_USE_NOOP = () => STABLE_EMPTY_OBJ;
+  const genericExportProxy = new Proxy(
+    { __esModule: true, default: StubComp },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        if (typeof prop === "string" && prop.startsWith("use")) return STABLE_USE_NOOP;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Context")) return EmptyContext;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Provider")) return PassThroughProvider;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop)) return StubComp;
+        return noopFnProxy;
+      },
+    },
+  );
+  const localSettingsStub = {
+    LS_KEYS: new Proxy({}, { get: (_t, k) => `ls:${String(k)}` }),
+    lsGet: (k, d = null) => (lsStore.has(k) ? lsStore.get(k) : d),
+    lsSet: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, v); },
+    lsGetJSON: (k, d = null) => { if (!lsStore.has(k)) return d; try { return JSON.parse(lsStore.get(k)); } catch { return d; } },
+    lsSetJSON: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, JSON.stringify(v)); },
+    lsSubscribe: () => () => {},
+  };
+
+  const sharedResolve = (id) => {
+    if (id === "react") return React;
+    if (id === "react-dom") return ReactDOM;
+    if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
+    if (id.endsWith(".css")) return {};
+    if (id.endsWith("composerDraft.js")) return composerDraftMod.exports;
+    if (id.endsWith("useComposerReferences.js")) return useComposerRefsMod.exports;
+    if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+    if (id.endsWith("CobrowserPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CowriterDocPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderAddRootModal.jsx")) return { __esModule: true, default: () => React.createElement("div", { "data-testid": "cocoder-add-root-modal" }) };
+    if (id.endsWith("DesktopChatComposerPill.jsx")) return { __esModule: true, default: RealSlateComposerPillWrapper };
+    if (id.endsWith("storage.js") || id.endsWith("localSettings.js")) return localSettingsStub;
+    if (id.endsWith("cocoderFs.js") || id.endsWith("cocoderClient.js")) {
+      return {
+        rootFromId: (rid) => { const s = String(rid || ""); const i = s.indexOf(":"); return i > 0 ? { id: s, deviceId: s.slice(0, i), path: s.slice(i + 1) } : null; },
+        rootIdFor: (d, p) => `${d}:${p}`,
+        parseRootId: (rid) => { const s = String(rid || ""); const i = s.indexOf(":"); return i > 0 ? { deviceId: s.slice(0, i), path: s.slice(i + 1) } : null; },
+        pathBasename: (p) => String(p || "").split(/[\\/]/).pop() || "",
+        isPathWithinRoot: (p, r) => p === r || String(p || "").startsWith(`${r}/`),
+        cocoderStatFile: async () => ({ exists: true, size: 12 }),
+        cocoderListDir: async () => ({ entries: [] }),
+        cocoderListDevices: async () => STABLE_DEVICES,
+        cocoderListAgentTerminals: async () => [],
+        cocoderResolveWorkspaceRoot: async () => null,
+      };
+    }
+    if (id.endsWith("cocoderRefWorkspacePick.js")) {
+      return { formatCocoderOpenErrorMessage: () => "err", isUnknownStatToolError: () => false, mergePickModalDevices: (d) => d || [], normalizeRefLineRange: () => ({ lineStart: null, lineEnd: null }), resolvePickedTargetPath: () => ({ ok: true }), showDocReasonFromError: () => "error", suggestRootDirForRef: (p) => String(p || "").replace(/\/[^/]+$/, "") };
+    }
+    if (id.endsWith("cocoderDevicesCache.js") || id.includes("useCocoderDevice")) return { useCocoderDeviceList: () => STABLE_DEVICE_HOOK };
+    if (id.endsWith("cowriterLayoutStorage.js") || id.endsWith("cowriterLayoutResolve.js")) {
+      return new Proxy({ readChatLayoutMap: () => ({}), writeChatLayoutMap: () => {}, normalizeCowriterLayoutFromSaved: () => null, resolveCowriterLayoutFromServerIds: async (ids, active) => ({ openDocIds: Array.isArray(ids) ? ids : [], activeDocId: active || null }), focusOptionsFromServerFocus: () => null }, { get: (t, p) => (p in t ? t[p] : () => 480) });
+    }
+    if (id.endsWith("appForeground.js")) return { subscribeAppForeground: () => () => {}, getForegroundEpoch: () => 1 };
+    if (id.endsWith("conversationResumeInbox.js")) return { resumeInboxEvidence: () => null, subscribeResumeInbox: () => () => {} };
+    if (id.endsWith("focusActiveComposer.mjs")) return { activeComposerFocusRegistry: { register: () => () => {} }, hasBlockingComposerFocusOverlay: () => false, clearComposerPillFocusCue: () => {}, triggerComposerPillFocusCue: () => {} };
+    if (id.endsWith("externalUrlRouter.js")) return { registerActiveUrlOpener: () => () => {} };
+    if (id.endsWith("remoteMicStore.jsx")) return { useRemoteMicRegistry: () => STABLE_REMOTE_MIC };
+    if (id.endsWith("mergeCallDocumentBlocks.js")) return { mergeDocumentBlocks: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("localDictationStore.jsx")) return { useLocalDictation: () => STABLE_DICTATION };
+    if (id.endsWith("useContextUsage.js")) return { useContextUsage: () => STABLE_CTX_USAGE };
+    if (id.endsWith("useThinkingStrength.js")) return { useThinkingStrength: () => ["medium", () => {}] };
+    if (id.endsWith("useSpeedPreference.js")) return { speedModesForModel: () => STABLE_EMPTY_ARR, useSpeedPreference: () => ["normal", () => {}] };
+    if (id.endsWith("useReplyRecommendations.js")) return { useReplyRecommendations: () => STABLE_REPLY_RECS };
+    if (id.endsWith("useAgentLoopDebug.js")) { const v = { enabledByConversation: STABLE_EMPTY_OBJ, toggle: () => {} }; return { useAgentLoopDebug: () => v }; }
+    if (id.endsWith("shortcuts/store.js")) { const k = { getBinding: () => "", bindings: STABLE_EMPTY_OBJ }; return { dispatcher: noopFnProxy, useShortcut: () => {}, useShortcutScope: () => {}, useChatTabCloseSurface: () => {}, useKeymap: () => k }; }
+    if (id.endsWith("shortcuts/core.mjs")) return { canonical: (x) => x, createSidebarShortcutController: () => noopFnProxy, eventBinding: () => "", formatBinding: () => "", isMac: () => true, isSidebarSearchFocused: () => false, mountSidebarFindShortcut: () => () => {}, resolveSidebarFindAction: () => null };
+    if (id.endsWith("escClaimRegistry.js")) return { isEscClaimActive: () => false, hasVisibleAriaModal: () => false, useEscClaim: () => {} };
+    if (id.endsWith("browserOcclusionRegistry.js")) return { useBrowserOcclusionClaim: () => {}, useIsBrowserOccluded: () => false };
+    if (id.endsWith("globalVoiceAudio.js")) return { globalVoiceAudio: noopFnProxy };
+    if (id.endsWith("composerPerfDebug.js")) return noopFnProxy;
+    if (id.endsWith("desktopRealtimeKeys.js")) return { createDesktopRealtimeKeyManager: () => noopFnProxy };
+    if (id.endsWith("agentDisplay.js")) return { formatAgentDisplayLabel: (x) => String(x || "default"), resolveNewConversationAgentId: () => "default" };
+    if (id.endsWith("flowtaskCoreInit.js")) return { buildAuthHeaders: () => ({}), fetchUserProjects: async () => [] };
+    if (id.endsWith("convTitleDecrypt.js")) return { decryptConvListTitles: (x) => (Array.isArray(x) ? x : []) };
+    if (id.endsWith("userTime.js")) return { formatUserDateTime: () => "", userInstantEpoch: () => 0 };
+    if (id.endsWith("conversationTabNavigation.js")) return { adjacentConversation: () => null, conversationTabBadges: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("manualUnreadHold.mjs")) return { shouldShowTabUnread: () => false };
+    if (id.endsWith("flops-chat-ui") || id.endsWith("flops-chat-ui/index.js")) {
+      return new Proxy(
+        {
+          useTopBarWidgets: () => STABLE_TOP_WIDGETS, useDirectSubagentComposer: () => STABLE_SUBAGENT_HOOK,
+          useRealtimeCall: () => STABLE_REALTIME_CALL, RealtimeCallPanel: StubComp, RealtimeCallFloatingBar: StubComp,
+          BranchConfirmModal: StubComp, TAB_DRAG_MIMES: {}, computeTabReorderSlot: () => null, tabDragSession: { subscribe: () => () => {} },
+          FlowDocItemMetaProvider: PassThroughProvider, ChatScrollRootContext: EmptyContext, ConversationAttachmentsContext: EmptyContext,
+          ConversationDefaultExecutorContext: EmptyContext, CocoderRefContext: EmptyContext, CocoderWorkspaceContext: EmptyContext,
+          ModelVisionContext: EmptyContext, RegenerateConfirmModal: StubComp, UsageHoverTooltip: StubComp,
+          ComposerAutoOpenPackagesHint: StubComp, DirectSubagentComposerBar: StubComp, resolveContextCompressDividerPlacement: () => null,
+          latestTaskJump: () => null, readCoplannerFocusWatermark: () => 0, writeCoplannerFocusWatermark: () => {},
+          resolvePendingAutoOpenPackages: () => null, applyToolPackageNavResultToOpened: (x) => x, buildSlashSkillPayload: () => ({}),
+          recordSlashRecentUsage: () => {}, isDirectSubagentQueueItem: () => false, detectDirectSubagentCommand: () => null,
+          DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE: "off", DIRECT_SUBAGENT_SOURCE: "direct", WIDGET_ECHO_EVENT: "e", WIDGET_ECHO_ACK_EVENT: "a",
+          WIDGET_ECHO_MAX_TEXT: 100, WIDGET_ECHO_QUEUE_SOFT_MAX: 5, formatWidgetEcho: () => "",
+        },
+        { get: (t, p) => (p in t ? t[p] : StubComp) },
+      );
+    }
+    if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
+    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
+    if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
+    if (id.endsWith("activeRunFollow.js")) return { chatStreamRunId: () => "", classifyActiveRun: () => ({ kind: "none" }), isRunAlreadyActiveError: () => false };
+    if (id.endsWith("injectionIdentity.mjs")) return { injectionBlocks: () => [], reconcileInjections: (m) => (Array.isArray(m) ? m : []), upsertTriggerTaskEventMessage: (m) => (Array.isArray(m) ? m : []) };
+    if (id.endsWith("messageTransform.js")) return { rawMessagesToLocal: () => [], truncateMessagesAfterLastUser: (x) => (Array.isArray(x) ? x : []), mapRawMessageIndexToLocalAssistantIndex: () => -1, resolveLocalAssistantIndexFromRawUsageIndex: () => -1 };
+    if (id.endsWith("bootWorkspaceLayoutHint.js")) return { resolveBootWorkspaceHint: () => null };
+    if (id.endsWith("DocTreeManager.js")) return { DocTreeManager: class { subscribe() { return () => {}; } destroy() {} } };
+    if (id.includes("cocoderTerminal")) return new Proxy({ splitTerminalKeysAndNames: () => ({ keys: STABLE_EMPTY_ARR, names: STABLE_EMPTY_OBJ }), reconcileTerminalLayoutSync: () => ({ resolvedTerms: STABLE_EMPTY_ARR, resolvedNames: STABLE_EMPTY_OBJ, resolvedActiveTerm: null, nextPending: STABLE_EMPTY_OBJ, droppedPending: STABLE_EMPTY_ARR }), pruneExitedTermKeys: () => STABLE_EMPTY_ARR, pruneTermGoneInfo: () => STABLE_EMPTY_OBJ }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.includes("cocoderLayoutPrefs")) return { splitCocoderPrefKeys: (arr) => ({ keys: Array.isArray(arr) ? arr : [], prefs: {} }), cocoderPrefKey: (k, v) => `pref:${k}=${v}` };
+    if (id.endsWith("cocoderIdentity.js")) {
+      const mod = { exports: {} };
+      new Function("require", "module", "exports", compileFile("src/cocoder-ui-core/lib/cocoderIdentity.js"))((sub) => require(sub), mod, mod.exports);
+      return mod.exports;
+    }
+    return genericExportProxy;
+  };
+
+  const panelMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatConversationPanel.jsx"))(sharedResolve, panelMod, panelMod.exports);
+  const ChatConversationPanel = panelMod.exports.default;
+  const dockMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ProjectChatDock.jsx"))(
+    (id) => (id.endsWith("ChatConversationPanel.jsx") ? { __esModule: true, default: ChatConversationPanel } : sharedResolve(id)),
+    dockMod,
+    dockMod.exports,
+  );
+  const ProjectChatDock = dockMod.exports.default;
+  const chatTabMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatTab.jsx"))(
+    (id) => {
+      if (id.endsWith("ChatConversationPanel.jsx")) return { __esModule: true, default: ChatConversationPanel };
+      if (id.endsWith("ProjectChatDock.jsx")) return { __esModule: true, default: ProjectChatDock };
+      return sharedResolve(id);
+    },
+    chatTabMod,
+    chatTabMod.exports,
+  );
+  const ChatTab = chatTabMod.exports.default;
+
+  const session = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1", user_id: "u1" };
+  let ctrl = null;
+  function RealSlateShell() {
+    const [selectedProject, setSelectedProject] = React.useState(null);
+    const [projectChatOpen, setProjectChatOpen] = React.useState(false);
+    const [conversationId, setConversationId] = React.useState("conv-A");
+    const [conversationList, setConversationList] = React.useState([
+      { id: "conv-A", title: "Conv A", cowriter_layout: baseLayout },
+    ]);
+    const clearBlockersRef = React.useRef(null);
+    const openOrSelectConversation = React.useCallback((id) => {
+      if (!id) return;
+      setConversationId(id);
+      setConversationList((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, { id, title: `Conv ${id}` }]));
+    }, []);
+    const openRef = React.useRef(openOrSelectConversation);
+    openRef.current = openOrSelectConversation;
+    const revealConversation = React.useCallback((cid) => {
+      clearBlockersRef.current?.();
+      setSelectedProject(null);
+      openRef.current?.(cid);
+      return true;
+    }, []);
+    ctrl = {
+      getState: () => ({ selectedProject, projectChatOpen, conversationId, conversationList }),
+      setSelectedProject,
+      setProjectChatOpen,
+      setConversationId,
+      revealConversation,
+    };
+    return React.createElement(ChatTab, {
+      hidden: false,
+      session,
+      coreApi: dom.window.flopsCore,
+      conversationList,
+      conversationId,
+      selectConversation: setConversationId,
+      openOrSelectConversation,
+      selectedProject,
+      setSelectedProject,
+      projectChatOpen,
+      setProjectChatOpen,
+      clearShowDocBlockersRef: clearBlockersRef,
+      localDeviceId: "dev1",
+      historyList: STABLE_EMPTY_ARR,
+      archivedIds: STABLE_EMPTY_SET,
+      unconfirmedArchiveIds: STABLE_EMPTY_SET,
+      panelStreamingById: STABLE_EMPTY_OBJ,
+      panelUnreadById: STABLE_EMPTY_OBJ,
+      panelAwaitingUserById: STABLE_EMPTY_OBJ,
+      manualUnreadHoldById: STABLE_EMPTY_OBJ,
+      panelRunningTasksById: STABLE_EMPTY_OBJ,
+      effectiveModelOptions: STABLE_EMPTY_ARR,
+      agentPickerOptions: STABLE_EMPTY_ARR,
+    });
+  }
+
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const flush = async (ms = 50) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+  const revealInAct = (cid) => { let ok = false; act(() => { ok = ctrl.revealConversation(cid); }); return ok; };
+  const getComposerRefIn = (selector) => {
+    const el = dom.window.document.querySelector(`${selector} [data-testid="real-slate-pill"]`);
+    return el ? mountedRealComposers.get(el) : null;
+  };
+  const extractDraftText = (d) =>
+    Array.isArray(d?.document) ? d.document.map((p) => (p.children || []).map((c) => c.text || "").join("")).join("\n") : "";
+
+  try {
+    await act(async () => { root.render(React.createElement(RealSlateShell)); });
+    await flush(80);
+
+    // ── C1: Disk write failure (`false` AND `reject`) MUST NOT advance lastFlushed, MUST NOT unmount dock, and MUST recover cleanly! ──
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-c1`,
+      JSON.stringify({ convs: [{ id: "conv-c1", title: "C1 Dock" }], activeId: "conv-c1" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-c1", name: "Proj C1" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+
+    const dockC1Ref = getComposerRefIn(".project-chat-dock");
+    assert.ok(dockC1Ref?.current, "REAL MiniSlateComposer mounted inside ProjectChatDock");
+    await act(async () => { dockC1Ref.current.setPlainText("must not lose on disk failure"); });
+    assert.equal(dockC1Ref.current.getText(), "must not lose on disk failure");
+
+    // C1a: setComposerDraft returns false -> reveal ABORTS, dock stays mounted, draft intact!
+    diskWriteMode = "false";
+    const failFalseRes = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-c1", req: { path: "/work/c1.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    assert.equal(failFalseRes.success, false, "C1: disk returning false MUST NOT mark success");
+    assert.equal(failFalseRes.reason, "draft-flush-failed");
+    assert.ok(ctrl.getState().selectedProject, "C1: ProjectChatDock MUST remain mounted when draft flush fails");
+    assert.equal(dockC1Ref.current.getText(), "must not lose on disk failure", "C1: draft text stays intact in editor");
+    assert.equal(realSettings.readComposerDraft("conv-c1"), null, "C1: nothing falsely written on disk");
+
+    // C1b: setComposerDraft rejects -> reveal ABORTS, dock stays mounted, draft STILL intact!
+    diskWriteMode = "reject";
+    const failRejectRes = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-c1", req: { path: "/work/c1.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    assert.equal(failRejectRes.success, false);
+    assert.equal(failRejectRes.reason, "draft-flush-rejected");
+    assert.ok(ctrl.getState().selectedProject);
+    assert.equal(dockC1Ref.current.getText(), "must not lose on disk failure");
+
+    // C1c: Disk recovers -> retry MUST SUCCEED (proving lastFlushedDraftAtRef did NOT advance during failures!)
+    diskWriteMode = "ok";
+    const recoverP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-c1", req: { path: "/work/c1.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+      waitForVisibleHostMs: 1200,
+    });
+    await flush(60);
+    await flush(80);
+    await flush(80);
+    const recoverRes = await recoverP;
+    assert.equal(recoverRes.success, true, `C1: recovery after disk failure must succeed (got ${JSON.stringify(recoverRes)})`);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-c1")), "must not lose on disk failure", "C1: real disk file persisted intact on retry");
+    const chatTabC1Ref = getComposerRefIn(".chat-panel-layer.is-active");
+    assert.equal(chatTabC1Ref?.current?.getText(), "must not lose on disk failure", "C1: ChatTab REAL MiniSlateComposer restored exact draft from real disk");
+
+    // ── C2 + C4 (same-ms monotonic timestamp) + C5 (legacy expose=true without autoGranted): dual-mounted REAL MiniSlateComposer! ──
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-c2`,
+      JSON.stringify({ convs: [{ id: "conv-A", title: "Conv A" }], activeId: "conv-A" }),
+    );
+    await act(async () => {
+      ctrl.setConversationId("conv-A");
+      ctrl.setSelectedProject({ id: "proj-c2", name: "Proj C2" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+
+    // Freeze Date.now() to force same-millisecond timestamp collision test (C4)!
+    Date.now = () => 1700000000000;
+    const dockARef = getComposerRefIn(".project-chat-dock");
+    assert.ok(dockARef?.current);
+    await act(async () => { dockARef.current.setPlainText("same-ms edit 1"); });
+    await act(async () => { dockARef.current.setPlainText("same-ms edit 2 from real slate"); });
+
+    // C5: Legacy main process (`autoGranted: undefined`, `expose: true`) + explicit click in aux window (`mainWindowHasFocus = false`) MUST SUCCEED!
+    setDraftCalls.length = 0;
+    mainWindowHasFocus = false;
+    const c5RevealP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/c5.js" }, expose: true }, // autoGranted omitted (old main)
+      revealConversation: revealInAct,
+    });
+    await flush(60);
+    await flush(80);
+    const c5RevealRes = await c5RevealP;
+    assert.equal(c5RevealRes.success, true, `C5: explicit '永远允许' click on old main (expose=true, autoGranted=undefined) MUST NOT be misclassified (got ${JSON.stringify(c5RevealRes)})`);
+    const chatTabARef = getComposerRefIn(".chat-panel-layer.is-active");
+    assert.equal(chatTabARef?.current?.getText(), "same-ms edit 2 from real slate", "C2+C4: ChatTab REAL MiniSlateComposer adopted dock draft even under same-ms Date.now()");
+    // C2: Verify REAL MiniSlateComposer.setDraftDocument()'s synchronous reportChange() did NOT trigger a reverse setComposerDraft from ChatTab!
+    const convACalls = setDraftCalls.filter((c) => c.cid === "conv-A");
+    assert.equal(convACalls.length, 1, `C2: syncDraftFromPeer MUST NOT trigger reverse setComposerDraft ping-pong (calls=${JSON.stringify(convACalls)})`);
+    // C4: Verify monotonic stamp strictly > frozen Date.now()
+    assert.ok(convACalls[0].updatedAt > 1700000000000, `C4: same-ms edits got strictly monotonic stamp (${convACalls[0].updatedAt})`);
+
+    // C2 empty-draft clear sync: open dock on conv-A again, clear it -> ChatTab clears with ZERO reverse write!
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-c2", name: "Proj C2" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockARef2 = getComposerRefIn(".project-chat-dock");
+    setDraftCalls.length = 0;
+    await act(async () => { dockARef2.current.clear(); });
+    await flush(60);
+    assert.equal(realSettings.readComposerDraft("conv-A"), null, "C2: clear() removed disk draft");
+    assert.equal(setDraftCalls.filter((c) => c.cid === "conv-A").length, 1, "C2: clear() synced to sibling ChatTab with ZERO reverse write");
+
+    // ── C3: REAL MiniSlateComposer onCompositionStart / onCompositionEnd (without onChange!) ──
+    await act(async () => { dockARef2.current.setPlainText("before ime "); });
+    const editableEl = dom.window.document.querySelector('.project-chat-dock [contenteditable="true"]');
+    const imeTarget = editableEl?.querySelector("[data-slate-string]") || editableEl;
+    assert.ok(imeTarget, "Found real Slate selectable target inside ProjectChatDock");
+    // Dispatch REAL CompositionEvent('compositionstart') -> MiniSlateComposer sets imeComposingRef.current = true WITHOUT calling onChange!
+    await act(async () => {
+      imeTarget.dispatchEvent(new dom.window.CompositionEvent("compositionstart", { bubbles: true, cancelable: true, data: "h" }));
+    });
+    assert.equal(hasActiveImeComposition(), true, "C3: hasActiveImeComposition detects real MiniSlateComposer.isComposing() immediately after compositionstart");
+    const blockedDuringRealIme = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/c3.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    assert.equal(blockedDuringRealIme.success, false, "C3: active real IME composition blocks unmount/switch");
+    assert.equal(blockedDuringRealIme.reason, "conversation-inactive");
+    assert.ok(ctrl.getState().selectedProject, "C3: ProjectChatDock stayed mounted during real IME");
+    // Dispatch REAL CompositionEvent('compositionend') + final text -> unblocks cleanly and flushes committed text!
+    await act(async () => {
+      imeTarget.dispatchEvent(new dom.window.CompositionEvent("compositionend", { bubbles: true, cancelable: true, data: "汉字" }));
+      dockARef2.current.setPlainText("before ime 汉字");
+    });
+    assert.equal(hasActiveImeComposition(), false);
+    const afterRealImeP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-A", req: { path: "/work/c3.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    await flush(60);
+    await flush(80);
+    const afterRealImeRes = await afterRealImeP;
+    assert.equal(afterRealImeRes.success, true);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-A")), "before ime 汉字");
+
+    // ── C4 part 2: panelId change on a single ChatConversationPanel instance MUST NOT wipe new panelId's disk draft! ──
+    Date.now = prevGlobals.DateNow;
+    realSettings.writeComposerDraft(
+      "conv-Y",
+      composerDraftMod.exports.createComposerDraft({
+        document: [{ type: "paragraph", children: [{ text: "existing disk draft Y" }] }],
+        refs: [],
+        attachments: [],
+      }),
+      Date.now() + 5000,
+    );
+    let setSwitchPanelId;
+    function PanelIdSwitchHarness() {
+      const [pid, setPid] = React.useState("conv-X");
+      setSwitchPanelId = setPid;
+      return React.createElement(ChatConversationPanel, {
+        panelId: pid,
+        isActive: true,
+        session,
+        coreApi: dom.window.flopsCore,
+        initialCowriterLayout: baseLayout,
+      });
+    }
+    const switchContainer = dom.window.document.createElement("div");
+    dom.window.document.body.appendChild(switchContainer);
+    const switchRoot = createRoot(switchContainer);
+    try {
+      await act(async () => { switchRoot.render(React.createElement(PanelIdSwitchHarness)); });
+      await flush(80);
+      const pillX = switchContainer.querySelector('[data-testid="real-slate-pill"]');
+      const refX = mountedRealComposers.get(pillX);
+      await act(async () => { refX.current.setPlainText("draft belonging to X"); });
+      // Switch panelId conv-X -> conv-Y while conv-X is still in 600ms debounce!
+      await act(async () => { setSwitchPanelId("conv-Y"); });
+      await flush(100);
+      assert.equal(extractDraftText(realSettings.readComposerDraft("conv-X")), "draft belonging to X", "C4: panelId switch flushed old conv-X draft");
+      assert.equal(extractDraftText(realSettings.readComposerDraft("conv-Y")), "existing disk draft Y", "C4: panelId switch clear() MUST NOT wipe conv-Y disk draft");
+      assert.equal(refX.current.getText(), "existing disk draft Y", "C4: panelId switch cleanly restored conv-Y draft into REAL MiniSlateComposer");
+      await act(async () => { switchRoot.unmount(); });
+    } finally {
+      switchContainer.remove();
+    }
+
+    await act(async () => { root.unmount(); });
+  } finally {
+    try { await act(async () => { root.unmount(); }); } catch {}
+    Date.now = prevGlobals.DateNow;
+    for (const id of pendingRafs) clearTimeout(id);
+    pendingRafs.clear();
+    try { dom.window.close(); } catch {}
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.Text = prevGlobals.Text;
+    globalThis.Range = prevGlobals.Range;
+    globalThis.Selection = prevGlobals.Selection;
+    globalThis.Event = prevGlobals.Event;
+    globalThis.KeyboardEvent = prevGlobals.KeyboardEvent;
+    globalThis.CompositionEvent = prevGlobals.CompositionEvent;
+    globalThis.getComputedStyle = prevGlobals.getComputedStyle;
     globalThis.localStorage = prevGlobals.localStorage;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;

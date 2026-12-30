@@ -155,6 +155,7 @@ import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import {
   registerCobrowserShowDocHost,
   resolveCobrowserShowDocPath,
+  allocateComposerDraftTimestamp,
   registerComposerDraftHost,
   recordFlushedComposerDraft,
   getLatestFlushedComposerDraft,
@@ -1473,6 +1474,8 @@ function ChatConversationPanel({
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
   const composerIsComposingRef = useRef(false);
+  const syncingDraftFromPeerRef = useRef(false);
+  const lastSyncedDraftDocJsonRef = useRef("");
   const draftHostTokenRef = useRef(Symbol("draft-host"));
   const protectedRecommendationDraftRef = useRef(false);
   const {
@@ -1515,47 +1518,77 @@ function ChatConversationPanel({
     });
   }, [resumeAccount]);
 
-  /** 防抖结束、切对话、跨视图切换前或卸载时，整理并写入最新的编辑器内容，返回落盘 Promise 并同步同会话兄弟实例。 */
-  const flushComposerDraft = useCallback((empty = false) => {
+  const isComposerCurrentlyComposing = useCallback(
+    () => Boolean(composerIsComposingRef.current || composerRef.current?.isComposing?.()),
+    [],
+  );
+
+  /** 防抖结束、切对话、跨视图切换前或卸载时，整理并写入最新的编辑器内容，返回真实落盘结果并在确认成功后同步同会话兄弟实例。 */
+  const flushComposerDraft = useCallback(async (empty = false) => {
     if (draftWriteTimerRef.current) {
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
     }
     if (!panelId || !draftPersistEnabledRef.current || !draftChangedAtRef.current ||
         protectedRecommendationDraftRef.current ||
-        shouldSuppressDraftPersistForContinuation(draftContinuationRef.current)) return Promise.resolve();
-    const stamp = draftChangedAtRef.current || Date.now();
-    if (!empty && stamp <= lastFlushedDraftAtRef.current) return Promise.resolve();
-    lastFlushedDraftAtRef.current = stamp;
+        shouldSuppressDraftPersistForContinuation(draftContinuationRef.current)) {
+      return { ok: true, skipped: true };
+    }
+    // C3: IME 组字进行中绝不提前落盘或推进已落盘水位，等 compositionend 触发真实提交。
+    if (!empty && isComposerCurrentlyComposing()) {
+      return { ok: false, reason: "ime-composing" };
+    }
+    const stamp = draftChangedAtRef.current;
+    if (!empty && stamp <= lastFlushedDraftAtRef.current) {
+      return { ok: true, skipped: true };
+    }
     const draft = empty ? null : createComposerDraft({
       document: latestComposerDocumentRef.current,
       refs: Array.from(refDataByKeyRef.current.values()),
       attachments: pendingAttachmentsForDraftRef.current,
     });
     const value = isComposerDraftEmpty(draft) ? null : draft;
-    recordFlushedComposerDraft({
-      conversationId: panelId,
-      value,
-      updatedAt: stamp,
-      sourceInstance: draftHostTokenRef.current,
-    });
-    return Promise.resolve(coreApi?.setComposerDraft?.(panelId, value, stamp)).catch(() => {});
-  }, [panelId, coreApi]);
+    if (typeof coreApi?.setComposerDraft === "function") {
+      let wrote = false;
+      try {
+        wrote = await coreApi.setComposerDraft(panelId, value, stamp);
+      } catch (_e) {
+        return { ok: false, reason: "draft-flush-rejected" };
+      }
+      // C1: 仅当实际落盘返回 true 时才推进 lastFlushedDraftAtRef 与兄弟同步；返回 false/拒绝绝不丢脏状态。
+      if (wrote !== true) {
+        return { ok: false, reason: "draft-flush-failed" };
+      }
+    }
+    lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, stamp);
+    // 仅当异步写盘期间未发生更新编辑，且仍处于同一 panelId 时同步给兄弟实例。
+    if (panelIdRef.current === panelId && draftChangedAtRef.current === stamp) {
+      recordFlushedComposerDraft({
+        conversationId: panelId,
+        value,
+        updatedAt: stamp,
+        sourceInstance: draftHostTokenRef.current,
+      });
+    }
+    return { ok: true, updatedAt: stamp };
+  }, [panelId, coreApi, isComposerCurrentlyComposing]);
 
   const scheduleComposerDraft = useCallback(() => {
     if (!panelId || !draftPersistEnabledRef.current || !composerAccessRef.current.edit) return;
-    draftChangedAtRef.current = Math.max(Date.now(), draftChangedAtRef.current + 1);
+    // C3: 组字期只记脏状态、不抢在 compositionend 前刷盘；compositionend 会立刻再触发 handleComposerChange。
+    if (isComposerCurrentlyComposing()) return;
+    draftChangedAtRef.current = allocateComposerDraftTimestamp(draftChangedAtRef.current);
     // 清空（含只剩空段落）立即删盘。其他内容由防抖回调统一整理。
     const empty = !pendingAttachmentsForDraftRef.current.length &&
       latestComposerDocumentRef.current.every(paragraph =>
         paragraph.children?.every(node => !node.type && node.text === ""));
     if (empty) {
-      flushComposerDraft(true);
+      void flushComposerDraft(true);
       return;
     }
     if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
-    draftWriteTimerRef.current = window.setTimeout(flushComposerDraft, 600);
-  }, [panelId, flushComposerDraft]);
+    draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraft(); }, 600);
+  }, [panelId, flushComposerDraft, isComposerCurrentlyComposing]);
 
   const resolveOrdinaryRecommendationMatch = useCallback((text) => {
     const ctx = recommendationMatchContextRef.current;
@@ -1644,7 +1677,21 @@ function ChatConversationPanel({
         shouldSuppressDraftPersistForContinuation(draftContinuationRef.current);
       const wasEmpty = composerWasEmptyForDraftRef.current;
       composerWasEmptyForDraftRef.current = snap.isEmpty;
-      if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
+      // C2: 真实 MiniSlateComposer 的 setDraftDocument/clear 与用户编辑不仅同步调 reportChange()，
+      // 也会在后续微任务/React commit 触发 <Slate onChange> 与 <SlateMultilineSync> 的同文档回声。
+      // 仅当 snap.document 相对上次已记录文档确有实质变化（且非兄弟同步期）时才调 scheduleComposerDraft()！
+      let docChanged = true;
+      let nextDocJson = "";
+      try {
+        nextDocJson = JSON.stringify(snap.document || []);
+        docChanged = nextDocJson !== lastSyncedDraftDocJsonRef.current;
+      } catch (_e) {}
+      if (!syncingDraftFromPeerRef.current && docChanged && !volatileDraft && !(snap.isEmpty && wasEmpty)) {
+        if (!isComposing && draftPersistEnabledRef.current && composerAccessRef.current?.edit && nextDocJson) {
+          lastSyncedDraftDocJsonRef.current = nextDocJson;
+        }
+        scheduleComposerDraft();
+      }
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
       const hasSkill = Boolean(snap.skillSlug);
@@ -8054,6 +8101,19 @@ function ChatConversationPanel({
     draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
     setDraftContinuation(IDLE_DRAFT_CONTINUATION);
     setProtectedOfferState(null);
+    // C4: panelId 切换（含欢迎槽位适配 cid 或切会话）在 clear() 之前先清掉上一会话的防抖定时器与草稿状态，
+    // 防止真 MiniSlateComposer.clear() 同步触发 onChange 误把新 panelId 盘上草稿写成 null，或残留旧水位。
+    if (draftWriteTimerRef.current) {
+      window.clearTimeout(draftWriteTimerRef.current);
+      draftWriteTimerRef.current = null;
+    }
+    draftChangedAtRef.current = 0;
+    lastFlushedDraftAtRef.current = 0;
+    draftRestoredRef.current = false;
+    draftPersistEnabledRef.current = false;
+    composerIsComposingRef.current = false;
+    lastSyncedDraftDocJsonRef.current = "";
+    setComposerDraftScope(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
     setComposerStatus(EMPTY_COMPOSER_STATUS);
@@ -11624,11 +11684,26 @@ function ChatConversationPanel({
       const draft = restoreComposerDraft(rawDraft);
       if (draft && !isComposerDraftEmpty(draft) &&
           !composerRef.current?.getText?.().trim()) {
-        refDataByKeyRef.current = new Map(draft.refs.map(ref => [ref.key, ref]));
-        latestComposerDocumentRef.current = draft.document;
-        pendingAttachmentsForDraftRef.current = draft.attachments;
-        replacePendingAttachments(draft.attachments);
-        composerRef.current?.setDraftDocument?.(draft.document);
+        syncingDraftFromPeerRef.current = true;
+        try {
+          refDataByKeyRef.current = new Map(draft.refs.map(ref => [ref.key, ref]));
+          latestComposerDocumentRef.current = draft.document;
+          pendingAttachmentsForDraftRef.current = draft.attachments;
+          replacePendingAttachments(draft.attachments);
+          composerRef.current?.setDraftDocument?.(draft.document);
+          try {
+            const normDoc = composerRef.current?.getDocumentSnapshot?.() ?? draft.document;
+            lastSyncedDraftDocJsonRef.current = JSON.stringify(normDoc || []);
+          } catch (_e) {}
+          composerWasEmptyForDraftRef.current = false;
+        } finally {
+          syncingDraftFromPeerRef.current = false;
+        }
+      }
+      const latestPeer = getLatestFlushedComposerDraft(panelId);
+      if (latestPeer && latestPeer.updatedAt > draftChangedAtRef.current) {
+        draftChangedAtRef.current = latestPeer.updatedAt;
+        lastFlushedDraftAtRef.current = latestPeer.updatedAt;
       }
       draftRestoredRef.current = true;
       draftPersistEnabledRef.current = true;
@@ -11646,27 +11721,48 @@ function ChatConversationPanel({
     const stamp = Number(updatedAt) || 0;
     if (!panelId || stamp <= 0 || stamp <= draftChangedAtRef.current) return;
     if (!composerAccessRef.current?.scope) return;
+    // C3: 绝不覆盖正处于 IME 组字态的编辑器！
+    if (isComposerCurrentlyComposing()) return;
+    if (draftWriteTimerRef.current) {
+      window.clearTimeout(draftWriteTimerRef.current);
+      draftWriteTimerRef.current = null;
+    }
     draftChangedAtRef.current = stamp;
     lastFlushedDraftAtRef.current = stamp;
-    if (value) {
-      const draft = restoreComposerDraft(value);
-      if (draft && !isComposerDraftEmpty(draft)) {
-        refDataByKeyRef.current = new Map(draft.refs.map((ref) => [ref.key, ref]));
-        latestComposerDocumentRef.current = draft.document;
-        pendingAttachmentsForDraftRef.current = draft.attachments;
-        replacePendingAttachments(draft.attachments);
-        composerRef.current?.setDraftDocument?.(draft.document);
-        composerWasEmptyForDraftRef.current = false;
-        return;
+    // C2: 包裹 syncingDraftFromPeerRef，屏蔽真 MiniSlateComposer setDraftDocument/clear 同步触发的 scheduleComposerDraft 回写。
+    syncingDraftFromPeerRef.current = true;
+    try {
+      if (value) {
+        const draft = restoreComposerDraft(value);
+        if (draft && !isComposerDraftEmpty(draft)) {
+          refDataByKeyRef.current = new Map(draft.refs.map((ref) => [ref.key, ref]));
+          latestComposerDocumentRef.current = draft.document;
+          pendingAttachmentsForDraftRef.current = draft.attachments;
+          replacePendingAttachments(draft.attachments);
+          composerRef.current?.setDraftDocument?.(draft.document);
+          try {
+            const normDoc = composerRef.current?.getDocumentSnapshot?.() ?? draft.document;
+            lastSyncedDraftDocJsonRef.current = JSON.stringify(normDoc || []);
+          } catch (_e) {}
+          composerWasEmptyForDraftRef.current = false;
+          return;
+        }
       }
+      const emptyDoc = [{ type: "paragraph", children: [{ text: "" }] }];
+      refDataByKeyRef.current = new Map();
+      latestComposerDocumentRef.current = emptyDoc;
+      pendingAttachmentsForDraftRef.current = [];
+      replacePendingAttachments([]);
+      composerRef.current?.clear?.();
+      try {
+        const normDoc = composerRef.current?.getDocumentSnapshot?.() ?? emptyDoc;
+        lastSyncedDraftDocJsonRef.current = JSON.stringify(normDoc || []);
+      } catch (_e) {}
+      composerWasEmptyForDraftRef.current = true;
+    } finally {
+      syncingDraftFromPeerRef.current = false;
     }
-    refDataByKeyRef.current = new Map();
-    latestComposerDocumentRef.current = [{ type: "paragraph", children: [{ text: "" }] }];
-    pendingAttachmentsForDraftRef.current = [];
-    replacePendingAttachments([]);
-    composerRef.current?.clear?.();
-    composerWasEmptyForDraftRef.current = true;
-  }, [panelId, replacePendingAttachments]);
+  }, [panelId, replacePendingAttachments, isComposerCurrentlyComposing]);
 
   const flushComposerDraftRef = useRef(flushComposerDraft);
   flushComposerDraftRef.current = flushComposerDraft;
@@ -11682,9 +11778,17 @@ function ChatConversationPanel({
       getConversationId: () => panelId,
       flush: () => flushComposerDraftRef.current?.(),
       syncFromPeer: (peer) => syncDraftFromPeerRef.current?.(peer),
-      isComposing: () => Boolean(composerIsComposingRef.current),
+      isComposing: () => isComposerCurrentlyComposing(),
+      hasDirtyDraft: () =>
+        Boolean(
+          panelId &&
+          draftPersistEnabledRef.current &&
+          draftChangedAtRef.current > lastFlushedDraftAtRef.current &&
+          !protectedRecommendationDraftRef.current &&
+          !shouldSuppressDraftPersistForContinuation(draftContinuationRef.current),
+        ),
     });
-  }, [panelId]);
+  }, [panelId, isComposerCurrentlyComposing]);
 
   /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿；切回（false→true）时若兄弟实例刚 flush 了更新草稿则同步接管。 */
   const wasActiveForDraftRef = useRef(isActive);

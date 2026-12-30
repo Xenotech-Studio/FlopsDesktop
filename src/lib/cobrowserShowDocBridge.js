@@ -10,9 +10,21 @@
 const showDocHostsByConv = new Map();
 const composerDraftHosts = new Set();
 const latestFlushedDraftByConv = new Map(); // cid -> { value, updatedAt }
+let lastAllocatedDraftStamp = 0;
 
 function cleanConvKey(cid) {
   return String(cid == null ? "" : cid).trim();
+}
+
+/**
+ * Renderer-wide strictly monotonic draft timestamp allocator (C4).
+ * Prevents same-millisecond collisions across dual-mounted ChatTab + ProjectChatDock panels
+ * and guarantees strict total ordering into main/settings.js (`stamp < currentStamp`).
+ */
+export function allocateComposerDraftTimestamp(minStamp = 0) {
+  const next = Math.max(Date.now(), lastAllocatedDraftStamp + 1, (Number(minStamp) || 0) + 1);
+  lastAllocatedDraftStamp = next;
+  return next;
 }
 
 export function registerComposerDraftHost(host) {
@@ -32,8 +44,9 @@ export function recordFlushedComposerDraft({
   const key = cleanConvKey(conversationId);
   const stamp = Number(updatedAt) || 0;
   if (!key || stamp <= 0) return;
+  if (stamp > lastAllocatedDraftStamp) lastAllocatedDraftStamp = stamp;
   const prev = latestFlushedDraftByConv.get(key);
-  if (prev && stamp < prev.updatedAt) return;
+  if (prev && stamp <= prev.updatedAt) return;
   latestFlushedDraftByConv.set(key, { value: value ?? null, updatedAt: stamp });
   for (const host of composerDraftHosts) {
     if (!host || (sourceInstance && host.token === sourceInstance)) continue;
@@ -51,18 +64,65 @@ export function getLatestFlushedComposerDraft(conversationId) {
   return latestFlushedDraftByConv.get(key) || null;
 }
 
-export async function flushAllPendingComposerDrafts() {
-  const tasks = [];
-  for (const host of Array.from(composerDraftHosts)) {
-    if (!host || typeof host.flush !== "function") continue;
+export function hasActiveImeComposition() {
+  for (const host of composerDraftHosts) {
     try {
-      const p = host.flush();
-      if (p && typeof p.then === "function") tasks.push(p);
+      if (host?.isComposing?.()) return true;
     } catch (_e) {}
   }
-  if (tasks.length > 0) {
-    await Promise.allSettled(tasks);
+  return false;
+}
+
+/**
+ * Flush and await EVERY pending debounced composer draft across mounted panels (C1 + C3).
+ * Returns `{ ok: true }` ONLY when every dirty draft genuinely persisted (never swallowing
+ * `false` or rejected IPC writes, and re-checking for concurrent edits during async IPC).
+ */
+export async function flushAllPendingComposerDrafts() {
+  const maxPasses = 2;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const hosts = Array.from(composerDraftHosts);
+    const failed = [];
+    const results = await Promise.all(
+      hosts.map(async (host) => {
+        if (!host || typeof host.flush !== "function") return { ok: true };
+        try {
+          const res = await host.flush();
+          if (res && typeof res === "object" && res.ok === false) {
+            return { ok: false, conversationId: cleanConvKey(host.getConversationId?.()), reason: res.reason || "draft-flush-failed" };
+          }
+          if (res === false) {
+            return { ok: false, conversationId: cleanConvKey(host.getConversationId?.()), reason: "draft-flush-failed" };
+          }
+          return { ok: true };
+        } catch (_e) {
+          return { ok: false, conversationId: cleanConvKey(host.getConversationId?.()), reason: "draft-flush-rejected" };
+        }
+      }),
+    );
+    for (const r of results) {
+      if (!r.ok) failed.push(r);
+    }
+    if (failed.length > 0) {
+      return {
+        ok: false,
+        reason: failed[0].reason || "draft-flush-failed",
+        failedConversationIds: failed.map((f) => f.conversationId).filter(Boolean),
+      };
+    }
+    // Check if any panel received a concurrent edit while async IPC was in flight.
+    let stillDirty = false;
+    for (const host of composerDraftHosts) {
+      try {
+        if (host?.hasDirtyDraft?.()) {
+          stillDirty = true;
+          break;
+        }
+      } catch (_e) {}
+    }
+    if (!stillDirty) return { ok: true };
   }
+  return { ok: false, reason: "draft-concurrent-edit", failedConversationIds: [] };
 }
 
 function isEditableDomElement(el) {
@@ -87,11 +147,7 @@ function isEditableDomElement(el) {
  * ProjectChatDock mid-keystroke without altering permanent grant semantics when idle or visible.
  */
 export function isUserActivelyEditingInMain() {
-  for (const host of composerDraftHosts) {
-    try {
-      if (host?.isComposing?.()) return true;
-    } catch (_e) {}
-  }
+  if (hasActiveImeComposition()) return true;
   if (typeof document === "undefined") return false;
   let focused = false;
   try {
@@ -103,6 +159,7 @@ export function isUserActivelyEditingInMain() {
 
 export function resetComposerDraftCoordinatorForTests() {
   latestFlushedDraftByConv.clear();
+  lastAllocatedDraftStamp = 0;
 }
 
 export function registerCobrowserShowDocHost(conversationId, host) {
@@ -228,17 +285,23 @@ export async function handleAuxDeliverShowDocument({
   let visible = isShowDocHostVisibleAndInteractive(host);
 
   if ((!host || !visible) && typeof revealConversation === "function") {
-    // Permanent-grant scripts (`autoGranted`) must NEVER silently yank the user away from an
-    // active typing/IME session in the main window (e.g. typing inside ProjectChatDock or another
-    // conversation). When the user is not actively typing in main (e.g. focused in the aux window
-    // clicking on the webpage, or explicitly clicked "打开" on the confirmation card), flush & await
-    // every pending debounced composer draft BEFORE switching/unmounting so zero input is lost.
-    const isUnconfirmedAutoGrant =
-      payload?.autoGranted === true || (payload?.autoGranted === undefined && payload?.expose === true);
-    if (isUnconfirmedAutoGrant && isUserActivelyEditingInMain()) {
+    // C3 + C5: Never yank/unmount during active IME composition. For unconfirmed permanent-grant
+    // calls (`autoGranted === true`), or on legacy un-restarted main processes (`autoGranted === undefined`,
+    // WITHOUT inferring from `expose` so explicit "永远允许" clicks are never misclassified!),
+    // never interrupt active editing inside a focused main window.
+    if (hasActiveImeComposition()) {
       return { success: false, reason: "conversation-inactive" };
     }
-    await flushAllPendingComposerDrafts();
+    if (payload?.autoGranted !== false && isUserActivelyEditingInMain()) {
+      return { success: false, reason: "conversation-inactive" };
+    }
+    // C1: Flush & await every dirty debounced composer draft BEFORE unmounting/switching.
+    // If ANY draft write fails (`false` or rejected) or races with concurrent typing, ABORT
+    // reveal cleanly so the original page & draft stay intact and recoverable!
+    const flushRes = await flushAllPendingComposerDrafts();
+    if (!flushRes.ok) {
+      return { success: false, reason: flushRes.reason || "draft-flush-failed" };
+    }
 
     let revealAllowed = true;
     try {
