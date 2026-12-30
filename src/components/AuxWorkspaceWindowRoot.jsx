@@ -4,6 +4,7 @@ import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.j
 import CobrowserDialog from "./CobrowserDialog.jsx";
 import ExternalReferenceCard from "./ExternalReferenceCard.jsx";
 import ExternalWaitCard from "./ExternalWaitCard.jsx";
+import { formatComposerDraftErrorNotice } from "../lib/cobrowserShowDocBridge.js";
 import "./AuxWorkspaceWindowRoot.css";
 
 function getInitialQueryParams() {
@@ -211,6 +212,21 @@ export default function AuxWorkspaceWindowRoot() {
   const activeDialog = activeItem?.meta?.pendingDialog || null;
   const activeShowDoc = activeItem?.meta?.pendingShowDocument || null;
 
+  const notifyShowDocOutcome = useCallback(
+    (res) => {
+      if (!res || res.success !== false) return;
+      const draftNotice = formatComposerDraftErrorNotice(res.reason);
+      if (draftNotice) {
+        showNavNotice(draftNotice);
+      } else if (res.reason === "conversation-inactive") {
+        showNavNotice("主窗口当前无法切换至该对话，请先完成当前操作后重试");
+      } else if (res.reason === "unavailable") {
+        showNavNotice("未能在主窗口定位到该对话的工作区");
+      }
+    },
+    [showNavNotice],
+  );
+
   // Orchestrate window.flops.showDocument right inside this aux window (never hides in main DOM!)
   const showDocCardRef = useRef(null);
   showDocCardRef.current = showDocCard;
@@ -242,9 +258,12 @@ export default function AuxWorkspaceWindowRoot() {
           phase: "host",
           grant: "granted",
         });
-        await aux.decideShowDocument?.({ itemId, requestId: reqId, accept: true, grant: "granted" }).catch(() => null);
+        const res = await aux.decideShowDocument?.({ itemId, requestId: reqId, accept: true, grant: "granted" }).catch(() => null);
         settled = true;
-        if (alive) setShowDocCard((c) => (c && c.requestId === reqId ? null : c));
+        if (alive) {
+          notifyShowDocOutcome(res);
+          setShowDocCard((c) => (c && c.requestId === reqId ? null : c));
+        }
         return;
       }
       setShowDocCard({
@@ -270,7 +289,7 @@ export default function AuxWorkspaceWindowRoot() {
         void aux.decideShowDocument?.({ itemId, requestId: reqId, accept: false }).catch(() => {});
       }
     };
-  }, [aux, activeItem?.itemId, activeShowDoc?.requestId]);
+  }, [aux, activeItem?.itemId, activeShowDoc?.requestId, notifyShowDocOutcome]);
 
   // B2-c: Escape dismisses a pending showDocument confirmation card cleanly.
   useEffect(() => {
@@ -900,14 +919,23 @@ export default function AuxWorkspaceWindowRoot() {
                     onClick={() => {
                       const cur = showDocCard;
                       setShowDocCard((c) => (c ? { ...c, busy: true, phase: "host" } : c));
-                      void aux?.decideShowDocument?.({
-                        itemId: cur.itemId,
-                        requestId: cur.requestId,
-                        accept: true,
-                        grant: cur.grant,
-                      }).finally(() => {
-                        setShowDocCard((c) => (c && c.requestId === cur.requestId ? null : c));
-                      });
+                      void Promise.resolve(
+                        aux?.decideShowDocument?.({
+                          itemId: cur.itemId,
+                          requestId: cur.requestId,
+                          accept: true,
+                          grant: cur.grant,
+                        }),
+                      )
+                        .then((res) => {
+                          notifyShowDocOutcome(res);
+                        })
+                        .catch(() => {
+                          showNavNotice("打开请求失败，请稍后重试");
+                        })
+                        .finally(() => {
+                          setShowDocCard((c) => (c && c.requestId === cur.requestId ? null : c));
+                        });
                     }}
                   >
                     打开

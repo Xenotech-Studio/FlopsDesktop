@@ -56,6 +56,7 @@ export function recordFlushedComposerDraft({
   value,
   updatedAt,
   sourceInstance = null,
+  forceAdopt = false,
 } = {}) {
   const key = cleanConvKey(conversationId);
   const stamp = Number(updatedAt) || 0;
@@ -68,7 +69,96 @@ export function recordFlushedComposerDraft({
     if (!host || (sourceInstance && host.token === sourceInstance)) continue;
     try {
       if (cleanConvKey(host.getConversationId?.()) === key) {
-        host.syncFromPeer?.({ value: value ?? null, updatedAt: stamp });
+        host.syncFromPeer?.({ value: value ?? null, updatedAt: stamp, forceAdopt: Boolean(forceAdopt) });
+      }
+    } catch (_e) {}
+  }
+}
+
+/**
+ * Unified user-facing Chinese warning messages for composer draft protection / save failures (M1).
+ */
+export function formatComposerDraftErrorNotice(reason) {
+  switch (reason) {
+    case "draft-conflict":
+      return "同一对话在多个视图存在不同的未保存草稿，已暂停自动覆盖并保留两份内容";
+    case "draft-io-error":
+      return "草稿写入磁盘失败，当前内容已保留在输入框中，请稍后重试";
+    case "draft-timestamp-conflict":
+      return "检测到该对话有更新的草稿版本，已阻止覆盖并保留当前输入";
+    case "ime-composing":
+      return "主窗口正在输入法组字中，请完成输入后再操作";
+    case "draft-flush-failed":
+    case "draft-flush-rejected":
+    case "draft-concurrent-edit":
+      return "草稿尚未安全保存，已中止覆盖并保留当前输入";
+    default:
+      return "";
+  }
+}
+
+/**
+ * Unified conflict check invoked by EVERY save path (600ms debounce, empty clear,
+ * isActive switch, unmount, and showDocument reveal) so dual-dirty conflicting drafts
+ * on the same conversation can NEVER silently overwrite each other (B1).
+ */
+export function inspectComposerDraftConflict(conversationId, sourceToken, currentSnapshotKey) {
+  const cid = cleanConvKey(conversationId);
+  if (!cid) return { conflict: false, reason: null, conflictingHosts: [] };
+  const conflictingHosts = [];
+  let conflictReason = null;
+  for (const host of composerDraftHosts) {
+    if (!host || (sourceToken && host.token === sourceToken)) continue;
+    try {
+      if (cleanConvKey(host.getConversationId?.()) !== cid) continue;
+      if (host.isComposing?.()) {
+        conflictingHosts.push(host);
+        if (!conflictReason) conflictReason = "ime-composing";
+        continue;
+      }
+      if (!host.hasDirtyDraft?.()) continue;
+      const peerKey = typeof host.getDraftSnapshotKey === "function" ? host.getDraftSnapshotKey() : undefined;
+      if (typeof currentSnapshotKey !== "string" || typeof peerKey !== "string" || peerKey !== currentSnapshotKey) {
+        conflictingHosts.push(host);
+        conflictReason = "draft-conflict";
+      }
+    } catch (_e) {
+      conflictingHosts.push(host);
+      conflictReason = "draft-conflict";
+    }
+  }
+  return {
+    conflict: conflictingHosts.length > 0,
+    reason: conflictReason,
+    conflictingHosts,
+  };
+}
+
+/**
+ * Notify all mounted panels for `conversationId` about a draft conflict so every instance
+ * cancels pending auto-debounce timers and displays an explicit non-blocking warning (B1 + M1).
+ */
+export function notifyComposerDraftConflict(conversationId, reason = "draft-conflict") {
+  const cid = cleanConvKey(conversationId);
+  if (!cid) return;
+  for (const host of composerDraftHosts) {
+    if (!host) continue;
+    try {
+      if (cleanConvKey(host.getConversationId?.()) === cid) {
+        host.onDraftConflict?.(reason);
+      }
+    } catch (_e) {}
+  }
+}
+
+export function clearComposerDraftConflictForConversation(conversationId) {
+  const cid = cleanConvKey(conversationId);
+  if (!cid) return;
+  for (const host of composerDraftHosts) {
+    if (!host) continue;
+    try {
+      if (cleanConvKey(host.getConversationId?.()) === cid) {
+        host.clearDraftNotice?.();
       }
     } catch (_e) {}
   }
@@ -202,11 +292,22 @@ export async function flushAllPendingComposerDrafts() {
       flushPlans.push({
         cid,
         winner,
-        identicalSiblings: dirtyHosts.filter((h) => h !== winner),
+        // M2: snapshot each sibling's exact (stamp, snapshotKey) BEFORE async winner.flush()
+        // so concurrent edits on a sibling during async I/O or future-clock retry are NEVER cleared!
+        identicalSiblings: dirtyHosts
+          .filter((h) => h !== winner)
+          .map((sibling) => ({
+            host: sibling,
+            expectedStamp: Number(sibling.getDraftChangedAt?.()) || 0,
+            expectedKey: firstKey,
+          })),
       });
     }
 
     if (conflictCids.length > 0) {
+      for (const cid of conflictCids) {
+        notifyComposerDraftConflict(cid, "draft-conflict");
+      }
       return {
         ok: false,
         reason: "draft-conflict",
@@ -227,9 +328,9 @@ export async function flushAllPendingComposerDrafts() {
           }
           const syncedAt = Number(res && typeof res === "object" ? res.updatedAt : 0) || Number(winner.getDraftChangedAt?.()) || 0;
           if (syncedAt > 0 && identicalSiblings.length > 0) {
-            for (const sibling of identicalSiblings) {
+            for (const item of identicalSiblings) {
               try {
-                sibling.markSyncedAt?.(syncedAt);
+                item.host?.markSyncedAt?.(syncedAt, item.expectedStamp, item.expectedKey);
               } catch (_e) {}
             }
           }

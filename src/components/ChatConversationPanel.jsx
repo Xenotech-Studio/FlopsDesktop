@@ -161,6 +161,10 @@ import {
   registerComposerDraftHost,
   recordFlushedComposerDraft,
   getLatestFlushedComposerDraft,
+  inspectComposerDraftConflict,
+  notifyComposerDraftConflict,
+  clearComposerDraftConflictForConversation,
+  formatComposerDraftErrorNotice,
 } from "../lib/cobrowserShowDocBridge.js";
 import {
   formatCocoderOpenErrorMessage,
@@ -1473,6 +1477,7 @@ function ChatConversationPanel({
   const draftChangedAtRef = useRef(0);
   const lastFlushedDraftAtRef = useRef(0);
   const diskBaselineStampRef = useRef(0);
+  const draftConflictStampRef = useRef(0);
   const draftWriteTimerRef = useRef(null);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
@@ -1481,6 +1486,7 @@ function ChatConversationPanel({
   const syncingDraftFromPeerRef = useRef(false);
   const lastSyncedDraftDocJsonRef = useRef("");
   const draftHostTokenRef = useRef(Symbol("draft-host"));
+  const [draftSaveNotice, setDraftSaveNotice] = useState(null);
   const protectedRecommendationDraftRef = useRef(false);
   const {
     dictationState,
@@ -1565,8 +1571,17 @@ function ChatConversationPanel({
     [panelId],
   );
 
+  const reportDraftSaveFailure = useCallback((reason, currentStamp = 0) => {
+    if (currentStamp > 0) {
+      draftConflictStampRef.current = Math.max(draftConflictStampRef.current, currentStamp);
+    }
+    const message = formatComposerDraftErrorNotice(reason);
+    if (!message) return;
+    setDraftSaveNotice((prev) => (prev && prev.reason === reason && prev.message === message ? prev : { reason, message }));
+  }, []);
+
   /** 防抖结束、切对话、跨视图切换前或卸载时，整理并写入最新的编辑器内容，返回真实落盘结果并在确认成功后同步同会话兄弟实例。 */
-  const flushComposerDraft = useCallback(async (empty = false) => {
+  const flushComposerDraft = useCallback(async (empty = false, { forceOverwrite = false } = {}) => {
     if (draftWriteTimerRef.current) {
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
@@ -1581,10 +1596,27 @@ function ChatConversationPanel({
       return { ok: false, reason: "ime-composing" };
     }
     const stamp = draftChangedAtRef.current;
-    if (!empty && stamp <= lastFlushedDraftAtRef.current) {
+    if (!empty && !forceOverwrite && stamp <= lastFlushedDraftAtRef.current) {
       return { ok: true, skipped: true };
     }
     const value = buildCurrentDraftValue(empty);
+    // B1: 所有保存入口（600ms 防抖、清空、isActive 失焦、卸载、showDocument）统一校验同会话双脏冲突；
+    // 除非用户显式点击「保留此版本并保存」（forceOverwrite=true），否则绝不覆写另一份不同未保存草稿！
+    if (!forceOverwrite) {
+      let snapKey;
+      try {
+        snapKey = JSON.stringify(value);
+      } catch (_e) {
+        snapKey = undefined;
+      }
+      const conflictCheck = inspectComposerDraftConflict(panelId, draftHostTokenRef.current, snapKey);
+      if (conflictCheck.conflict) {
+        const reason = conflictCheck.reason || "draft-conflict";
+        notifyComposerDraftConflict(panelId, reason);
+        reportDraftSaveFailure(reason);
+        return { ok: false, reason };
+      }
+    }
     const writeOnce = async (writeStamp) => {
       if (typeof coreApi?.setComposerDraftDetailed === "function") {
         try {
@@ -1609,6 +1641,7 @@ function ChatConversationPanel({
       try {
         res = await writeOnce(finalStamp);
       } catch (_e) {
+        reportDraftSaveFailure("draft-flush-rejected");
         return { ok: false, reason: "draft-flush-rejected" };
       }
       const isOk = (r) => r === true || (Boolean(r) && typeof r === "object" && r.ok === true);
@@ -1620,7 +1653,8 @@ function ChatConversationPanel({
           const currentStamp = Number(res.currentStamp) || 0;
           const isPreExistingFutureOrBaseline =
             currentStamp > 0 &&
-            (currentStamp === diskBaselineStampRef.current ||
+            (forceOverwrite ||
+              currentStamp === diskBaselineStampRef.current ||
               (currentStamp > getLastAllocatedComposerDraftTimestamp() && currentStamp > Date.now()));
           if (isPreExistingFutureOrBaseline && panelIdRef.current === panelId && draftChangedAtRef.current === stamp) {
             const retryStamp = allocateComposerDraftTimestamp(Math.max(finalStamp, currentStamp));
@@ -1629,25 +1663,34 @@ function ChatConversationPanel({
             try {
               res = await writeOnce(retryStamp);
             } catch (_e) {
+              reportDraftSaveFailure("draft-flush-rejected");
               return { ok: false, reason: "draft-flush-rejected" };
             }
           } else {
+            reportDraftSaveFailure("draft-timestamp-conflict", currentStamp);
             return { ok: false, reason: "draft-timestamp-conflict", currentStamp };
           }
         }
         if (!isOk(res)) {
           if (res && typeof res === "object" && res.reason === "io-error") {
+            reportDraftSaveFailure("draft-io-error");
             return { ok: false, reason: "draft-io-error" };
           }
           if (res && typeof res === "object" && res.reason === "stale-timestamp") {
-            return { ok: false, reason: "draft-timestamp-conflict", currentStamp: Number(res.currentStamp) || 0 };
+            const cur = Number(res.currentStamp) || 0;
+            reportDraftSaveFailure("draft-timestamp-conflict", cur);
+            return { ok: false, reason: "draft-timestamp-conflict", currentStamp: cur };
           }
+          reportDraftSaveFailure("draft-flush-failed");
           return { ok: false, reason: "draft-flush-failed" };
         }
       }
     }
     lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, finalStamp);
     diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, finalStamp);
+    draftConflictStampRef.current = 0;
+    setDraftSaveNotice(null);
+    clearComposerDraftConflictForConversation(panelId);
     // 仅当异步写盘期间未发生更新编辑，且仍处于同一 panelId 时同步给兄弟实例。
     if (panelIdRef.current === panelId && draftChangedAtRef.current === finalStamp) {
       recordFlushedComposerDraft({
@@ -1655,10 +1698,29 @@ function ChatConversationPanel({
         value,
         updatedAt: finalStamp,
         sourceInstance: draftHostTokenRef.current,
+        forceAdopt: Boolean(forceOverwrite),
       });
     }
     return { ok: true, updatedAt: finalStamp };
-  }, [panelId, coreApi, isComposerCurrentlyComposing, buildCurrentDraftValue]);
+  }, [panelId, coreApi, isComposerCurrentlyComposing, buildCurrentDraftValue, reportDraftSaveFailure]);
+
+  const handleRetryOrKeepDraftSave = useCallback(() => {
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    const isConflict =
+      draftSaveNotice?.reason === "draft-conflict" ||
+      draftSaveNotice?.reason === "draft-timestamp-conflict";
+    if (isConflict) {
+      draftChangedAtRef.current = allocateComposerDraftTimestamp(
+        Math.max(draftChangedAtRef.current, draftConflictStampRef.current),
+      );
+      void flushComposerDraft(false, { forceOverwrite: true });
+      return;
+    }
+    if (draftChangedAtRef.current <= lastFlushedDraftAtRef.current) {
+      draftChangedAtRef.current = allocateComposerDraftTimestamp(draftChangedAtRef.current);
+    }
+    void flushComposerDraft(false);
+  }, [panelId, draftSaveNotice, flushComposerDraft]);
 
   const scheduleComposerDraft = useCallback(() => {
     if (!panelId || !draftPersistEnabledRef.current || !composerAccessRef.current.edit) return;
@@ -8197,10 +8259,12 @@ function ChatConversationPanel({
     draftChangedAtRef.current = 0;
     lastFlushedDraftAtRef.current = 0;
     diskBaselineStampRef.current = 0;
+    draftConflictStampRef.current = 0;
     draftRestoredRef.current = false;
     draftPersistEnabledRef.current = false;
     composerIsComposingRef.current = false;
     lastSyncedDraftDocJsonRef.current = "";
+    setDraftSaveNotice(null);
     setComposerDraftScope(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
@@ -11785,8 +11849,11 @@ function ChatConversationPanel({
           }
         }
       }
-      const rawDraft = await coreApi.getComposerDraft(panelId);
-      return { rawDraft, diskUpdatedAt: 0 };
+      if (typeof coreApi?.getComposerDraft === "function") {
+        const rawDraft = await coreApi.getComposerDraft(panelId);
+        return { rawDraft, diskUpdatedAt: 0 };
+      }
+      return { rawDraft: null, diskUpdatedAt: 0 };
     };
     readInitialDraft().then(({ rawDraft, diskUpdatedAt }) => {
       if (cancelled || composerAccessRef.current.scope !== composerScope) return;
@@ -11836,22 +11903,32 @@ function ChatConversationPanel({
     return () => { cancelled = true; };
   }, [composerConversationAccessible, composerScope, panelId, isActive, coreApi, replacePendingAttachments]);
 
-  const syncDraftFromPeer = useCallback(({ value, updatedAt } = {}, { allowFocusedTakeover = false } = {}) => {
+  const syncDraftFromPeer = useCallback(({ value, updatedAt, forceAdopt = false } = {}, { allowFocusedTakeover = false } = {}) => {
     const stamp = Number(updatedAt) || 0;
     if (!panelId || stamp <= 0 || stamp <= draftChangedAtRef.current) return;
     if (!composerAccessRef.current?.scope) return;
     // C3: 绝不覆盖正处于 IME 组字态的编辑器！
     if (isComposerCurrentlyComposing()) return;
     // N2: 异步兄弟回推绝不打断/重置已聚焦的活跃编辑器（避免清空选区或取消插入中的引用 pill）；
-    // 仅在非聚焦态或显式切回（allowFocusedTakeover=true）时接管。
-    if (!allowFocusedTakeover && isComposerCurrentlyFocused()) return;
-    // N1-A: 若本实例自身也有未落盘的脏草稿，且内容与兄弟不同，绝不静默覆盖丢弃！
-    if (hasOwnDirtyComposerDraft()) {
+    // 仅在非聚焦态或显式切回（allowFocusedTakeover=true）或用户显式选择覆盖（forceAdopt=true）时接管。
+    if (!allowFocusedTakeover && !forceAdopt && isComposerCurrentlyFocused()) return;
+    // N1-A + B1 + M2: 若本实例自身也有未落盘的脏草稿，且内容与兄弟不同，除非用户显式选择覆盖（forceAdopt=true），否则绝不静默覆盖丢弃！
+    if (!forceAdopt && hasOwnDirtyComposerDraft()) {
       const localKey = getCurrentDraftSnapshotKey();
       let peerKey;
       try {
-        const restoredPeer = value ? restoreComposerDraft(value) : null;
-        const canonicalPeer = restoredPeer && !isComposerDraftEmpty(restoredPeer) ? restoredPeer : null;
+        // M2: 与 buildCurrentDraftValue 保持同一 createComposerDraft 口径，避免上传中附件 status 被 restoreComposerDraft 改写为 error 产生误判。
+        const canonicalPeer = value && typeof value === "object"
+          ? (() => {
+              const d = createComposerDraft(value);
+              return isComposerDraftEmpty(d) ? null : d;
+            })()
+          : value
+            ? (() => {
+                const d = restoreComposerDraft(value);
+                return d && !isComposerDraftEmpty(d) ? d : null;
+              })()
+            : null;
         peerKey = JSON.stringify(canonicalPeer);
       } catch (_e) {
         peerKey = undefined;
@@ -11867,6 +11944,7 @@ function ChatConversationPanel({
       draftChangedAtRef.current = Math.max(draftChangedAtRef.current, stamp);
       lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, stamp);
       diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, stamp);
+      setDraftSaveNotice(null);
       return;
     }
     if (draftWriteTimerRef.current) {
@@ -11876,6 +11954,8 @@ function ChatConversationPanel({
     draftChangedAtRef.current = stamp;
     lastFlushedDraftAtRef.current = stamp;
     diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, stamp);
+    draftConflictStampRef.current = 0;
+    setDraftSaveNotice(null);
     // C2: 包裹 syncingDraftFromPeerRef，屏蔽真 MiniSlateComposer setDraftDocument/clear 同步触发的 scheduleComposerDraft 回写。
     syncingDraftFromPeerRef.current = true;
     try {
@@ -11927,6 +12007,9 @@ function ChatConversationPanel({
   const hasOwnDirtyComposerDraftRef = useRef(hasOwnDirtyComposerDraft);
   hasOwnDirtyComposerDraftRef.current = hasOwnDirtyComposerDraft;
 
+  const reportDraftSaveFailureRef = useRef(reportDraftSaveFailure);
+  reportDraftSaveFailureRef.current = reportDraftSaveFailure;
+
   /** 注册到渲染层草稿协调器：showDocument 跨视图切回（可能卸载 ProjectChatDock）前可先 await 全部防抖草稿落盘，
    *  并把更新同步给同对话的其他实例（如后台已挂载的 ChatTab 副本），避免末尾字符丢失或被旧副本覆盖。 */
   useEffect(() => {
@@ -11940,9 +12023,32 @@ function ChatConversationPanel({
       hasDirtyDraft: () => Boolean(hasOwnDirtyComposerDraftRef.current?.()),
       getDraftChangedAt: () => draftChangedAtRef.current,
       getDraftSnapshotKey: () => getCurrentDraftSnapshotKeyRef.current?.(),
-      markSyncedAt: (syncedAt) => {
+      onDraftConflict: (reason) => {
+        // B1 + M1: 发生双脏冲突时立刻暂停排队中的自动防抖写盘并展示明确非阻塞提示，保留双方内容。
+        if (draftWriteTimerRef.current) {
+          window.clearTimeout(draftWriteTimerRef.current);
+          draftWriteTimerRef.current = null;
+        }
+        reportDraftSaveFailureRef.current?.(reason || "draft-conflict");
+      },
+      clearDraftNotice: () => {
+        draftConflictStampRef.current = 0;
+        setDraftSaveNotice(null);
+      },
+      markSyncedAt: (syncedAt, expectedStamp = null, expectedKey = null) => {
         const stamp = Number(syncedAt) || 0;
-        if (stamp <= 0) return;
+        if (stamp <= 0) return false;
+        // M2: 仅当异步写盘期间本实例 stamp 与归一化草稿快照均未变化时才允许清计时器并清脏；
+        // 若期间产生并发新编辑，绝不清脏或丢弃防抖！
+        if (expectedStamp != null && draftChangedAtRef.current !== expectedStamp) {
+          return false;
+        }
+        if (typeof expectedKey === "string") {
+          const curKey = getCurrentDraftSnapshotKeyRef.current?.();
+          if (curKey !== expectedKey) {
+            return false;
+          }
+        }
         if (draftWriteTimerRef.current) {
           window.clearTimeout(draftWriteTimerRef.current);
           draftWriteTimerRef.current = null;
@@ -11950,6 +12056,8 @@ function ChatConversationPanel({
         draftChangedAtRef.current = Math.max(draftChangedAtRef.current, stamp);
         lastFlushedDraftAtRef.current = Math.max(lastFlushedDraftAtRef.current, stamp);
         diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, stamp);
+        setDraftSaveNotice(null);
+        return true;
       },
     });
   }, [panelId, isComposerCurrentlyComposing]);
@@ -13124,6 +13232,31 @@ function ChatConversationPanel({
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
+                {draftSaveNotice ? (
+                  <div className="composer-draft-warning" role="alert" data-testid="composer-draft-warning" data-reason={draftSaveNotice.reason}>
+                    <span className="composer-draft-warning__text">{draftSaveNotice.message}</span>
+                    <div className="composer-draft-warning__actions">
+                      <button
+                        type="button"
+                        className="composer-draft-warning__btn composer-draft-warning__btn--primary"
+                        data-testid="composer-draft-warning-action"
+                        onClick={handleRetryOrKeepDraftSave}
+                      >
+                        {draftSaveNotice.reason === "draft-conflict" || draftSaveNotice.reason === "draft-timestamp-conflict"
+                          ? "保留此版本并保存"
+                          : "重试保存"}
+                      </button>
+                      <button
+                        type="button"
+                        className="composer-draft-warning__btn"
+                        data-testid="composer-draft-warning-dismiss"
+                        onClick={() => setDraftSaveNotice(null)}
+                      >
+                        忽略
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
                   disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, slashSkill: item.metadata?.slash_skill || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
