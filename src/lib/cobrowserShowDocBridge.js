@@ -684,14 +684,23 @@ export async function removeComposerDraftConflictBackups({
     const removeAll = snapshotKeys == null;
     const normalizedKeys = removeAll ? null : Array.from(snapshotKeys).filter(Boolean);
     const keySet = removeAll ? null : new Set(normalizedKeys);
+    // R1 (P1): Any locally unpersisted backups from a prior disk I/O failure that are NOT being removed
+    // must be persisted onto disk and preserved in UI/memory rather than dropped when disk recovers!
+    const pendingUnpersistedToKeep = removeAll
+      ? []
+      : (unpersistedBackupsByConv.get(bucketKey) || []).filter((item) => !keySet.has(item.snapshotKey));
 
     let remaining = null;
+    let remainingUnpersisted = [];
+    let unpersistedFlushFailedReason = "";
+
     const atomicRes = await tryAtomicMutateConflictBackups(coreApi, {
       diskKey,
       conversationId: cid,
       accountScope: scope,
       op: "remove",
       snapshotKeys: normalizedKeys,
+      upsertItems: pendingUnpersistedToKeep,
       updatedAt: allocateComposerDraftTimestamp(),
     });
     if (atomicRes.supported) {
@@ -700,10 +709,36 @@ export async function removeComposerDraftConflictBackups({
       }
       if (atomicRes.updatedAt > 0) advanceComposerDraftWatermark(atomicRes.updatedAt);
       remaining = atomicRes.entries;
+
+      // Defense-in-depth for an un-restarted main process that doesn't yet honor `upsertItems` on `remove`:
+      // verify every `pendingUnpersistedToKeep` entry landed on disk; if missing, immediately stash it!
+      if (pendingUnpersistedToKeep.length > 0) {
+        const persistedKeys = new Set(remaining.map((item) => item.snapshotKey));
+        const missingUnpersisted = pendingUnpersistedToKeep.filter((item) => !persistedKeys.has(item.snapshotKey));
+        if (missingUnpersisted.length > 0) {
+          const followUpStash = await tryAtomicMutateConflictBackups(coreApi, {
+            diskKey,
+            conversationId: cid,
+            accountScope: scope,
+            op: "stash",
+            items: missingUnpersisted,
+            updatedAt: allocateComposerDraftTimestamp(),
+          });
+          if (followUpStash.supported && followUpStash.ok) {
+            if (followUpStash.updatedAt > 0) advanceComposerDraftWatermark(followUpStash.updatedAt);
+            remaining = followUpStash.entries;
+          } else {
+            remainingUnpersisted = missingUnpersisted;
+            unpersistedFlushFailedReason = followUpStash.reason || "draft-io-error";
+            remaining = mergeConflictBackupEntries(remaining, missingUnpersisted);
+          }
+        }
+      }
     } else {
       // Fallback for older/un-restarted main processes:
-      // B3: For partial remove, MUST read current disk entries first (even if memory was scrubbed on lock!)
-      // and retry with re-read on stale-timestamp so concurrent renderer stashes are never wiped.
+      // B3 + R1: For partial remove, MUST read current disk entries first (even if memory was scrubbed on lock!),
+      // include any locally unpersisted entries from prior I/O errors (without resurrecting items deleted by
+      // other renderers), and retry with re-read on stale-timestamp so concurrent renderer stashes are never wiped.
       const maxAttempts = 3;
       let lastReason = "draft-io-error";
       let succeeded = false;
@@ -717,7 +752,7 @@ export async function removeComposerDraftConflictBackups({
           }
           baseStamp = readRes.updatedAt;
           const diskExisting = parseConflictBackupEnvelope(readRes.value, { conversationId: cid, accountScope: scope });
-          baseEntries = mergeConflictBackupEntries(diskExisting, current);
+          baseEntries = mergeConflictBackupEntries(diskExisting, pendingUnpersistedToKeep);
         }
         const candidateRemaining = removeAll ? [] : baseEntries.filter((item) => !keySet.has(item.snapshotKey));
         const writeStamp = allocateComposerDraftTimestamp(baseStamp);
@@ -773,12 +808,10 @@ export async function removeComposerDraftConflictBackups({
     }
 
     bumpBackupEpoch(bucketKey);
-    if (removeAll) {
+    if (remainingUnpersisted.length > 0) {
+      unpersistedBackupsByConv.set(bucketKey, remainingUnpersisted);
+    } else {
       unpersistedBackupsByConv.delete(bucketKey);
-    } else if (unpersistedBackupsByConv.has(bucketKey)) {
-      const remUnp = (unpersistedBackupsByConv.get(bucketKey) || []).filter((item) => !keySet.has(item.snapshotKey));
-      if (remUnp.length > 0) unpersistedBackupsByConv.set(bucketKey, remUnp);
-      else unpersistedBackupsByConv.delete(bucketKey);
     }
     if (remaining.length > 0) {
       conflictBackupsByConv.set(bucketKey, remaining);
@@ -786,6 +819,9 @@ export async function removeComposerDraftConflictBackups({
       conflictBackupsByConv.delete(bucketKey);
     }
     notifyHostsBackupsChanged(cid, scope, remaining);
+    if (unpersistedFlushFailedReason) {
+      return { ok: false, reason: unpersistedFlushFailedReason, entries: remaining };
+    }
     return { ok: true, entries: remaining };
   };
 

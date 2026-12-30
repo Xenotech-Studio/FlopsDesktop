@@ -69,17 +69,94 @@ const remB = settings.mutateComposerDraftConflictBackups({
 assert.equal(remB.ok, true);
 assert.deepEqual(remB.entries.map((e) => e.value.text).sort(), ['Draft A', 'Draft C']);
 
-// Reject missing scope / invalid op without mutating disk
+// R1: Atomic partial remove with upsertItems atomically removes D1 AND persists unpersisted U1 in one transaction
+const keyA = stash1.entries.find((e) => e.value?.text === 'Draft A').snapshotKey;
+const atomicRemWithUpsert = settings.mutateComposerDraftConflictBackups({
+  diskKey: diskKeyA,
+  conversationId: 'conv-atomic',
+  accountScope: scopeA,
+  op: 'remove',
+  snapshotKeys: [keyA],
+  upsertItems: [{ value: { version: 2, text: 'Unpersisted U1' }, updatedAt: 350, sourceLabel: '盘错暂存' }],
+  updatedAt: 351,
+});
+assert.equal(atomicRemWithUpsert.ok, true);
+assert.deepEqual(
+  atomicRemWithUpsert.entries.map((e) => e.value.text).sort(),
+  ['Draft C', 'Unpersisted U1'],
+  'R1: atomic remove with upsertItems removes target key while persisting unpersisted draft atomically',
+);
+
+// R2: Reject missing scope / invalid op / cross-scope diskKey mismatch / legacy key / primary key without mutating disk!
 assert.equal(
-  settings.mutateComposerDraftConflictBackups({ diskKey: diskKeyA, accountScope: '', op: 'remove', snapshotKeys: null }).ok,
+  settings.mutateComposerDraftConflictBackups({ diskKey: diskKeyA, conversationId: 'conv-atomic', accountScope: '', op: 'remove', snapshotKeys: null }).ok,
   false,
 );
 assert.equal(
-  settings.mutateComposerDraftConflictBackups({ diskKey: diskKeyA, accountScope: scopeB, op: 'bad-op' }).ok,
+  settings.mutateComposerDraftConflictBackups({ diskKey: diskKeyA, conversationId: 'conv-atomic', accountScope: scopeA, op: 'bad-op' }).ok,
   false,
 );
+const crossScopeStash = settings.mutateComposerDraftConflictBackups({
+  diskKey: diskKeyA,
+  conversationId: 'conv-atomic',
+  accountScope: scopeB,
+  op: 'stash',
+  items: [{ value: { version: 2, text: 'EVIL_CROSS_SCOPE' }, updatedAt: 999 }],
+});
+assert.equal(crossScopeStash.ok, false);
+assert.equal(crossScopeStash.reason, 'key-scope-mismatch');
+const crossScopeRemove = settings.mutateComposerDraftConflictBackups({
+  diskKey: diskKeyA,
+  conversationId: 'conv-atomic',
+  accountScope: scopeB,
+  op: 'remove',
+  snapshotKeys: null,
+});
+assert.equal(crossScopeRemove.ok, false);
+assert.equal(crossScopeRemove.reason, 'key-scope-mismatch');
+const legacyKeyAttack = settings.mutateComposerDraftConflictBackups({
+  diskKey: '__conflict_backup__:conv-atomic',
+  conversationId: 'conv-atomic',
+  accountScope: scopeA,
+  op: 'remove',
+  snapshotKeys: null,
+});
+assert.equal(legacyKeyAttack.ok, false);
+assert.equal(legacyKeyAttack.reason, 'key-scope-mismatch');
+const primaryKeyAttack = settings.mutateComposerDraftConflictBackups({
+  diskKey: 'b',
+  conversationId: 'b',
+  accountScope: scopeA,
+  op: 'remove',
+  snapshotKeys: null,
+});
+assert.equal(primaryKeyAttack.ok, false);
+assert.equal(primaryKeyAttack.reason, 'key-scope-mismatch');
+
 assert.equal(settings.readComposerDraftMeta(diskKeyA).ok, true);
-assert.equal(settings.readComposerDraftMeta(diskKeyA).draft.entries.length, 2);
+assert.deepEqual(
+  settings.readComposerDraftMeta(diskKeyA).draft.entries.map((e) => e.value.text).sort(),
+  ['Draft C', 'Unpersisted U1'],
+  'R2: diskKeyA must remain 100% untouched after cross-scope/invalid-key attacks',
+);
+
+// R2: Fail closed if existing on-disk entry under diskKey has a mismatched or missing accountScope
+const tamperedDiskKey = `__conflict_backup__:${scopeA}:conv-tampered`;
+settings.writeComposerDraftDetailed(
+  tamperedDiskKey,
+  { version: 2, conflictBackups: true, accountScope: scopeB, entries: [{ value: { text: 'OTHER_SCOPE_DATA' }, snapshotKey: '"x"', updatedAt: 10 }] },
+  500,
+);
+const tamperedMut = settings.mutateComposerDraftConflictBackups({
+  diskKey: tamperedDiskKey,
+  conversationId: 'conv-tampered',
+  accountScope: scopeA,
+  op: 'stash',
+  items: [{ value: { version: 2, text: 'Overwrite attempt' }, updatedAt: 501 }],
+});
+assert.equal(tamperedMut.ok, false);
+assert.equal(tamperedMut.reason, 'scope-mismatch');
+assert.equal(settings.readComposerDraft(tamperedDiskKey).accountScope, scopeB, 'R2: mismatched on-disk record must NOT be overwritten');
 
 // B3: Corrupt/unreadable composer-drafts.json MUST fail closed (io-error) and NEVER wipe existing file!
 const corruptRaw = '{corrupt-json-do-not-wipe';

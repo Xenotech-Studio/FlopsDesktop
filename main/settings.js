@@ -307,23 +307,34 @@ function normalizeMainConflictBackupEntry(rawEntry, { conversationId = "", accou
   };
 }
 
-function parseMainConflictBackupEntries(raw, { conversationId = "", accountScope = "" } = {}) {
-  if (!raw || typeof raw !== "object") return [];
+function inspectMainConflictBackupEntriesStrict(raw, { conversationId = "", accountScope = "" } = {}) {
+  if (raw == null) return { ok: true, entries: [] };
+  if (typeof raw !== "object") return { ok: false, reason: "scope-mismatch", entries: [] };
   const scope = String(accountScope || "").trim();
+  if (!scope) return { ok: false, reason: "invalid-scope", entries: [] };
   if (raw.conflictBackups === true && Array.isArray(raw.entries)) {
     const rawScope = String(raw.accountScope || "").trim();
-    if (scope && rawScope && rawScope !== scope) return [];
+    if (!rawScope || rawScope !== scope) {
+      return { ok: false, reason: "scope-mismatch", entries: [] };
+    }
     const out = [];
     for (const item of raw.entries) {
-      const norm = normalizeMainConflictBackupEntry(item, { conversationId, accountScope: scope || rawScope });
+      if (!item || typeof item !== "object") continue;
+      const itemScope = String(item.accountScope || "").trim();
+      if (itemScope && itemScope !== scope) {
+        return { ok: false, reason: "scope-mismatch", entries: [] };
+      }
+      const norm = normalizeMainConflictBackupEntry(item, { conversationId, accountScope: scope });
       if (norm) out.push(norm);
     }
-    return out;
+    return { ok: true, entries: out };
   }
   const rawScope = String(raw.accountScope || "").trim();
-  if (scope && rawScope !== scope) return [];
+  if (!rawScope || rawScope !== scope) {
+    return { ok: false, reason: "scope-mismatch", entries: [] };
+  }
   const single = normalizeMainConflictBackupEntry(raw, { conversationId, accountScope: scope });
-  return single ? [single] : [];
+  return { ok: true, entries: single ? [single] : [] };
 }
 
 function mergeMainConflictBackupEntries(existingList, incomingList) {
@@ -339,9 +350,13 @@ function mergeMainConflictBackupEntries(existingList, incomingList) {
 }
 
 /**
- * Atomic single-threaded main-process read-modify-write for account-scoped conflict backup lists (B3).
- * Prevents concurrent renderer windows from overwriting each other's stashes or partial removals,
- * fails closed on any disk read/parse error without wiping existing data, and never truncates entries.
+ * Atomic single-threaded main-process read-modify-write for account-scoped conflict backup lists (B3 + R1 + R2).
+ * - Strictly binds `diskKey === "__conflict_backup__:" + accountScope + ":" + conversationId` and fails closed
+ *   if on-disk data belongs to a different/unknown scope (R2).
+ * - Supports optional `upsertItems` during partial `remove` so previously unpersisted drafts from a prior I/O
+ *   error are atomically persisted in the same transaction rather than lost when disk recovers (R1).
+ * - Prevents concurrent renderer windows from overwriting each other's stashes or partial removals,
+ *   fails closed on any disk read/parse error without wiping existing data, and never truncates entries.
  */
 function mutateComposerDraftConflictBackups(payload = {}) {
   try {
@@ -352,8 +367,15 @@ function mutateComposerDraftConflictBackups(payload = {}) {
     if (!diskKey || diskKey === "undefined" || diskKey === "null") {
       return { ok: false, reason: "invalid-key" };
     }
+    if (!cid || cid === "undefined" || cid === "null") {
+      return { ok: false, reason: "invalid-conversation-id" };
+    }
     if (!scope) {
       return { ok: false, reason: "invalid-scope" };
+    }
+    const expectedDiskKey = `__conflict_backup__:${scope}:${cid}`;
+    if (diskKey !== expectedDiskKey) {
+      return { ok: false, reason: "key-scope-mismatch" };
     }
     if (op !== "stash" && op !== "remove") {
       return { ok: false, reason: "invalid-op" };
@@ -368,7 +390,11 @@ function mutateComposerDraftConflictBackups(payload = {}) {
     const currentDraft = current && typeof current === "object" && Object.prototype.hasOwnProperty.call(current, "draft")
       ? current.draft
       : null;
-    const existing = parseMainConflictBackupEntries(currentDraft, { conversationId: cid, accountScope: scope });
+    const existingCheck = inspectMainConflictBackupEntriesStrict(currentDraft, { conversationId: cid, accountScope: scope });
+    if (!existingCheck.ok) {
+      return { ok: false, reason: existingCheck.reason || "scope-mismatch" };
+    }
+    const existing = existingCheck.entries;
 
     let nextEntries;
     if (op === "stash") {
@@ -384,7 +410,13 @@ function mutateComposerDraftConflictBackups(payload = {}) {
         nextEntries = [];
       } else {
         const keySet = new Set((Array.isArray(payload.snapshotKeys) ? payload.snapshotKeys : []).filter(Boolean));
-        nextEntries = existing.filter((item) => !keySet.has(item.snapshotKey));
+        const upserts = [];
+        for (const rawItem of Array.isArray(payload?.upsertItems) ? payload.upsertItems : []) {
+          const norm = normalizeMainConflictBackupEntry(rawItem, { conversationId: cid, accountScope: scope });
+          if (norm && !keySet.has(norm.snapshotKey)) upserts.push(norm);
+        }
+        const mergedBeforeFilter = upserts.length > 0 ? mergeMainConflictBackupEntries(existing, upserts) : existing;
+        nextEntries = mergedBeforeFilter.filter((item) => !keySet.has(item.snapshotKey));
       }
     }
 

@@ -12453,7 +12453,6 @@ function ChatConversationPanel({
     if (!needsConflictBackupReloadRef.current && !wasLocked) {
       return undefined;
     }
-    needsConflictBackupReloadRef.current = false;
     let cancelled = false;
     const unlockAccountScope = draftAccountScopeRef.current;
     void loadComposerDraftConflictBackups(panelId, coreApi, unlockAccountScope).then((loadRes) => {
@@ -12467,6 +12466,7 @@ function ChatConversationPanel({
       ) {
         return;
       }
+      needsConflictBackupReloadRef.current = false;
       const backups = Array.isArray(loadRes?.entries) ? loadRes.entries : [];
       if (!loadRes?.ok) {
         if (backups.length > 0) setConflictBackupsState(backups);
@@ -12989,7 +12989,18 @@ function ChatConversationPanel({
       if (res?.ok) {
         if (panelIdRef.current !== panelId || draftAccountScopeRef.current !== accountScope) return;
         const finalKeepStamp = Number(res.updatedAt) || keepStamp;
-        draftChangedAtRef.current = Math.max(draftChangedAtRef.current, finalKeepStamp);
+        const userEditedDuringKeep =
+          draftChangedAtRef.current !== preKeepStamp || getCurrentDraftSnapshotKey() !== preKeepSnapKey;
+        if (userEditedDuringKeep) {
+          // 异步写盘期间（含未来时钟重试）若用户键入新内容，确保新编辑时间戳严格高于已落盘水位，绝不被吞！
+          if (draftChangedAtRef.current <= finalKeepStamp) {
+            draftChangedAtRef.current = allocateComposerDraftTimestamp(finalKeepStamp);
+          }
+          if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
+          draftWriteTimerRef.current = window.setTimeout(() => { void flushComposerDraftRef.current?.(); }, 600);
+        } else {
+          draftChangedAtRef.current = Math.max(draftChangedAtRef.current, finalKeepStamp);
+        }
         if (preKeepSnapKey && preKeepSnapKey !== "null") confirmedDiscardKeys.add(preKeepSnapKey);
         // 仅精准删除用户确认过的冲突键集合，绝不盲清空异步期间新到的未见备份！
         const clearRes =
