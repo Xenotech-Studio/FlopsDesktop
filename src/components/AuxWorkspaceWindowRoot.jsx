@@ -56,6 +56,7 @@ export default function AuxWorkspaceWindowRoot() {
   const [navNotice, setNavNotice] = useState("");
   const [addressDraft, setAddressDraft] = useState("");
   const [editingAddress, setEditingAddress] = useState(false);
+  const [addressBarHidden, setAddressBarHidden] = useState(false);
   const [reloadPressed, setReloadPressed] = useState(false);
   const [draggingItemKey, setDraggingItemKey] = useState("");
   const [externalRefBusy, setExternalRefBusy] = useState(false);
@@ -321,6 +322,14 @@ export default function AuxWorkspaceWindowRoot() {
     [aux],
   );
 
+  const toggleAddressBar = useCallback(() => {
+    setAddressBarHidden((prev) => {
+      const next = !prev;
+      if (next) setEditingAddress(false);
+      return next;
+    });
+  }, []);
+
   // Keep address bar synchronized when user is not editing
   useEffect(() => {
     if (!editingAddress) {
@@ -371,7 +380,7 @@ export default function AuxWorkspaceWindowRoot() {
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     });
-  }, [aux, auxState, externalDrag, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard]);
+  }, [aux, auxState, externalDrag, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, addressBarHidden]);
 
   useLayoutEffect(() => {
     syncViewportBounds();
@@ -481,7 +490,7 @@ export default function AuxWorkspaceWindowRoot() {
   const conversations = Array.isArray(auxState?.conversations) ? auxState.conversations : [];
   const items = Array.isArray(auxState?.items) ? auxState.items : [];
   const isEmptyAux = auxState?.displayMode === "empty" && items.length === 0;
-  const showToolbar = Boolean(!isEmptyAux && activeItem && activeItem.kind === "cobrowser");
+  const showToolbar = Boolean(!addressBarHidden && !isEmptyAux && activeItem && activeItem.kind === "cobrowser");
   const singleConv = !showConvBar && conversations.length === 1 ? conversations[0] : null;
   const singleConvLabel = singleConv ? singleConv.title || singleConv.conversationId || "" : "";
   const matchesMainConversation = auxState?.matchesMainConversation !== false;
@@ -555,6 +564,7 @@ export default function AuxWorkspaceWindowRoot() {
       {/* Main CoBrowser workspace shell — reuses EXACT FlopsDesktop classes & shared components! */}
       <aside
         className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser aux-workspace-pane"
+        data-addressbar-hidden={addressBarHidden ? "true" : "false"}
         aria-label="辅助浏览器工作区"
       >
         {/* Layer 2: REAL shared .cowriter-doc-floating-bar.cobrowser-bar + <CobrowserTabItem> */}
@@ -582,7 +592,7 @@ export default function AuxWorkspaceWindowRoot() {
               <div className="cowriter-doc-tabs-scroll">
                 <div id="inner-tabs" className="cowriter-doc-tabs-track cobrowser-tabs-track">
                   {items.map((item, idx) => {
-                    const isActive = item.itemKey === auxState?.activeItemKey;
+                    const isActive = Boolean(activeItem && item.itemKey === activeItem.itemKey);
                     const isDragging = draggingItemKey === item.itemKey;
                     return (
                       <CobrowserTabItem
@@ -606,7 +616,9 @@ export default function AuxWorkspaceWindowRoot() {
                         closeIcon={<ArrowDownToLine size={12} strokeWidth={2.2} aria-hidden />}
                         closeTitle="收回原主窗口（不关闭原页面）"
                         closeAriaLabel="收回原主窗口"
+                        canToggleActiveClick={item.kind === "cobrowser"}
                         onClick={() => void aux?.selectInnerTab?.(item.itemKey)}
+                        onActiveClick={toggleAddressBar}
                         onClose={() =>
                           void aux?.reclaimItem?.(item.itemKey, true).then((res) => {
                             if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);

@@ -1,8 +1,70 @@
-import React from "react";
+import React, { useRef } from "react";
 import { ArrowLeft, ArrowRight, RotateCw, Volume2, VolumeX, X } from "lucide-react";
 import CobrowserTabIcon from "./CobrowserTabIcon.jsx";
 
 export const DEFAULT_RELOAD_HINT = "刷新（⇧点击忽略缓存强制刷新）";
+export const TAB_DRAG_CLICK_SUPPRESS_MS = 200;
+
+const TAB_INTERACTIVE_DESCENDANT_SELECTOR = "button, a, input, select, textarea, [data-no-tab-toggle]";
+
+function isTabInteractiveDescendant(event) {
+  if (!event) return false;
+  const rawTarget = event.target;
+  const el = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+  if (!el || typeof el.closest !== "function") return false;
+  const interactive = el.closest(TAB_INTERACTIVE_DESCENDANT_SELECTOR);
+  return Boolean(interactive && interactive !== event.currentTarget);
+}
+
+/**
+ * Shared pure guard deciding whether a click on a browser tab should toggle
+ * the address bar row. Reusable across ordinary/private/standalone CoBrowser
+ * panes and auxiliary workspace windows.
+ */
+export function shouldToggleAddressBarOnTabClick({
+  isActive = false,
+  canToggle = true,
+  event = null,
+  dragSuppressed = false,
+} = {}) {
+  if (!isActive || !canToggle || dragSuppressed) return false;
+  if (event) {
+    if (event.defaultPrevented) return false;
+    if (typeof event.button === "number" && event.button !== 0) return false;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
+    if (isTabInteractiveDescendant(event)) return false;
+  }
+  return true;
+}
+
+/**
+ * Tracks an in-flight HTML5 tab drag and a brief post-dragend cooldown so
+ * drag/reorder/cancel gestures never accidentally toggle the address bar.
+ */
+export function createTabDragClickSuppressor({
+  cooldownMs = TAB_DRAG_CLICK_SUPPRESS_MS,
+  now = () => Date.now(),
+} = {}) {
+  let dragging = false;
+  let suppressUntil = 0;
+  return {
+    markDragStart() {
+      dragging = true;
+      suppressUntil = Number.POSITIVE_INFINITY;
+    },
+    markDragEnd() {
+      dragging = false;
+      suppressUntil = now() + cooldownMs;
+    },
+    reset() {
+      dragging = false;
+      suppressUntil = 0;
+    },
+    isSuppressed() {
+      return dragging || now() < suppressUntil;
+    },
+  };
+}
 
 /**
  * Shared CoBrowser tab chip used identically by BOTH main window (`CobrowserPane`)
@@ -32,6 +94,8 @@ export function CobrowserTabItem({
   closeTitle = "关闭标签页",
   closeAriaLabel = "关闭标签页",
   onClick = null,
+  onActiveClick = null,
+  canToggleActiveClick = true,
   onClose = null,
   onContextMenu = null,
   onDragStart = null,
@@ -40,6 +104,52 @@ export function CobrowserTabItem({
   onDragEnd = null,
   dataAttributes = null,
 }) {
+  const dragSuppressorRef = useRef(null);
+  if (!dragSuppressorRef.current) {
+    dragSuppressorRef.current = createTabDragClickSuppressor();
+  }
+
+  const hasActiveClick = typeof onActiveClick === "function";
+
+  const handleDragStart =
+    onDragStart || hasActiveClick
+      ? (e) => {
+          dragSuppressorRef.current.markDragStart();
+          onDragStart?.(e);
+        }
+      : undefined;
+
+  const handleDragEnd =
+    onDragEnd || hasActiveClick
+      ? (e) => {
+          dragSuppressorRef.current.markDragEnd();
+          onDragEnd?.(e);
+        }
+      : undefined;
+
+  const handleClick = hasActiveClick
+    ? (e) => {
+        const dragSuppressed = Boolean(dragging) || dragSuppressorRef.current.isSuppressed();
+        if (dragSuppressed) return;
+        if (isTabInteractiveDescendant(e)) return;
+        if (e && typeof e.button === "number" && e.button !== 0) return;
+        if (active && canToggleActiveClick) {
+          if (
+            shouldToggleAddressBarOnTabClick({
+              isActive: true,
+              canToggle: true,
+              event: e,
+              dragSuppressed: false,
+            })
+          ) {
+            onActiveClick(e);
+          }
+          return;
+        }
+        onClick?.(e);
+      }
+    : onClick || undefined;
+
   const cls = [
     "browser-tab",
     active ? "is-active" : "",
@@ -57,11 +167,11 @@ export function CobrowserTabItem({
       aria-selected={role === "tab" ? Boolean(active) : undefined}
       style={style}
       draggable={draggable}
-      onDragStart={onDragStart || undefined}
+      onDragStart={handleDragStart}
       onDragOver={onDragOver || undefined}
       onDrop={onDrop || undefined}
-      onDragEnd={onDragEnd || undefined}
-      onClick={onClick || undefined}
+      onDragEnd={handleDragEnd}
+      onClick={handleClick}
       onContextMenu={onContextMenu || undefined}
       title={title || undefined}
       {...(dataAttributes || {})}
