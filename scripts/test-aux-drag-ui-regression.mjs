@@ -276,6 +276,7 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
   const { acquireBrowserOcclusion } = occMod.exports;
 
   const filterMod = await import("../src/components/auxTabDisplayFilter.mjs");
+  const ptrDragMod = await import("../src/lib/cobrowserPointerTabDrag.mjs");
   const paneCompiled = compileCjs("src/components/StandaloneCobrowserPane.jsx");
   const paneMod = { exports: {} };
   const DummyIcon = () => null;
@@ -288,6 +289,7 @@ test("StandaloneCobrowserPane yields native WebContentsView when browser occlusi
       if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("browserOcclusionRegistry.js")) return occMod.exports;
       if (id.endsWith("auxTabDisplayFilter.mjs")) return filterMod;
+      if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragMod;
       if (id.endsWith(".css")) return {};
       return require(id);
     },
@@ -460,6 +462,13 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
     auxBridgeMod.exports,
   );
 
+  const ptrDragMod = await import("../src/lib/cobrowserPointerTabDrag.mjs");
+  const tabDragSessionMod = { exports: {} };
+  new Function("require", "module", "exports", compileCjs("src/flops-chat-ui/tabDragSession.js"))(
+    (id) => require(id),
+    tabDragSessionMod,
+    tabDragSessionMod.exports,
+  );
   const auxRootMod = { exports: {} };
   new Function("require", "module", "exports", compileCjs("src/components/AuxWorkspaceWindowRoot.jsx"))(
     (id) => {
@@ -470,6 +479,8 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
       if (id.endsWith("ExternalReferenceCard.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("cobrowserShowDocBridge.js")) return auxBridgeMod.exports;
+      if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragMod;
+      if (id.endsWith("tabDragSession.js")) return tabDragSessionMod.exports;
       if (id.endsWith(".css")) return {};
       return require(id);
     },
@@ -910,6 +921,7 @@ test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remainin
 
   const abs = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/components/StandaloneCobrowserPane.jsx");
   const filterMod = await import("../src/components/auxTabDisplayFilter.mjs");
+  const ptrDragMod = await import("../src/lib/cobrowserPointerTabDrag.mjs");
   const code = babel.transformSync(fs.readFileSync(abs, "utf8"), {
     filename: abs,
     presets: ["@babel/preset-react"],
@@ -926,6 +938,7 @@ test("StandaloneCobrowserPane hides aux-hosted tabs in DOM, switches to remainin
       if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("browserOcclusionRegistry.js")) return { useIsBrowserOccluded: () => false };
       if (id.endsWith("auxTabDisplayFilter.mjs")) return filterMod;
+      if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragMod;
       return require(id);
     },
     mod,
@@ -5598,6 +5611,13 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
     sharedChromeMod,
     sharedChromeMod.exports,
   );
+  const ptrDragModB1 = await import("../src/lib/cobrowserPointerTabDrag.mjs");
+  const tabDragSessionModB1 = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/tabDragSession.js"))(
+    (id) => require(id),
+    tabDragSessionModB1,
+    tabDragSessionModB1.exports,
+  );
   const auxRootMod = { exports: {} };
   new Function("require", "module", "exports", compileFile("src/components/AuxWorkspaceWindowRoot.jsx"))(
     (id) => {
@@ -5608,6 +5628,8 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
       if (id.endsWith("ExternalReferenceCard.jsx")) return { __esModule: true, default: StubComp };
       if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: StubComp };
       if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+      if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragModB1;
+      if (id.endsWith("tabDragSession.js")) return tabDragSessionModB1.exports;
       if (id.endsWith(".css")) return {};
       return require(id);
     },
@@ -7458,6 +7480,7 @@ test("REAL CobrowserPane: never prematurely collapses during remote shared-tab o
     if (id.includes("CocoderPorts")) return { CocoderPortIndicator: StubComp, openPortForwardDialog: noop };
     if (id.includes("flops-chat-ui")) return { TAB_DRAG_MIMES: { BROWSER: "application/x-flops-browser-tab" }, applyTabReorder: (x) => x, computeTabReorderSlot: () => null, tabDragSession: { startSession: () => 1, endSession: noop, cancelSession: noop, setReorderTarget: noop, getVisibleReorderTarget: () => null, commitReorder: noop } };
     if (id.includes("cobrowserAuxDragGuard")) return { createCobrowserAuxDragGuard: () => ({ start: () => 1, markTabSessionEnded: noop, finishOnDragEnd: async () => ({ action: "noop" }), cancelCurrent: noop }) };
+    if (id.includes("cobrowserPointerTabDrag")) return loadRealModule("src/lib/cobrowserPointerTabDrag.mjs", () => ({}));
     if (id.includes("useBrowserTabEdgeFade")) return { __esModule: true, default: noop };
     return { __esModule: true, default: StubComp };
   });

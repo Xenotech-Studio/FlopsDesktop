@@ -7748,127 +7748,6 @@ function ChatConversationPanel({
     [insertConversationRef, insertRefIntoComposer, insertReadyRef, insertCocoderFileRef],
   );
 
-  // Full chat-area webpage tab drop surface (not limited to composer input box):
-  // publishes active `.chat-body-main` bounds to main process so pointer-driven
-  // webpage drags collapse the floating preview anywhere over the conversation
-  // content area, show restrained ref feedback, and drop into this conversation's
-  // composer without auto-sending or mutating webpage ownership.
-  const [webTabChatRefHover, setWebTabChatRefHover] = useState(null); // { title, url, overComposer }
-  const chatSurfaceOwnerRef = useRef({});
-  const handleDropTabRefRef = useRef(handleDropTabRef);
-  handleDropTabRefRef.current = handleDropTabRef;
-
-  const isChatDropSurfaceLiveNow = useCallback(() => {
-    const hostEl = chatBodyMainRef.current;
-    const rect = serializeClientRect(hostEl);
-    return Boolean(
-      isActiveRef.current &&
-      surfaceVisibleRef.current &&
-      !conversationDeletedForShowDocRef.current &&
-      composerAccessRef.current?.act &&
-      rect &&
-      !isChatSurfaceDomBlocked(hostEl),
-    );
-  }, []);
-
-  useEffect(() => {
-    const cid = String(panelId || "").trim();
-    if (!cid || showWelcomeChrome || conversationDeleted) return undefined;
-    return registerChatDropSurface(cid, {
-      isActive: isChatDropSurfaceLiveNow,
-      commitRefDrop: (refDesc, clientPoint) => {
-        if (!isChatDropSurfaceLiveNow()) return false;
-        if (composerRef.current?.commitPointerTabDrop) {
-          return Boolean(composerRef.current.commitPointerTabDrop(refDesc, clientPoint));
-        }
-        handleDropTabRefRef.current?.(refDesc);
-        return true;
-      },
-    });
-  }, [panelId, showWelcomeChrome, conversationDeleted, isChatDropSurfaceLiveNow]);
-
-  useEffect(() => {
-    const auxApi = coreApi?.auxWorkspace;
-    const owner = chatSurfaceOwnerRef.current;
-    const cid = String(panelId || "").trim();
-    const eligibleSurface = Boolean(isActive && surfaceVisible && cid && !showWelcomeChrome && !conversationDeleted);
-    if (!auxApi || !eligibleSurface) {
-      publishMainChatDropSurface(auxApi, owner, null);
-      setWebTabChatRefHover(null);
-      composerRef.current?.clearPointerTabDropCaret?.();
-      return undefined;
-    }
-
-    const pushBounds = () => {
-      const hostEl = chatBodyMainRef.current;
-      const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
-      const domBlocked = isChatSurfaceDomBlocked(hostEl);
-      const rect = serializeClientRect(hostEl);
-      if (!rect || !docVisible || domBlocked) {
-        publishMainChatDropSurface(auxApi, owner, null);
-        setWebTabChatRefHover((prev) => (prev ? null : prev));
-        composerRef.current?.clearPointerTabDropCaret?.();
-        return;
-      }
-      publishMainChatDropSurface(auxApi, owner, {
-        conversationId: cid,
-        canAcceptRef: Boolean(composerAccessRef.current?.act),
-        docVisible,
-        rect,
-      });
-    };
-
-    pushBounds();
-    const rafId = requestAnimationFrame(pushBounds);
-    const el = chatBodyMainRef.current;
-    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(pushBounds) : null;
-    if (ro && el) ro.observe(el);
-    const unobserveModals = observeChatDropBlockingOverlays(el, pushBounds);
-    window.addEventListener("resize", pushBounds);
-    document.addEventListener("visibilitychange", pushBounds);
-    return () => {
-      cancelAnimationFrame(rafId);
-      ro?.disconnect();
-      unobserveModals?.();
-      window.removeEventListener("resize", pushBounds);
-      document.removeEventListener("visibilitychange", pushBounds);
-      publishMainChatDropSurface(auxApi, owner, null);
-    };
-  }, [coreApi, isActive, surfaceVisible, panelId, showWelcomeChrome, conversationDeleted, composerCanAct, leftPaneLayoutActive]);
-
-  useEffect(() => {
-    const auxApi = coreApi?.auxWorkspace;
-    if (!auxApi || typeof auxApi.onPtrDragFeedback !== "function") return undefined;
-    const cid = String(panelId || "").trim();
-    return auxApi.onPtrDragFeedback((payload) => {
-      const matchesHere = Boolean(
-        cid &&
-        isChatDropSurfaceLiveNow() &&
-        payload &&
-        payload.active &&
-        payload.phase === "chat-ref" &&
-        payload.targetConversationId === cid,
-      );
-      if (!matchesHere) {
-        setWebTabChatRefHover((prev) => (prev ? null : prev));
-        composerRef.current?.clearPointerTabDropCaret?.();
-        return;
-      }
-      const cp = payload.clientPoint;
-      const overComposer = Boolean(
-        cp &&
-        composerRef.current?.updatePointerTabDropCaret?.(cp.x, cp.y),
-      );
-      setWebTabChatRefHover((prev) => {
-        const nextTitle = String(payload.title || payload.url || "网页标签页");
-        const nextUrl = String(payload.url || "");
-        if (prev && prev.title === nextTitle && prev.url === nextUrl && prev.overComposer === overComposer) {
-          return prev;
-        }
-        return { title: nextTitle, url: nextUrl, overComposer };
-      });
-    });
-  }, [coreApi, panelId, isChatDropSurfaceLiveNow]);
   const onComposerPasteText = useCallback(
     (text) => {
       if (pasteConversationReference(text)) return true;
@@ -12016,6 +11895,127 @@ function ChatConversationPanel({
     !assignedCidRef.current &&
     messages.length === 0 &&
     !loading;
+
+  // Full chat-area webpage tab drop surface (not limited to composer input box):
+  // placed AFTER `leftPaneLayoutActive` and `showWelcomeChrome` declarations to avoid TDZ
+  // ReferenceErrors when React synchronously evaluates hook dependency arrays during render.
+  const [webTabChatRefHover, setWebTabChatRefHover] = useState(null); // { title, url, overComposer }
+  const chatSurfaceOwnerRef = useRef({});
+  const handleDropTabRefRef = useRef(handleDropTabRef);
+  handleDropTabRefRef.current = handleDropTabRef;
+
+  const isChatDropSurfaceLiveNow = useCallback(() => {
+    const hostEl = chatBodyMainRef.current;
+    const rect = serializeClientRect(hostEl);
+    return Boolean(
+      isActiveRef.current &&
+      surfaceVisibleRef.current &&
+      !conversationDeletedForShowDocRef.current &&
+      composerAccessRef.current?.act &&
+      rect &&
+      !isChatSurfaceDomBlocked(hostEl),
+    );
+  }, []);
+
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid || showWelcomeChrome || conversationDeleted) return undefined;
+    return registerChatDropSurface(cid, {
+      isActive: isChatDropSurfaceLiveNow,
+      commitRefDrop: (refDesc, clientPoint) => {
+        if (!isChatDropSurfaceLiveNow()) return false;
+        if (composerRef.current?.commitPointerTabDrop) {
+          return Boolean(composerRef.current.commitPointerTabDrop(refDesc, clientPoint));
+        }
+        handleDropTabRefRef.current?.(refDesc);
+        return true;
+      },
+    });
+  }, [panelId, showWelcomeChrome, conversationDeleted, isChatDropSurfaceLiveNow]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    const owner = chatSurfaceOwnerRef.current;
+    const cid = String(panelId || "").trim();
+    const eligibleSurface = Boolean(isActive && surfaceVisible && cid && !showWelcomeChrome && !conversationDeleted);
+    if (!auxApi || !eligibleSurface) {
+      publishMainChatDropSurface(auxApi, owner, null);
+      setWebTabChatRefHover(null);
+      composerRef.current?.clearPointerTabDropCaret?.();
+      return undefined;
+    }
+
+    const pushBounds = () => {
+      const hostEl = chatBodyMainRef.current;
+      const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
+      const domBlocked = isChatSurfaceDomBlocked(hostEl);
+      const rect = serializeClientRect(hostEl);
+      if (!rect || !docVisible || domBlocked) {
+        publishMainChatDropSurface(auxApi, owner, null);
+        setWebTabChatRefHover((prev) => (prev ? null : prev));
+        composerRef.current?.clearPointerTabDropCaret?.();
+        return;
+      }
+      publishMainChatDropSurface(auxApi, owner, {
+        conversationId: cid,
+        canAcceptRef: Boolean(composerAccessRef.current?.act),
+        docVisible,
+        rect,
+      });
+    };
+
+    pushBounds();
+    const rafId = requestAnimationFrame(pushBounds);
+    const el = chatBodyMainRef.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(pushBounds) : null;
+    if (ro && el) ro.observe(el);
+    const unobserveModals = observeChatDropBlockingOverlays(el, pushBounds);
+    window.addEventListener("resize", pushBounds);
+    document.addEventListener("visibilitychange", pushBounds);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      unobserveModals?.();
+      window.removeEventListener("resize", pushBounds);
+      document.removeEventListener("visibilitychange", pushBounds);
+      publishMainChatDropSurface(auxApi, owner, null);
+    };
+  }, [coreApi, isActive, surfaceVisible, panelId, showWelcomeChrome, conversationDeleted, composerCanAct, leftPaneLayoutActive]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.onPtrDragFeedback !== "function") return undefined;
+    const cid = String(panelId || "").trim();
+    return auxApi.onPtrDragFeedback((payload) => {
+      const matchesHere = Boolean(
+        cid &&
+        isChatDropSurfaceLiveNow() &&
+        payload &&
+        payload.active &&
+        payload.phase === "chat-ref" &&
+        payload.targetConversationId === cid,
+      );
+      if (!matchesHere) {
+        setWebTabChatRefHover((prev) => (prev ? null : prev));
+        composerRef.current?.clearPointerTabDropCaret?.();
+        return;
+      }
+      const cp = payload.clientPoint;
+      const overComposer = Boolean(
+        cp &&
+        composerRef.current?.updatePointerTabDropCaret?.(cp.x, cp.y),
+      );
+      setWebTabChatRefHover((prev) => {
+        const nextTitle = String(payload.title || payload.url || "网页标签页");
+        const nextUrl = String(payload.url || "");
+        if (prev && prev.title === nextTitle && prev.url === nextUrl && prev.overComposer === overComposer) {
+          return prev;
+        }
+        return { title: nextTitle, url: nextUrl, overComposer };
+      });
+    });
+  }, [coreApi, panelId, isChatDropSurfaceLiveNow]);
+
   const welcomeAgentCount = Array.isArray(welcomeAgentPickerOptions) ? welcomeAgentPickerOptions.length : 0;
 
   const runWelcomeAgentTabWiggle = useCallback(() => {
