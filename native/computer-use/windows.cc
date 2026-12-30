@@ -577,21 +577,20 @@ bool IsOwnClickThroughOverlayWindow(HWND hwnd) {
   return false;
 }
 
-PointerHitResult HitTestPointerWindowAtPoint(LONG px, LONG py, uint64_t excludeHwnd = 0) {
+PointerHitResult HitTestPointerWindowAtPoint(LONG px, LONG py) {
   PointerHitResult out;
   POINT pt{px, py};
   HWND hwnd = WindowFromPoint(pt);
   if (hwnd) {
     HWND root = GetAncestor(hwnd, GA_ROOT);
     HWND target = root ? root : hwnd;
-    const uint64_t targetVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
-    if (target && (excludeHwnd == 0 || targetVal != excludeHwnd) && !IsOwnClickThroughOverlayWindow(target)) {
+    if (target && !IsOwnClickThroughOverlayWindow(target)) {
       DWORD pid = 0;
       GetWindowThreadProcessId(target, &pid);
       if (pid != 0) {
         out.valid = true;
         out.pid = pid;
-        out.windowId = targetVal;
+        out.windowId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
         return out;
       }
       out.ambiguous = true;
@@ -599,21 +598,17 @@ PointerHitResult HitTestPointerWindowAtPoint(LONG px, LONG py, uint64_t excludeH
     }
   }
 
-  // Fallback Z-order walk when WindowFromPoint hit our own click-through fullscreen border/cursor overlay
-  // or the caller-specified transient drag-preview window:
+  // Fallback Z-order walk when WindowFromPoint hit our own click-through fullscreen border/cursor overlay:
   // skips ONLY invisible/iconic/cloaked windows and verified own click-through overlays (never normal own windows!).
   struct ZWalkCtx {
     POINT pt;
-    uint64_t excludeHwnd;
     PointerHitResult result;
-  } ctx{pt, excludeHwnd, out};
+  } ctx{pt, out};
 
   EnumWindows(
       [](HWND h, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<ZWalkCtx*>(lp);
         if (!IsWindowVisible(h) || IsIconic(h) || IsWindowDwmCloaked(h)) return TRUE;
-        const uint64_t hval = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
-        if (c->excludeHwnd != 0 && hval == c->excludeHwnd) return TRUE;
         RECT rc{};
         if (!GetWindowRect(h, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
         if (!PtInRect(&rc, c->pt)) return TRUE;
@@ -626,7 +621,7 @@ PointerHitResult HitTestPointerWindowAtPoint(LONG px, LONG py, uint64_t excludeH
         }
         c->result.valid = true;
         c->result.pid = pid;
-        c->result.windowId = hval;
+        c->result.windowId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
         return FALSE;
       },
       reinterpret_cast<LPARAM>(&ctx));
@@ -2971,30 +2966,6 @@ std::string QueryPointerTargetWindowJson() {
   return oss.str();
 }
 
-std::string HandleHitTestPointCommand(const std::vector<std::string>& cmdArgs) {
-  if (!IsInputDesktopAccessible()) {
-    return "{\"ok\":true,\"pointerWindow\":{\"valid\":false,\"ambiguous\":true,\"pid\":0,\"window_id\":0}}";
-  }
-  int px = 0;
-  int py = 0;
-  if (cmdArgs.size() < 3 || !ParseStrictInt(cmdArgs[1], &px) || !ParseStrictInt(cmdArgs[2], &py)) {
-    return MakeErrorJson("invalid_arguments", "hit-test-point requires <px> <py> [excludeHwnd]");
-  }
-  uint64_t excludeHwnd = 0;
-  if (cmdArgs.size() >= 4 && !cmdArgs[3].empty() && cmdArgs[3] != "0") {
-    if (!ParseStrictUInt64(cmdArgs[3], &excludeHwnd)) {
-      return MakeErrorJson("invalid_arguments", "hit-test-point invalid excludeHwnd");
-    }
-  }
-  const PointerHitResult hit = HitTestPointerWindowAtPoint(static_cast<LONG>(px), static_cast<LONG>(py), excludeHwnd);
-  std::ostringstream oss;
-  oss << "{\"ok\":true,\"pointerWindow\":{\"valid\":" << ((hit.valid && !hit.ambiguous) ? "true" : "false")
-      << ",\"ambiguous\":" << (hit.ambiguous ? "true" : "false")
-      << ",\"pid\":" << hit.pid
-      << ",\"window_id\":" << hit.windowId << "}}";
-  return oss.str();
-}
-
 std::string HandleSetOverlayHwndsCommand(const std::vector<std::string>& cmdArgs) {
   OverlayHwndRegistry* reg = GetOverlayHwndRegistry();
   DWORD hostPid = 0;
@@ -3189,9 +3160,6 @@ std::string ExecuteCommandArgs(
   if (cmd == "foreground") {
     const ForegroundWindowInfo fg = IsInputDesktopAccessible() ? QueryForegroundWindow() : ForegroundWindowInfo{};
     return "{\"ok\":true,\"foregroundWindow\":" + ForegroundWindowJson(fg) + "}";
-  }
-  if (cmd == "hit-test-point") {
-    return HandleHitTestPointCommand(args);
   }
   if (cmd == "cancel") {
     {
@@ -3957,11 +3925,6 @@ int RunDaemonMode() {
 
     if (cmd == "pointer-window") {
       EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + QueryPointerTargetWindowJson() + "}");
-      continue;
-    }
-
-    if (cmd == "hit-test-point") {
-      EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":" + HandleHitTestPointCommand(cmdArgs) + "}");
       continue;
     }
 

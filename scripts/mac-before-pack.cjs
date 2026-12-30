@@ -13,6 +13,7 @@ module.exports = function beforePack(context) {
     const winArch = typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch];
     require('./build-windows-system-volume.cjs').buildWindowsSystemVolume(winArch);
     require('./build-windows-computer-use.cjs').buildWindowsComputerUse(winArch);
+    require('./build-windows-window-hit-test.cjs').buildWindowsWindowHitTest(winArch);
   }
   if (context.electronPlatformName === 'darwin') require('./build-voice-capture.cjs').buildVoiceCapture();
   if (context.electronPlatformName === 'darwin') {
@@ -21,5 +22,6 @@ module.exports = function beforePack(context) {
     require('./build-system-volume.cjs').buildSystemVolume(arch);
     require('./build-mac-workspace-keys.cjs').buildMacWorkspaceKeys(arch);
     require('./build-computer-use.cjs').buildComputerUse(arch);
+    require('./build-window-hit-test.cjs').buildWindowHitTest(arch);
   }
 };

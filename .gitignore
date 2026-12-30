@@ -78,3 +78,4 @@ htmlcov/
 native/system-volume/bin/
 native/mac-workspace-keys/bin/
 native/computer-use/bin/
+native/window-hit-test/bin/

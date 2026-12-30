@@ -4,8 +4,8 @@
  * `MiniSlateComposer`, `createCobrowserPointerTabDragController`, `chatDropSurfaceRegistry`
  * + `observeChatDropBlockingOverlays`) across REAL `ipcRenderer.invoke` -> `ipcMain.handle`
  * IPC channels, REAL `BrowserWindow` preview & aux windows, REAL `bridge/aux-workspace-window.js`
- * static fallback shell, REAL macOS `createAuxWindowOcclusionChecker` (`computer_use.node`),
- * and REAL `WebContentsView` live pages!
+ * static fallback shell, REAL macOS `createAuxWindowOcclusionChecker` (`window_hit_test.node`,
+ * zero-hook & zero Computer Use dependency), and REAL `WebContentsView` live pages!
  *
  * Scope honesty:
  * - Main window runs a minimal `MainHarness` shell (NOT full authenticated `App.jsx` / `ChatTab` /
@@ -808,7 +808,8 @@ app.whenReady().then(async () => {
     await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dAfterModal.dragId)}, "test")`);
     assert.equal((await mainWin.webContents.executeJavaScript("window.__harness.getInsertedRefs()")).length, refsBeforeModal);
 
-    // SCENARIO 12: Real production OS occlusion wiring & real macOS CGWindowNumber extraction inside Electron!
+    // SCENARIO 12: Real production OS occlusion wiring & real macOS window_hit_test.node Z-order verification
+    // against REAL overlapping Electron BrowserWindows (zero mocks, zero Computer Use / getStatus)!
     const { createAuxWindowOcclusionChecker, extractNativeWindowId } = require(path.join(ROOT, "main", "auxWindowOcclusion"));
     const mainNativeId = extractNativeWindowId(mainWin, process.platform);
     assert.ok(mainNativeId > 0, `real Electron BrowserWindow exposes positive OS window id (${mainNativeId})`);
@@ -820,14 +821,41 @@ app.whenReady().then(async () => {
       getMainWindow: () => mainWin,
       appRoot: ROOT,
     });
-    assert.equal(prodWiringMgr.hasProductionOcclusionChecker(), true, "production configure() wires real OS occlusion checker automatically");
+    assert.equal(prodWiringMgr.hasProductionOcclusionChecker(), true, "production configure() wires dedicated zero-hook OS occlusion checker");
     if (process.platform === "darwin") {
+      // Create two small unfocusable overlapping test windows to verify real CoreGraphics Z-order & excludeWindowIds!
+      const zWinBottom = new NonIntrusiveAuxWindow({ x: 80, y: 80, width: 220, height: 180, show: false, frame: false });
+      const zWinTop = new NonIntrusiveAuxWindow({ x: 80, y: 80, width: 220, height: 180, show: false, frame: false });
+      zWinBottom.showInactive();
+      zWinTop.showInactive();
+      await wait(120);
+      const probePt = { x: 160, y: 150 };
       const macOcc = createAuxWindowOcclusionChecker({ appRoot: ROOT, platform: "darwin", screen });
+      // Warm once, then verify hot latency < 10ms!
+      const rTop = macOcc.evaluateOcclusion(probePt, zWinTop, "aux-top");
       const t0 = performance.now();
-      const occRes = macOcc.evaluateOcclusion(screen.getCursorScreenPoint(), mainWin, "main");
+      const rBottom = macOcc.evaluateOcclusion(probePt, zWinBottom, "aux-bottom");
       const dt = performance.now() - t0;
-      assert.equal(occRes.authoritative, true, `real macOS computer_use.node hit-test is authoritative (${occRes.reason}, ${dt.toFixed(2)}ms)`);
+      assert.equal(rTop.authoritative, true, `real macOS window_hit_test.node is authoritative (${rTop.reason})`);
+      assert.equal(rBottom.authoritative, true);
+      assert.equal(rBottom.occluded, true, "bottom window occluded by overlapping top window");
+      assert.ok(dt < 10, `real macOS window_hit_test.node hot latency (${dt.toFixed(2)}ms) < 10ms`);
+      // Excluding zWinTop (simulating click-through preview exclusion) sees straight through to zWinBottom
+      // whenever zWinTop itself was the unobstructed topmost window at probePt!
+      if (rTop.occluded === false) {
+        const macOccExcl = createAuxWindowOcclusionChecker({
+          appRoot: ROOT,
+          platform: "darwin",
+          screen,
+          getPreviewWindow: () => zWinTop,
+        });
+        const rSeeThrough = macOccExcl.evaluateOcclusion(probePt, zWinBottom, "aux-bottom");
+        assert.equal(rSeeThrough.occluded, false, "excluding preview CGWindowNumber sees through to target window underneath");
+        macOccExcl.destroy();
+      }
       macOcc.destroy();
+      zWinTop.destroy();
+      zWinBottom.destroy();
     }
     prodWiringMgr.destroyAll();
 

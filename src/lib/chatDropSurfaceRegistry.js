@@ -28,6 +28,12 @@ export function isChatSurfaceDomBlocked(hostEl) {
   if (!hostEl || hostEl.isConnected === false) return true;
   try {
     if (hostEl.closest?.("[inert]") || hostEl.closest?.('[aria-hidden="true"]')) return true;
+    if (typeof document !== "undefined") {
+      const tabOverlays = document.querySelectorAll('.chat-tab-overlay:not([aria-hidden="true"])');
+      for (const ov of tabOverlays) {
+        if (typeof ov.getClientRects === "function" && ov.getClientRects().length > 0) return true;
+      }
+    }
   } catch (_e) {}
   return Boolean(hasVisibleBlockingModal());
 }

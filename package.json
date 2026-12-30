@@ -5,12 +5,13 @@
   "license": "MIT",
   "scripts": {
     "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
-    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs && node scripts/build-mac-workspace-keys.cjs && node scripts/build-computer-use.cjs",
+    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs && node scripts/build-mac-workspace-keys.cjs && node scripts/build-computer-use.cjs && node scripts/build-window-hit-test.cjs",
     "start": "webpack serve --config config/webpack.config.js --mode development",
-    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs && node scripts/build-mac-workspace-keys.cjs && node scripts/build-computer-use.cjs",
+    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs && node scripts/build-mac-workspace-keys.cjs && node scripts/build-computer-use.cjs && node scripts/build-window-hit-test.cjs",
     "build:native-scroll": "node scripts/build-native-scroll.cjs",
     "build:mac-workspace-keys": "node scripts/build-mac-workspace-keys.cjs",
     "build:computer-use": "node scripts/build-computer-use.cjs",
+    "build:window-hit-test": "node scripts/build-window-hit-test.cjs",
     "electron": "electron .",
     "fuse:dev": "node scripts/fuse-dev.cjs",
     "predev": "node scripts/check-dev-idle.cjs",
@@ -91,7 +92,7 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
-    "asarUnpack": ["native/scroll/bin/**/*.node", "native/system-volume/bin/**/*.node", "native/mac-workspace-keys/bin/**/*.node", "native/computer-use/bin/**/*.node"],
+    "asarUnpack": ["native/scroll/bin/**/*.node", "native/system-volume/bin/**/*.node", "native/mac-workspace-keys/bin/**/*.node", "native/computer-use/bin/**/*.node", "native/window-hit-test/bin/**/*.node"],
     "beforePack": "scripts/mac-before-pack.cjs",
     "afterPack": "scripts/verify-packed-runtime.cjs",
     "afterSign": "scripts/mac-notarization.cjs",
@@ -118,6 +119,7 @@
       "native/system-volume/bin/**/*.node",
       "native/mac-workspace-keys/bin/**/*.node",
       "native/computer-use/bin/**/*.node",
+      "native/window-hit-test/bin/**/*.node",
       "assets/**/*",
       "bridge/**/*",
       "dist/**/*",
@@ -180,7 +182,8 @@
       "executableName": "FlopsDesktop",
       "extraResources": [
         { "from": "native/system-volume/bin/x64/system-volume.exe", "to": "system-volume/system-volume.exe" },
-        { "from": "native/computer-use/bin/x64/computer-use.exe", "to": "computer-use/computer-use.exe" }
+        { "from": "native/computer-use/bin/x64/computer-use.exe", "to": "computer-use/computer-use.exe" },
+        { "from": "native/window-hit-test/bin/x64/window-hit-test.exe", "to": "window-hit-test/window-hit-test.exe" }
       ],
       "forceCodeSigning": false,
       "signAndEditExecutable": true,

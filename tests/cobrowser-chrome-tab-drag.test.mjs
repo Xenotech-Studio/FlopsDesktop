@@ -613,9 +613,9 @@ test("P1-2 / P1-3 / P2-5 / P2-6 / P2-7: IPC security, production fail-closed cur
   mgr.destroyAll();
 });
 
-test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Windows daemon protocol, 100% mainDocVisible)", async () => {
+test("P1-1: dedicated zero-hook OS occlusion (macOS window_hit_test.node <1ms, Windows zero-hook daemon, occlusion-unavailable protection, P3-1 late-move guard)", async () => {
   // 1. Production wiring: configuring AuxWorkspaceManager WITHOUT passing isPointOccludedByExternalApp
-  //    MUST automatically wire the real OS occlusion checker!
+  //    MUST automatically wire the dedicated zero-hook OS occlusion checker!
   const prodMgr = createAuxWorkspaceManager();
   prodMgr.configure({
     app: { isPackaged: false, on() {} },
@@ -628,70 +628,84 @@ test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Win
     getMainWindow: () => null,
     appRoot: ROOT,
   });
-  assert.equal(prodMgr.hasProductionOcclusionChecker(), true, "production configure() wires real OS occlusion checker by default");
+  assert.equal(prodMgr.hasProductionOcclusionChecker(), true, "production configure() wires dedicated zero-hook OS occlusion checker by default");
   prodMgr.destroyAll();
 
-  // 2. Real macOS native addon smoke test (on darwin with compiled computer_use.node)
+  // 2. Real macOS native addon smoke & latency check (dedicated window_hit_test.node, ZERO getStatus() / Computer Use!)
   if (process.platform === "darwin") {
     const realMacChecker = createAuxWindowOcclusionChecker({ appRoot: ROOT, platform: "darwin" });
     const fakeNonExistentTarget = { isDestroyed: () => false, getMediaSourceId: () => "window:999999999:0" };
-    const r = realMacChecker.evaluateOcclusion({ x: 100, y: 100 }, fakeNonExistentTarget, "main");
-    assert.equal(r.occluded, true, "real macOS CGWindowList never falsely claims a nonexistent window is on top");
-    assert.equal(r.authoritative, true, "real macOS computer_use.node executes live authoritative hit-test");
+    // Warm up once, then verify hot-path latency is well below a 16ms frame (no 52-64ms getStatus stall!)
+    const warm = realMacChecker.evaluateOcclusion({ x: 300, y: 300 }, fakeNonExistentTarget, "main");
+    assert.equal(warm.occluded, true, "real macOS window_hit_test.node never falsely claims a nonexistent window is on top");
+    assert.equal(warm.authoritative, true, "real macOS window_hit_test.node returns authoritative CGWindowList result");
+    const samples = [];
+    for (let i = 0; i < 6; i++) {
+      const t0 = performance.now();
+      const r = realMacChecker.evaluateOcclusion({ x: 300 + i * 20, y: 300 }, fakeNonExistentTarget, "main");
+      samples.push(performance.now() - t0);
+      assert.equal(r.authoritative, true);
+    }
+    const medianMs = [...samples].sort((a, b) => a - b)[Math.floor(samples.length / 2)];
+    assert.ok(medianMs < 10, `dedicated macOS hitTestPoint hot-path median (${medianMs.toFixed(2)}ms) must be < 10ms`);
     realMacChecker.destroy();
   }
 
-  // 3. macOS live fast path (monitorGen=0) + post-Computer-Use listWindows fallback (monitorGen>0, !monitorRunning)
+  // 3. macOS dedicated hitTestPoint semantics: exact coords, excludeWindowIds, layer>0 third-party floaters, session lock
   const ownPid = 4242;
-  let macStatus = { ok: true, monitorGen: 0, monitorRunning: false, sessionLocked: false, onConsole: true };
-  let macPtrHit = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: ownPid, window_id: 7001 } };
-  let macWindows = [
-    { window_id: 9001, pid: 8888, bounds: { x: 0, y: 0, width: 600, height: 600 } }, // external Safari on top
-    { window_id: 7001, pid: ownPid, bounds: { x: 0, y: 0, width: 1200, height: 800 } },
-  ];
-  let macFilteredSensitive = 0;
-
+  let macHitReply = { ok: true, valid: true, ambiguous: false, sessionLocked: false, onEmptyDesktop: false, pid: ownPid, windowId: 7001, layer: 0 };
+  const macCalls = [];
   const macChecker = createAuxWindowOcclusionChecker({
     platform: "darwin",
     ownPid,
     getPreviewWindow: () => ({ isDestroyed: () => false, getMediaSourceId: () => "window:7099:0" }),
     macosAddonOverride: {
-      getStatus: () => macStatus,
-      getPointerTargetWindow: () => macPtrHit,
-      listWindows: async () => ({ ok: true, filteredSensitiveCount: macFilteredSensitive, windows: macWindows }),
+      hitTestPoint: (x, y, excludeIds) => {
+        macCalls.push({ x, y, excludeIds });
+        return macHitReply;
+      },
     },
   });
   const targetMainBw = { isDestroyed: () => false, getMediaSourceId: () => "window:7001:0" };
   assert.equal(extractNativeWindowId(targetMainBw, "darwin"), 7001);
-  assert.equal(macChecker.needsAsyncFinalEvaluation(), false, "live macOS fast path is synchronous");
-  assert.deepEqual(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main"), {
+  assert.equal(macChecker.needsAsyncFinalEvaluation(), false, "macOS hitTestPoint is 100% synchronous (no async final wait)");
+  assert.deepEqual(macChecker.evaluateOcclusion({ x: 321, y: 456 }, targetMainBw, "main"), {
     occluded: false,
     authoritative: true,
     reason: "macos_target_window_on_top",
   });
-  macPtrHit = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: 9999, window_id: 1234 } };
-  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "external app pid marks occluded");
-  macPtrHit = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: ownPid, window_id: 7002 } };
-  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "other own window above target marks occluded");
-  macPtrHit = { ok: true, pointerWindow: { valid: false, ambiguous: true, pid: 0, window_id: 0 } };
-  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "ambiguous hit fails closed");
-  macStatus = { ok: true, monitorGen: 0, monitorRunning: false, sessionLocked: true, onConsole: false };
-  assert.equal(macChecker.evaluateOcclusion({ x: 300, y: 300 }, targetMainBw, "main").occluded, true, "locked session fails closed");
+  assert.deepEqual(macCalls.at(-1), { x: 321, y: 456, excludeIds: [7099] }, "passes exact cursor coords + preview CGWindowNumber");
 
-  // Post-Computer-Use fallback (monitorGen=2, monitorRunning=false) -> switches to listWindows Z-order snapshot
-  macStatus = { ok: true, monitorGen: 2, monitorRunning: false, sessionLocked: false, onConsole: true };
-  assert.equal(macChecker.needsAsyncFinalEvaluation(), true, "post-Computer-Use mode uses async Z-order snapshot");
-  assert.equal(macChecker.evaluateOcclusion({ x: 200, y: 200 }, targetMainBw, "main").occluded, true, "no snapshot yet -> fail closed");
-  await macChecker.prepareFinalEvaluation({ x: 200, y: 200 });
-  assert.equal(macChecker.evaluateOcclusion({ x: 200, y: 200 }, targetMainBw, "main").occluded, true, "external Safari above main at (200,200) -> occluded");
-  assert.equal(macChecker.evaluateOcclusion({ x: 800, y: 200 }, targetMainBw, "main").occluded, false, "unoccluded right side of main at (800,200) -> not occluded");
-  // Sensitive app filtered -> MUST fail closed!
-  macFilteredSensitive = 1;
-  await macChecker.prepareFinalEvaluation({ x: 800, y: 200 });
-  assert.equal(macChecker.evaluateOcclusion({ x: 800, y: 200 }, targetMainBw, "main").occluded, true, "filteredSensitiveCount > 0 fails closed");
+  // External app floating window (layer=3 Spotlight/PiP or layer=101 popup menu) -> authoritative occlusion!
+  macHitReply = { ok: true, valid: true, ambiguous: false, sessionLocked: false, onEmptyDesktop: false, pid: 9999, windowId: 1234, layer: 3 };
+  assert.deepEqual(macChecker.evaluateOcclusion({ x: 321, y: 456 }, targetMainBw, "main"), {
+    occluded: true,
+    authoritative: true,
+    reason: "macos_external_app_on_top",
+  });
+  // Another own Flops window above target -> occluded
+  macHitReply = { ok: true, valid: true, ambiguous: false, sessionLocked: false, onEmptyDesktop: false, pid: ownPid, windowId: 7002, layer: 0 };
+  assert.equal(macChecker.evaluateOcclusion({ x: 321, y: 456 }, targetMainBw, "main").occluded, true);
+  // Session locked -> authoritative occlusion
+  macHitReply = { ok: true, valid: false, ambiguous: true, sessionLocked: true, onEmptyDesktop: false, pid: 0, windowId: 0, layer: 0 };
+  assert.deepEqual(macChecker.evaluateOcclusion({ x: 321, y: 456 }, targetMainBw, "main"), {
+    occluded: true,
+    authoritative: true,
+    reason: "macos_session_locked",
+  });
+  // Ambiguous error -> non-authoritative (unavailable)
+  macHitReply = { ok: true, valid: false, ambiguous: true, sessionLocked: false, onEmptyDesktop: false, pid: 0, windowId: 0, layer: 0 };
+  assert.deepEqual(macChecker.evaluateOcclusion({ x: 321, y: 456 }, targetMainBw, "main"), {
+    occluded: true,
+    authoritative: false,
+    reason: "macos_hit_test_ambiguous",
+  });
   macChecker.destroy();
 
-  // 4. Windows daemon protocol (hit-test-point <px> <py> <excludeHwnd>) with DIP->physical conversion
+  // 4. Windows dedicated zero-hook window-hit-test.exe --daemon protocol:
+  //    (a) zorder-snapshot gives 0px flicker during rapid HiDPI cursor movement
+  //    (b) cold-start exact hit-test-point honors 400ms cold budget (never silently drops first cross-window release!)
+  //    (c) NEVER spawns computer-use.exe!
   const hwndBuf = Buffer.alloc(8);
   hwndBuf.writeBigUInt64LE(0x220044n, 0);
   const previewHwndBuf = Buffer.alloc(8);
@@ -700,9 +714,17 @@ test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Win
   const winPreviewBw = { isDestroyed: () => false, getNativeWindowHandle: () => previewHwndBuf };
   assert.equal(extractNativeWindowId(winTargetBw, "win32"), 0x220044);
 
-  let winNextReply = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: ownPid, window_id: 0x220044 } };
+  const spawnedPaths = [];
   const winCommandsReceived = [];
-  const fakeSpawn = () => {
+  let winReplyDelayMs = 110; // simulate cold helper startup > old 80ms timeout!
+  let winExactReply = { ok: true, valid: true, ambiguous: false, onEmptyDesktop: false, pid: ownPid, windowId: 0x220044 };
+  let winZOrderWindows = [
+    // External app covers left half (phys x=0..300), Flops target covers right half (phys x=0..1500)
+    { pid: 7777, windowId: 0x550000, x: 0, y: 0, width: 300, height: 900 },
+    { pid: ownPid, windowId: 0x220044, x: 0, y: 0, width: 1500, height: 900 },
+  ];
+  const fakeSpawn = (exePath) => {
+    spawnedPaths.push(exePath);
     const proc = new EventEmitter();
     proc.stdin = new PassThrough();
     proc.stdout = new PassThrough();
@@ -714,11 +736,20 @@ test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Win
         const parts = line.split("\t");
         winCommandsReceived.push(parts);
         const [reqId, cmd] = parts;
-        if (cmd === "hit-test-point") {
-          proc.stdout.write(`${JSON.stringify({ id: reqId, result: winNextReply })}\n`);
-        } else if (cmd === "shutdown") {
-          proc.emit("exit", 0);
-        }
+        const delay = winReplyDelayMs;
+        winReplyDelayMs = 0; // warm after first reply
+        const respond = () => {
+          if (proc.killed) return;
+          if (cmd === "zorder-snapshot") {
+            proc.stdout.write(`${JSON.stringify({ id: reqId, result: { ok: true, abiVersion: 1, windows: winZOrderWindows } })}\n`);
+          } else if (cmd === "hit-test-point") {
+            proc.stdout.write(`${JSON.stringify({ id: reqId, result: winExactReply })}\n`);
+          } else if (cmd === "shutdown") {
+            proc.emit("exit", 0);
+          }
+        };
+        if (delay > 0) setTimeout(respond, delay);
+        else respond();
       }
     });
     return proc;
@@ -728,37 +759,57 @@ test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Win
     ownPid,
     screen: { dipToScreenPoint: (p) => ({ x: Math.round(p.x * 1.5), y: Math.round(p.y * 1.5) }) },
     getPreviewWindow: () => winPreviewBw,
-    resolveWindowsHelper: () => ({ exists: true, path: "C:\\fake\\computer-use.exe" }),
+    resolveWindowsHelper: () => ({ exists: true, path: "C:\\fake\\window-hit-test.exe" }),
     spawnImpl: fakeSpawn,
   });
   assert.equal(winChecker.needsAsyncFinalEvaluation(), true);
-  await winChecker.prepareFinalEvaluation({ x: 200, y: 100 });
-  assert.equal(winCommandsReceived[0][1], "hit-test-point");
-  assert.equal(winCommandsReceived[0][2], "300", "DIP x=200 scaled by 1.5 -> physical 300");
-  assert.equal(winCommandsReceived[0][3], "150", "DIP y=100 scaled by 1.5 -> physical 150");
-  assert.equal(winCommandsReceived[0][4], String(0x990011), "passes preview HWND as excludeHwnd");
-  assert.equal(winChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main").occluded, false, "Windows target HWND on top -> not occluded");
-  winNextReply = { ok: true, pointerWindow: { valid: true, ambiguous: false, pid: 7777, window_id: 0x550000 } };
-  await winChecker.prepareFinalEvaluation({ x: 200, y: 100 });
-  assert.equal(winChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main").occluded, true, "Windows external app on top -> occluded");
+  // Cold start exact query with 110ms startup latency MUST succeed within 400ms cold budget!
+  await winChecker.prepareFinalEvaluation({ x: 400, y: 100 });
+  assert.equal(spawnedPaths[0], "C:\\fake\\window-hit-test.exe", "spawns dedicated zero-hook window-hit-test.exe (NEVER computer-use.exe)");
+  const hitCmd = winCommandsReceived.find((c) => c[1] === "hit-test-point");
+  assert.ok(hitCmd);
+  assert.equal(hitCmd[2], "600", "DIP x=400 scaled by 1.5 -> physical 600");
+  assert.equal(hitCmd[3], "150", "DIP y=100 scaled by 1.5 -> physical 150");
+  assert.equal(hitCmd[4], String(0x990011), "passes preview HWND in excludeCsv");
+  assert.equal(winChecker.evaluateOcclusion({ x: 400, y: 100 }, winTargetBw, "main").occluded, false, "cold-start exact query succeeds");
+
+  // Rapid movement across 200+ physical px with fresh zorder-snapshot has ZERO flicker!
+  winChecker.onDragStart();
+  await new Promise((r) => setTimeout(r, 20));
+  for (const dipX of [300, 420, 560, 700, 820]) {
+    const ev = winChecker.evaluateOcclusion({ x: dipX, y: 100 }, winTargetBw, "main");
+    assert.equal(ev.occluded, false, `rapid HiDPI move at DIP x=${dipX} stays smoothly unoccluded without 14px flicker`);
+    assert.equal(ev.authoritative, true);
+  }
+  // Moving onto left-half external app (DIP x=100 -> phys x=150 < 300) immediately detects occlusion!
+  assert.equal(winChecker.evaluateOcclusion({ x: 100, y: 100 }, winTargetBw, "main").occluded, true);
   winChecker.destroy();
 
-  // Windows missing helper -> strict fail-closed!
+  // Windows missing helper -> strict non-authoritative fail-closed!
   const winMissingChecker = createAuxWindowOcclusionChecker({
     platform: "win32",
     ownPid,
     resolveWindowsHelper: () => ({ exists: false, path: "" }),
   });
-  assert.equal(winMissingChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main").occluded, true, "missing Windows helper fails closed");
+  const missingRes = winMissingChecker.evaluateOcclusion({ x: 200, y: 100 }, winTargetBw, "main");
+  assert.equal(missingRes.occluded, true);
+  assert.equal(missingRes.authoritative, false);
   winMissingChecker.destroy();
 
   // 5. Integration in AuxWorkspaceManager:
   //    (a) 100% occluded mainWindow (docVisible=false) blocks CHAT_REF, TARGET_TAB_STRIP(main), AND 3b top-54px fallback!
   //    (b) Same-window partial occlusion by external app blocks main->main CHAT_REF!
-  //    (c) Degraded (non-authoritative) occlusion checker fails closed for cross-window aux->main, allows focused main->main!
+  //    (c) Unavailable occlusion query (authoritative=false): cross-window drop over Flops window does NOT write to
+  //        hidden chat AND does NOT silently create a surprise new aux window; cancels with explicit userMessage!
+  //        Meanwhile, dragging outside ALL Flops windows onto empty desktop still creates a new aux window normally!
+  //    (d) P3-1: late movePointerDrag while async endPointerDrag awaits prepareFinalEvaluation is ignored!
   let curPt = { x: 700, y: 200 };
   let evalResult = { occluded: false, authoritative: true, reason: "ok" };
   let mainFocused = true;
+  let asyncFinalDelay = false;
+  let resolveAsyncFinal = null;
+  let previewShowCount = 0;
+  let previewMoveCount = 0;
   const mockMain = {
     isDestroyed: () => false,
     isVisible: () => true,
@@ -800,9 +851,19 @@ test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Win
     getCursorScreenPoint: () => curPt,
     occlusionChecker: {
       evaluateOcclusion: () => evalResult,
-      needsAsyncFinalEvaluation: () => false,
+      needsAsyncFinalEvaluation: () => asyncFinalDelay,
+      prepareFinalEvaluation: () => new Promise((r) => { resolveAsyncFinal = r; }),
     },
-    dragPreview: { warm() {}, show() {}, updateSnapshot() {}, move() {}, hide() {}, destroy() {}, isVisible: () => false, getCurrentDragId: () => "" },
+    dragPreview: {
+      warm() {},
+      show() { previewShowCount += 1; },
+      updateSnapshot() {},
+      move() { previewMoveCount += 1; },
+      hide() {},
+      destroy() {},
+      isVisible: () => false,
+      getCurrentDragId: () => "",
+    },
     screen: {
       getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
       getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
@@ -828,40 +889,79 @@ test("P1-1: production OS occlusion checker (macOS live/post-CU/fail-closed, Win
   mgr.cancelPointerDrag(dSameOccl.dragId, "test");
 
   // (b) 100% occluded mainWindow (docVisible=false): aux drag over main tab strip AND top 54px chrome MUST NOT reclaim!
-  evalResult = { occluded: false, authoritative: true, reason: "ok" }; // even if checker hadn't tripped
+  evalResult = { occluded: false, authoritative: true, reason: "ok" };
   const det1 = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-1", ownerConversationId: "c1" });
   const det2 = mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "w-2", ownerConversationId: "c1", targetAuxWindowId: det1.auxWindowId });
   assert.equal(det2.ok, true);
   mgr.setDropSurfacesForTest({ windowId: "main", docVisible: false, chatArea: null });
   const d100 = mgr.startPointerDrag(det1.auxWindowId, { kind: "cobrowser", itemId: "w-1", ownerConversationId: "c1" });
-  curPt = { x: 100, y: 22 }; // right over main's tabStripRect & top 54px!
-  const mv100Strip = mgr.movePointerDrag(det1.auxWindowId, { dragId: d100.dragId });
-  assert.equal(mv100Strip.phase, DRAG_PHASES.DETACHED_PREVIEW, "100% occluded mainWindow NEVER hijacks drop via tabStripRect or top-54px fallback");
+  curPt = { x: 100, y: 22 };
+  assert.equal(mgr.movePointerDrag(det1.auxWindowId, { dragId: d100.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW);
   mgr.setDropSurfacesForTest({ windowId: "main", tabStripRect: null, docVisible: false });
-  const mv100Fallback = mgr.movePointerDrag(det1.auxWindowId, { dragId: d100.dragId });
-  assert.equal(mv100Fallback.phase, DRAG_PHASES.DETACHED_PREVIEW, "100% occluded mainWindow with closed CoBrowser NEVER triggers 3b reclaim");
+  assert.equal(mgr.movePointerDrag(det1.auxWindowId, { dragId: d100.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW);
   const end100 = mgr.endPointerDrag(det1.auxWindowId, { dragId: d100.dragId });
-  assert.equal(end100.action, "tear-off-new-aux", "dropping over third-party app covering hidden main cleanly creates new aux window");
+  assert.equal(end100.action, "tear-off-new-aux", "authoritatively hidden main allows tear-off over third-party app");
 
-  // (c) Degraded (non-authoritative) occlusion checker: cross-window fails closed, focused same-window works!
+  // (c) Unavailable occlusion query (authoritative=false):
+  //     - Cross-window over main cancels with explicit blocked userMessage (never writes hidden chat, never silently spawns aux!)
+  //     - Moving onto pure empty desktop outside ALL Flops windows still tears off cleanly!
+  //     - Focused same-window main->main still works!
   mgr.setDropSurfacesForTest({
     windowId: "main",
     docVisible: true,
     tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
     chatArea: { conversationId: "c1", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 650, height: 700 } },
   });
-  evalResult = { occluded: true, authoritative: false, reason: "native_unavailable" };
-  const dCrossDeg = mgr.startPointerDrag(det1.auxWindowId, { kind: "cobrowser", itemId: "w-2", ownerConversationId: "c1" });
-  curPt = { x: 700, y: 200 };
-  assert.equal(mgr.movePointerDrag(det1.auxWindowId, { dragId: dCrossDeg.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW, "degraded mode fails closed for cross-window chat drop");
-  mgr.cancelPointerDrag(dCrossDeg.dragId, "test");
+  evalResult = { occluded: true, authoritative: false, reason: "win32_helper_unavailable_or_cold" };
+  const auxCountBefore = mgr.getGlobalSnapshot().auxWindows.length;
+  const dCrossUnavail = mgr.startPointerDrag(det1.auxWindowId, { kind: "cobrowser", itemId: "w-2", ownerConversationId: "c1" });
+  curPt = { x: 700, y: 200 }; // inside main bounds
+  const mvUnavail = mgr.movePointerDrag(det1.auxWindowId, { dragId: dCrossUnavail.dragId });
+  assert.equal(mvUnavail.phase, DRAG_PHASES.INELIGIBLE_OUTSIDE, "unavailable occlusion query collapses preview over unverified cross-window target");
+  const endUnavail = mgr.endPointerDrag(det1.auxWindowId, { dragId: dCrossUnavail.dragId });
+  assert.equal(endUnavail.ok, false);
+  assert.equal(endUnavail.blocked, true);
+  assert.equal(endUnavail.reason, "occlusion_check_unavailable");
+  assert.ok(endUnavail.userMessage && endUnavail.userMessage.length > 0, "returns explicit user-facing explanation");
+  assert.equal(mgr.getGlobalSnapshot().auxWindows.length, auxCountBefore, "does NOT silently spawn a surprise aux window");
+  assert.equal(mgr.getGlobalSnapshot().placements["cobrowser:w-2"].hostWindowId, det1.auxWindowId, "preserves original tab in its source aux window");
 
+  // Moving to empty desktop outside ALL Flops windows (x=2100, y=500) still creates preview & tears off!
+  const dDesktop = mgr.startPointerDrag(det1.auxWindowId, { kind: "cobrowser", itemId: "w-2", ownerConversationId: "c1" });
+  curPt = { x: 2100, y: 500 };
+  assert.equal(mgr.movePointerDrag(det1.auxWindowId, { dragId: dDesktop.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW, "empty desktop outside Flops bounds still tears off even when occlusion helper unavailable");
+  mgr.cancelPointerDrag(dDesktop.dragId, "test");
+
+  // Focused same-window main->main still works in degraded mode; unfocused main blocks!
   const dSameDeg = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-3", ownerConversationId: "c1" });
+  curPt = { x: 700, y: 200 };
   mainFocused = true;
   assert.equal(mgr.movePointerDrag("main", { dragId: dSameDeg.dragId }).phase, DRAG_PHASES.CHAT_REF, "degraded mode preserves focused same-window main->main chat drop");
   mainFocused = false;
-  assert.equal(mgr.movePointerDrag("main", { dragId: dSameDeg.dragId }).phase, DRAG_PHASES.DETACHED_PREVIEW, "degraded mode fails closed when main is unfocused");
+  assert.equal(mgr.movePointerDrag("main", { dragId: dSameDeg.dragId }).phase, DRAG_PHASES.INELIGIBLE_OUTSIDE, "degraded mode blocks unfocused main");
   mgr.cancelPointerDrag(dSameDeg.dragId, "test");
+  mainFocused = true;
+
+  // (d) P3-1: Late movePointerDrag arriving while endPointerDrag awaits async prepareFinalEvaluation MUST be ignored!
+  asyncFinalDelay = true;
+  evalResult = { occluded: false, authoritative: true, reason: "ok" };
+  const dLate = mgr.startPointerDrag("main", { kind: "cobrowser", itemId: "w-3", ownerConversationId: "c1" });
+  curPt = { x: 2100, y: 500 };
+  mgr.movePointerDrag("main", { dragId: dLate.dragId });
+  const showsBeforeEnd = previewShowCount;
+  const movesBeforeEnd = previewMoveCount;
+  const endPromise = mgr.endPointerDrag("main", { dragId: dLate.dragId });
+  curPt = { x: 2200, y: 520 };
+  const lateMoveRes = mgr.movePointerDrag("main", { dragId: dLate.dragId });
+  assert.equal(lateMoveRes.ignored, true);
+  assert.equal(lateMoveRes.reason, "drag_ending");
+  assert.equal(previewShowCount, showsBeforeEnd, "late move during async end does not re-show preview");
+  assert.equal(previewMoveCount, movesBeforeEnd, "late move during async end does not move preview");
+  resolveAsyncFinal();
+  const lateEndRes = await endPromise;
+  assert.equal(lateEndRes.ok, true);
+  asyncFinalDelay = false;
+
   mgr.destroyAll();
 });
 
@@ -1162,6 +1262,23 @@ test("P2-2: real ProjectChatDock overlay propagation + dynamic aria-modal/inert 
       false,
       "commit-time check blocks drop under [inert] ancestor",
     );
+    wrapper.removeAttribute("inert");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(surfaceUpdates.at(-1)?.chatArea?.conversationId, "conv-modal-test", "removing [inert] restores mainChatSurface");
+
+    // Visible .chat-tab-overlay directly blocks isChatSurfaceDomBlocked (matching BLOCKING_OVERLAY_SELECTOR)!
+    const tabOverlay = dom.window.document.createElement("div");
+    tabOverlay.className = "chat-tab-overlay";
+    tabOverlay.getClientRects = () => [{ left: 0, top: 0, width: 1200, height: 800 }];
+    dom.window.document.body.appendChild(tabOverlay);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(surfaceUpdates.at(-1)?.chatArea, null, "visible .chat-tab-overlay dynamically clears mainChatSurface");
+    assert.equal(
+      dispatchPointerChatRefDrop({ targetConversationId: "conv-modal-test", refDescriptor: { kind: "browser_tab_full", windowId: "w3" } }),
+      false,
+      "commit-time check blocks drop while .chat-tab-overlay is visible",
+    );
+    tabOverlay.remove();
 
     unobs();
     unreg();

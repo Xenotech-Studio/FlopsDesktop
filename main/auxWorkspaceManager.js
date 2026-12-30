@@ -505,30 +505,36 @@ function createAuxWorkspaceManager() {
     return defaultOcclusionChecker;
   }
 
-  function isPointOccludedForPointerDrag(session, screenPoint, topHit, sourceTabStripRect) {
-    if (!topHit) return false;
+  function inspectOcclusionForPointerDrag(session, screenPoint, topHit, sourceTabStripRect) {
+    if (!topHit) return { occluded: false, unavailable: false, reason: "no_app_window" };
     const isCrossWindow = topHit.windowId !== session.sourceWindowId;
 
-    // 100% occluded mainWindow (document.visibilityState === "hidden") must NEVER accept
-    // cross-window chat drops, tab-strip merges, or top-54px reclaim fallback.
+    // 100% occluded mainWindow (document.visibilityState === "hidden") is authoritatively hidden:
+    // never accept cross-window chat drops, tab-strip merges, or top-54px reclaim fallback.
     if (topHit.windowId === MAIN_HOST_ID && mainDocVisible === false) {
-      return true;
+      return { occluded: true, unavailable: false, reason: "main_doc_hidden" };
     }
 
     // Explicit test/host override hook (fail-closed on throw).
     if (typeof deps?.isPointOccludedByExternalApp === "function") {
-      if (!isCrossWindow) return false;
+      if (!isCrossWindow) return { occluded: false, unavailable: false, reason: "same_window_hook" };
       try {
-        return deps.isPointOccludedByExternalApp(screenPoint, topHit.bw, topHit.windowId) === true;
+        const occ = deps.isPointOccludedByExternalApp(screenPoint, topHit.bw, topHit.windowId) === true;
+        return { occluded: occ, unavailable: false, reason: occ ? "hook_external_occluded" : "hook_clear" };
       } catch (_e) {
-        return true;
+        return { occluded: true, unavailable: true, reason: "hook_error" };
       }
     }
 
     const checker = getActiveOcclusionChecker();
     if (!checker) {
-      // Fail-closed for cross-window hits if no OS occlusion checker is wired.
-      return isCrossWindow;
+      if (isCrossWindow) {
+        return { occluded: true, unavailable: true, reason: "occlusion_checker_missing" };
+      }
+      const bwFocused = typeof topHit.bw?.isFocused === "function" ? Boolean(topHit.bw.isFocused()) : true;
+      return bwFocused
+        ? { occluded: false, unavailable: false, reason: "same_window_focused" }
+        : { occluded: true, unavailable: true, reason: "same_window_unfocused_no_checker" };
     }
 
     // Never disrupt in-strip tab reordering inside the originating strip while still in TAB_STRIP.
@@ -537,7 +543,7 @@ function createAuxWorkspaceManager() {
       session.phase === DRAG_PHASES.TAB_STRIP &&
       sourceTabStripRect &&
       pointInRect(screenPoint, sourceTabStripRect);
-    if (inSourceStripNow) return false;
+    if (inSourceStripNow) return { occluded: false, unavailable: false, reason: "in_source_strip" };
 
     let res;
     try {
@@ -546,21 +552,30 @@ function createAuxWorkspaceManager() {
       res = { occluded: true, authoritative: false, reason: "occlusion_eval_error" };
     }
 
-    if (isCrossWindow) {
-      // Strict fail-closed for all cross-window drops: background chat/tab strip is eligible
-      // ONLY when OS hit-testing authoritatively proves the target window is on top at cursor!
-      return !res || res.occluded !== false;
+    if (res && res.authoritative === true) {
+      return {
+        occluded: res.occluded !== false,
+        unavailable: false,
+        reason: String(res.reason || (res.occluded !== false ? "external_occluded" : "target_on_top")),
+      };
     }
 
-    // Same-window hit (outside source tab strip, e.g. dragging from main CoBrowser -> main Chat):
-    // - If OS hit-testing authoritatively detects an external app / another window on top, block it!
-    // - If OS hit-testing is unavailable/degraded (non-authoritative), allow same-window ONLY while
-    //   the source window still holds focus and is not document-hidden.
-    if (res && res.authoritative) {
-      return res.occluded !== false;
+    if (isCrossWindow) {
+      // Query unavailable / timed out / failed: NEVER silently write to hidden chat AND NEVER
+      // silently convert a cross-window drop over a Flops window into a surprise tear-off!
+      return {
+        occluded: true,
+        unavailable: true,
+        reason: String(res?.reason || "occlusion_query_unavailable"),
+      };
     }
+
+    // Same-window hit (outside source tab strip, e.g. dragging from main CoBrowser -> main Chat)
+    // when OS occlusion query is unavailable: allow ONLY while the source window still holds focus.
     const bwFocused = typeof topHit.bw?.isFocused === "function" ? Boolean(topHit.bw.isFocused()) : true;
-    return !bwFocused;
+    return bwFocused
+      ? { occluded: false, unavailable: false, reason: "same_window_focused_degraded" }
+      : { occluded: true, unavailable: true, reason: String(res?.reason || "same_window_unfocused_degraded") };
   }
 
   function evaluatePointerDragAtPoint(session, screenPoint) {
@@ -572,10 +587,19 @@ function createAuxWorkspaceManager() {
       srcZoom,
     );
     let topHit = findTopWindowAtPoint(screenPoint);
-    if (topHit && isPointOccludedForPointerDrag(session, screenPoint, topHit, sourceTabStripRect)) {
-      // Mark explicitly occluded by an external / non-target window so neither source tab strip,
-      // chat surface, nor target tab strip / 3b fallback can hijack a drop over another app.
-      topHit = { windowId: "__external__" };
+    session.occlusionUnavailableReason = "";
+    if (topHit) {
+      const occ = inspectOcclusionForPointerDrag(session, screenPoint, topHit, sourceTabStripRect);
+      if (occ.occluded) {
+        if (occ.unavailable) {
+          session.occlusionUnavailableReason = occ.reason || "occlusion_query_unavailable";
+          topHit = { windowId: "__occlusion_unavailable__" };
+        } else {
+          // Authoritatively occluded by an external / non-target window: neither source tab strip,
+          // chat surface, nor target tab strip / 3b fallback can hijack a drop over another app.
+          topHit = { windowId: "__external__" };
+        }
+      }
     }
     const mw = getMainWindow();
     const mainVisibleNow = Boolean(
@@ -590,7 +614,7 @@ function createAuxWorkspaceManager() {
       prevPhase: session.phase,
       sourceWindowId: session.sourceWindowId,
       sourceTabStripRect,
-      eligibleForWindowPreview: session.eligible,
+      eligibleForWindowPreview: Boolean(session.eligible && !session.occlusionUnavailableReason),
       hasRefDescriptor: Boolean(session.refDescriptor),
       topWindowHit: topHit,
       mainChatArea,
@@ -779,6 +803,10 @@ function createAuxWorkspaceManager() {
     if (cur.sourceWindowId !== callerId) {
       return { ok: false, error: "forbidden" };
     }
+    // P3-1: Ignore late move IPC frames arriving while endPointerDrag is awaiting final occlusion verification.
+    if (cur.ending) {
+      return { ok: true, ignored: true, reason: "drag_ending" };
+    }
     const nextStrip = normalizeRect(payload?.sourceTabStripRect);
     if (nextStrip) {
       cur.sourceTabStripClientRect = nextStrip;
@@ -808,6 +836,25 @@ function createAuxWorkspaceManager() {
     }
     if (pt) {
       evaluatePointerDragAtPoint(cur, pt);
+    }
+
+    if (cur.occlusionUnavailableReason) {
+      const detail = cur.occlusionUnavailableReason;
+      activePtrDrag = null;
+      clearPtrDragTimeout();
+      clearAllPtrDragFeedback();
+      try { getActiveOcclusionChecker()?.onDragEnd?.(); } catch (_e) {}
+      try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
+      const userMessage = "无法确认目标窗口是否被其他应用遮挡，已取消本次跨窗投放以保护对话与标签页状态。";
+      sendPtrDragCancelledToWindow(cur.sourceWindowId, cur.dragId, "occlusion_check_unavailable");
+      return {
+        ok: false,
+        blocked: true,
+        action: "blocked",
+        reason: "occlusion_check_unavailable",
+        detail,
+        userMessage,
+      };
     }
 
     const decision = resolvePointerDragDropAction({
@@ -945,6 +992,10 @@ function createAuxWorkspaceManager() {
     if (cur.sourceWindowId !== callerId) {
       return { ok: false, error: "forbidden" };
     }
+    if (cur.ending) {
+      return { ok: true, action: "noop-ending" };
+    }
+    cur.ending = true;
 
     const nextStrip = normalizeRect(payload?.sourceTabStripRect);
     if (nextStrip) {

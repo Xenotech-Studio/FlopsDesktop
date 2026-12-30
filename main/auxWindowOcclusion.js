@@ -4,16 +4,87 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
-const { resolveMacosAddonPath } = require("./computerUseMacos");
-const { resolveWindowsHelperPath } = require("./computerUseWindows");
+const PE_MACHINE = Object.freeze({ x64: 0x8664, arm64: 0xaa64 });
 
-const MACOS_ZORDER_REFRESH_MIN_MS = 60;
-const MACOS_ZORDER_MAX_AGE_MS = 500;
-const WIN32_HITTEST_MIN_MS = 24;
-const WIN32_HITTEST_MAX_AGE_MS = 350;
-const WIN32_HITTEST_POINT_TOLERANCE_PX = 14;
-const WIN32_FINAL_QUERY_TIMEOUT_MS = 80;
-const WIN32_DAEMON_IDLE_SHUTDOWN_MS = 5000;
+const WIN32_ZORDER_REFRESH_MIN_MS = 80;
+const WIN32_ZORDER_MAX_AGE_MS = 500;
+const WIN32_EXACT_HIT_MAX_AGE_MS = 300;
+const WIN32_COLD_QUERY_TIMEOUT_MS = 400;
+const WIN32_WARM_QUERY_TIMEOUT_MS = 120;
+const WIN32_DAEMON_IDLE_SHUTDOWN_MS = 60000;
+
+function readPeMachine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const dos = Buffer.alloc(64);
+    if (fs.readSync(fd, dos, 0, 64, 0) < 64) return null;
+    if (dos[0] !== 0x4d || dos[1] !== 0x5a) return null;
+    const peOffset = dos.readUInt32LE(0x3c);
+    const peHeader = Buffer.alloc(6);
+    if (fs.readSync(fd, peHeader, 0, 6, peOffset) < 6) return null;
+    if (peHeader[0] !== 0x50 || peHeader[1] !== 0x45 || peHeader[2] !== 0x00 || peHeader[3] !== 0x00) return null;
+    return peHeader.readUInt16LE(4);
+  } catch (_e) {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_e) {}
+    }
+  }
+}
+
+function resolveMacosWindowHitTestAddonPath({
+  appRoot = path.resolve(__dirname, ".."),
+  arch = process.arch,
+  fsImpl = fs,
+} = {}) {
+  const candidates = [
+    path.join(appRoot, "native", "window-hit-test", "bin", arch, "window_hit_test.node"),
+    path.join(
+      appRoot.replace(/app\.asar$/, "app.asar.unpacked"),
+      "native",
+      "window-hit-test",
+      "bin",
+      arch,
+      "window_hit_test.node",
+    ),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fsImpl.existsSync(candidate)) return candidate;
+    } catch (_e) {}
+  }
+  return candidates[0];
+}
+
+function resolveWindowsWindowHitTestHelperPath({
+  appRoot = path.resolve(__dirname, ".."),
+  resourcesPath = process.resourcesPath || "",
+  isPackaged = false,
+  arch = process.arch,
+  platform = process.platform,
+  fsImpl = fs,
+  verifyPe = fsImpl === fs && platform === "win32",
+} = {}) {
+  const candidates = [];
+  if (isPackaged && resourcesPath) {
+    candidates.push(path.join(resourcesPath, "window-hit-test", "window-hit-test.exe"));
+  }
+  candidates.push(path.join(appRoot, "native", "window-hit-test", "bin", arch, "window-hit-test.exe"));
+  const expectedMachine = PE_MACHINE[arch] || null;
+  for (const candidate of candidates) {
+    try {
+      if (!fsImpl.existsSync(candidate)) continue;
+      if (verifyPe && expectedMachine) {
+        const actual = readPeMachine(candidate);
+        if (actual !== expectedMachine) continue;
+      }
+      return { exists: true, path: candidate };
+    } catch (_e) {}
+  }
+  return { exists: false, path: candidates[0] || "" };
+}
 
 function parseMediaSourceWindowId(bw) {
   if (!bw || bw.isDestroyed?.() || typeof bw.getMediaSourceId !== "function") return 0;
@@ -45,7 +116,7 @@ function parseWin32NativeHwnd(bw) {
 }
 
 /**
- * Extract the OS-level top-level window identifier matching our native hit-testers:
+ * Extract the OS-level top-level window identifier matching our dedicated native hit-testers:
  * - macOS: CGWindowNumber from `BrowserWindow.getMediaSourceId()` ("window:<CGWindowNumber>:0")
  *   (note: `getNativeWindowHandle()` on macOS returns an NSView*, NOT CGWindowNumber).
  * - Windows: HWND from `BrowserWindow.getNativeWindowHandle()` (with mediaSourceId fallback).
@@ -61,14 +132,14 @@ function extractNativeWindowId(bw, platform = process.platform) {
   return parseMediaSourceWindowId(bw);
 }
 
-function pointInBounds(pt, b) {
-  if (!pt || !b) return false;
+function pointInWindowEntry(pt, w) {
+  if (!pt || !w) return false;
   const x = Number(pt.x);
   const y = Number(pt.y);
-  const bx = Number(b.x);
-  const by = Number(b.y);
-  const bw = Number(b.width);
-  const bh = Number(b.height);
+  const bx = Number(w.x);
+  const by = Number(w.y);
+  const bw = Number(w.width);
+  const bh = Number(w.height);
   if (
     !Number.isFinite(x) ||
     !Number.isFinite(y) ||
@@ -81,31 +152,29 @@ function pointInBounds(pt, b) {
   ) {
     return false;
   }
-  return x >= bx && x <= bx + bw && y >= by && y <= by + bh;
+  return x >= bx && x < bx + bw && y >= by && y < by + bh;
 }
 
 /**
- * Production OS-level top-window occlusion checker for Chrome-style tab dragging.
+ * Dedicated, zero-hook, zero-permission production OS-level window occlusion checker.
  *
- * Security & UX invariants (strict fail-closed):
- * 1. NEVER relies on `BrowserWindow.isVisible()` or app-internal z-order as a proxy
- *    for OS window occlusion.
- * 2. macOS: reuses the existing compiled native addon `native/computer-use/bin/<arch>/computer_use.node`:
- *    - Primary fast path (<1ms synchronous, zero Screen Recording / Accessibility prompts):
- *      when Computer Use's EventTap monitor has never cached a stale cursor (`monitorGen === 0`)
- *      OR is actively running (`monitorRunning === true`), `addon.getPointerTargetWindow()`
- *      queries `CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)`
- *      at the instantaneous live cursor, skipping our own click-through floating preview panel
- *      (`wpid === ownPid && layer > 0`).
- *    - Post-Computer-Use fallback (`monitorGen > 0 && !monitorRunning`, where `gLastPhysEventX`
- *      may hold the last tap coordinate): switches to async `addon.listWindows({ maxWindows: 64 })`
- *      front-to-back Z-order snapshots, failing closed if any sensitive app was filtered out
- *      (`filteredSensitiveCount > 0`) or if the snapshot is stale/unavailable.
- * 3. Windows: reuses `computer-use.exe --daemon` with the read-only `hit-test-point <px> <py> [excludeHwnd]`
- *    command (WindowFromPoint + EnumWindows Z-order walk + IsWindowDwmCloaked, zero hooks / zero input injection).
- *    If the helper binary is unavailable, incompatible, fails, or times out, fails closed.
- * 4. Whenever occlusion cannot be authoritatively disproved, returns `{ occluded: true, authoritative: false }`
- *    so background Flops chats NEVER silently receive drops and background tab strips NEVER hijack tear-off!
+ * Architecture & invariants:
+ * 1. Completely decoupled from Computer Use: NEVER calls `computer_use.node`, NEVER calls
+ *    `getStatus()`, NEVER spawns `computer-use.exe`, NEVER installs WH_MOUSE_LL / WH_KEYBOARD_LL /
+ *    Raw Input / CGEventTap hooks, and NEVER triggers Accessibility/Screen Recording prompts.
+ * 2. macOS: synchronous `<1ms` call to `native/window-hit-test/bin/<arch>/window_hit_test.node`
+ *    `hitTestPoint(x, y, excludeWindowIds)` at exact cursor coordinates, accurately handling
+ *    layer 0..101 third-party floating/always-on-top windows and skipping invisible (alpha <= 0.01)
+ *    or own preview/overlay windows.
+ * 3. Windows: dedicated read-only `native/window-hit-test/bin/<arch>/window-hit-test.exe --daemon`
+ *    (pure `EnumWindows` + `DwmGetWindowAttribute` + click-through/transparent filter, zero hooks!).
+ *    - During `movePointerDrag`: evaluates exact DIP->physical cursor against a fresh numeric-only
+ *      `zorder-snapshot` (0px movement-tolerance jitter, zero HiDPI flicker).
+ *    - At `endPointerDrag`: awaits exact `hit-test-point <px> <py> <excludeCsv>` with cold-start
+ *      safe budget (400ms cold / 120ms warm) before committing.
+ * 4. Strictly distinguishes authoritative occlusion (`authoritative: true`) from query failure
+ *    (`authoritative: false`) so `auxWorkspaceManager` never silently drops into a hidden chat AND
+ *    never silently turns an unverified cross-window drop into a surprise new window.
  */
 function createAuxWindowOcclusionChecker(options = {}) {
   const {
@@ -117,11 +186,14 @@ function createAuxWindowOcclusionChecker(options = {}) {
     ownPid = process.pid,
     screen = null,
     getPreviewWindow = () => null,
+    getExcludedOverlayWindows = () => [],
     fsImpl = fs,
     loadAddon = require,
     macosAddonOverride = null,
     spawnImpl = spawn,
-    resolveWindowsHelper = resolveWindowsHelperPath,
+    resolveWindowsHelper = resolveWindowsWindowHitTestHelperPath,
+    coldQueryTimeoutMs = WIN32_COLD_QUERY_TIMEOUT_MS,
+    warmQueryTimeoutMs = WIN32_WARM_QUERY_TIMEOUT_MS,
     now = () => Date.now(),
   } = options;
 
@@ -130,19 +202,37 @@ function createAuxWindowOcclusionChecker(options = {}) {
   // --- macOS state ---
   let macAddon = macosAddonOverride || null;
   let macAddonLoadAttempted = Boolean(macosAddonOverride);
-  let macZOrderSnapshot = null; // { atMs, ok, filteredSensitiveCount, windows }
-  let macZOrderInFlight = null;
-  let macZOrderLastStartedMs = 0;
 
-  // --- Windows read-only daemon state ---
+  // --- Windows dedicated read-only helper state ---
   let winProc = null;
+  let winProcWarm = false;
   let winStdoutBuf = "";
   let winReqSeq = 0;
-  let winPending = new Map(); // reqId -> { resolve, timer }
+  const winPending = new Map(); // reqId -> { resolve, timer }
   let winIdleTimer = null;
-  let winUnsupportedOrBroken = false;
-  let winLastHit = null; // { atMs, physX, physY, valid, ambiguous, pid, windowId }
-  let winLastQueryStartedMs = 0;
+  let winHelperMissingOrBroken = false;
+  let winZOrderSnapshot = null; // { atMs, windows: [{ pid, windowId, x, y, width, height }] }
+  let winZOrderInFlight = null;
+  let winZOrderLastStartedMs = 0;
+  let winLastExactHit = null; // { atMs, physX, physY, valid, ambiguous, onEmptyDesktop, pid, windowId }
+
+  function collectExcludeWindowIds(plat) {
+    const out = [];
+    const pushIfValid = (bw) => {
+      const id = extractNativeWindowId(bw, plat);
+      if (id > 0 && !out.includes(id)) out.push(id);
+    };
+    try {
+      pushIfValid(getPreviewWindow?.());
+    } catch (_e) {}
+    try {
+      const extras = getExcludedOverlayWindows?.();
+      if (Array.isArray(extras)) {
+        for (const bw of extras) pushIfValid(bw);
+      }
+    } catch (_e) {}
+    return out;
+  }
 
   function ensureMacAddon() {
     if (platform !== "darwin") return null;
@@ -150,10 +240,10 @@ function createAuxWindowOcclusionChecker(options = {}) {
     if (macAddonLoadAttempted) return null;
     macAddonLoadAttempted = true;
     try {
-      const addonPath = resolveMacosAddonPath({ appRoot, arch, fsImpl });
+      const addonPath = resolveMacosWindowHitTestAddonPath({ appRoot, arch, fsImpl });
       if (!addonPath || !fsImpl.existsSync(addonPath)) return null;
       const loaded = loadAddon(addonPath);
-      if (loaded && typeof loaded.getPointerTargetWindow === "function") {
+      if (loaded && typeof loaded.hitTestPoint === "function") {
         macAddon = loaded;
         return macAddon;
       }
@@ -163,136 +253,51 @@ function createAuxWindowOcclusionChecker(options = {}) {
     return null;
   }
 
-  function isMacPointerTargetLive(addon) {
-    if (!addon || typeof addon.getPointerTargetWindow !== "function") return false;
-    if (typeof addon.getStatus !== "function") return true;
-    try {
-      const st = addon.getStatus();
-      if (!st || st.ok === false) return false;
-      if (st.sessionLocked === true || st.onConsole === false) return false;
-      const monitorGen = Number(st.monitorGen || 0);
-      return monitorGen === 0 || st.monitorRunning === true;
-    } catch (_e) {
-      return false;
-    }
-  }
-
-  function refreshMacZOrderSnapshot(force = false) {
-    if (destroyed || platform !== "darwin") return Promise.resolve(null);
-    const addon = ensureMacAddon();
-    if (!addon || typeof addon.listWindows !== "function") return Promise.resolve(null);
-    const t = now();
-    if (macZOrderInFlight) return macZOrderInFlight;
-    if (!force && t - macZOrderLastStartedMs < MACOS_ZORDER_REFRESH_MIN_MS) {
-      return Promise.resolve(macZOrderSnapshot);
-    }
-    macZOrderLastStartedMs = t;
-    macZOrderInFlight = Promise.resolve()
-      .then(() => addon.listWindows({ maxWindows: 64 }))
-      .then((res) => {
-        if (destroyed) return null;
-        if (res && res.ok === true && Array.isArray(res.windows)) {
-          macZOrderSnapshot = {
-            atMs: now(),
-            ok: true,
-            filteredSensitiveCount: Number(res.filteredSensitiveCount || 0),
-            windows: res.windows,
-          };
-        } else {
-          macZOrderSnapshot = {
-            atMs: now(),
-            ok: false,
-            filteredSensitiveCount: 0,
-            windows: [],
-          };
-        }
-        return macZOrderSnapshot;
-      })
-      .catch(() => {
-        macZOrderSnapshot = null;
-        return null;
-      })
-      .finally(() => {
-        macZOrderInFlight = null;
-      });
-    return macZOrderInFlight;
-  }
-
   function evaluateMacOcclusion(screenPoint, targetBw) {
     const addon = ensureMacAddon();
     if (!addon) {
       return { occluded: true, authoritative: false, reason: "macos_native_unavailable" };
     }
-
-    let status = null;
-    if (typeof addon.getStatus === "function") {
-      try {
-        status = addon.getStatus();
-      } catch (_e) {
-        status = null;
-      }
-      if (status && (status.sessionLocked === true || status.onConsole === false)) {
-        return { occluded: true, authoritative: true, reason: "macos_session_locked" };
-      }
+    const x = Number(screenPoint?.x);
+    const y = Number(screenPoint?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return { occluded: true, authoritative: false, reason: "macos_invalid_point" };
     }
-
     const targetWindowId = extractNativeWindowId(targetBw, "darwin");
     if (targetWindowId <= 0) {
       return { occluded: true, authoritative: false, reason: "macos_missing_target_window_id" };
     }
 
-    // Fast path (<1ms synchronous): live CGWindowList hit-test at instantaneous cursor.
-    const livePointer = !status || Number(status.monitorGen || 0) === 0 || status.monitorRunning === true;
-    if (livePointer && typeof addon.getPointerTargetWindow === "function") {
-      try {
-        const res = addon.getPointerTargetWindow();
-        const pw = res && res.ok === true ? res.pointerWindow : null;
-        if (!pw || pw.valid !== true || pw.ambiguous === true) {
-          return { occluded: true, authoritative: false, reason: "macos_pointer_hit_ambiguous" };
-        }
-        const hitPid = Number(pw.pid || 0);
-        const hitWid = Number(pw.window_id || 0);
-        if (hitPid <= 0 || hitWid <= 0) {
-          return { occluded: true, authoritative: true, reason: "macos_empty_desktop" };
-        }
-        if (hitPid !== ownPid) {
-          return { occluded: true, authoritative: true, reason: "macos_external_app_on_top" };
-        }
-        if (hitWid === targetWindowId) {
-          return { occluded: false, authoritative: true, reason: "macos_target_window_on_top" };
-        }
-        return { occluded: true, authoritative: true, reason: "macos_other_own_window_on_top" };
-      } catch (_e) {
-        return { occluded: true, authoritative: false, reason: "macos_pointer_hit_error" };
-      }
+    const excludeIds = collectExcludeWindowIds("darwin");
+    let res;
+    try {
+      res = addon.hitTestPoint(x, y, excludeIds);
+    } catch (_e) {
+      return { occluded: true, authoritative: false, reason: "macos_hit_test_error" };
     }
 
-    // Post-Computer-Use fallback: monitorGen > 0 && !monitorRunning -> gLastPhysEventX may be stale.
-    // Consult async layer-0 Z-order snapshot; fail closed if stale/missing or if any sensitive app was filtered!
-    void refreshMacZOrderSnapshot(false);
-    if (
-      !macZOrderSnapshot ||
-      !macZOrderSnapshot.ok ||
-      now() - macZOrderSnapshot.atMs > MACOS_ZORDER_MAX_AGE_MS ||
-      macZOrderSnapshot.filteredSensitiveCount > 0
-    ) {
-      return { occluded: true, authoritative: false, reason: "macos_zorder_unavailable_or_sensitive" };
+    if (!res || res.ok !== true) {
+      return { occluded: true, authoritative: false, reason: "macos_hit_test_failed" };
     }
-    const previewWindowId = extractNativeWindowId(getPreviewWindow?.(), "darwin");
-    for (const w of macZOrderSnapshot.windows) {
-      const wid = Number(w?.window_id || 0);
-      if (previewWindowId > 0 && wid === previewWindowId) continue;
-      if (!pointInBounds(screenPoint, w?.bounds)) continue;
-      const wpid = Number(w?.pid || 0);
-      if (wpid === ownPid && wid === targetWindowId) {
-        return { occluded: false, authoritative: true, reason: "macos_zorder_target_on_top" };
-      }
-      return { occluded: true, authoritative: true, reason: "macos_zorder_occluded" };
+    if (res.sessionLocked === true) {
+      return { occluded: true, authoritative: true, reason: "macos_session_locked" };
     }
-    return { occluded: true, authoritative: true, reason: "macos_zorder_no_window_at_point" };
+    if (res.valid !== true || res.ambiguous === true) {
+      return { occluded: true, authoritative: false, reason: "macos_hit_test_ambiguous" };
+    }
+    if (res.onEmptyDesktop === true || Number(res.pid || 0) <= 0 || Number(res.windowId || 0) <= 0) {
+      return { occluded: true, authoritative: true, reason: "macos_empty_desktop" };
+    }
+    if (Number(res.pid) !== ownPid) {
+      return { occluded: true, authoritative: true, reason: "macos_external_app_on_top" };
+    }
+    if (Number(res.windowId) === targetWindowId) {
+      return { occluded: false, authoritative: true, reason: "macos_target_window_on_top" };
+    }
+    return { occluded: true, authoritative: true, reason: "macos_other_own_window_on_top" };
   }
 
-  // --- Windows read-only daemon helpers ---
+  // --- Windows dedicated read-only helper daemon (ZERO hooks, ZERO Raw Input) ---
   function clearWinIdleTimer() {
     if (winIdleTimer) {
       clearTimeout(winIdleTimer);
@@ -312,7 +317,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
     clearWinIdleTimer();
     const proc = winProc;
     winProc = null;
+    winProcWarm = false;
     winStdoutBuf = "";
+    winZOrderInFlight = null;
     settleAllWinPending(null);
     if (!proc) return;
     try {
@@ -334,7 +341,7 @@ function createAuxWindowOcclusionChecker(options = {}) {
   }
 
   function ensureWinDaemon() {
-    if (destroyed || platform !== "win32" || winUnsupportedOrBroken) return null;
+    if (destroyed || platform !== "win32" || winHelperMissingOrBroken) return null;
     if (winProc && !winProc.killed) {
       clearWinIdleTimer();
       return winProc;
@@ -357,6 +364,7 @@ function createAuxWindowOcclusionChecker(options = {}) {
       });
       if (!proc || !proc.stdin || !proc.stdout) return null;
       winProc = proc;
+      winProcWarm = false;
       winStdoutBuf = "";
       proc.stdout.setEncoding?.("utf8");
       proc.stdout.on("data", (chunk) => {
@@ -370,6 +378,7 @@ function createAuxWindowOcclusionChecker(options = {}) {
           if (!line) continue;
           try {
             const msg = JSON.parse(line);
+            winProcWarm = true;
             const reqId = String(msg?.id || "");
             const pending = reqId ? winPending.get(reqId) : null;
             if (pending) {
@@ -385,7 +394,9 @@ function createAuxWindowOcclusionChecker(options = {}) {
       const onGone = () => {
         if (winProc === proc) {
           winProc = null;
+          winProcWarm = false;
           winStdoutBuf = "";
+          winZOrderInFlight = null;
           settleAllWinPending(null);
         }
       };
@@ -398,10 +409,46 @@ function createAuxWindowOcclusionChecker(options = {}) {
     }
   }
 
+  function sendWinDaemonCommand(cmdLine, timeoutMs) {
+    const proc = ensureWinDaemon();
+    if (!proc) return Promise.resolve(null);
+    const reqId = `wht-${++winReqSeq}`;
+    const budget = Math.max(
+      20,
+      Number(timeoutMs) || (winProcWarm ? warmQueryTimeoutMs : coldQueryTimeoutMs),
+    );
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        winPending.delete(reqId);
+        resolve(null);
+      }, budget);
+      if (timer.unref) timer.unref();
+      winPending.set(reqId, {
+        timer,
+        resolve: (result) => {
+          if (result && result.ok === false && result.errorCode === "unknown_command") {
+            winHelperMissingOrBroken = true;
+            stopWinDaemon();
+            resolve(null);
+            return;
+          }
+          resolve(result);
+        },
+      });
+      try {
+        proc.stdin.write(`${reqId}\t${cmdLine}\n`);
+      } catch (_e) {
+        clearTimeout(timer);
+        winPending.delete(reqId);
+        resolve(null);
+      }
+    });
+  }
+
   function toWin32PhysicalPoint(screenPoint) {
     if (!screenPoint) return null;
-    let x = Number(screenPoint.x);
-    let y = Number(screenPoint.y);
+    const x = Number(screenPoint.x);
+    const y = Number(screenPoint.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
     try {
       if (typeof screen?.dipToScreenPoint === "function") {
@@ -414,56 +461,54 @@ function createAuxWindowOcclusionChecker(options = {}) {
     return { x: Math.round(x), y: Math.round(y) };
   }
 
-  function queryWinHitTestAsync(screenPoint, timeoutMs = WIN32_FINAL_QUERY_TIMEOUT_MS) {
-    if (destroyed || platform !== "win32" || winUnsupportedOrBroken) return Promise.resolve(null);
-    const phys = toWin32PhysicalPoint(screenPoint);
-    if (!phys) return Promise.resolve(null);
-    const proc = ensureWinDaemon();
-    if (!proc) return Promise.resolve(null);
-
-    const previewHwnd = extractNativeWindowId(getPreviewWindow?.(), "win32");
-    const reqId = `occ-${++winReqSeq}`;
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        winPending.delete(reqId);
-        resolve(null);
-      }, Math.max(15, Number(timeoutMs) || WIN32_FINAL_QUERY_TIMEOUT_MS));
-      if (timer.unref) timer.unref();
-      winPending.set(reqId, {
-        timer,
-        resolve: (result) => {
-          if (result && result.ok === false && result.errorCode === "invalid_arguments") {
-            // Older helper binary without hit-test-point command: stop retrying and stay fail-closed.
-            winUnsupportedOrBroken = true;
-            stopWinDaemon();
-            resolve(null);
-            return;
-          }
-          const pw = result && result.ok === true ? result.pointerWindow : null;
-          if (pw && typeof pw === "object") {
-            winLastHit = {
-              atMs: now(),
-              physX: phys.x,
-              physY: phys.y,
-              valid: pw.valid === true,
-              ambiguous: pw.ambiguous === true,
-              pid: Number(pw.pid || 0),
-              windowId: Number(pw.window_id || 0),
-            };
-            resolve(winLastHit);
-            return;
-          }
-          resolve(null);
-        },
+  function refreshWinZOrderSnapshot(force = false) {
+    if (destroyed || platform !== "win32" || winHelperMissingOrBroken) return Promise.resolve(null);
+    const t = now();
+    if (winZOrderInFlight) return winZOrderInFlight;
+    if (!force && t - winZOrderLastStartedMs < WIN32_ZORDER_REFRESH_MIN_MS) {
+      return Promise.resolve(winZOrderSnapshot);
+    }
+    winZOrderLastStartedMs = t;
+    const excludeCsv = collectExcludeWindowIds("win32").join(",") || "0";
+    const timeout = winProcWarm ? warmQueryTimeoutMs : coldQueryTimeoutMs;
+    winZOrderInFlight = sendWinDaemonCommand(`zorder-snapshot\t${excludeCsv}`, timeout)
+      .then((res) => {
+        if (destroyed) return null;
+        if (res && res.ok === true && Array.isArray(res.windows)) {
+          winZOrderSnapshot = {
+            atMs: now(),
+            windows: res.windows,
+          };
+          return winZOrderSnapshot;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        winZOrderInFlight = null;
       });
-      try {
-        proc.stdin.write(`${reqId}\thit-test-point\t${phys.x}\t${phys.y}\t${previewHwnd || 0}\n`);
-      } catch (_e) {
-        clearTimeout(timer);
-        winPending.delete(reqId);
-        resolve(null);
-      }
-    });
+    return winZOrderInFlight;
+  }
+
+  async function queryWinExactHitPoint(screenPoint) {
+    if (destroyed || platform !== "win32" || winHelperMissingOrBroken) return null;
+    const phys = toWin32PhysicalPoint(screenPoint);
+    if (!phys) return null;
+    const excludeCsv = collectExcludeWindowIds("win32").join(",") || "0";
+    const timeout = winProcWarm ? warmQueryTimeoutMs : coldQueryTimeoutMs;
+    const res = await sendWinDaemonCommand(`hit-test-point\t${phys.x}\t${phys.y}\t${excludeCsv}`, timeout);
+    if (!res || res.ok !== true) return null;
+    winLastExactHit = {
+      atMs: now(),
+      physX: phys.x,
+      physY: phys.y,
+      valid: res.valid === true,
+      ambiguous: res.ambiguous === true,
+      onEmptyDesktop: res.onEmptyDesktop === true,
+      pid: Number(res.pid || 0),
+      windowId: Number(res.windowId || 0),
+    };
+    return winLastExactHit;
   }
 
   function evaluateWinOcclusion(screenPoint, targetBw) {
@@ -476,106 +521,82 @@ function createAuxWindowOcclusionChecker(options = {}) {
       return { occluded: true, authoritative: false, reason: "win32_invalid_point" };
     }
     const t = now();
-    if (t - winLastQueryStartedMs >= WIN32_HITTEST_MIN_MS) {
-      winLastQueryStartedMs = t;
-      void queryWinHitTestAsync(screenPoint, 120);
+
+    // 1. If we just ran an exact live hit-test for this point (e.g. during endPointerDrag),
+    //    always prefer the exact live result.
+    if (
+      winLastExactHit &&
+      t - winLastExactHit.atMs <= WIN32_EXACT_HIT_MAX_AGE_MS &&
+      Math.hypot(phys.x - winLastExactHit.physX, phys.y - winLastExactHit.physY) <= 2
+    ) {
+      if (!winLastExactHit.valid || winLastExactHit.ambiguous) {
+        return { occluded: true, authoritative: false, reason: "win32_hit_ambiguous" };
+      }
+      if (winLastExactHit.onEmptyDesktop || winLastExactHit.pid <= 0 || winLastExactHit.windowId <= 0) {
+        return { occluded: true, authoritative: true, reason: "win32_empty_desktop" };
+      }
+      if (winLastExactHit.pid !== ownPid) {
+        return { occluded: true, authoritative: true, reason: "win32_external_app_on_top" };
+      }
+      if (winLastExactHit.windowId === targetHwnd) {
+        return { occluded: false, authoritative: true, reason: "win32_target_window_on_top" };
+      }
+      return { occluded: true, authoritative: true, reason: "win32_other_own_window_on_top" };
     }
-    if (!winLastHit || t - winLastHit.atMs > WIN32_HITTEST_MAX_AGE_MS) {
-      return { occluded: true, authoritative: false, reason: "win32_hit_unavailable_or_stale" };
+
+    // 2. During continuous pointer movement: evaluate synchronously against fresh Z-order snapshot
+    //    (zero 14px tolerance jitter / zero HiDPI flicker!) while refreshing asynchronously every 80ms.
+    void refreshWinZOrderSnapshot(false);
+    if (!winZOrderSnapshot || t - winZOrderSnapshot.atMs > WIN32_ZORDER_MAX_AGE_MS) {
+      return { occluded: true, authoritative: false, reason: "win32_helper_unavailable_or_cold" };
     }
-    const dist = Math.hypot(phys.x - winLastHit.physX, phys.y - winLastHit.physY);
-    if (dist > WIN32_HITTEST_POINT_TOLERANCE_PX) {
-      return { occluded: true, authoritative: false, reason: "win32_hit_point_moved" };
+    const excludeSet = new Set(collectExcludeWindowIds("win32"));
+    for (const w of winZOrderSnapshot.windows) {
+      const wid = Number(w?.windowId || 0);
+      if (wid > 0 && excludeSet.has(wid)) continue;
+      if (!pointInWindowEntry(phys, w)) continue;
+      const wpid = Number(w?.pid || 0);
+      if (wpid === ownPid && wid === targetHwnd) {
+        return { occluded: false, authoritative: true, reason: "win32_zorder_target_on_top" };
+      }
+      return { occluded: true, authoritative: true, reason: "win32_zorder_occluded" };
     }
-    if (!winLastHit.valid || winLastHit.ambiguous) {
-      return { occluded: true, authoritative: false, reason: "win32_hit_ambiguous" };
-    }
-    if (winLastHit.pid <= 0 || winLastHit.windowId <= 0) {
-      return { occluded: true, authoritative: true, reason: "win32_empty_desktop" };
-    }
-    if (winLastHit.pid !== ownPid) {
-      return { occluded: true, authoritative: true, reason: "win32_external_app_on_top" };
-    }
-    if (winLastHit.windowId === targetHwnd) {
-      return { occluded: false, authoritative: true, reason: "win32_target_window_on_top" };
-    }
-    return { occluded: true, authoritative: true, reason: "win32_other_own_window_on_top" };
+    return { occluded: true, authoritative: true, reason: "win32_zorder_empty_desktop" };
   }
 
   function needsAsyncFinalEvaluation() {
     if (destroyed) return false;
-    if (platform === "win32") {
-      return !winUnsupportedOrBroken;
-    }
-    if (platform === "darwin") {
-      const addon = ensureMacAddon();
-      if (!addon) return false;
-      return !isMacPointerTargetLive(addon) && typeof addon.listWindows === "function";
-    }
-    return false;
+    // macOS is 100% synchronous (<1ms); only Windows uses async helper pipe at drop time.
+    return platform === "win32" && !winHelperMissingOrBroken;
   }
 
-  function onDragStart(screenPoint = null) {
+  function onDragStart() {
     if (destroyed) return;
-    if (platform === "darwin") {
-      const addon = ensureMacAddon();
-      if (addon && !isMacPointerTargetLive(addon)) {
-        void refreshMacZOrderSnapshot(true);
-      }
-      return;
-    }
     if (platform === "win32") {
-      winLastHit = null;
-      winLastQueryStartedMs = 0;
+      winLastExactHit = null;
+      winZOrderLastStartedMs = 0;
       ensureWinDaemon();
-      if (screenPoint) {
-        winLastQueryStartedMs = now();
-        void queryWinHitTestAsync(screenPoint, 120);
-      }
+      void refreshWinZOrderSnapshot(true);
     }
   }
 
   function onDragMove(screenPoint) {
     if (destroyed || !screenPoint) return;
-    if (platform === "darwin") {
-      const addon = ensureMacAddon();
-      if (addon && !isMacPointerTargetLive(addon)) {
-        void refreshMacZOrderSnapshot(false);
-      }
-      return;
-    }
     if (platform === "win32") {
-      const t = now();
-      if (t - winLastQueryStartedMs >= WIN32_HITTEST_MIN_MS) {
-        winLastQueryStartedMs = t;
-        void queryWinHitTestAsync(screenPoint, 120);
-      }
+      void refreshWinZOrderSnapshot(false);
     }
   }
 
   async function prepareFinalEvaluation(screenPoint) {
     if (destroyed || !screenPoint) return;
-    if (platform === "darwin") {
-      const addon = ensureMacAddon();
-      if (addon && !isMacPointerTargetLive(addon)) {
-        await Promise.race([
-          refreshMacZOrderSnapshot(true),
-          new Promise((r) => {
-            const t = setTimeout(r, 80);
-            if (t.unref) t.unref();
-          }),
-        ]);
-      }
-      return;
-    }
     if (platform === "win32") {
-      await queryWinHitTestAsync(screenPoint, WIN32_FINAL_QUERY_TIMEOUT_MS);
+      await queryWinExactHitPoint(screenPoint);
     }
   }
 
   function onDragEnd() {
     if (platform === "win32") {
-      winLastHit = null;
+      winLastExactHit = null;
       scheduleWinIdleShutdown();
     }
   }
@@ -595,8 +616,8 @@ function createAuxWindowOcclusionChecker(options = {}) {
 
   function destroy() {
     destroyed = true;
-    macZOrderSnapshot = null;
-    winLastHit = null;
+    winZOrderSnapshot = null;
+    winLastExactHit = null;
     stopWinDaemon();
   }
 
@@ -615,4 +636,6 @@ function createAuxWindowOcclusionChecker(options = {}) {
 module.exports = {
   createAuxWindowOcclusionChecker,
   extractNativeWindowId,
+  resolveMacosWindowHitTestAddonPath,
+  resolveWindowsWindowHitTestHelperPath,
 };
