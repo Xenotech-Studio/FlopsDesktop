@@ -17,7 +17,7 @@ function cleanConvKey(cid) {
 }
 
 /**
- * Renderer-wide strictly monotonic draft timestamp allocator (C4).
+ * Renderer-wide strictly monotonic draft timestamp allocator (C4 + N1).
  * Prevents same-millisecond collisions across dual-mounted ChatTab + ProjectChatDock panels
  * and guarantees strict total ordering into main/settings.js (`stamp < currentStamp`).
  */
@@ -25,6 +25,22 @@ export function allocateComposerDraftTimestamp(minStamp = 0) {
   const next = Math.max(Date.now(), lastAllocatedDraftStamp + 1, (Number(minStamp) || 0) + 1);
   lastAllocatedDraftStamp = next;
   return next;
+}
+
+/**
+ * Advances the monotonic watermark from a pre-existing on-disk timestamp (e.g., clock rollback
+ * across restart) so subsequent user edits never collide with a future `updatedAt` in composer-drafts.json.
+ */
+export function advanceComposerDraftWatermark(stamp = 0) {
+  const num = Number(stamp) || 0;
+  if (num > lastAllocatedDraftStamp) {
+    lastAllocatedDraftStamp = num;
+  }
+  return lastAllocatedDraftStamp;
+}
+
+export function getLastAllocatedComposerDraftTimestamp() {
+  return lastAllocatedDraftStamp;
 }
 
 export function registerComposerDraftHost(host) {
@@ -74,29 +90,152 @@ export function hasActiveImeComposition() {
 }
 
 /**
- * Flush and await EVERY pending debounced composer draft across mounted panels (C1 + C3).
- * Returns `{ ok: true }` ONLY when every dirty draft genuinely persisted (never swallowing
- * `false` or rejected IPC writes, and re-checking for concurrent edits during async IPC).
+ * Flush and await EVERY pending debounced composer draft across mounted panels (C1 + C3 + N1).
+ * - Groups mounted hosts by `conversationId` before flushing:
+ *   - If any host is actively IME-composing, aborts safely (`ime-composing`).
+ *   - If multiple instances of the SAME conversation are simultaneously dirty:
+ *     - Identical canonical draft content -> flushes ONLY the highest-timestamp host and marks
+ *       identical siblings synced (eliminates false stale-timestamp failures).
+ *     - Different dirty draft content -> NEVER silently discards either draft; aborts safely with
+ *       `reason: "draft-conflict"` so both panels remain mounted and both drafts stay intact.
+ * - Returns `{ ok: true }` ONLY when every dirty draft genuinely persisted (never swallowing
+ *   `io-error` / `false` / rejected IPC writes, and re-checking for concurrent edits during async IPC).
  */
 export async function flushAllPendingComposerDrafts() {
   const maxPasses = 2;
   for (let pass = 0; pass < maxPasses; pass += 1) {
     const hosts = Array.from(composerDraftHosts);
+    const composingCids = [];
+    for (const host of hosts) {
+      try {
+        if (host?.isComposing?.()) {
+          composingCids.push(cleanConvKey(host.getConversationId?.()));
+        }
+      } catch (_e) {}
+    }
+    if (composingCids.length > 0) {
+      return {
+        ok: false,
+        reason: "ime-composing",
+        failedConversationIds: composingCids.filter(Boolean),
+      };
+    }
+
+    const byConv = new Map();
+    const ungrouped = [];
+    for (const host of hosts) {
+      if (!host || typeof host.flush !== "function") continue;
+      const cid = cleanConvKey(host.getConversationId?.());
+      if (!cid) {
+        ungrouped.push(host);
+        continue;
+      }
+      let list = byConv.get(cid);
+      if (!list) {
+        list = [];
+        byConv.set(cid, list);
+      }
+      list.push(host);
+    }
+
+    const conflictCids = [];
+    const flushPlans = []; // { cid, winner, identicalSiblings }
+
+    for (const host of ungrouped) {
+      flushPlans.push({ cid: "", winner: host, identicalSiblings: [] });
+    }
+
+    for (const [cid, group] of byConv.entries()) {
+      const dirtyHosts = group.filter((host) => {
+        if (typeof host.hasDirtyDraft !== "function") return true;
+        try {
+          return Boolean(host.hasDirtyDraft());
+        } catch (_e) {
+          return true;
+        }
+      });
+      if (dirtyHosts.length === 0) continue;
+      if (dirtyHosts.length === 1) {
+        flushPlans.push({ cid, winner: dirtyHosts[0], identicalSiblings: [] });
+        continue;
+      }
+
+      // Multiple instances of the SAME conversation are simultaneously dirty!
+      // Only deduplicate when ALL dirty instances hold the exact same canonical draft snapshot;
+      // if two dirty instances hold DIFFERENT edits, abort safely without discarding either draft.
+      let allIdentical = true;
+      let firstKey = undefined;
+      for (const host of dirtyHosts) {
+        let key;
+        try {
+          key = typeof host.getDraftSnapshotKey === "function" ? host.getDraftSnapshotKey() : undefined;
+        } catch (_e) {
+          key = undefined;
+        }
+        if (typeof key !== "string") {
+          allIdentical = false;
+          break;
+        }
+        if (firstKey === undefined) {
+          firstKey = key;
+        } else if (key !== firstKey) {
+          allIdentical = false;
+          break;
+        }
+      }
+
+      if (!allIdentical) {
+        conflictCids.push(cid);
+        continue;
+      }
+
+      let winner = dirtyHosts[0];
+      let winnerStamp = Number(winner.getDraftChangedAt?.()) || 0;
+      for (let i = 1; i < dirtyHosts.length; i += 1) {
+        const candidate = dirtyHosts[i];
+        const candidateStamp = Number(candidate.getDraftChangedAt?.()) || 0;
+        if (candidateStamp > winnerStamp) {
+          winner = candidate;
+          winnerStamp = candidateStamp;
+        }
+      }
+      flushPlans.push({
+        cid,
+        winner,
+        identicalSiblings: dirtyHosts.filter((h) => h !== winner),
+      });
+    }
+
+    if (conflictCids.length > 0) {
+      return {
+        ok: false,
+        reason: "draft-conflict",
+        failedConversationIds: conflictCids,
+      };
+    }
+
     const failed = [];
     const results = await Promise.all(
-      hosts.map(async (host) => {
-        if (!host || typeof host.flush !== "function") return { ok: true };
+      flushPlans.map(async ({ cid, winner, identicalSiblings }) => {
         try {
-          const res = await host.flush();
+          const res = await winner.flush();
           if (res && typeof res === "object" && res.ok === false) {
-            return { ok: false, conversationId: cleanConvKey(host.getConversationId?.()), reason: res.reason || "draft-flush-failed" };
+            return { ok: false, conversationId: cid, reason: res.reason || "draft-flush-failed" };
           }
           if (res === false) {
-            return { ok: false, conversationId: cleanConvKey(host.getConversationId?.()), reason: "draft-flush-failed" };
+            return { ok: false, conversationId: cid, reason: "draft-flush-failed" };
+          }
+          const syncedAt = Number(res && typeof res === "object" ? res.updatedAt : 0) || Number(winner.getDraftChangedAt?.()) || 0;
+          if (syncedAt > 0 && identicalSiblings.length > 0) {
+            for (const sibling of identicalSiblings) {
+              try {
+                sibling.markSyncedAt?.(syncedAt);
+              } catch (_e) {}
+            }
           }
           return { ok: true };
         } catch (_e) {
-          return { ok: false, conversationId: cleanConvKey(host.getConversationId?.()), reason: "draft-flush-rejected" };
+          return { ok: false, conversationId: cid, reason: "draft-flush-rejected" };
         }
       }),
     );

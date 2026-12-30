@@ -4288,3 +4288,822 @@ test("C1–C5 REAL MiniSlateComposer + REAL main/settings.js disk persistence: w
     globalThis.fetch = prevGlobals.fetch;
   }
 });
+
+test("REAL main/settings.js composer draft store: distinguishes stale-timestamp vs real OS io-error and preserves boolean compat", async () => {
+  const Module = require("node:module");
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const probeUserData = `/tmp/flops-probe-draft-detailed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const ioErrUserData = `/tmp/flops-probe-draft-ioerr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.mkdirSync(probeUserData, { recursive: true });
+  fs.mkdirSync(ioErrUserData, { recursive: true });
+
+  const loadRealSettings = (userDataDir) => {
+    const settingsFile = path.join(repoRoot, "main/settings.js");
+    const settingsSrc = fs.readFileSync(settingsFile, "utf8");
+    const settingsMod = new Module(settingsFile);
+    settingsMod.filename = settingsFile;
+    settingsMod.paths = Module._nodeModulePaths(path.dirname(settingsFile));
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === "electron") return { app: { getPath: () => userDataDir } };
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      settingsMod._compile(settingsSrc, settingsFile);
+    } finally {
+      Module._load = origLoad;
+    }
+    return settingsMod.exports;
+  };
+
+  const s = loadRealSettings(probeUserData);
+  const futureStamp = Date.now() + 86_400_000;
+  const ok1 = s.writeComposerDraftDetailed("conv-1", { version: 2, document: [{ type: "paragraph", children: [{ text: "future" }] }], refs: [], attachments: [] }, futureStamp);
+  assert.deepEqual(ok1, { ok: true, updatedAt: futureStamp });
+
+  const meta = s.readComposerDraftMeta("conv-1");
+  assert.equal(meta.updatedAt, futureStamp);
+  assert.equal(meta.draft?.document?.[0]?.children?.[0]?.text, "future");
+
+  const stale = s.writeComposerDraftDetailed("conv-1", { version: 2, document: [{ type: "paragraph", children: [{ text: "older" }] }], refs: [], attachments: [] }, Date.now());
+  assert.equal(stale.ok, false);
+  assert.equal(stale.reason, "stale-timestamp");
+  assert.equal(stale.currentStamp, futureStamp);
+  // Boolean backward-compat API still returns exact false
+  assert.equal(s.writeComposerDraft("conv-1", null, Date.now()), false);
+
+  const invalid = s.writeComposerDraftDetailed("", null, Date.now());
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.reason, "invalid-key");
+
+  // Force a REAL OS EISDIR error during fs.writeFileSync(tmp, ...) by creating composer-drafts.json.tmp as a directory!
+  const sErr = loadRealSettings(ioErrUserData);
+  fs.mkdirSync(`${sErr.getComposerDraftsPath()}.tmp`, { recursive: true });
+  const ioErr = sErr.writeComposerDraftDetailed("conv-io", { version: 2, document: [{ type: "paragraph", children: [{ text: "x" }] }], refs: [], attachments: [] }, Date.now());
+  assert.equal(ioErr.ok, false);
+  assert.equal(ioErr.reason, "io-error");
+  assert.ok(typeof ioErr.error === "string" && ioErr.error.length > 0, `Expected OS error message, got ${JSON.stringify(ioErr)}`);
+  assert.equal(sErr.writeComposerDraft("conv-io", null, Date.now()), false);
+});
+
+test("REAL MiniSlateComposer + REAL main/settings.js (N1 + N2): dual-dirty conflict & dedup, future clock self-heal vs real OS io-error, and focused non-IME editor protection", async () => {
+  const babel = require("@babel/core");
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const ReactDOM = require("react-dom");
+  const Module = require("node:module");
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:4000/" });
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Document: globalThis.Document,
+    CharacterData: globalThis.CharacterData,
+    Node: globalThis.Node,
+    Text: globalThis.Text,
+    Range: globalThis.Range,
+    Selection: globalThis.Selection,
+    Event: globalThis.Event,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    CompositionEvent: globalThis.CompositionEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    localStorage: globalThis.localStorage,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+    DateNow: Date.now,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "isContentEditable", {
+    configurable: true,
+    get() {
+      return Boolean(this.closest && this.closest('[contenteditable="true"]'));
+    },
+  });
+  globalThis.Element = dom.window.Element;
+  globalThis.Document = dom.window.Document;
+  globalThis.CharacterData = dom.window.CharacterData;
+  globalThis.Node = dom.window.Node;
+  globalThis.Text = dom.window.Text;
+  globalThis.Range = dom.window.Range;
+  globalThis.Selection = dom.window.Selection;
+  globalThis.Event = dom.window.Event;
+  globalThis.KeyboardEvent = dom.window.KeyboardEvent;
+  globalThis.CompositionEvent = dom.window.CompositionEvent;
+  globalThis.getComputedStyle = dom.window.getComputedStyle;
+  globalThis.localStorage = dom.window.localStorage;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  dom.window.localStorage.setItem("flowuser_kUser", "mock-k-user");
+  dom.window.document.hasFocus = () => false;
+
+  const pendingRafs = new Set();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => { pendingRafs.delete(id); try { fn(Date.now()); } catch {} }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.MutationObserver = dom.window.MutationObserver;
+  globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+  globalThis.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+  dom.window.matchMedia = globalThis.matchMedia;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const loadRealSettings = (userDataDir) => {
+    const settingsFile = path.join(repoRoot, "main/settings.js");
+    const settingsSrc = fs.readFileSync(settingsFile, "utf8");
+    const settingsMod = new Module(settingsFile);
+    settingsMod.filename = settingsFile;
+    settingsMod.paths = Module._nodeModulePaths(path.dirname(settingsFile));
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === "electron") return { app: { getPath: () => userDataDir } };
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      settingsMod._compile(settingsSrc, settingsFile);
+    } finally {
+      Module._load = origLoad;
+    }
+    return settingsMod.exports;
+  };
+
+  const normalUserData = `/tmp/flops-probe-n1n2-ok-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const ioErrUserData = `/tmp/flops-probe-n1n2-ioerr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.mkdirSync(normalUserData, { recursive: true });
+  fs.mkdirSync(ioErrUserData, { recursive: true });
+  const realSettings = loadRealSettings(normalUserData);
+  const ioErrSettings = loadRealSettings(ioErrUserData);
+  // Real OS EISDIR directory blocking atomic tmp file write!
+  fs.mkdirSync(`${ioErrSettings.getComposerDraftsPath()}.tmp`, { recursive: true });
+
+  let useIoErrorDisk = false;
+  let exposeGetMeta = true;
+  const detailedWriteCalls = [];
+  const lsStore = new Map();
+  const baseLayout = {
+    active_mode: "cobrowser",
+    cowriter: { doc_ids: ["doc-1"], active_doc_id: "doc-1" },
+    cocoder: { project_ids: ["dev1:/work"], active_project_id: "dev1:/work" },
+    cobrowser: { open: true },
+  };
+  dom.window.flopsCore = {
+    patchCowriterLayout: async () => ({ ok: true }),
+    getComposerDraft: async (cid) => realSettings.readComposerDraft(cid),
+    getComposerDraftMeta: async (cid) => {
+      if (!exposeGetMeta) {
+        throw new Error("Error invoking remote method 'core:composerDraft:getMeta': Error: No handler registered for 'core:composerDraft:getMeta'");
+      }
+      return realSettings.readComposerDraftMeta(cid);
+    },
+    setComposerDraft: async (cid, draft, updatedAt) => {
+      const target = useIoErrorDisk ? ioErrSettings : realSettings;
+      return target.writeComposerDraft(cid, draft, updatedAt);
+    },
+    setComposerDraftDetailed: async (cid, draft, updatedAt) => {
+      await new Promise((r) => setTimeout(r, 15));
+      const target = useIoErrorDisk ? ioErrSettings : realSettings;
+      const res = target.writeComposerDraftDetailed(cid, draft, updatedAt);
+      detailedWriteCalls.push({ cid, updatedAt, res });
+      return res;
+    },
+    getConversation: async (id) => ({
+      conversation: { id, title: `Conv ${id}`, cowriter_layout: baseLayout, messages: [] },
+      messages: [],
+    }),
+    getConversationMeta: async (id) => ({ conversation: { id, encrypted: false } }),
+    listConversations: async () => ({ conversations: [] }),
+    listMessages: async () => ({ messages: [], has_more: false }),
+    browser: {
+      command: async (cmd, args) => {
+        if (cmd === "showdoc.resolve") {
+          const p = String(args?.path || "");
+          const roots = Array.isArray(args?.roots) ? args.roots : [];
+          const hit = roots.find((r) => p === r || p.startsWith(`${r}/`)) || null;
+          return {
+            ok: true,
+            result: { ok: true, exists: true, kind: "file", realPath: p, matchedRoot: hit ? { path: hit, realPath: hit } : null, openPath: hit ? p : "" },
+          };
+        }
+        return { ok: true };
+      },
+    },
+    auxWorkspace: { onGlobalState: () => () => {} },
+  };
+
+  const compileFile = (rel) => {
+    const abs = path.join(repoRoot, rel);
+    return babel.transformSync(fs.readFileSync(abs, "utf8"), {
+      filename: abs,
+      presets: ["@babel/preset-react"],
+      plugins: ["@babel/plugin-transform-modules-commonjs"],
+      babelrc: false,
+      configFile: false,
+    }).code;
+  };
+
+  const composerDraftMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerDraft.js"))((id) => require(id), composerDraftMod, composerDraftMod.exports);
+  const { createComposerDraft } = composerDraftMod.exports;
+
+  const useComposerRefsMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/useComposerReferences.js"))(
+    (id) => (id === "react" ? React : id.endsWith("conversationReferences.js") ? {} : require(id)),
+    useComposerRefsMod,
+    useComposerRefsMod.exports,
+  );
+  const showDocBridgeMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/lib/cobrowserShowDocBridge.js"))((id) => require(id), showDocBridgeMod, showDocBridgeMod.exports);
+  const {
+    handleAuxDeliverShowDocument,
+    flushAllPendingComposerDrafts,
+    recordFlushedComposerDraft,
+    allocateComposerDraftTimestamp,
+    resetComposerDraftCoordinatorForTests,
+  } = showDocBridgeMod.exports;
+  resetComposerDraftCoordinatorForTests();
+
+  const refHistoryMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/composerRefHistory.js"))((id) => require(id), refHistoryMod, refHistoryMod.exports);
+  const refLifecycleMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/flops-chat-ui/composerRefLifecycle.js"))(
+    (id) => {
+      if (id.endsWith("composerRefHistory.js")) return refHistoryMod.exports;
+      if (id.endsWith("composerHydrateFromUserMessage.js")) return { refPillJumpFields: () => ({}) };
+      if (id.endsWith("conversationReferences.js")) {
+        return { conversationRefId: () => "", conversationRefMessageRole: () => "", isConversationRef: () => false };
+      }
+      return require(id);
+    },
+    refLifecycleMod,
+    refLifecycleMod.exports,
+  );
+  const multilineMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/utils/composerMultilineLayout.mjs"))((id) => require(id), multilineMod, multilineMod.exports);
+
+  const StubComp = () => null;
+  const PassThroughProvider = ({ children }) => React.createElement(React.Fragment, null, children);
+  const EmptyContext = React.createContext({});
+  const noopFnProxy = new Proxy(function noop() { return () => {}; }, {
+    get(_t, p) { return p === "then" ? undefined : noopFnProxy; },
+  });
+
+  const slateComposerMod = { exports: {} };
+  new Function("require", "module", "exports", "React", compileFile("src/components/MiniSlateComposer.jsx"))(
+    (id) => {
+      if (id === "react") return React;
+      if (id === "react-dom") return ReactDOM;
+      if (id === "slate" || id === "slate-react" || id === "slate-history") return require(id);
+      if (id.endsWith("composerRefLifecycle.js")) return refLifecycleMod.exports;
+      if (id.endsWith("ComposerRefPill.jsx")) return { __esModule: true, default: StubComp };
+      if (id.endsWith("composerHydrateFromUserMessage.js")) return { buildSlateDocumentFromUserMessageContent: () => [], refPillJumpFields: () => ({}) };
+      if (id.endsWith("slashSkills.js")) return { normalizeSkillPillTarget: () => null };
+      if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+      if (id.endsWith("composerDropCaret.js")) return { resolveComposerDropPoint: () => null, measureComposerDropCaret: () => null };
+      if (id.endsWith("composerPerfDebug.js")) return { setImeComposing: () => {}, noteComposerOnChange: () => {} };
+      if (id.endsWith("composerMultilineLayout.mjs")) return multilineMod.exports;
+      return require(id);
+    },
+    slateComposerMod,
+    slateComposerMod.exports,
+    React,
+  );
+  const RealMiniSlateComposer = slateComposerMod.exports.default;
+
+  const mountedRealComposers = new Map();
+  const RealSlateComposerPillWrapper = (props) => {
+    const wrapRef = React.useRef(null);
+    React.useEffect(() => {
+      const el = wrapRef.current;
+      if (el) mountedRealComposers.set(el, props.composerRef);
+      return () => { if (el) mountedRealComposers.delete(el); };
+    }, [props.composerRef]);
+    return React.createElement(
+      "div",
+      { ref: wrapRef, "data-testid": "real-slate-pill" },
+      React.createElement(RealMiniSlateComposer, {
+        ref: props.composerRef,
+        disabled: Boolean(props.textareaDisabled),
+        onChange: props.onComposerChange,
+        onSend: props.onSubmit,
+        onKeyDown: props.onComposerKeyDown,
+      }),
+    );
+  };
+
+  const STABLE_EMPTY_ARR = [];
+  const STABLE_EMPTY_OBJ = {};
+  const STABLE_EMPTY_SET = new Set();
+  const STABLE_DEVICES = [{ deviceId: "dev1", name: "Mac", online: true }];
+  const STABLE_DEVICE_HOOK = { devices: STABLE_DEVICES, devicesLoaded: true, refresh: () => {} };
+  const STABLE_ATTACHMENTS_HOOK = {
+    pendingAttachments: STABLE_EMPTY_ARR, attachmentInputRef: { current: null },
+    handleAttachmentSelected: () => {}, handleAttachmentFiles: () => {}, handleUpdateAnnotatedAttachment: () => {},
+    handleRemoveAttachment: () => {}, clearPendingAttachments: () => {}, replacePendingAttachments: () => {}, removePendingAttachmentsByIds: () => {},
+  };
+  const STABLE_REMOTE_MIC = new Proxy({}, { get: () => () => {} });
+  const STABLE_CTX_USAGE = { usage: null, refresh: () => {}, acceptGet: () => {}, clear: () => {} };
+  const STABLE_DICTATION = { state: "idle", active: false };
+  const STABLE_REPLY_RECS = { items: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_TOP_WIDGETS = { widgets: STABLE_EMPTY_ARR, clear: () => {} };
+  const STABLE_SUBAGENT_HOOK = { mode: "off", setMode: () => {}, reset: () => {} };
+  const STABLE_REALTIME_CALL = {
+    isCallLive: false, isViewingBoundConversation: false, boundConversationId: "", boundConversationTitle: "",
+    callState: "idle", elapsedSeconds: 0, panelOpen: false, setPanelOpen: () => {}, returnToBoundConversation: () => {},
+    toggleMute: () => {}, endCall: () => {}, startCall: () => {}, redial: () => {}, refreshStatus: () => {},
+    selectProvider: () => {}, selectModel: () => {}, selectVoice: () => {}, interrupt: () => {}, sendText: () => {},
+    unlockAudioPlayback: () => {}, clearError: () => {}, statusLoading: false, statusSnapshot: null, statusError: "",
+    remoteStopNotice: "", selectedProvider: "", selectedModel: "", selectedVoice: "",
+  };
+  const STABLE_USE_NOOP = () => STABLE_EMPTY_OBJ;
+  const genericExportProxy = new Proxy(
+    { __esModule: true, default: StubComp },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        if (typeof prop === "string" && prop.startsWith("use")) return STABLE_USE_NOOP;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Context")) return EmptyContext;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop) && prop.endsWith("Provider")) return PassThroughProvider;
+        if (typeof prop === "string" && /^[A-Z]/.test(prop)) return StubComp;
+        return noopFnProxy;
+      },
+    },
+  );
+  const localSettingsStub = {
+    LS_KEYS: new Proxy({}, { get: (_t, k) => `ls:${String(k)}` }),
+    lsGet: (k, d = null) => (lsStore.has(k) ? lsStore.get(k) : d),
+    lsSet: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, v); },
+    lsGetJSON: (k, d = null) => { if (!lsStore.has(k)) return d; try { return JSON.parse(lsStore.get(k)); } catch { return d; } },
+    lsSetJSON: (k, v) => { if (v == null) lsStore.delete(k); else lsStore.set(k, JSON.stringify(v)); },
+    lsSubscribe: () => () => {},
+  };
+
+  const sharedResolve = (id) => {
+    if (id === "react") return React;
+    if (id === "react-dom") return ReactDOM;
+    if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
+    if (id.endsWith(".css")) return {};
+    if (id.endsWith("composerDraft.js")) return composerDraftMod.exports;
+    if (id.endsWith("useComposerReferences.js")) return useComposerRefsMod.exports;
+    if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
+    if (id.endsWith("CobrowserPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CowriterDocPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderPane.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("CocoderAddRootModal.jsx")) return { __esModule: true, default: StubComp };
+    if (id.endsWith("DesktopChatComposerPill.jsx")) return { __esModule: true, default: RealSlateComposerPillWrapper };
+    if (id.endsWith("MiniSlateComposer.jsx")) return { __esModule: true, default: RealMiniSlateComposer };
+    if (id.endsWith("storage.js") || id.endsWith("localSettings.js")) return localSettingsStub;
+    if (id.endsWith("backdropDismiss.js")) return { backdropDismiss: () => ({}) };
+    if (id.endsWith("cocoderFs.js") || id.endsWith("cocoderClient.js")) {
+      return {
+        rootFromId: (rid) => { const s = String(rid || ""); const i = s.indexOf(":"); return i > 0 ? { id: s, deviceId: s.slice(0, i), path: s.slice(i + 1) } : null; },
+        rootIdFor: (d, p) => `${d}:${p}`,
+        parseRootId: (rid) => { const s = String(rid || ""); const i = s.indexOf(":"); return i > 0 ? { deviceId: s.slice(0, i), path: s.slice(i + 1) } : null; },
+        pathBasename: (p) => String(p || "").split(/[\\/]/).pop() || "",
+        isPathWithinRoot: (p, r) => p === r || String(p || "").startsWith(`${r}/`),
+        cocoderStatFile: async () => ({ exists: true, size: 12 }),
+        cocoderListDir: async () => ({ entries: [] }),
+        cocoderListDevices: async () => STABLE_DEVICES,
+        cocoderListAgentTerminals: async () => [],
+        cocoderResolveWorkspaceRoot: async () => null,
+      };
+    }
+    if (id.endsWith("cocoderRefWorkspacePick.js")) {
+      return {
+        formatCocoderOpenErrorMessage: () => "err", isUnknownStatToolError: () => false,
+        mergePickModalDevices: (d) => d || [], normalizeRefLineRange: () => ({ lineStart: null, lineEnd: null }),
+        resolvePickedTargetPath: () => ({ ok: true }), showDocReasonFromError: () => "error",
+        suggestRootDirForRef: (p) => String(p || "").replace(/\/[^/]+$/, ""),
+      };
+    }
+    if (id.endsWith("cocoderDevicesCache.js") || id.includes("useCocoderDevice")) return { useCocoderDeviceList: () => STABLE_DEVICE_HOOK };
+    if (id.endsWith("cowriterLayoutStorage.js") || id.endsWith("cowriterLayoutResolve.js")) {
+      return new Proxy(
+        {
+          readChatLayoutMap: () => ({}), writeChatLayoutMap: () => {}, normalizeCowriterLayoutFromSaved: () => null,
+          resolveCowriterLayoutFromServerIds: async (ids, active) => ({ openDocIds: Array.isArray(ids) ? ids : [], activeDocId: active || null }),
+          focusOptionsFromServerFocus: () => null,
+        },
+        { get: (t, p) => (p in t ? t[p] : () => 480) },
+      );
+    }
+    if (id.endsWith("appForeground.js")) return { subscribeAppForeground: () => () => {}, getForegroundEpoch: () => 1 };
+    if (id.endsWith("conversationResumeInbox.js")) return { resumeInboxEvidence: () => null, subscribeResumeInbox: () => () => {} };
+    if (id.endsWith("focusActiveComposer.mjs")) {
+      return { activeComposerFocusRegistry: { register: () => () => {} }, hasBlockingComposerFocusOverlay: () => false, clearComposerPillFocusCue: () => {}, triggerComposerPillFocusCue: () => {} };
+    }
+    if (id.endsWith("externalUrlRouter.js")) return { registerActiveUrlOpener: () => () => {} };
+    if (id.endsWith("remoteMicStore.jsx")) return { useRemoteMicRegistry: () => STABLE_REMOTE_MIC };
+    if (id.endsWith("mergeCallDocumentBlocks.js")) return { mergeDocumentBlocks: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("localDictationStore.jsx")) return { useLocalDictation: () => STABLE_DICTATION };
+    if (id.endsWith("useContextUsage.js")) return { useContextUsage: () => STABLE_CTX_USAGE };
+    if (id.endsWith("useThinkingStrength.js")) return { useThinkingStrength: () => ["medium", () => {}] };
+    if (id.endsWith("useSpeedPreference.js")) return { speedModesForModel: () => STABLE_EMPTY_ARR, useSpeedPreference: () => ["normal", () => {}] };
+    if (id.endsWith("useReplyRecommendations.js")) return { useReplyRecommendations: () => STABLE_REPLY_RECS };
+    if (id.endsWith("useAgentLoopDebug.js")) {
+      const val = { enabledByConversation: STABLE_EMPTY_OBJ, toggle: () => {} };
+      return { useAgentLoopDebug: () => val };
+    }
+    if (id.endsWith("shortcuts/store.js")) {
+      const stableKeymap = { getBinding: () => "", bindings: STABLE_EMPTY_OBJ };
+      return { dispatcher: noopFnProxy, useShortcut: () => {}, useShortcutScope: () => {}, useChatTabCloseSurface: () => {}, useKeymap: () => stableKeymap };
+    }
+    if (id.endsWith("shortcuts/core.mjs")) return { canonical: (x) => x, createSidebarShortcutController: () => noopFnProxy, eventBinding: () => "", formatBinding: () => "", isMac: () => true, isSidebarSearchFocused: () => false, mountSidebarFindShortcut: () => () => {}, resolveSidebarFindAction: () => null };
+    if (id.endsWith("escClaimRegistry.js")) return { isEscClaimActive: () => false, hasVisibleAriaModal: () => false, useEscClaim: () => {} };
+    if (id.endsWith("browserOcclusionRegistry.js")) return { useBrowserOcclusionClaim: () => {}, useIsBrowserOccluded: () => false };
+    if (id.endsWith("globalVoiceAudio.js")) return { globalVoiceAudio: noopFnProxy };
+    if (id.endsWith("composerPerfDebug.js")) return noopFnProxy;
+    if (id.endsWith("desktopRealtimeKeys.js")) return { createDesktopRealtimeKeyManager: () => noopFnProxy };
+    if (id.endsWith("agentDisplay.js")) return { formatAgentDisplayLabel: (x) => String(x || "default"), resolveNewConversationAgentId: () => "default" };
+    if (id.endsWith("flowtaskCoreInit.js")) return { buildAuthHeaders: () => ({}), fetchUserProjects: async () => [] };
+    if (id.endsWith("convTitleDecrypt.js")) return { decryptConvListTitles: (x) => (Array.isArray(x) ? x : []) };
+    if (id.endsWith("userTime.js")) return { formatUserDateTime: () => "", userInstantEpoch: () => 0 };
+    if (id.endsWith("conversationTabNavigation.js")) return { adjacentConversation: () => null, conversationTabBadges: () => STABLE_EMPTY_ARR };
+    if (id.endsWith("manualUnreadHold.mjs")) return { shouldShowTabUnread: () => false };
+    if (id.endsWith("flops-chat-ui") || id.endsWith("flops-chat-ui/index.js")) {
+      return new Proxy(
+        {
+          useTopBarWidgets: () => STABLE_TOP_WIDGETS, useDirectSubagentComposer: () => STABLE_SUBAGENT_HOOK,
+          useRealtimeCall: () => STABLE_REALTIME_CALL, RealtimeCallPanel: StubComp, RealtimeCallFloatingBar: StubComp,
+          BranchConfirmModal: StubComp, TAB_DRAG_MIMES: {}, computeTabReorderSlot: () => null, tabDragSession: { subscribe: () => () => {} },
+          FlowDocItemMetaProvider: PassThroughProvider, ChatScrollRootContext: EmptyContext, ConversationAttachmentsContext: EmptyContext,
+          ConversationDefaultExecutorContext: EmptyContext, CocoderRefContext: EmptyContext, CocoderWorkspaceContext: EmptyContext,
+          ModelVisionContext: EmptyContext, RegenerateConfirmModal: StubComp, UsageHoverTooltip: StubComp,
+          ComposerAutoOpenPackagesHint: StubComp, DirectSubagentComposerBar: StubComp, resolveContextCompressDividerPlacement: () => null,
+          latestTaskJump: () => null, readCoplannerFocusWatermark: () => 0, writeCoplannerFocusWatermark: () => {},
+          resolvePendingAutoOpenPackages: () => null, applyToolPackageNavResultToOpened: (x) => x, buildSlashSkillPayload: () => ({}),
+          recordSlashRecentUsage: () => {}, isDirectSubagentQueueItem: () => false, detectDirectSubagentCommand: () => null,
+          DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE: "off", DIRECT_SUBAGENT_SOURCE: "direct", WIDGET_ECHO_EVENT: "e", WIDGET_ECHO_ACK_EVENT: "a",
+          WIDGET_ECHO_MAX_TEXT: 100, WIDGET_ECHO_QUEUE_SOFT_MAX: 5, formatWidgetEcho: () => "",
+        },
+        { get: (t, p) => (p in t ? t[p] : StubComp) },
+      );
+    }
+    if (id.endsWith("realtimeCallStore.jsx")) return { useRealtimeCall: () => STABLE_REALTIME_CALL, RealtimeCallProvider: PassThroughProvider };
+    if (id.endsWith("useTopStatusWidgets.js")) return { useTopStatusWidgets: () => STABLE_TOP_WIDGETS };
+    if (id.endsWith("useDirectSubagentMode.js")) return { useDirectSubagentMode: () => STABLE_SUBAGENT_HOOK };
+    if (id.endsWith("conversationModelLabel.js")) return { getEffectiveConversationModel: () => "", resolveEffectiveModelId: () => "" };
+    if (id.endsWith("encryption.js")) return { hasKUser: () => true, ensureKUser: async () => true };
+    if (id.endsWith("tabDragSession.js")) return { TAB_DRAG_MIMES: {}, tabDragSession: noopFnProxy };
+    if (id.endsWith("workspaceIcons.jsx") || id.includes("ProjectWorkspace")) {
+      return new Proxy(
+        { __esModule: true, default: StubComp, ProjectWorkspace: ({ children }) => React.createElement("div", { className: "project-ws-stub" }, children) },
+        { get: (t, p) => (p in t ? t[p] : StubComp) },
+      );
+    }
+    if (id.endsWith("ConversationReferences.jsx") || id.endsWith("conversationAudio.js")) return { ConversationReferencesProvider: PassThroughProvider, ConversationAudioProvider: PassThroughProvider };
+    if (id.includes("chatImageAttachments")) return { useChatImageAttachments: () => STABLE_ATTACHMENTS_HOOK, getReadyAttachmentsForSend: () => STABLE_EMPTY_ARR, getQueueableImageAttachments: () => STABLE_EMPTY_ARR, buildChatOutboundMessage: (x) => x };
+    if (id.endsWith("inputPresentation.mjs")) return { startInputPresentation: () => ({}), projectInputPresentation: (m) => ({ messages: Array.isArray(m) ? m : [], queue: [], retries: [], pending: [] }), reconcilePendingPresentation: () => ({}) };
+    if (id.endsWith("replyRecommendationsState.js")) return new Proxy({ selectActiveRecommendations: () => [] }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.endsWith("draftContinuationState.js")) return new Proxy({ IDLE_DRAFT_CONTINUATION: { status: "idle" }, shouldSuppressDraftPersistForContinuation: () => false, reconcileDraftContinuationOnUserEdit: (s) => ({ nextState: s, abortInFlight: false }), resolveEffectiveRecommendationDisplay: () => ({ items: [] }) }, { get: (t, p) => (p in t ? t[p] : () => ({ status: "idle" })) });
+    if (id.endsWith("workspaceTabBadges.js")) return { mountWorkspaceTabBadges: () => ({ setVisible: () => {}, destroy: () => {}, update: () => {} }) };
+    if (id.endsWith("activeRunFollow.js")) return { chatStreamRunId: () => "", classifyActiveRun: () => ({ kind: "none" }), isRunAlreadyActiveError: () => false };
+    if (id.endsWith("injectionIdentity.mjs")) return { injectionBlocks: () => [], reconcileInjections: (m) => (Array.isArray(m) ? m : []), upsertTriggerTaskEventMessage: (m) => (Array.isArray(m) ? m : []) };
+    if (id.endsWith("messageTransform.js")) return { rawMessagesToLocal: () => [], truncateMessagesAfterLastUser: (x) => (Array.isArray(x) ? x : []), mapRawMessageIndexToLocalAssistantIndex: () => -1, resolveLocalAssistantIndexFromRawUsageIndex: () => -1 };
+    if (id.endsWith("bootWorkspaceLayoutHint.js")) return { resolveBootWorkspaceHint: () => null };
+    if (id.endsWith("DocTreeManager.js")) return { DocTreeManager: class { subscribe() { return () => {}; } destroy() {} } };
+    if (id.includes("cocoderTerminal")) return new Proxy({ splitTerminalKeysAndNames: () => ({ keys: STABLE_EMPTY_ARR, names: STABLE_EMPTY_OBJ }), reconcileTerminalLayoutSync: () => ({ resolvedTerms: STABLE_EMPTY_ARR, resolvedNames: STABLE_EMPTY_OBJ, resolvedActiveTerm: null, nextPending: STABLE_EMPTY_OBJ, droppedPending: STABLE_EMPTY_ARR }), pruneExitedTermKeys: () => STABLE_EMPTY_ARR, pruneTermGoneInfo: () => STABLE_EMPTY_OBJ }, { get: (t, p) => (p in t ? t[p] : () => null) });
+    if (id.includes("cocoderLayoutPrefs")) return { splitCocoderPrefKeys: (arr) => ({ keys: Array.isArray(arr) ? arr : [], prefs: {} }), cocoderPrefKey: (k, v) => `pref:${k}=${v}` };
+    if (id.endsWith("cocoderIdentity.js")) {
+      const mod = { exports: {} };
+      new Function("require", "module", "exports", compileFile("src/cocoder-ui-core/lib/cocoderIdentity.js"))((sub) => require(sub), mod, mod.exports);
+      return mod.exports;
+    }
+    return genericExportProxy;
+  };
+
+  const panelMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatConversationPanel.jsx"))(sharedResolve, panelMod, panelMod.exports);
+  const ChatConversationPanel = panelMod.exports.default;
+  const dockMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ProjectChatDock.jsx"))(
+    (id) => (id.endsWith("ChatConversationPanel.jsx") ? { __esModule: true, default: ChatConversationPanel } : sharedResolve(id)),
+    dockMod,
+    dockMod.exports,
+  );
+  const ProjectChatDock = dockMod.exports.default;
+  const chatTabMod = { exports: {} };
+  new Function("require", "module", "exports", compileFile("src/components/ChatTab.jsx"))(
+    (id) => {
+      if (id.endsWith("ChatConversationPanel.jsx")) return { __esModule: true, default: ChatConversationPanel };
+      if (id.endsWith("ProjectChatDock.jsx")) return { __esModule: true, default: ProjectChatDock };
+      return sharedResolve(id);
+    },
+    chatTabMod,
+    chatTabMod.exports,
+  );
+  const ChatTab = chatTabMod.exports.default;
+
+  const session = { server_base_url: "http://127.0.0.1:9", access_token: "tok", device_id: "dev1", user_id: "u1" };
+  const makeDraftObj = (text) => createComposerDraft({ document: [{ type: "paragraph", children: [{ text }] }], refs: [], attachments: [] });
+  const extractDraftText = (d) =>
+    Array.isArray(d?.document) ? d.document.map((p) => (p.children || []).map((c) => c.text || "").join("")).join("\n") : "";
+  const flush = async (ms = 50) => { await act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+
+  let ctrl = null;
+  function N1N2Shell() {
+    const [selectedProject, setSelectedProject] = React.useState(null);
+    const [projectChatOpen, setProjectChatOpen] = React.useState(false);
+    const [conversationId, setConversationId] = React.useState("conv-future");
+    const [conversationList, setConversationList] = React.useState([
+      { id: "conv-future", title: "Conv Future", cowriter_layout: baseLayout },
+      { id: "conv-dual", title: "Conv Dual", cowriter_layout: baseLayout },
+      { id: "conv-focus", title: "Conv Focus", cowriter_layout: baseLayout },
+    ]);
+    const clearBlockersRef = React.useRef(null);
+    const openOrSelectConversation = React.useCallback((id) => {
+      if (!id) return;
+      setConversationId(id);
+      setConversationList((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, { id, title: `Conv ${id}` }]));
+    }, []);
+    const openRef = React.useRef(openOrSelectConversation);
+    openRef.current = openOrSelectConversation;
+    const revealConversation = React.useCallback((cid) => {
+      clearBlockersRef.current?.();
+      setSelectedProject(null);
+      openRef.current?.(cid);
+      return true;
+    }, []);
+    ctrl = {
+      getState: () => ({ selectedProject, projectChatOpen, conversationId }),
+      setSelectedProject,
+      setProjectChatOpen,
+      setConversationId,
+      revealConversation,
+    };
+    return React.createElement(ChatTab, {
+      hidden: false,
+      session,
+      coreApi: dom.window.flopsCore,
+      conversationList,
+      conversationId,
+      selectConversation: setConversationId,
+      openOrSelectConversation,
+      selectedProject,
+      setSelectedProject,
+      projectChatOpen,
+      setProjectChatOpen,
+      clearShowDocBlockersRef: clearBlockersRef,
+      localDeviceId: "dev1",
+      historyList: STABLE_EMPTY_ARR,
+      archivedIds: STABLE_EMPTY_SET,
+      unconfirmedArchiveIds: STABLE_EMPTY_SET,
+      panelStreamingById: STABLE_EMPTY_OBJ,
+      panelUnreadById: STABLE_EMPTY_OBJ,
+      panelAwaitingUserById: STABLE_EMPTY_OBJ,
+      manualUnreadHoldById: STABLE_EMPTY_OBJ,
+      panelRunningTasksById: STABLE_EMPTY_OBJ,
+      effectiveModelOptions: STABLE_EMPTY_ARR,
+      agentPickerOptions: STABLE_EMPTY_ARR,
+    });
+  }
+
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const revealInAct = (cid) => { let ok = false; act(() => { ok = ctrl.revealConversation(cid); }); return ok; };
+  const getComposerRefIn = (selector) => {
+    const el = dom.window.document.querySelector(`${selector} [data-testid="real-slate-pill"]`);
+    return el ? mountedRealComposers.get(el) : null;
+  };
+
+  try {
+    // ── N1-B Part 1: Pre-existing future clock timestamp (+24h) on real disk -> getComposerDraftMeta advances watermark! ──
+    const future24h = Date.now() + 86_400_000;
+    realSettings.writeComposerDraft("conv-future", makeDraftObj("seed from future clock"), future24h);
+    resetComposerDraftCoordinatorForTests(); // Simulate fresh app restart (`lastAllocatedDraftStamp = 0`)
+
+    await act(async () => { root.render(React.createElement(N1N2Shell)); });
+    await flush(80);
+    const futureRef = getComposerRefIn(".chat-panel-layer.is-active");
+    assert.equal(futureRef?.current?.getText(), "seed from future clock", "N1-B: restored future-stamped disk draft");
+    detailedWriteCalls.length = 0;
+    await act(async () => { futureRef.current.setPlainText("edited after NTP rollback"); });
+    const flushFuture = await flushAllPendingComposerDrafts();
+    assert.equal(flushFuture.ok, true, `N1-B: future-stamped disk draft must flush cleanly on first attempt (got ${JSON.stringify(flushFuture)})`);
+    assert.equal(detailedWriteCalls.length, 1, "N1-B: watermark already advanced via getComposerDraftMeta so ZERO stale retry needed");
+    assert.ok(detailedWriteCalls[0].updatedAt > future24h, "N1-B: new stamp strictly exceeds pre-existing future disk stamp");
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-future")), "edited after NTP rollback");
+
+    // ── N1-B Part 2: Future clock (+48h) WITHOUT getComposerDraftMeta -> setComposerDraftDetailed self-heals once! ──
+    const future48h = Date.now() + 172_800_000;
+    realSettings.writeComposerDraft("conv-future-nometa", makeDraftObj("future without meta"), future48h);
+    resetComposerDraftCoordinatorForTests();
+    exposeGetMeta = false;
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-f2`,
+      JSON.stringify({ convs: [{ id: "conv-future-nometa", title: "Future NoMeta" }], activeId: "conv-future-nometa" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-f2", name: "Proj F2" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockF2Ref = getComposerRefIn(".project-chat-dock");
+    assert.equal(dockF2Ref?.current?.getText(), "future without meta");
+    detailedWriteCalls.length = 0;
+    await act(async () => { dockF2Ref.current.setPlainText("self-healed after stale-timestamp"); });
+    const flushNoMeta = await flushAllPendingComposerDrafts();
+    assert.equal(flushNoMeta.ok, true, `N1-B: setComposerDraftDetailed must self-heal pre-existing future stamp (got ${JSON.stringify(flushNoMeta)})`);
+    assert.equal(detailedWriteCalls.length, 2, "N1-B: 1 stale-timestamp + 1 auto-healed retry");
+    assert.equal(detailedWriteCalls[0].res.reason, "stale-timestamp");
+    assert.equal(detailedWriteCalls[1].res.ok, true);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-future-nometa")), "self-healed after stale-timestamp");
+    exposeGetMeta = true;
+
+    // ── N1-B Part 3: REAL OS EISDIR io-error MUST NOT retry as stale-timestamp and MUST abort reveal safely! ──
+    useIoErrorDisk = true;
+    detailedWriteCalls.length = 0;
+    await act(async () => { dockF2Ref.current.setPlainText("must survive real OS io-error"); });
+    const ioErrReveal = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-future-nometa", req: { path: "/work/ioerr.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    assert.equal(ioErrReveal.success, false, "N1-B: real OS io-error MUST abort showDocument reveal");
+    assert.equal(ioErrReveal.reason, "draft-io-error", `N1-B: distinct draft-io-error reason (got ${JSON.stringify(ioErrReveal)})`);
+    assert.equal(detailedWriteCalls.length, 1, "N1-B: io-error MUST NOT retry with bumped timestamp");
+    assert.equal(detailedWriteCalls[0].res.reason, "io-error");
+    assert.ok(ctrl.getState().selectedProject, "N1-B: ProjectChatDock stays mounted on real OS io-error");
+    assert.equal(dockF2Ref.current.getText(), "must survive real OS io-error");
+    // Recover real disk -> reveal succeeds and writes exact draft!
+    useIoErrorDisk = false;
+    const ioRecoverP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-future-nometa", req: { path: "/work/ioerr.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+      waitForVisibleHostMs: 1200,
+    });
+    await flush(60);
+    await flush(80);
+    await flush(80);
+    const ioRecoverRes = await ioRecoverP;
+    assert.equal(ioRecoverRes.success, true, `N1-B: recovery after real OS io-error succeeds (got ${JSON.stringify(ioRecoverRes)})`);
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-future-nometa")), "must survive real OS io-error");
+
+    // ── N1-A: Dual-mounted SAME conversation (`conv-dual`) BOTH simultaneously dirty! ──
+    await act(async () => { ctrl.setConversationId("conv-dual"); });
+    await flush(80);
+    const tabDualRef = getComposerRefIn(".chat-panel-layer.is-active");
+    assert.ok(tabDualRef?.current);
+    // Open ProjectChatDock on the SAME conv-dual while leaving ChatTab mounted in the background!
+    lsStore.set(
+      `${localSettingsStub.LS_KEYS.projectChatDockOpenConvsPrefix}proj-dual`,
+      JSON.stringify({ convs: [{ id: "conv-dual", title: "Conv Dual" }], activeId: "conv-dual" }),
+    );
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-dual", name: "Proj Dual" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockDualRef = getComposerRefIn(".project-chat-dock");
+    assert.ok(dockDualRef?.current);
+
+    // Subcase 1: TWO DIFFERENT dirty drafts simultaneously on conv-dual -> MUST NOT silently discard either!
+    detailedWriteCalls.length = 0;
+    await act(async () => {
+      tabDualRef.current.setPlainText("Tab unique unsaved draft");
+      dockDualRef.current.setPlainText("Dock different unsaved draft");
+    });
+    const conflictReveal = await handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-dual", req: { path: "/work/dual.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    assert.equal(conflictReveal.success, false, "N1-A: dual DIFFERENT dirty drafts MUST abort reveal instead of silently discarding one");
+    assert.equal(conflictReveal.reason, "draft-conflict", `Expected draft-conflict, got ${JSON.stringify(conflictReveal)}`);
+    assert.equal(detailedWriteCalls.length, 0, "N1-A: conflict aborts BEFORE overwriting disk with either side");
+    assert.ok(ctrl.getState().selectedProject, "N1-A: ProjectChatDock stays mounted on conflict");
+    assert.equal(tabDualRef.current.getText(), "Tab unique unsaved draft", "N1-A: ChatTab dirty draft 100% preserved");
+    assert.equal(dockDualRef.current.getText(), "Dock different unsaved draft", "N1-A: ProjectChatDock dirty draft 100% preserved");
+
+    // Subcase 2: TWO IDENTICAL dirty drafts on conv-dual with different timestamps (T1 < T2) -> deduplicated to ONE write, ZERO stale error!
+    detailedWriteCalls.length = 0;
+    await act(async () => {
+      tabDualRef.current.setPlainText("Converged identical draft");
+      dockDualRef.current.setPlainText("Converged identical draft");
+    });
+    const dedupRevealP = handleAuxDeliverShowDocument({
+      payload: { conversationId: "conv-dual", req: { path: "/work/dual.js" }, autoGranted: false },
+      revealConversation: revealInAct,
+    });
+    await flush(60);
+    await flush(80);
+    const dedupRevealRes = await dedupRevealP;
+    assert.equal(dedupRevealRes.success, true, `N1-A: identical dual dirty drafts must deduplicate & succeed (got ${JSON.stringify(dedupRevealRes)})`);
+    assert.equal(detailedWriteCalls.filter((c) => c.cid === "conv-dual").length, 1, "N1-A: only max-stamp winner wrote to disk (ZERO stale-timestamp error!)");
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-dual")), "Converged identical draft");
+
+    // Subcase 3: Same-ms frozen clock + live sibling write (within renderer watermark) MUST NOT be misclassified as future clock skew!
+    Date.now = () => 1700000500000;
+    await act(async () => {
+      ctrl.setSelectedProject({ id: "proj-dual", name: "Proj Dual" });
+      ctrl.setProjectChatOpen(true);
+    });
+    await flush(80);
+    const dockDualRef2 = getComposerRefIn(".project-chat-dock");
+    // Dock edits at stamp S1, then simulate another live renderer panel having already written a higher stamp S2 > S1
+    await act(async () => { dockDualRef2.current.setPlainText("stale local under frozen clock"); });
+    const liveSiblingStamp = allocateComposerDraftTimestamp() + 5;
+    allocateComposerDraftTimestamp(liveSiblingStamp); // watermark >= liveSiblingStamp
+    realSettings.writeComposerDraft("conv-dual", makeDraftObj("newer live sibling write"), liveSiblingStamp);
+    detailedWriteCalls.length = 0;
+    const sameMsConflict = await flushAllPendingComposerDrafts();
+    assert.equal(sameMsConflict.ok, false, "N1-A/B: live sibling stamp under frozen clock MUST NOT be overwritten as future clock skew");
+    assert.equal(sameMsConflict.reason, "draft-timestamp-conflict", `Got ${JSON.stringify(sameMsConflict)}`);
+    assert.equal(detailedWriteCalls.length, 1, "Must NOT retry against live sibling stamp");
+    assert.equal(extractDraftText(realSettings.readComposerDraft("conv-dual")), "newer live sibling write");
+    Date.now = prevGlobals.DateNow;
+
+    // ── N2: Focused active non-IME editor MUST NOT be overwritten/reset by delayed async peer push! ──
+    // First clean up conv-dual dock so we switch cleanly to conv-focus
+    await act(async () => {
+      ctrl.setSelectedProject(null);
+      ctrl.setConversationId("conv-focus");
+    });
+    await flush(80);
+    const focusTabRef = getComposerRefIn(".chat-panel-layer.is-active");
+    assert.ok(focusTabRef?.current);
+    // Seed a clean flushed draft on conv-focus
+    await act(async () => { focusTabRef.current.setPlainText("active focused editor text"); });
+    assert.equal((await flushAllPendingComposerDrafts()).ok, true);
+    assert.equal(focusTabRef.current.getText(), "active focused editor text");
+
+    // Focus the real Slate contenteditable inside .chat-composer-wrap (non-IME!)
+    const focusEditable = dom.window.document.querySelector('.chat-panel-layer.is-active .chat-composer-wrap [contenteditable="true"]');
+    assert.ok(focusEditable, "Found real Slate contenteditable inside .chat-composer-wrap");
+    focusEditable.setAttribute("tabindex", "0");
+    await act(async () => { focusEditable.focus(); });
+    assert.equal(dom.window.document.activeElement, focusEditable, "Editor is actively focused");
+
+    // Delayed async peer push with a HIGHER stamp arrives while user is focused in active non-IME editor!
+    detailedWriteCalls.length = 0;
+    const peerHigherStamp = allocateComposerDraftTimestamp() + 50;
+    await act(async () => {
+      recordFlushedComposerDraft({
+        conversationId: "conv-focus",
+        value: makeDraftObj("delayed peer push that must NOT clobber focused editor"),
+        updatedAt: peerHigherStamp,
+        sourceInstance: Symbol("remote-dock"),
+      });
+    });
+    await flush(40);
+    assert.equal(focusTabRef.current.getText(), "active focused editor text", "N2: focused active non-IME editor MUST NOT be overwritten by async peer push");
+    assert.equal(detailedWriteCalls.length, 0, "N2: zero reverse write triggered");
+
+    // Now blur the editor (activeElement leaves .chat-composer-wrap) -> subsequent peer push DOES sync cleanly!
+    await act(async () => { focusEditable.blur(); });
+    assert.notEqual(dom.window.document.activeElement, focusEditable);
+    const peerAfterBlurStamp = allocateComposerDraftTimestamp(peerHigherStamp) + 50;
+    await act(async () => {
+      recordFlushedComposerDraft({
+        conversationId: "conv-focus",
+        value: makeDraftObj("synced cleanly after blur"),
+        updatedAt: peerAfterBlurStamp,
+        sourceInstance: Symbol("remote-dock"),
+      });
+    });
+    await flush(40);
+    assert.equal(focusTabRef.current.getText(), "synced cleanly after blur", "N2: unfocused clean editor adopts newer peer draft cleanly");
+    assert.equal(detailedWriteCalls.length, 0, "N2+C2: zero reverse ping-pong write after blur sync");
+
+    await act(async () => { root.unmount(); });
+  } finally {
+    try { await act(async () => { root.unmount(); }); } catch {}
+    Date.now = prevGlobals.DateNow;
+    for (const id of pendingRafs) clearTimeout(id);
+    pendingRafs.clear();
+    try { dom.window.close(); } catch {}
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.HTMLElement = prevGlobals.HTMLElement;
+    globalThis.Element = prevGlobals.Element;
+    globalThis.Document = prevGlobals.Document;
+    globalThis.CharacterData = prevGlobals.CharacterData;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.Text = prevGlobals.Text;
+    globalThis.Range = prevGlobals.Range;
+    globalThis.Selection = prevGlobals.Selection;
+    globalThis.Event = prevGlobals.Event;
+    globalThis.KeyboardEvent = prevGlobals.KeyboardEvent;
+    globalThis.CompositionEvent = prevGlobals.CompositionEvent;
+    globalThis.getComputedStyle = prevGlobals.getComputedStyle;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevGlobals.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+    globalThis.IntersectionObserver = prevGlobals.IntersectionObserver;
+    globalThis.matchMedia = prevGlobals.matchMedia;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});

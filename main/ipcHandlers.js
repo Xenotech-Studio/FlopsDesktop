@@ -411,10 +411,16 @@ function registerIpcHandlers(opts) {
     console.log("[draft IPC] get called", { conversationId, len: typeof draft === "string" ? draft.length : -1 });
     return draft;
   });
+  ipcMain.handle("core:composerDraft:getMeta", (_event, conversationId) => {
+    return settings.readComposerDraftMeta(conversationId);
+  });
   ipcMain.handle("core:composerDraft:set", (_event, payload) => {
     const cid = payload && typeof payload === "object" ? payload.conversationId : undefined;
     const draft = payload && typeof payload === "object" ? payload.draft : undefined;
     const updatedAt = payload && typeof payload === "object" ? payload.updatedAt : undefined;
+    if (payload && typeof payload === "object" && payload.detailed === true) {
+      return settings.writeComposerDraftDetailed(cid, draft, updatedAt);
+    }
     return settings.writeComposerDraft(cid, draft, updatedAt);
   });
 

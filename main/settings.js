@@ -216,37 +216,55 @@ function readComposerDrafts() {
   }
 }
 
-function readComposerDraft(conversationId) {
+function readComposerDraftMeta(conversationId) {
   const drafts = readComposerDrafts();
   const key = String(conversationId);
   const entry = drafts[key];
   // v1: { cid: "plain text" }; v2: { cid: { updatedAt, draft|null } }.
-  if (typeof entry === "string") return entry;
-  return entry && typeof entry === "object" && Object.prototype.hasOwnProperty.call(entry, "draft")
-    ? entry.draft
-    : null;
+  if (typeof entry === "string") {
+    return { draft: entry, updatedAt: 0 };
+  }
+  if (entry && typeof entry === "object" && Object.prototype.hasOwnProperty.call(entry, "draft")) {
+    return {
+      draft: entry.draft,
+      updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
+    };
+  }
+  return { draft: null, updatedAt: 0 };
 }
 
-function writeComposerDraft(conversationId, draft, updatedAt = Date.now()) {
+function readComposerDraft(conversationId) {
+  return readComposerDraftMeta(conversationId).draft;
+}
+
+function writeComposerDraftDetailed(conversationId, draft, updatedAt = Date.now()) {
   try {
     const drafts = readComposerDrafts();
     const key = String(conversationId);
-    if (!key || key === "undefined" || key === "null") return false;
+    if (!key || key === "undefined" || key === "null") {
+      return { ok: false, reason: "invalid-key", currentStamp: 0 };
+    }
     const stamp = Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : Date.now();
     const current = drafts[key];
     const currentStamp = current && typeof current === "object" ? Number(current.updatedAt) || 0 : 0;
     // A delayed debounce/write from before send-clear must never resurrect the draft.
-    if (stamp < currentStamp) return false;
+    if (stamp < currentStamp) {
+      return { ok: false, reason: "stale-timestamp", currentStamp };
+    }
     drafts[key] = { updatedAt: stamp, draft: draft == null ? null : draft };
     const p = getComposerDraftsPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
     const tmp = `${p}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(drafts, null, 2), "utf8");
     fs.renameSync(tmp, p);
-    return true;
-  } catch (_e) {
-    return false;
+    return { ok: true, updatedAt: stamp };
+  } catch (e) {
+    return { ok: false, reason: "io-error", error: String(e?.message || e || "io-error") };
   }
+}
+
+function writeComposerDraft(conversationId, draft, updatedAt = Date.now()) {
+  return writeComposerDraftDetailed(conversationId, draft, updatedAt).ok;
 }
 
 // 项目视口(pan/zoom)持久化——供 flowtask-core 的 ViewportStore 在 Desktop 端注入。
@@ -629,7 +647,9 @@ module.exports = {
   getComposerDraftsPath,
   readComposerDrafts,
   readComposerDraft,
+  readComposerDraftMeta,
   writeComposerDraft,
+  writeComposerDraftDetailed,
   VIEWPORT_STATES_FILENAME,
   getViewportStatesPath,
   readViewportStates,
