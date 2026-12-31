@@ -20,8 +20,10 @@ ORIGINS = ("null", "file://", "http://localhost:4000")
 HTTP_PATH = re.compile(
     r"/api/(?:conversations|flowtask|flowdoc|base)(?:/[^?#]*)?"
     r"|/api/(?:models/config|user/[^/]+|client/compatibility)"
-    r"|/api/cobrowser/(?:(?:waits|windows|shared_tabs)(?:/[^?#]*)?|executor_windows)"
+    r"|/api/cobrowser/(?:(?:waits|windows|shared_tabs)(?:/[^?#]*)?|executor_windows|restore-authority)"
 )
+GET_ONLY_AUTH_HTTP_PATHS = frozenset({"/api/cobrowser/restore-authority"})
+BEARER_AUTH = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
 WS_PATH = re.compile(
     r"/api/ws/(?:terminal|asr|audio(?:/global)?)"
     r"|/api/(?:flowtask/ws/project|flowdoc/ws|base/ws)/[^/]+"
@@ -31,7 +33,7 @@ REQ_HEADERS = {
     "accept", "authorization", "content-type", "if-match", "if-none-match",
     "x-client-instance-id", "x-client-platform", "x-client-version", "x-flops-device-id", "x-flops-time-zone",
 }
-RESP_HEADERS = {"content-type", "etag", "last-modified", "retry-after", "x-flops-device-id"}
+RESP_HEADERS = {"cache-control", "content-type", "etag", "last-modified", "retry-after", "x-flops-device-id"}
 MAX_BODY = 32 * 1024 * 1024
 MAX_FRAME = 16 * 1024 * 1024
 
@@ -145,7 +147,11 @@ class DesktopGateway:
                     return
                 self.send_response(204)
                 self._cors()
-                self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE")
+                methods = (
+                    "GET" if unquote(urlsplit(self.path).path) in GET_ONLY_AUTH_HTTP_PATHS
+                    else "GET, HEAD, POST, PUT, PATCH, DELETE"
+                )
+                self.send_header("Access-Control-Allow-Methods", methods)
                 # Chromium already validates requested header names as HTTP tokens.
                 requested = self.headers.get("Access-Control-Request-Headers", "")
                 allowed = REQ_HEADERS | {"x-flops-desktop-gateway"}
@@ -161,6 +167,26 @@ class DesktopGateway:
                     return
                 try:
                     target = upstream_url(self.path, ws=False)
+                except ValueError:
+                    self.send_error(400)
+                    return
+                parsed_path = unquote(urlsplit(self.path).path)
+                if parsed_path in GET_ONLY_AUTH_HTTP_PATHS:
+                    if self.command != "GET":
+                        self.send_response(405)
+                        self._cors()
+                        self.send_header("Allow", "GET")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if not BEARER_AUTH.fullmatch(self.headers.get("Authorization", "").strip()):
+                        self.send_response(401)
+                        self._cors()
+                        self.send_header("WWW-Authenticate", "Bearer")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if length < 0 or length > MAX_BODY or self.headers.get("Transfer-Encoding"):
                         raise ValueError()
