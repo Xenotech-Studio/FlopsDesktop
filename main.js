@@ -11,6 +11,7 @@ const {
   globalShortcut,
   powerMonitor,
   screen,
+  safeStorage,
   systemPreferences,
   desktopCapturer,
 } = require("electron");
@@ -1158,6 +1159,7 @@ async function refreshRuntimeIndicator() {
   const running = await runtime.isRuntimeReachable();
   if (running && businessNetwork.status().gui_effective !== null) {
     await businessNetwork.initialize();
+    void auxWorkspace.retryPendingRestore("business-network-ready");
   }
   // 投屏宿主排除在外：它常驻桌面之外、只为让被远端观看的网页保持合成，不代表"用户开着界面"。
   const hasVisibleWindows = BrowserWindow.getAllWindows().some(
@@ -1484,6 +1486,7 @@ app.whenReady().then(async () => {
     app,
     BrowserWindow,
     screen,
+    safeStorage,
     ipcMain,
     nativeTheme,
     powerMonitor,
@@ -1593,6 +1596,9 @@ app.whenReady().then(async () => {
   if (IS_TRAY_STARTUP_MODE) {
     await runtime.ensureServiceProcess().catch(error => console.error("Core startup:", error.message));
     await businessNetwork.initialize();
+    if (businessNetwork.status().gui_effective !== null) {
+      void auxWorkspace.retryPendingRestore("business-network-ready");
+    }
     await refreshRuntimeIndicator();
     runtime.startRuntimeStatusMonitor(refreshRuntimeIndicator);
     registerIpcHandlers({
@@ -1640,6 +1646,9 @@ app.whenReady().then(async () => {
   launchAgent.refreshServiceLaunchAgentPathIfEnabledBestEffort();
   await runtime.ensureServiceProcess().catch(error => console.error("Core startup:", error.message));
   await businessNetwork.initialize();
+  if (businessNetwork.status().gui_effective !== null) {
+    void auxWorkspace.retryPendingRestore("business-network-ready");
+  }
   await refreshRuntimeIndicator();
   runtime.startRuntimeStatusMonitor(refreshRuntimeIndicator);
   registerIpcHandlers({

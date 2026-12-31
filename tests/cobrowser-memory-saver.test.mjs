@@ -227,7 +227,7 @@ test('release/restore wiring preserves identity and revalidates before close', (
   const releaseEnd = source.indexOf('async function memorySaverSweep', releaseStart);
   const release = source.slice(releaseStart, releaseEnd);
   assert.match(release, /rememberRestoreInfo\(win\.id/);
-  assert.match(release, /destroyWindow\(win\.id, \{ forget: false, alreadyClosed: true \}\)/);
+  assert.match(release, /destroyWindow\(win\.id, \{ forget: false, alreadyClosed: true(?:, memorySaverRelease: true)? \}\)/);
   assert.match(release, /closeWebContentsSafely/);
   assert.match(release, /_syncedAt/);
   assert.match(source, /if \(memorySaverSweepInFlight\) return false/);

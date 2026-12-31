@@ -1490,9 +1490,44 @@ function isWindowAuxEligible(rawWid) {
 }
 
 /**
+ * R-B2: Collect ALL live, non-revoked CoBrowser item identity keys currently open
+ * in EITHER the main window OR any auxiliary window, so delayed restart restoration
+ * NEVER duplicates or steals a webpage the user already opened in the main window!
+ */
+function getAllLiveItemKeys() {
+  const keys = new Set();
+  for (const win of windows.values()) {
+    if (!win || !win.view?.webContents || win.view.webContents.isDestroyed()) continue;
+    if (win._iconScopeRevoked) continue;
+    const objId = normalizeObjectId(win.id);
+    if (objId) {
+      keys.add(`item_id:${objId}`);
+      if (!isLegacyWindowId(objId) && !isNewtabId(objId)) {
+        keys.add(`legacy_v1:${objId}`);
+        const gid = globalWindowId(objId);
+        if (gid && !isNewtabId(gid)) {
+          const digest = crypto.createHash("sha256").update(gid, "utf8").digest("hex").slice(0, 24);
+          keys.add(`shared_v2:stab-legacy-${digest}`);
+        }
+      }
+    }
+    if (win.sharedTabId) {
+      keys.add(`shared_v2:${String(win.sharedTabId).trim()}`);
+    }
+    const instId = normalizeObjectId(win.instanceId);
+    if (instId) {
+      keys.add(`instance_id:${instId}`);
+      keys.add(`item_id:${instId}`);
+    }
+  }
+  return keys;
+}
+
+/**
  * Strictly local materialization for a verified aux tab during restart restoration.
  * NEVER calls `/shared_tabs/open`, `/shared_tabs/instances/open`, `/shared_tabs/select`,
- * `/windows/open`, or `/windows/sync`; reuses any already-live WebContentsView 1:1.
+ * `/windows/open`, or `/windows/sync`; reuses already-aux-hosted views 1:1 and NEVER
+ * steals a webpage that is already live in the main window (R-B2)!
  */
 function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = {}) {
   if (!resolvedItem || typeof resolvedItem !== "object") {
@@ -1516,20 +1551,24 @@ function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = 
     const targetUrl = String(resolvedItem.url || HOME_URL).trim() || HOME_URL;
     if (!tabId) return { ok: false, reason: "missing_shared_identity" };
 
-    // 1:1 reuse if already materialized AND not revoked by a prior account switch (`_iconScopeRevoked`).
-    // If a revoked prior-account view still occupies this id/sharedTabId, retire it first!
+    // 1:1 check against existing views; retire revoked prior-account views first,
+    // and NEVER steal a view that is already live in the main window (R-B2)!
     const existingByShared = [...windows.values()].find(
       (w) => w && w.sharedTabId === tabId && !w.view?.webContents?.isDestroyed?.(),
     ) || null;
     if (existingByShared && existingByShared._iconScopeRevoked) {
       destroyWindow(existingByShared.id, { forget: false });
     } else if (existingByShared) {
+      if (!isAuxHosted(existingByShared.id)) {
+        return { ok: false, skipped: true, reason: "already_live_in_main" };
+      }
       win = existingByShared;
     }
     if (!win && instanceId) {
       const byInst = getWindow(normalizeObjectId(instanceId));
       if (byInst && !byInst.view?.webContents?.isDestroyed?.()) {
         if (byInst._iconScopeRevoked) destroyWindow(byInst.id, { forget: false });
+        else if (!isAuxHosted(byInst.id)) return { ok: false, skipped: true, reason: "already_live_in_main" };
         else win = byInst;
       }
     }
@@ -1579,8 +1618,12 @@ function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = 
     const objId = normalizeObjectId(rawId);
     if (!objId || isLegacyWindowId(objId)) return { ok: false, reason: "invalid_legacy_id" };
     const existingV1 = getWindow(objId);
-    if (existingV1 && existingV1._iconScopeRevoked) {
-      destroyWindow(existingV1.id, { forget: false });
+    if (existingV1 && !existingV1.view?.webContents?.isDestroyed?.()) {
+      if (existingV1._iconScopeRevoked) {
+        destroyWindow(existingV1.id, { forget: false });
+      } else if (!isAuxHosted(existingV1.id)) {
+        return { ok: false, skipped: true, reason: "already_live_in_main" };
+      }
     }
     const targetUrl = String(resolvedItem.url || HOME_URL).trim() || HOME_URL;
     win = ensureSession(objId, {
@@ -1601,8 +1644,14 @@ function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = 
       ? resolvedItem.itemId
       : `newtab-${crypto.randomBytes(8).toString("hex")}`;
     win = getWindow(presetId);
-    if (win && win._iconScopeRevoked) {
-      destroyWindow(win.id, { forget: false });
+    if (win && !win.view?.webContents?.isDestroyed?.()) {
+      if (win._iconScopeRevoked) {
+        destroyWindow(win.id, { forget: false });
+        win = null;
+      } else if (!isAuxHosted(win.id)) {
+        return { ok: false, skipped: true, reason: "already_live_in_main" };
+      }
+    } else if (win) {
       win = null;
     }
     if (!win) {
@@ -1629,8 +1678,12 @@ function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = 
       return { ok: false, reason: "invalid_unsynced_local_page" };
     }
     const existingUnsynced = getWindow(objId);
-    if (existingUnsynced && existingUnsynced._iconScopeRevoked) {
-      destroyWindow(existingUnsynced.id, { forget: false });
+    if (existingUnsynced && !existingUnsynced.view?.webContents?.isDestroyed?.()) {
+      if (existingUnsynced._iconScopeRevoked) {
+        destroyWindow(existingUnsynced.id, { forget: false });
+      } else if (!isAuxHosted(existingUnsynced.id)) {
+        return { ok: false, skipped: true, reason: "already_live_in_main" };
+      }
     }
     win = ensureSession(objId, {
       ownerConvId,
@@ -1646,6 +1699,36 @@ function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = 
 
   return { ok: false, reason: "unsupported_storage_kind" };
 }
+/**
+ * Fail-closed viewport still capture strictly for an aux-hosted live CoBrowser page.
+ * Mirrors main-window `view.viewportStill` while enforcing account-scope isolation,
+ * non-revoked session, non-WebAuthn/non-navOverlay guards BOTH before and after capture.
+ */
+async function captureAuxViewportStill(rawWid) {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  const checkEligible = () => {
+    if (!win || windows.get(win.id) !== win) return false;
+    if (!win.view || !win.view.webContents || win.view.webContents.isDestroyed()) return false;
+    if (!isAuxHosted(win.id)) return false;
+    if (win._iconScopeRevoked) return false;
+    if (groupKeyOf(win.ownerConversationId) !== GLOBAL_GROUP) {
+      if (getIconAccountScope() === "signed-out") return false;
+      if (win._ownerIconScopeEpoch && win._ownerIconScopeEpoch !== getIconAccountScopeEpoch()) return false;
+    }
+    if (navigationOverlay(win.navigation?.snapshot())) return false;
+    if (lastWebAuthnWaiting?.windowId && lastWebAuthnWaiting.windowId === wid) return false;
+    return true;
+  };
+  if (!checkEligible()) return null;
+  if (win.pendingDialog && win._dialogStill) {
+    return win._dialogStill;
+  }
+  const still = await captureViewportStill(win);
+  if (!still || !checkEligible()) return null;
+  return still;
+}
+
 async function captureAuxPreviewSnapshot(rawWid, timeoutMs = 180) {
   const wid = normalizeObjectId(rawWid);
   const win = getWindow(wid);
@@ -1900,7 +1983,7 @@ function scheduleMountRetry(win) {
 
 /** Preserve the WebContents and its page state, rebuilding only the parent-child attachment. */
 function mountPage(win, host, reason) {
-  if (!win || !win.view || win.view.webContents.isDestroyed()) return false;
+  if (!win || !win.view || !win.view.webContents || win.view.webContents.isDestroyed()) return false;
   if (navigationOverlay(win.navigation?.snapshot())) { win.view.setVisible(false); return false; }
   // Ordinary home pages contain real bookmarks. A delayed recovery must never
   // attach one above private UI, even while the private page has no native pixels.
@@ -1968,10 +2051,15 @@ function moveToCastHost(win) {
 /** Also repairs orphaned pages whose cached cast flags were already lost. */
 function returnFromCastHost(win) {
   const wasCast = win._castHosted || castHosted.has(win.id);
-  if (!mountPage(win, getMainWindow(), wasCast ? "cast-return" : "main-reconcile")) return false;
+  const auxPres = isAuxHosted(win.id) ? getAuxPresentation(win.id) : null;
+  const destHost =
+    auxPres?.hostWindow && !auxPres.hostWindow.isDestroyed()
+      ? auxPres.hostWindow
+      : getMainWindow();
+  if (!mountPage(win, destHost, wasCast ? "cast-return" : "main-reconcile")) return false;
   castHosted.delete(win.id);
   win._castHosted = false;
-  if (wasCast) logView("cast-return", { wid: win.id, host: getMainWindow()?.id });
+  if (wasCast) logView("cast-return", { wid: win.id, host: destHost?.id });
   destroyCastHostIfIdle();
   return true;
 }
@@ -5688,7 +5776,10 @@ function applyBounds() {
   for (const [wid, win] of windows) {
     if (isAuxHosted(wid)) {
       const auxPres = getAuxPresentation(wid);
-      const blockedByOverlay = Boolean(navigationOverlay(win.navigation?.snapshot()) || win.pendingDialog);
+      const blockedByOverlay = Boolean(
+        navigationOverlay(win.navigation?.snapshot()) ||
+        (win.pendingDialog && win._dialogStillReady && !auxPres?.supportsViewportStill),
+      );
       const auxOnscreen = Boolean(
         !blockedByOverlay &&
         auxPres &&
@@ -7157,6 +7248,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       changed: pending => {
         win.pendingDialog = pending;
         win._dialogStill = null;
+        win._dialogStillReady = false;
         if (pending) {
           // Publish immediately: capture must never gate an answer to a blocked page.
           if (!isAuxHosted(win.id)) {
@@ -7165,6 +7257,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
           void captureViewportStill(win).then(still => {
             if (win.pendingDialog?.requestId !== pending.requestId) return;
             win._dialogStill = still;
+            win._dialogStillReady = true;
+            if (isAuxHosted(win.id)) {
+              try { auxHostBridge?.onDialogChanged?.(win.id, pending || null); } catch {}
+              applyBounds();
+            }
             broadcastWindowConvs(win.id);
           });
         }
@@ -7952,13 +8049,38 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win._bootstrap = installNewDocumentScripts(win).catch((e) => {
       console.warn(`[browser] popup script registration failed: ${e.message}`);
     });
-    // window.close() destroys native popup contents outside our tab.close path.
-    wc.once("destroyed", () => setImmediate(() => {
-      if (windows.get(id) === win) destroyWindow(id, { forget: true });
-    }));
   } else {
     win._bootstrap = bootstrapWindow(win, target, navigationOptions);
   }
+  // Clear any pending Memory Saver close marker if unload was cancelled or the page navigated on
+  // (covering both cross-document navigation and SPA in-page history.pushState/replaceState).
+  wc.on("will-prevent-unload", () => {
+    win._memoryReleasePendingClose = false;
+  });
+  wc.on("did-navigate", () => {
+    win._memoryReleasePendingClose = false;
+  });
+  wc.on("did-navigate-in-page", () => {
+    win._memoryReleasePendingClose = false;
+  });
+  // window.close() can destroy native contents outside our tab.close path (both popups and regular tabs).
+  // However, if Memory Saver initiated wc.close() and timed out before Chromium finished teardown,
+  // this delayed `destroyed` event is a Memory Saver release and MUST use `forget: false` so server
+  // v1/v2 records remain restorable as shadow tabs!
+  wc.once("destroyed", () => setImmediate(() => {
+    if (windows.get(id) !== win) return;
+    if (win._memoryReleasing || win._memoryReleasePendingClose) {
+      win._memoryReleasePendingClose = false;
+      const history = memoryHistoryFor(win.id);
+      history.lastReleasedAt = nowMs();
+      destroyWindow(id, { forget: false, alreadyClosed: true, memorySaverRelease: true });
+      memorySaverStatus.releasedCount += 1;
+      memorySaverStatus.lastReleasedAt = history.lastReleasedAt;
+      memorySaverStatus.lastReleasedId = win.id;
+      return;
+    }
+    destroyWindow(id, { forget: true, alreadyClosed: true });
+  }));
   markWindowDirty(id); // 先登记；url/title 由随后的 onNav 补齐
   return win;
 }
@@ -8488,9 +8610,10 @@ function detachWindowFromConv(cid, wid) {
  *   - forget=true（用户显式关闭标签 / unshare 掉最后一个引用）→ 连服务端记录一起删；
  *   - forget=false（应用退出、idle-GC 回收、面板卸载）→ 只回收本机原生资源，**服务端记录保留**。
  *  默认 false：应用退出走的是 destroyAll → 若默认删记录，退出即清空，"重启可恢复"就是空话。 */
-function destroyWindow(wid, { forget = false, alreadyClosed = false } = {}) {
+function destroyWindow(wid, { forget = false, alreadyClosed = false, memorySaverRelease = false } = {}) {
   const win = getWindow(wid);
   if (!win) return false;
+  win._memoryReleasePendingClose = false;
   conversationAudioRegistry.release(`cobrowser:${wid}`);
   win._audioConversationId = null;
   htmlFullscreen.exit(win, { request: false, relayout: false });
@@ -8530,7 +8653,7 @@ function destroyWindow(wid, { forget = false, alreadyClosed = false } = {}) {
   windows.delete(wid);
   if (auxHostBridge) {
     try {
-      auxHostBridge.onWindowDestroyed?.(wid, win.ownerConversationId);
+      auxHostBridge.onWindowDestroyed?.(wid, win.ownerConversationId, { memorySaverRelease: Boolean(memorySaverRelease) });
     } catch (_e) {}
   }
   // 从所有引用它的对话里摘除，修活动，广播。
@@ -8572,7 +8695,7 @@ function pruneDeadWindows() {
       windows.delete(wid);
   if (auxHostBridge) {
     try {
-      auxHostBridge.onWindowDestroyed?.(wid, win.ownerConversationId);
+      auxHostBridge.onWindowDestroyed?.(wid, win.ownerConversationId, { memorySaverRelease: Boolean(memorySaverRelease) });
     } catch (_e) {}
   }
       for (const [, conv] of convs) {
@@ -8924,7 +9047,7 @@ function snapshotMemoryCandidate(win, inspection = {}, { ignoreCurrentRelease = 
   };
 }
 
-async function releaseMemoryCandidate(candidate) {
+async function releaseMemoryCandidate(candidate, { closeTimeoutMs } = {}) {
   const win = candidate?.win;
   if (!win || windows.get(win.id) !== win) return false;
   return memoryReleaseCoordinator.run(win.id, async () => {
@@ -8953,11 +9076,57 @@ async function releaseMemoryCandidate(candidate) {
       const liveNow = memoryLiveNow();
       const latest = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win), { ignoreCurrentRelease: true });
       if (memorySaverProtectionReasons(latest, { now: liveNow, mode: currentMemorySaverMode() }).length) return false;
-      const closed = await closeWebContentsSafely(win.view.webContents);
-      if (!closed || windows.get(win.id) !== win) return false;
+      const wc = win.view.webContents;
+      let preventedByBeforeUnload = false;
+      let closeThrew = false;
+      const onPreventUnload = () => {
+        preventedByBeforeUnload = true;
+        win._memoryReleasePendingClose = false;
+      };
+      wc.once('will-prevent-unload', onPreventUnload);
+      win._memoryReleasePendingClose = true;
+      let closed = false;
+      try {
+        const effectiveTimeout = Number.isFinite(Number(closeTimeoutMs)) && Number(closeTimeoutMs) > 0
+          ? Number(closeTimeoutMs)
+          : undefined;
+        closed = await closeWebContentsSafely(wc, effectiveTimeout, {
+          onCloseError: () => {
+            closeThrew = true;
+            win._memoryReleasePendingClose = false;
+          },
+        });
+      } finally {
+        try { wc.removeListener('will-prevent-unload', onPreventUnload); } catch (_e) {}
+      }
+      if (!closed) {
+        if (preventedByBeforeUnload || closeThrew) {
+          win._memoryReleasePendingClose = false;
+          return false;
+        }
+        // Boundary race: closeWebContentsSafely timed out, and Chromium finished destroying wc
+        // before this microtask resumed (before wc.once('destroyed')'s setImmediate ran).
+        // Complete the Memory Saver release right here with `forget: false` so server metadata
+        // is preserved and releasedCount is accounted for without risking a `forget: true` fallback!
+        if (wc.isDestroyed() && windows.get(win.id) === win) {
+          win._memoryReleasePendingClose = false;
+          const history = memoryHistoryFor(win.id);
+          history.lastReleasedAt = nowMs();
+          destroyWindow(win.id, { forget: false, alreadyClosed: true, memorySaverRelease: true });
+          memorySaverStatus.releasedCount += 1;
+          memorySaverStatus.lastReleasedAt = history.lastReleasedAt;
+          memorySaverStatus.lastReleasedId = win.id;
+          return true;
+        }
+        // Still tearing down asynchronously after timeout -> keep `_memoryReleasePendingClose = true`
+        // so the delayed `wc.once('destroyed')` preserves server metadata with `forget: false`.
+        return false;
+      }
+      win._memoryReleasePendingClose = false;
+      if (windows.get(win.id) !== win) return false;
       const history = memoryHistoryFor(win.id);
       history.lastReleasedAt = nowMs();
-      destroyWindow(win.id, { forget: false, alreadyClosed: true });
+      destroyWindow(win.id, { forget: false, alreadyClosed: true, memorySaverRelease: true });
       memorySaverStatus.releasedCount += 1;
       memorySaverStatus.lastReleasedAt = history.lastReleasedAt;
       memorySaverStatus.lastReleasedId = win.id;
@@ -13492,12 +13661,17 @@ async function runCommand(command, a, gkey, ctx) {
         authenticated: !tokenCleared,
       });
       if (iconScope.changed) {
+        const incomingAccountKey =
+          !tokenCleared && serverSync.baseUrl && waitUserId
+            ? `${String(serverSync.baseUrl || "").trim().replace(/\/+$/, "").toLowerCase()}::${String(waitUserId).trim()}`
+            : "";
         // W2: Flush & freeze outgoing account's aux workspace snapshot BEFORE revoking
         // `_iconScopeRevoked` on live windows, so account switch/logout never wipes old scope!
         try {
           auxHostBridge?.onBeforeAccountScopeChanged?.({
             authenticated: !tokenCleared,
             reason: tokenCleared ? "logout" : "account-switch",
+            incomingAccountKey,
           });
         } catch (_e) {}
         // Revoke icon eligibility on currently loaded documents AND clear any
@@ -13532,6 +13706,7 @@ async function runCommand(command, a, gkey, ctx) {
           auxHostBridge?.onAccountScopeChanged?.({
             authenticated: !tokenCleared,
             reason: tokenCleared ? "logout" : "account-switch",
+            incomingAccountKey,
           });
         } catch (_e) {}
       }
@@ -14574,9 +14749,12 @@ const memorySaverTestApi = process.env.FLOPS_MEMORY_SAVER_E2E === '1' ? Object.f
   sessionIds() {
     return [...windows.keys()];
   },
-  release(id) {
+  release(id, options) {
     const win = getWindow(normalizeObjectId(id));
-    return releaseMemoryCandidate(win ? { id: win.id, win } : null);
+    return releaseMemoryCandidate(win ? { id: win.id, win } : null, options);
+  },
+  flushSync() {
+    return flushSync();
   },
   sweep() {
     return memorySaverSweep();
@@ -14683,11 +14861,13 @@ module.exports = {
   },
   getAuxWindowSummary,
   isWindowAuxEligible,
+  getAllLiveItemKeys,
   materializeRestoredAuxTab,
   getConsumedNewtabIds: () => new Set(consumedNewtabs(selfExecutorId)),
   getLocallyClosedSharedTabs: () => new Map(locallyClosedSharedTabs),
   flushPendingSync: () => flushSync(),
   fetchBusiness: businessFetch,
+  captureAuxViewportStill,
   captureAuxPreviewSnapshot,
   resolveAuxPreviewFavicon,
   operateAuxWindow,

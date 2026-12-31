@@ -66,6 +66,7 @@ async function withDom(fn) {
     KeyboardEvent: global.KeyboardEvent,
     Event: global.Event,
     CustomEvent: global.CustomEvent,
+    MutationObserver: global.MutationObserver,
     navigator: global.navigator,
     requestAnimationFrame: global.requestAnimationFrame,
     cancelAnimationFrame: global.cancelAnimationFrame,
@@ -80,6 +81,11 @@ async function withDom(fn) {
   global.KeyboardEvent = win.KeyboardEvent;
   global.Event = win.Event;
   global.CustomEvent = win.CustomEvent;
+  global.MutationObserver = win.MutationObserver || class MutationObserverStub {
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  };
   win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   global.matchMedia = win.matchMedia;
   Object.defineProperty(global, "navigator", { value: win.navigator, configurable: true });
@@ -105,6 +111,7 @@ async function withDom(fn) {
     global.KeyboardEvent = prev.KeyboardEvent;
     global.Event = prev.Event;
     global.CustomEvent = prev.CustomEvent;
+    global.MutationObserver = prev.MutationObserver;
     Object.defineProperty(global, "navigator", { value: prev.navigator, configurable: true });
     global.requestAnimationFrame = prev.requestAnimationFrame;
     global.cancelAnimationFrame = prev.cancelAnimationFrame;
@@ -180,6 +187,7 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
       onPtrDragCancelled: () => () => {},
       onHandoffPlay: () => () => {},
       setViewportBounds: async (b) => { calls.viewportBounds.push(b); return { ok: true }; },
+      captureViewportStill: async () => ({ ok: true, still: null }),
       updateDropSurfaces: async () => ({ ok: true }),
       listBookmarks: async () => ({ ok: true, bookmarks: [{ id: "bm-1", url: "https://docs.example.test/", title: "Docs" }] }),
       getProxyState: async () => ({ ok: true, state: { mode: "proxy", buttonEnabled: true } }),
@@ -309,10 +317,13 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
     assert.equal(calls.reclaimItem.length, 0);
 
     // 6. Right-clicking Layer-2 tab opens context menu with Reclaim & Close, yields native viewport
+    //    (Phase 2 captures viewportStill async and waits double rAF before yielding native bounds)
     await act(async () => {
       innerTab1.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-      flushRaf();
     });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { flushRaf(); });
+    await act(async () => { flushRaf(); });
     const ctxMenu = doc.querySelector('[data-testid="aux-tab-context-menu"]');
     assert.ok(ctxMenu, "Layer-2 right-click context menu opened");
     assert.equal(calls.viewportBounds.at(-1), null, "native viewport yields while context menu is open");
@@ -327,8 +338,10 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
     const convTabA = doc.querySelector('[data-conversation-id="conv-A"]');
     await act(async () => {
       convTabA.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-      flushRaf();
     });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { flushRaf(); });
+    await act(async () => { flushRaf(); });
     const convCtxMenu = doc.querySelector('[data-testid="aux-tab-context-menu"]');
     assert.ok(convCtxMenu, "Layer-1 right-click context menu opened");
     await act(async () => {

@@ -12,7 +12,16 @@ let loadGateway;
 let gatewayRequest;
 let gatewayCached = null;
 let gatewayGen = 0;
-const GATEWAY_PATH = /^\/api\/(?:conversations(?:\/[^?#]*)?|cobrowser\/(?:(?:waits|windows|shared_tabs)(?:\/[^?#]*)?|executor_windows))$/;
+const RESTORE_AUTHORITY_PATH = '/api/cobrowser/restore-authority';
+const GATEWAY_PATH = /^\/api\/(?:conversations(?:\/[^?#]*)?|cobrowser\/(?:(?:waits|windows|shared_tabs)(?:\/[^?#]*)?|executor_windows|restore-authority))$/;
+const BEARER_AUTH = /^Bearer\s+\S+$/i;
+
+function isAuthenticatedGet(options) {
+  const method = String(options?.method || 'GET').toUpperCase();
+  if (method !== 'GET') return false;
+  const headers = new Headers(options?.headers);
+  return BEARER_AUTH.test(String(headers.get('authorization') || '').trim());
+}
 
 function isValidGateway(value) {
   return Boolean(
@@ -136,12 +145,25 @@ function canRetryBody(body) {
   return true;
 }
 
+function isRestoreAuthorityPathname(pathname) {
+  if (pathname === RESTORE_AUTHORITY_PATH) return true;
+  try {
+    return decodeURIComponent(pathname) === RESTORE_AUTHORITY_PATH;
+  } catch {
+    return false;
+  }
+}
+
 async function businessFetch(url, options) {
   requireReady();
-  if (!effective) return fetch(url, options);
   const target = new URL(url);
+  const isFlopsOrigin = ['https://flops.xenotech.studio', 'http://flops.xenotech.studio'].includes(target.origin);
+  if (isFlopsOrigin && isRestoreAuthorityPathname(target.pathname) && !isAuthenticatedGet(options)) {
+    throw new Error('Flops Desktop only allows authenticated GET for /api/cobrowser/restore-authority');
+  }
+  if (!effective) return fetch(url, options);
   const directOptions = { ...options, credentials: 'omit' };
-  if (!['https://flops.xenotech.studio', 'http://flops.xenotech.studio'].includes(target.origin) ||
+  if (!isFlopsOrigin ||
       target.username || target.password || !GATEWAY_PATH.test(target.pathname)) {
     return directSession.fetch(url, directOptions);
   }

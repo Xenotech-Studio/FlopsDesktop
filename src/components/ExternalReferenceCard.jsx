@@ -10,6 +10,7 @@ export default function ExternalReferenceCard({
   blocked,
   onInsert,
   onBusy,
+  onOverlayVisible,
   targetConversationTitle = '',
   matchesMainConversation = true,
 }) {
@@ -51,6 +52,11 @@ export default function ExternalReferenceCard({
   useEffect(() => { onBusy(!!req); return () => onBusy(false); }, [!!req, onBusy]);
   useEffect(() => { setRemember(false); setWorking(false); cardRef.current?.focus(); }, [req?.id]);
   const visible = !!req && !req.granted && !blocked;
+  useEffect(() => {
+    if (typeof onOverlayVisible !== 'function') return undefined;
+    onOverlayVisible(visible);
+    return () => onOverlayVisible(false);
+  }, [visible, onOverlayVisible]);
   useEffect(() => { if (visible) cardRef.current?.focus(); }, [visible]);
   useEscClaim(visible);
   useEffect(() => {

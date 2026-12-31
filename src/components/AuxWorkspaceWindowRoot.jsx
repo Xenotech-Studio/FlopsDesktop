@@ -79,8 +79,11 @@ export default function AuxWorkspaceWindowRoot() {
   const auxZoomRef = useRef(ZOOM_DEFAULT);
   auxZoomRef.current = auxZoom;
   const [externalRefBusy, setExternalRefBusy] = useState(false);
+  const [externalRefOverlayVisible, setExternalRefOverlayVisible] = useState(false);
   const [externalWaitBusy, setExternalWaitBusy] = useState(false);
   const [showDocCard, setShowDocCard] = useState(null);
+  const [viewportStill, setViewportStill] = useState(undefined);
+  const [viewportStillPainted, setViewportStillPainted] = useState(false);
   const showDocHandledRef = useRef("");
 
   const auxPortsBridge = useMemo(() => {
@@ -340,7 +343,7 @@ export default function AuxWorkspaceWindowRoot() {
       h.timer = setTimeout(() => finish(null), durationMs + 70);
     });
     void Promise.resolve()
-      .then(() => aux.ready?.())
+      .then(() => aux.ready?.({ supportsViewportStill: true }))
       .then((res) => {
         if (alive && res?.ok && res.state) {
           setAuxState(res.state);
@@ -451,6 +454,107 @@ export default function AuxWorkspaceWindowRoot() {
   const activeNavError = activeItem?.meta?.navigationError || null;
   const activeDialog = activeItem?.meta?.pendingDialog || null;
   const activeShowDoc = activeItem?.meta?.pendingShowDocument || null;
+  const showDocAskVisible = Boolean(showDocCard && showDocCard.phase === "ask");
+  const externalWaitOverlayVisible = Boolean(
+    externalWaitBusy && !activeDialog && !showDocCard && !externalRefBusy,
+  );
+  // Blackout Phase 2: Match main-window `viewportStill` capture-before-yield pattern.
+  // Only true overlays that require native WebContentsView to yield trigger a still capture;
+  // granted auto-insertReference and granted showDocument (phase="host") never trigger it.
+  const stillReason = activeDialog
+    ? `dialog:${String(activeDialog.requestId || activeDialog.at || "1")}`
+    : showDocAskVisible
+      ? `showdoc:${String(showDocCard?.requestId || "1")}`
+      : externalRefOverlayVisible
+        ? "external-reference"
+        : externalWaitOverlayVisible
+          ? "external-wait"
+          : tabContextMenu
+            ? "context-menu"
+            : "";
+
+  const activeItemIdForStill = activeItem?.kind === "cobrowser" ? String(activeItem.itemId || "") : "";
+  const canCaptureStill = Boolean(
+    aux &&
+    stillReason &&
+    activeItemIdForStill &&
+    auxState?.displayMode === "active" &&
+    !activeNavError,
+  );
+
+  useEffect(() => {
+    if (!canCaptureStill) {
+      setViewportStill(undefined);
+      setViewportStillPainted(false);
+      return undefined;
+    }
+    let alive = true;
+    setViewportStill(undefined);
+    setViewportStillPainted(false);
+    void (async () => {
+      let img = null;
+      try {
+        if (typeof aux.captureViewportStill === "function") {
+          const r = await aux.captureViewportStill(activeItemIdForStill);
+          img = (r && typeof r.still === "string" && r.still) ? r.still : null;
+        }
+      } catch (_e) {
+        img = null;
+      }
+      if (alive && img && typeof Image === "function") {
+        try {
+          const preload = new Image();
+          preload.src = img;
+          if (typeof preload.decode === "function") {
+            await Promise.race([
+              preload.decode().catch(() => {}),
+              new Promise((resolve) => setTimeout(resolve, 120)),
+            ]);
+          }
+        } catch (_e) {}
+      }
+      if (alive) setViewportStill(img);
+    })();
+    return () => {
+      alive = false;
+    };
+    // Intentionally omit `stillReason`: consecutive overlay transitions on the same active tab
+    // (e.g. external-reference -> external-wait) must keep the already-painted still on screen
+    // instead of briefly un-yielding the native WebContentsView over the incoming overlay.
+  }, [aux, canCaptureStill, activeItemIdForStill]);
+
+  // Wait until Chromium has actually composited the painted still image (or fallback card)
+  // onto the aux window surface BEFORE asking main process to hide the native WebContentsView.
+  useEffect(() => {
+    if (!canCaptureStill || viewportStill === undefined) {
+      setViewportStillPainted(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    let timer = null;
+    if (typeof requestAnimationFrame === "function") {
+      raf1 = requestAnimationFrame(() => {
+        if (cancelled) return;
+        raf2 = requestAnimationFrame(() => {
+          if (!cancelled) setViewportStillPainted(true);
+        });
+      });
+    } else {
+      timer = setTimeout(() => {
+        if (!cancelled) setViewportStillPainted(true);
+      }, 0);
+    }
+    return () => {
+      cancelled = true;
+      if (raf1 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf1);
+      if (raf2 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf2);
+      if (timer) clearTimeout(timer);
+    };
+  }, [canCaptureStill, viewportStill]);
+
+  const shouldYieldForStill = Boolean(stillReason && viewportStill !== undefined && viewportStillPainted);
 
   const notifyShowDocOutcome = useCallback(
     (res) => {
@@ -597,12 +701,8 @@ export default function AuxWorkspaceWindowRoot() {
       activeItem &&
       activeItem.kind === "cobrowser" &&
       auxState.displayMode === "active" &&
-      !activeDialog &&
       !activeNavError &&
-      !externalRefBusy &&
-      !externalWaitBusy &&
-      !showDocCard &&
-      !tabContextMenu,
+      !shouldYieldForStill,
     );
     if (!hasNativePage) {
       void Promise.resolve()
@@ -645,7 +745,7 @@ export default function AuxWorkspaceWindowRoot() {
       .catch((err) => {
         if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] setViewportBounds error:", err);
       });
-  }, [aux, auxState, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, tabContextMenu, addressBarHidden]);
+  }, [aux, auxState, activeItem, activeNavError, shouldYieldForStill, addressBarHidden]);
 
   useLayoutEffect(() => {
     syncViewportBounds();
@@ -1654,6 +1754,17 @@ export default function AuxWorkspaceWindowRoot() {
           />
         ) : null}
 
+        {auxState?.persistenceWarning?.message ? (
+          <div
+            id="persistence-warning"
+            className="aux-nav-notice"
+            role="alert"
+            data-aux-persistence-warning={auxState.persistenceWarning.code || "error"}
+          >
+            {auxState.persistenceWarning.message}
+          </div>
+        ) : null}
+
         {navNotice ? (
           <div id="nav-notice" className="aux-nav-notice" role="alert">
             {navNotice}
@@ -1662,6 +1773,18 @@ export default function AuxWorkspaceWindowRoot() {
 
         {/* Native WebContentsView viewport host + overlays */}
         <div id="viewport" className="cobrowser-viewport-wrap aux-viewport" ref={viewportRef}>
+          {stillReason && viewportStill ? (
+            <img className="cobrowser-viewport-still" src={viewportStill} alt="" draggable={false} />
+          ) : null}
+          {stillReason && viewportStill === null ? (
+            <div
+              className="aux-viewport-still-fallback"
+              role="status"
+              style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", pointerEvents: "none", color: "var(--text-secondary)" }}
+            >
+              关闭浮层后恢复网页显示
+            </div>
+          ) : null}
           <section
             id="empty-state"
             className={`aux-empty-state${isEmptyAux ? "" : " is-hidden"}`}
@@ -1723,6 +1846,7 @@ export default function AuxWorkspaceWindowRoot() {
                 matchesMainConversation={matchesMainConversation}
                 onInsert={handleAuxExternalRefInsert}
                 onBusy={setExternalRefBusy}
+                onOverlayVisible={setExternalRefOverlayVisible}
               />
               <ExternalWaitCard
                 browser={auxWebApiBrowser}

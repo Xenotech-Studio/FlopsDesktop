@@ -3,6 +3,12 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = require("node:sqlite"));
+} catch (_e) {
+  DatabaseSync = null;
+}
 const {
   DEFAULT_DEBOUNCE_MS,
   DEFAULT_DISPLAY_CHANGE_DEBOUNCE_MS,
@@ -15,6 +21,8 @@ const {
   computeDisplayChangeAdjustment,
 } = require("./mainWindowState");
 const { ZOOM_DEFAULT, normalizeZoom } = require("./cobrowserZoom");
+const { seal, open } = require("./passwords/PasswordVault");
+const { isSensitiveCallbackUrl } = require("./cobrowserSharedNavigation");
 
 const AUX_WORKSPACE_STATE_FILENAME = "aux-workspace-state.json";
 const AUX_STATE_VERSION = 1;
@@ -26,6 +34,7 @@ const MAX_ID_LENGTH = 256;
 const MAX_URL_LENGTH = 2048;
 const MAX_STORE_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB upper bound against corrupt/oversized disk files
 const STORE_FILE_MODE = 0o600;
+const STORE_LOCK_TIMEOUT_MS = 2500;
 
 const DEFAULT_AUX_WIDTH = 980;
 const DEFAULT_AUX_HEIGHT = 720;
@@ -111,11 +120,15 @@ function buildAuxScopeKey({ serverBaseUrl = "", userId = "", deviceId = "" } = {
 /**
  * Privacy-safe http(s) URL sanitizer used ONLY for `unsynced_local_page`
  * (ordinary webpages not yet ACKed by server before quit).
- * Rejects non-http(s) schemes, embedded credentials, and sensitive OAuth/token callback URLs.
+ * Enforces `isSensitiveCallbackUrl` (shared CoBrowser privacy boundary) and rejects
+ * non-http(s) schemes, embedded credentials, and sensitive OAuth/token callback URLs.
+ * Note: even after sanitization, `unsynced_local_page` URLs are NEVER written in
+ * plaintext to disk — they are encrypted via OS `safeStorage` + AES-256-GCM.
  */
 function sanitizeUnsyncedLocalHttpUrl(raw) {
   const s = cleanStr(raw, MAX_URL_LENGTH);
   if (!s) return "";
+  if (isSensitiveCallbackUrl(s)) return "";
   let parsed;
   try {
     parsed = new URL(s);
@@ -124,7 +137,7 @@ function sanitizeUnsyncedLocalHttpUrl(raw) {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
   if (parsed.username || parsed.password) return "";
-  // Reject OAuth / token callback URLs to avoid writing transient auth secrets to disk.
+  // Reject OAuth / token callback URLs to avoid persisting transient auth secrets.
   const sensitiveParamNames = new Set([
     "code",
     "token",
@@ -147,6 +160,95 @@ function sanitizeUnsyncedLocalHttpUrl(raw) {
     }
   }
   return parsed.toString();
+}
+
+function isValidSealedRecord(raw) {
+  return Boolean(
+    raw &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    typeof raw.nonce === "string" &&
+    raw.nonce.length > 0 &&
+    raw.nonce.length <= 64 &&
+    typeof raw.ciphertext === "string" &&
+    raw.ciphertext.length > 0 &&
+    raw.ciphertext.length <= 16384 &&
+    typeof raw.tag === "string" &&
+    raw.tag.length > 0 &&
+    raw.tag.length <= 64,
+  );
+}
+
+function isSafeStorageUsable(safeStorage, platform = process.platform) {
+  if (!safeStorage || typeof safeStorage.encryptString !== "function" || typeof safeStorage.decryptString !== "function") {
+    return false;
+  }
+  try {
+    if (typeof safeStorage.isEncryptionAvailable === "function" && !safeStorage.isEncryptionAvailable()) {
+      return false;
+    }
+    if (platform === "linux") {
+      const backend = typeof safeStorage.getSelectedStorageBackend === "function"
+        ? safeStorage.getSelectedStorageBackend()
+        : "unknown";
+      if (!backend || backend === "basic_text" || backend === "unknown") {
+        return false;
+      }
+    }
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function unsyncedUrlAad(scopeKey, ownerConversationId, itemId) {
+  return [AUX_STATE_VERSION, String(scopeKey || ""), String(ownerConversationId || ""), String(itemId || ""), "unsynced_local_url"];
+}
+
+function unwrapStoreDataKeyDetailed(wrappedDataKey, safeStorage, platform = process.platform) {
+  if (!wrappedDataKey || typeof wrappedDataKey !== "string") {
+    return { key: null, reason: "missing_wrapped_key" };
+  }
+  if (!isSafeStorageUsable(safeStorage, platform)) {
+    return { key: null, reason: "secure_storage_unavailable" };
+  }
+  try {
+    const rawBuf = Buffer.from(wrappedDataKey, "base64");
+    const decryptedB64 = safeStorage.decryptString(rawBuf);
+    const key = Buffer.from(String(decryptedB64 || ""), "base64");
+    if (key.length !== 32) {
+      key.fill(0);
+      return { key: null, reason: "ciphertext_corrupt" };
+    }
+    return { key, reason: "ok" };
+  } catch (_e) {
+    return { key: null, reason: "secure_storage_unavailable" };
+  }
+}
+
+function unwrapStoreDataKey(wrappedDataKey, safeStorage, platform = process.platform) {
+  return unwrapStoreDataKeyDetailed(wrappedDataKey, safeStorage, platform).key;
+}
+
+function createWrappedStoreDataKey(safeStorage, platform = process.platform) {
+  if (!isSafeStorageUsable(safeStorage, platform)) return null;
+  const key = crypto.randomBytes(32);
+  try {
+    const wrappedBuf = safeStorage.encryptString(key.toString("base64"));
+    const verified = Buffer.from(String(safeStorage.decryptString(wrappedBuf) || ""), "base64");
+    try {
+      if (!verified.equals(key)) {
+        key.fill(0);
+        return null;
+      }
+    } finally {
+      verified.fill(0);
+    }
+    return { key, wrappedDataKey: Buffer.from(wrappedBuf).toString("base64") };
+  } catch (_e) {
+    key.fill(0);
+    return null;
+  }
 }
 
 function normalizeItemRef(raw) {
@@ -287,14 +389,22 @@ function sanitizePersistedItem(raw, expectedOwnerConvId = "") {
 
   // STORAGE_KINDS.UNSYNCED_LOCAL_PAGE
   if (!itemId || isLegacySequentialWindowId(itemId)) return null;
+  const encryptedLocalUrl = isValidSealedRecord(raw.encryptedLocalUrl)
+    ? {
+        nonce: raw.encryptedLocalUrl.nonce,
+        ciphertext: raw.encryptedLocalUrl.ciphertext,
+        tag: raw.encryptedLocalUrl.tag,
+      }
+    : null;
   const localUrl = sanitizeUnsyncedLocalHttpUrl(raw.localUrl || raw.url);
-  if (!localUrl) return null;
+  if (!encryptedLocalUrl && !localUrl) return null;
   return {
     kind: "cobrowser",
     storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
     ownerConversationId,
     itemId,
-    localUrl,
+    ...(localUrl ? { localUrl } : {}),
+    ...(encryptedLocalUrl ? { encryptedLocalUrl } : {}),
     isNewtab: false,
   };
 }
@@ -389,6 +499,9 @@ function parseAuxWorkspaceStore(raw) {
       scopes: {},
     };
   }
+  const wrappedDataKey = typeof raw.wrappedDataKey === "string" && raw.wrappedDataKey.length > 0 && raw.wrappedDataKey.length <= 4096
+    ? raw.wrappedDataKey
+    : "";
   const rawScopes = raw.scopes && typeof raw.scopes === "object" && !Array.isArray(raw.scopes)
     ? raw.scopes
     : {};
@@ -416,6 +529,7 @@ function parseAuxWorkspaceStore(raw) {
   return {
     version: AUX_STATE_VERSION,
     unsupportedFutureVersion: false,
+    ...(wrappedDataKey ? { wrappedDataKey } : {}),
     scopes,
   };
 }
@@ -454,17 +568,315 @@ function readAuxWorkspaceStore(filePath) {
   }
 }
 
-function readAuxScopeWindows(filePath, scopeKey) {
+function decryptScopeWindows(windows, scopeKey, wrappedDataKey, { safeStorage = null, platform = process.platform } = {}) {
+  const list = Array.isArray(windows) ? windows : [];
+  let keyResult = null;
+  const resolveKey = () => {
+    if (!keyResult) {
+      keyResult = unwrapStoreDataKeyDetailed(wrappedDataKey, safeStorage, platform);
+    }
+    return keyResult;
+  };
+  let decryptedCount = 0;
+  let lockedCount = 0;
+  let corruptCount = 0;
+  try {
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const win = list[i];
+      if (!win || !win.conversations) continue;
+      const nextConvOrder = [];
+      const nextConversations = {};
+      for (const cid of win.convOrder || []) {
+        const bucket = win.conversations[cid];
+        if (!bucket || !Array.isArray(bucket.items)) continue;
+        const nextItems = [];
+        for (const item of bucket.items) {
+          if (!item) continue;
+          if (item.storageKind !== STORAGE_KINDS.UNSYNCED_LOCAL_PAGE) {
+            nextItems.push(item);
+            continue;
+          }
+          // R-B3: Never trust plaintext `localUrl` from disk; ONLY decrypt authenticated
+          // `encryptedLocalUrl` bound to exact `(version, scopeKey, ownerConvId, itemId)`.
+          if (!isValidSealedRecord(item.encryptedLocalUrl)) continue;
+          const resolved = resolveKey();
+          if (!resolved.key) {
+            // Fault tolerance: preserve existing ciphertext intact when safeStorage is
+            // temporarily unavailable/locked so later saves NEVER drop it indirectly!
+            lockedCount += 1;
+            nextItems.push({
+              kind: "cobrowser",
+              storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+              ownerConversationId: item.ownerConversationId || cid,
+              itemId: item.itemId,
+              encryptedLocalUrl: item.encryptedLocalUrl,
+              decryptStatus: resolved.reason || "secure_storage_unavailable",
+              isNewtab: false,
+            });
+            continue;
+          }
+          try {
+            const plain = open(
+              resolved.key,
+              item.encryptedLocalUrl,
+              unsyncedUrlAad(scopeKey, item.ownerConversationId || cid, item.itemId),
+            ).toString("utf8");
+            const cleanUrl = sanitizeUnsyncedLocalHttpUrl(plain);
+            if (!cleanUrl) {
+              corruptCount += 1;
+              nextItems.push({
+                kind: "cobrowser",
+                storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+                ownerConversationId: item.ownerConversationId || cid,
+                itemId: item.itemId,
+                encryptedLocalUrl: item.encryptedLocalUrl,
+                decryptStatus: "ciphertext_corrupt",
+                isNewtab: false,
+              });
+              continue;
+            }
+            decryptedCount += 1;
+            nextItems.push({
+              kind: "cobrowser",
+              storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+              ownerConversationId: item.ownerConversationId || cid,
+              itemId: item.itemId,
+              localUrl: cleanUrl,
+              encryptedLocalUrl: item.encryptedLocalUrl,
+              decryptStatus: "ok",
+              isNewtab: false,
+            });
+          } catch (_decryptErr) {
+            // Existing ciphertext corrupt / tampered / wrong key -> preserve verbatim & surface!
+            corruptCount += 1;
+            nextItems.push({
+              kind: "cobrowser",
+              storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+              ownerConversationId: item.ownerConversationId || cid,
+              itemId: item.itemId,
+              encryptedLocalUrl: item.encryptedLocalUrl,
+              decryptStatus: "ciphertext_corrupt",
+              isNewtab: false,
+            });
+          }
+        }
+        if (nextItems.length === 0) continue;
+        nextConvOrder.push(cid);
+        const activeMatch =
+          nextItems.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || nextItems[0];
+        nextConversations[cid] = {
+          activeItemRef: {
+            kind: "cobrowser",
+            storageKind: activeMatch.storageKind,
+            ...(activeMatch.sharedTabId ? { sharedTabId: activeMatch.sharedTabId } : {}),
+            ...(activeMatch.itemId ? { itemId: activeMatch.itemId } : {}),
+          },
+          items: nextItems,
+        };
+      }
+      if (nextConvOrder.length === 0) continue;
+      out.push({
+        ...win,
+        convOrder: nextConvOrder,
+        lastVisibleConvId: nextConvOrder.includes(win.lastVisibleConvId) ? win.lastVisibleConvId : nextConvOrder[0],
+        conversations: nextConversations,
+      });
+    }
+    return { windows: out, decryptedCount, lockedCount, corruptCount };
+  } finally {
+    if (keyResult?.key) keyResult.key.fill(0);
+  }
+}
+
+function rehydrateEncryptedScopeWindows(filePath, scopeKey, windows, { safeStorage = null, platform = process.platform } = {}) {
   const key = cleanStr(scopeKey, MAX_URL_LENGTH);
-  if (!key) return [];
+  const list = Array.isArray(windows) ? windows : [];
+  if (!key || list.length === 0) {
+    return { windows: list, decryptedCount: 0, lockedCount: 0, corruptCount: 0 };
+  }
+  const hasEncrypted = list.some((w) =>
+    (w?.convOrder || []).some((cid) =>
+      (w?.conversations?.[cid]?.items || []).some(
+        (it) => it && it.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && isValidSealedRecord(it.encryptedLocalUrl) && !it.localUrl,
+      ),
+    ),
+  );
+  if (!hasEncrypted) {
+    return { windows: list, decryptedCount: 0, lockedCount: 0, corruptCount: 0 };
+  }
   const store = readAuxWorkspaceStore(filePath);
-  if (store.unsupportedFutureVersion) return [];
+  return decryptScopeWindows(list, key, store.wrappedDataKey || "", { safeStorage, platform });
+}
+
+function readAuxScopeWindowsDetailed(filePath, scopeKey, { safeStorage = null, platform = process.platform } = {}) {
+  const key = cleanStr(scopeKey, MAX_URL_LENGTH);
+  if (!key) {
+    return { windows: [], corrupted: false, unsupportedFutureVersion: false, decryptedCount: 0, lockedCount: 0, corruptCount: 0 };
+  }
+  const store = readAuxWorkspaceStore(filePath);
+  if (store.unsupportedFutureVersion) {
+    return { windows: [], corrupted: false, unsupportedFutureVersion: true, decryptedCount: 0, lockedCount: 0, corruptCount: 0 };
+  }
+  if (store.corrupted) {
+    return { windows: [], corrupted: true, unsupportedFutureVersion: false, decryptedCount: 0, lockedCount: 0, corruptCount: 0 };
+  }
   const entry = store.scopes[key];
-  return entry && Array.isArray(entry.windows) ? entry.windows : [];
+  if (!entry || !Array.isArray(entry.windows)) {
+    return { windows: [], corrupted: false, unsupportedFutureVersion: false, decryptedCount: 0, lockedCount: 0, corruptCount: 0 };
+  }
+  const decrypted = decryptScopeWindows(entry.windows, key, store.wrappedDataKey || "", { safeStorage, platform });
+  return {
+    windows: decrypted.windows,
+    corrupted: false,
+    unsupportedFutureVersion: false,
+    decryptedCount: decrypted.decryptedCount,
+    lockedCount: decrypted.lockedCount,
+    corruptCount: decrypted.corruptCount,
+  };
+}
+
+function readAuxScopeWindows(filePath, scopeKey, { safeStorage = null, platform = process.platform } = {}) {
+  return readAuxScopeWindowsDetailed(filePath, scopeKey, { safeStorage, platform }).windows;
+}
+
+function sleepBriefSyncMs(ms) {
+  const wait = Math.max(1, Math.min(80, Math.floor(Number(ms) || 10)));
+  try {
+    if (typeof SharedArrayBuffer === "function" && typeof Atomics?.wait === "function") {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+      return;
+    }
+  } catch (_e) {}
+  const until = Date.now() + wait;
+  while (Date.now() < until) {
+    // Bounded fallback when Atomics.wait is disallowed.
+  }
+}
+
+/**
+ * Cross-platform OS-kernel mutual exclusion lock backed by Node/Electron built-in
+ * `node:sqlite` (`BEGIN IMMEDIATE` acquires OS byte-range locking via POSIX `fcntl`
+ * on macOS/Linux and `LockFileEx` on Windows).
+ *
+ * File lifecycle & safety guarantees (B-1 / BLK-2):
+ *  - `PRAGMA journal_mode = PERSIST` keeps a bounded fixed file pair (`.lock.db` +
+ *    `.lock.db-journal`) across normal commits. Note that SQLite's C layer may still
+ *    clean up its own temporary hot-journal / temp files during crash recovery or I/O
+ *    fallback; application JS code never deletes project files or user data.
+ *  - OS kernel automatically releases the lock on process crash / `SIGKILL` / reboot:
+ *    no PID files, no PID-reuse deadlock, no stale-timeout guessing, no dual-waiter TOCTOU.
+ *  - A live holder paused for any duration is NEVER stolen; waiters respect `timeoutMs`
+ *    and fail cleanly with `{ ok: false, reason: "lock_timeout" }`.
+ *  - Empty 0-byte `.lock.db` initializes cleanly under OS lock.
+ *  - Corrupt / non-SQLite `.lock.db` (`SQLITE_NOTADB` / `SQLITE_CORRUPT`) FAILS CLOSED
+ *    with `{ ok: false, reason: "lock_corrupted", corrupted: true }`: we NEVER rename
+ *    `.lock.db` out from under a potentially live concurrent holder, preventing inode-split
+ *    mutual-exclusion bypass and lost JSON updates while leaving `aux-workspace-state.json`
+ *    untouched and surfacing an explicit persistence warning.
+ */
+function withStoreFileLock(filePath, fn, { timeoutMs = STORE_LOCK_TIMEOUT_MS } = {}) {
+  if (typeof DatabaseSync !== "function") {
+    return { ok: false, reason: "lock_unavailable", error: "node:sqlite DatabaseSync unavailable" };
+  }
+  const dir = path.dirname(filePath);
+  const lockDbPath = `${filePath}.lock.db`;
+  const effectiveTimeoutMs = Math.max(50, Number(timeoutMs) || STORE_LOCK_TIMEOUT_MS);
+  const deadline = Date.now() + effectiveTimeoutMs;
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    return { ok: false, reason: "mkdir_failed", error: String(err?.code || err?.message || "mkdir_error") };
+  }
+
+  while (true) {
+    const remainingMs = Math.max(10, deadline - Date.now());
+    let db = null;
+    let inTx = false;
+    let needsCommit = false;
+    try {
+      db = new DatabaseSync(lockDbPath, { timeout: remainingMs });
+      db.exec("PRAGMA journal_mode = PERSIST");
+      db.exec("BEGIN IMMEDIATE");
+      inTx = true;
+      try {
+        if (fs.statSync(lockDbPath).size === 0) {
+          db.exec("CREATE TABLE IF NOT EXISTS _lock (id INTEGER PRIMARY KEY)");
+          needsCommit = true;
+        }
+      } catch (_statErr) {}
+      try { fs.chmodSync(lockDbPath, STORE_FILE_MODE); } catch (_chmodErr) {}
+    } catch (err) {
+      if (inTx && db) {
+        try { db.exec("ROLLBACK"); } catch (_rbErr) {}
+      }
+      if (db) {
+        try { db.close(); } catch (_closeErr) {}
+      }
+      const errcode = Number(err?.errcode);
+      const msg = String(err?.message || "");
+      const isBusy = errcode === 5 || errcode === 6 || /database is locked|database is busy/i.test(msg);
+      if (isBusy) {
+        if (Date.now() < deadline) continue;
+        return { ok: false, reason: "lock_timeout", error: "timed out waiting for OS store lock" };
+      }
+      const isCorrupt = errcode === 26 || errcode === 11 || /not a database|malformed|corrupt/i.test(msg);
+      if (isCorrupt) {
+        // BLK-2: Fail closed — NEVER rename `.lock.db` while a peer may hold a live lock on it.
+        return {
+          ok: false,
+          reason: "lock_corrupted",
+          corrupted: true,
+          error: "aux workspace lock database is corrupted; refusing to replace it unsafely",
+        };
+      }
+      return {
+        ok: false,
+        reason: "lock_io_error",
+        error: String(err?.code || err?.message || "lock_error"),
+      };
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        db.exec(needsCommit ? "COMMIT" : "ROLLBACK");
+      } catch (_txErr) {
+        try { db.exec("ROLLBACK"); } catch (_rbErr) {}
+      }
+      try { db.close(); } catch (_closeErr) {}
+      if (needsCommit) {
+        try { fs.chmodSync(lockDbPath, STORE_FILE_MODE); } catch (_chmodErr) {}
+        try { fs.chmodSync(`${lockDbPath}-journal`, STORE_FILE_MODE); } catch (_chmodErr) {}
+      }
+    }
+  }
+}
+
+function renameAtomicWithRetry(srcPath, dstPath, { attempts = 4 } = {}) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.renameSync(srcPath, dstPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = String(err?.code || "");
+      // Windows concurrent unlocked reader / AV scan can briefly raise EPERM/EBUSY on MoveFileEx.
+      if ((code === "EPERM" || code === "EBUSY") && i + 1 < attempts) {
+        sleepBriefSyncMs(15 * (i + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
 }
 
 function writeTextDurable0600(targetPath, payload) {
-  const fd = fs.openSync(targetPath, "w", STORE_FILE_MODE);
+  const fd = fs.openSync(targetPath, "wx", STORE_FILE_MODE);
   try {
     fs.writeSync(fd, payload, 0, "utf8");
     try { fs.fsyncSync(fd); } catch (_fsyncErr) {}
@@ -475,65 +887,318 @@ function writeTextDurable0600(targetPath, payload) {
 }
 
 /**
- * Durable atomic write (`0o600` + `fsync` + `renameSync`) with ZERO file-deletion syscalls.
- * Falls back cleanly on transient Windows AV/file-lock `renameSync` errors.
+ * Transactional, cross-process locked, durable atomic write (`0o600` + `fsync`
+ * + unique PID/nonce temp file + `renameSync`) backed by OS-level SQLite locking.
+ *
+ * R-B3: Encrypts `unsynced_local_page` URLs via OS `safeStorage` + AES-256-GCM
+ *       (AAD-bound to `(version, scopeKey, convId, itemId)`); NEVER writes plaintext URLs.
+ * R-B4: Serializes Read-Modify-Write across processes with crash-safe lock recovery,
+ *       NEVER overwrites a corrupted existing store file (protects other accounts),
+ *       and returns structured `{ ok, reason, error, secureStorageUnavailable }`.
  */
-function writeAuxScopeWindows(filePath, scopeKey, windows, { now = Date.now() } = {}) {
-  if (!filePath || typeof filePath !== "string") return false;
+function writeAuxScopeWindows(
+  filePath,
+  scopeKey,
+  windows,
+  {
+    now = Date.now(),
+    safeStorage = null,
+    platform = process.platform,
+    lockTimeoutMs = STORE_LOCK_TIMEOUT_MS,
+    allowDropLockedItemIds = null,
+  } = {},
+) {
+  if (!filePath || typeof filePath !== "string") {
+    return { ok: false, reason: "invalid_path" };
+  }
   const key = cleanStr(scopeKey, MAX_URL_LENGTH);
-  if (!key) return false;
-
-  const existing = readAuxWorkspaceStore(filePath);
-  if (existing.unsupportedFutureVersion) {
-    return false;
+  if (!key) {
+    return { ok: false, reason: "invalid_scope_key" };
   }
 
-  const sanitizedWindows = [];
-  const seenSlots = new Set();
-  const crossWindowSeenKeys = new Set();
-  const list = Array.isArray(windows) ? windows : [];
-  for (let i = 0; i < list.length; i += 1) {
-    if (sanitizedWindows.length >= MAX_WINDOWS_PER_SCOPE) break;
-    const w = sanitizePersistedWindow(list[i], i, crossWindowSeenKeys);
-    if (!w) continue;
-    if (seenSlots.has(w.slotId)) {
-      w.slotId = `${w.slotId}-${sanitizedWindows.length + 1}`;
-    }
-    seenSlots.add(w.slotId);
-    sanitizedWindows.push(w);
-  }
+  return withStoreFileLock(
+    filePath,
+    () => {
+      const existing = readAuxWorkspaceStore(filePath);
+      if (existing.unsupportedFutureVersion) {
+        return { ok: false, reason: "unsupported_future_version" };
+      }
+      if (existing.corrupted) {
+        // R-B4: NEVER overwrite a corrupted store file — doing so would wipe other accounts' scopes!
+        return {
+          ok: false,
+          reason: "store_corrupted",
+          corrupted: true,
+          error: "existing aux workspace state file is corrupted; preserved to protect other accounts",
+        };
+      }
 
-  const nextScopes = { ...existing.scopes };
-  if (sanitizedWindows.length > 0) {
-    nextScopes[key] = {
-      updatedAt: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
-      windows: sanitizedWindows,
-    };
-  } else {
-    delete nextScopes[key];
-  }
+      const sanitizedWindows = [];
+      const seenSlots = new Set();
+      const crossWindowSeenKeys = new Set();
+      const list = Array.isArray(windows) ? windows : [];
+      for (let i = 0; i < list.length; i += 1) {
+        if (sanitizedWindows.length >= MAX_WINDOWS_PER_SCOPE) break;
+        const w = sanitizePersistedWindow(list[i], i, crossWindowSeenKeys);
+        if (!w) continue;
+        if (seenSlots.has(w.slotId)) {
+          w.slotId = `${w.slotId}-${sanitizedWindows.length + 1}`;
+        }
+        seenSlots.add(w.slotId);
+        sanitizedWindows.push(w);
+      }
 
-  const payloadObj = {
-    version: AUX_STATE_VERSION,
-    scopes: pruneScopesLru(nextScopes, MAX_SCOPES),
-  };
-  const payload = JSON.stringify(payloadObj, null, 2);
-  const dir = path.dirname(filePath);
-  const tmpPath = `${filePath}.tmp`;
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    writeTextDurable0600(tmpPath, payload);
-    try {
-      fs.renameSync(tmpPath, filePath);
-      try { fs.chmodSync(filePath, STORE_FILE_MODE); } catch (_chmodErr) {}
-    } catch (_renameErr) {
-      // Fallback for Windows AV/file-lock transient rename failures.
-      writeTextDurable0600(filePath, payload);
-    }
-    return true;
-  } catch (_e) {
-    return false;
-  }
+      // Encrypt any NEW `unsynced_local_page` URLs via OS safeStorage + AES-256-GCM; NEVER write plaintext URLs!
+      let wrappedDataKey = existing.wrappedDataKey || "";
+      let dataKey = null;
+      let secureStorageUnavailable = false;
+      let unpersistedUnsyncedCount = 0;
+      const needsEncryption = sanitizedWindows.some((w) =>
+        (w.convOrder || []).some((cid) =>
+          (w.conversations?.[cid]?.items || []).some(
+            (it) => it && it.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && !isValidSealedRecord(it.encryptedLocalUrl),
+          ),
+        ),
+      );
+      const existingScopeWindows = existing.scopes?.[key]?.windows || [];
+      const existingHasEncrypted = existingScopeWindows.some((w) =>
+        (w?.convOrder || []).some((cid) =>
+          (w?.conversations?.[cid]?.items || []).some(
+            (it) => it && it.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && isValidSealedRecord(it.encryptedLocalUrl),
+          ),
+        ),
+      );
+
+      if (needsEncryption || existingHasEncrypted) {
+        if (wrappedDataKey) {
+          dataKey = unwrapStoreDataKey(wrappedDataKey, safeStorage, platform);
+        }
+        if (!dataKey && !wrappedDataKey && needsEncryption) {
+          const created = createWrappedStoreDataKey(safeStorage, platform);
+          if (created) {
+            dataKey = created.key;
+            wrappedDataKey = created.wrappedDataKey;
+          }
+        }
+        if (!dataKey && needsEncryption) {
+          secureStorageUnavailable = true;
+        }
+      }
+
+      let diskWindows = [];
+      const writtenItemIds = new Set();
+      let preservedLockedCount = 0;
+      try {
+        for (const win of sanitizedWindows) {
+          const nextConvOrder = [];
+          const nextConversations = {};
+          for (const cid of win.convOrder || []) {
+            const bucket = win.conversations?.[cid];
+            if (!bucket || !Array.isArray(bucket.items)) continue;
+            const diskItems = [];
+            for (const item of bucket.items) {
+              if (!item) continue;
+              if (item.storageKind !== STORAGE_KINDS.UNSYNCED_LOCAL_PAGE) {
+                if (item.itemId) writtenItemIds.add(item.itemId);
+                diskItems.push(item);
+                continue;
+              }
+              if (isValidSealedRecord(item.encryptedLocalUrl)) {
+                if (item.itemId) writtenItemIds.add(item.itemId);
+                diskItems.push({
+                  kind: "cobrowser",
+                  storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+                  ownerConversationId: item.ownerConversationId || cid,
+                  itemId: item.itemId,
+                  encryptedLocalUrl: item.encryptedLocalUrl,
+                  isNewtab: false,
+                });
+                continue;
+              }
+              if (!dataKey || !item.localUrl) {
+                // Fail-closed: NEVER downgrade unsynced URL to plaintext, AND do NOT mark as written
+                // so any existing sealed ciphertext for this itemId on disk is preserved verbatim!
+                secureStorageUnavailable = true;
+                unpersistedUnsyncedCount += 1;
+                continue;
+              }
+              const sealed = seal(
+                dataKey,
+                Buffer.from(item.localUrl, "utf8"),
+                unsyncedUrlAad(key, item.ownerConversationId || cid, item.itemId),
+              );
+              if (item.itemId) writtenItemIds.add(item.itemId);
+              diskItems.push({
+                kind: "cobrowser",
+                storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+                ownerConversationId: item.ownerConversationId || cid,
+                itemId: item.itemId,
+                encryptedLocalUrl: sealed,
+                isNewtab: false,
+              });
+            }
+            if (diskItems.length === 0) continue;
+            nextConvOrder.push(cid);
+            const activeMatch =
+              diskItems.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || diskItems[0];
+            nextConversations[cid] = {
+              activeItemRef: {
+                kind: "cobrowser",
+                storageKind: activeMatch.storageKind,
+                ...(activeMatch.sharedTabId ? { sharedTabId: activeMatch.sharedTabId } : {}),
+                ...(activeMatch.itemId ? { itemId: activeMatch.itemId } : {}),
+              },
+              items: diskItems,
+            };
+          }
+          if (nextConvOrder.length === 0) continue;
+          diskWindows.push({
+            ...win,
+            convOrder: nextConvOrder,
+            lastVisibleConvId: nextConvOrder.includes(win.lastVisibleConvId) ? win.lastVisibleConvId : nextConvOrder[0],
+            conversations: nextConversations,
+          });
+        }
+
+        // Fault-tolerance guard: NEVER indirectly drop an existing locked or corrupt
+        // `encryptedLocalUrl` record in `existing.scopes[key]` when saving other windows
+        // or switching accounts while safeStorage is unavailable or ciphertext is unreadable!
+        const allowedDropSet = allowDropLockedItemIds instanceof Set ? allowDropLockedItemIds : null;
+        if (existingHasEncrypted) {
+          const bySlot = new Map(diskWindows.map((w) => [w.slotId, w]));
+          for (const prevWin of existingScopeWindows) {
+            if (!prevWin || !prevWin.conversations) continue;
+            for (const cid of prevWin.convOrder || []) {
+              const prevBucket = prevWin.conversations[cid];
+              if (!prevBucket || !Array.isArray(prevBucket.items)) continue;
+              for (const prevItem of prevBucket.items) {
+                if (!prevItem || prevItem.storageKind !== STORAGE_KINDS.UNSYNCED_LOCAL_PAGE) continue;
+                if (!isValidSealedRecord(prevItem.encryptedLocalUrl)) continue;
+                if (writtenItemIds.has(prevItem.itemId)) continue;
+                if (allowedDropSet && allowedDropSet.has(prevItem.itemId)) continue;
+                // Check whether this existing ciphertext is currently unreadable (safeStorage locked OR corrupt tag).
+                let unreadable = !dataKey;
+                if (!unreadable) {
+                  try {
+                    const plain = open(
+                      dataKey,
+                      prevItem.encryptedLocalUrl,
+                      unsyncedUrlAad(key, prevItem.ownerConversationId || cid, prevItem.itemId),
+                    ).toString("utf8");
+                    if (!sanitizeUnsyncedLocalHttpUrl(plain)) unreadable = true;
+                  } catch (_e) {
+                    unreadable = true;
+                  }
+                }
+                if (!unreadable) continue;
+
+                // Preserve unreadable ciphertext verbatim!
+                preservedLockedCount += 1;
+                const preservedItem = {
+                  kind: "cobrowser",
+                  storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+                  ownerConversationId: prevItem.ownerConversationId || cid,
+                  itemId: prevItem.itemId,
+                  encryptedLocalUrl: prevItem.encryptedLocalUrl,
+                  isNewtab: false,
+                };
+                let destWin = bySlot.get(prevWin.slotId);
+                if (!destWin) {
+                  destWin = {
+                    slotId: prevWin.slotId,
+                    bounds: prevWin.bounds,
+                    isMaximized: prevWin.isMaximized === true,
+                    ...(prevWin.displayWorkArea ? { displayWorkArea: prevWin.displayWorkArea } : {}),
+                    zoomFactor: prevWin.zoomFactor,
+                    convOrder: [],
+                    lastVisibleConvId: prevWin.lastVisibleConvId || cid,
+                    conversations: {},
+                  };
+                  bySlot.set(destWin.slotId, destWin);
+                  diskWindows.push(destWin);
+                }
+                if (!destWin.convOrder.includes(cid)) {
+                  destWin.convOrder.push(cid);
+                }
+                if (!destWin.conversations[cid]) {
+                  destWin.conversations[cid] = {
+                    activeItemRef: {
+                      kind: "cobrowser",
+                      storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+                      itemId: preservedItem.itemId,
+                    },
+                    items: [preservedItem],
+                  };
+                } else {
+                  destWin.conversations[cid].items.push(preservedItem);
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        if (dataKey) dataKey.fill(0);
+      }
+
+      // Preserve all other accounts' scopes untouched.
+      const nextScopes = {};
+      for (const [sKey, sEntry] of Object.entries(existing.scopes || {})) {
+        if (sKey === key) continue;
+        nextScopes[sKey] = sEntry;
+      }
+      if (diskWindows.length > 0) {
+        nextScopes[key] = {
+          updatedAt: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+          windows: diskWindows,
+        };
+      }
+
+      const payloadObj = {
+        version: AUX_STATE_VERSION,
+        ...(wrappedDataKey ? { wrappedDataKey } : {}),
+        scopes: pruneScopesLru(nextScopes, MAX_SCOPES),
+      };
+      const payload = JSON.stringify(payloadObj, null, 2);
+      if (Buffer.byteLength(payload, "utf8") > MAX_STORE_FILE_BYTES) {
+        return { ok: false, reason: "payload_too_large" };
+      }
+
+      const dir = path.dirname(filePath);
+      const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        writeTextDurable0600(tmpPath, payload);
+        renameAtomicWithRetry(tmpPath, filePath);
+        try { fs.chmodSync(filePath, STORE_FILE_MODE); } catch (_chmodErr) {}
+        if (unpersistedUnsyncedCount > 0) {
+          // Other windows & existing encrypted records were preserved, but new unsynced URL(s)
+          // could NOT be safely encrypted — surface explicit failure (never silently claim ok!).
+          return {
+            ok: false,
+            partialSaved: true,
+            reason: "secure_storage_unavailable",
+            error: "OS safeStorage unavailable; unsynced local webpage URL was not written in plaintext",
+            secureStorageUnavailable: true,
+            unpersistedUnsyncedCount,
+            preservedLockedCount,
+          };
+        }
+        return { ok: true, reason: "ok", secureStorageUnavailable, preservedLockedCount };
+      } catch (err) {
+        // Rename failure leaves `filePath` untouched; move stray tmp to fixed failed sink (zero unlinkSync).
+        try { fs.renameSync(tmpPath, `${filePath}.failed.tmp`); } catch (_e) {}
+        return {
+          ok: false,
+          reason: "write_failed",
+          error: String(err?.code || err?.message || "write_error"),
+          secureStorageUnavailable,
+          unpersistedUnsyncedCount,
+          preservedLockedCount,
+        };
+      }
+    },
+    { timeoutMs: lockTimeoutMs },
+  );
 }
 
 /**
@@ -874,54 +1539,85 @@ function evaluatePersistedItemAuthority(
   const sharedCheck = convCheck.sharedTabs || { status: "unknown" };
   const windowsCheck = convCheck.windows || { status: "unknown" };
 
-  // Step 3: Unsynced ordinary webpage (`unsynced_local_page`) — B4!
-  // Check if it actually landed on server before quit (upgrade cleanly); otherwise restore
-  // using its sanitized `localUrl` without treating absence on server as "closed".
+  // Step 3: Unsynced ordinary webpage (`unsynced_local_page`) — B4 + R-B3!
+  // R-B3 STRICT GATE: When authoritative server state is UNKNOWN (e.g. old server 404,
+  // 503, timeout, offline, or non-authoritative 200), NEVER resurrect prematurely!
+  // Retain as `UNKNOWN_RETRYABLE` until server authority is verified (`authoritative === true`).
   if (item.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE) {
-    const migratedTabId = deriveMigratedLegacySharedTabId(item.itemId, did);
-    if (sharedCheck.status === "ok" && Array.isArray(sharedCheck.rows)) {
-      const matchedShared = sharedCheck.rows.find((r) => {
-        if (!r || typeof r !== "object") return false;
-        if (migratedTabId && cleanStr(r.shared_tab_id) === migratedTabId) return true;
-        const insts = Array.isArray(r.instances) ? r.instances : [];
-        return insts.some((inst) => inst && cleanStr(inst.device_id) === did && normalizeObjectId(inst.instance_id) === item.itemId);
-      });
-      if (matchedShared) {
-        return evaluatePersistedItemAuthority(
-          {
-            kind: "cobrowser",
-            storageKind: STORAGE_KINDS.SHARED_V2,
-            ownerConversationId: item.ownerConversationId,
-            sharedTabId: cleanStr(matchedShared.shared_tab_id),
-            sharedGeneration: Math.floor(Number(matchedShared.generation) || 0),
-            itemId: item.itemId,
-            isNewtab: isNewtabUrl(matchedShared.canonical_url),
-          },
-          { deviceId: did, convCheck, consumedNewtabIds, locallyClosedSharedTabs },
-        );
-      }
+    if (
+      sharedCheck.status !== "ok" ||
+      sharedCheck.authoritative !== true ||
+      !Array.isArray(sharedCheck.rows) ||
+      windowsCheck.status !== "ok" ||
+      windowsCheck.authoritative !== true ||
+      !Array.isArray(windowsCheck.rows)
+    ) {
+      return {
+        verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE,
+        reason: sharedCheck.reason || windowsCheck.reason || "unsynced_authority_unknown",
+      };
     }
-    if (windowsCheck.status === "ok" && Array.isArray(windowsCheck.rows)) {
-      const matchedWin = windowsCheck.rows.find(
-        (r) => r && normalizeObjectId(r.window_id) === item.itemId && cleanStr(r.executor_id) === did,
+
+    const migratedTabId = deriveMigratedLegacySharedTabId(item.itemId, did);
+    // Check optional server-supplied tombstones (if backend reports closed IDs) or local close cache.
+    const closedSharedSet = convCheck.closedSharedTabIds instanceof Set ? convCheck.closedSharedTabIds : null;
+    const closedWinSet = convCheck.closedWindowIds instanceof Set ? convCheck.closedWindowIds : null;
+    if (
+      (migratedTabId && closedSharedSet && closedSharedSet.has(migratedTabId)) ||
+      (closedWinSet && (closedWinSet.has(item.itemId) || (gid && closedWinSet.has(gid)))) ||
+      (migratedTabId && locallyClosedSharedTabs instanceof Map && locallyClosedSharedTabs.has(migratedTabId))
+    ) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "unsynced_page_closed_after_sync" };
+    }
+
+    const matchedShared = sharedCheck.rows.find((r) => {
+      if (!r || typeof r !== "object") return false;
+      if (migratedTabId && cleanStr(r.shared_tab_id) === migratedTabId) return true;
+      const insts = Array.isArray(r.instances) ? r.instances : [];
+      return insts.some((inst) => inst && cleanStr(inst.device_id) === did && normalizeObjectId(inst.instance_id) === item.itemId);
+    });
+    if (matchedShared) {
+      // Delegates to SHARED_V2 evaluation (which ALSO rejects if this device's instance was closed!).
+      return evaluatePersistedItemAuthority(
+        {
+          kind: "cobrowser",
+          storageKind: STORAGE_KINDS.SHARED_V2,
+          ownerConversationId: item.ownerConversationId,
+          sharedTabId: cleanStr(matchedShared.shared_tab_id),
+          sharedGeneration: Math.floor(Number(matchedShared.generation) || 0),
+          itemId: item.itemId,
+          isNewtab: isNewtabUrl(matchedShared.canonical_url),
+        },
+        { deviceId: did, convCheck, consumedNewtabIds, locallyClosedSharedTabs },
       );
-      if (matchedWin) {
-        const recUrl = cleanStr(matchedWin.url, MAX_URL_LENGTH) || item.localUrl;
-        return {
-          verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
-          reason: "unsynced_upgraded_to_legacy_v1",
-          resolvedItem: {
-            kind: "cobrowser",
-            storageKind: STORAGE_KINDS.LEGACY_V1,
-            ownerConversationId: cleanStr(matchedWin.owner_conversation_id || item.ownerConversationId),
-            itemId: item.itemId,
-            windowId: cleanStr(matchedWin.window_id || gid),
-            url: recUrl,
-            title: cleanStr(matchedWin.title),
-            isNewtab: matchedWin.special === "newtab" || isNewtabUrl(recUrl),
-          },
-        };
-      }
+    }
+
+    const matchedWin = windowsCheck.rows.find(
+      (r) => r && normalizeObjectId(r.window_id) === item.itemId && cleanStr(r.executor_id) === did,
+    );
+    if (matchedWin) {
+      const recUrl = cleanStr(matchedWin.url, MAX_URL_LENGTH) || item.localUrl;
+      return {
+        verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+        reason: "unsynced_upgraded_to_legacy_v1",
+        resolvedItem: {
+          kind: "cobrowser",
+          storageKind: STORAGE_KINDS.LEGACY_V1,
+          ownerConversationId: cleanStr(matchedWin.owner_conversation_id || item.ownerConversationId),
+          itemId: item.itemId,
+          windowId: cleanStr(matchedWin.window_id || gid),
+          url: recUrl,
+          title: cleanStr(matchedWin.title),
+          isNewtab: matchedWin.special === "newtab" || isNewtabUrl(recUrl),
+        },
+      };
+    }
+
+    if (!item.localUrl) {
+      return {
+        verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE,
+        reason: cleanStr(item.decryptStatus) || "unsynced_local_url_locked",
+      };
     }
     return {
       verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
@@ -951,6 +1647,10 @@ function evaluatePersistedItemAuthority(
         };
       }
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "shared_tab_deleted" };
+    }
+    const rowConvId = cleanStr(row.conversation_id);
+    if (rowConvId && rowConvId !== item.ownerConversationId) {
+      return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "shared_tab_conversation_mismatch" };
     }
     const serverGen = Math.floor(Number(row.generation) || 0);
     // N2: Only reject on generation mismatch when saved generation was actually known (> 0).
@@ -1109,6 +1809,7 @@ function reconcilePersistedAuxWindows({
   const pendingWindows = [];
   const nextPersistedWindows = [];
   const prunedWindowSlotIds = [];
+  const confirmedClosedItemIds = [];
   let closedItemCount = 0;
   let unknownItemCount = 0;
   let unverifiedAbsenceCount = 0;
@@ -1188,6 +1889,7 @@ function reconcilePersistedAuxWindows({
         for (const entry of evalList) {
           if (entry.evalRes.verdict === ITEM_VERDICT.CONFIRMED_CLOSED) {
             closedItemCount += 1;
+            if (entry.rawItem?.itemId) confirmedClosedItemIds.push(entry.rawItem.itemId);
             continue;
           }
           unknownItemCount += 1;
@@ -1240,6 +1942,7 @@ function reconcilePersistedAuxWindows({
           markClaimed(entry.evalRes.resolvedItem);
         } else if (entry.evalRes.verdict === ITEM_VERDICT.CONFIRMED_CLOSED) {
           closedItemCount += 1;
+          if (entry.rawItem?.itemId) confirmedClosedItemIds.push(entry.rawItem.itemId);
         }
       }
 
@@ -1329,6 +2032,7 @@ function reconcilePersistedAuxWindows({
     pendingWindows,
     nextPersistedWindows,
     prunedWindowSlotIds,
+    confirmedClosedItemIds,
     summary: {
       aliveItemCount,
       closedItemCount,
@@ -1651,7 +2355,11 @@ module.exports = {
   parseAuxWorkspaceStore,
   readAuxWorkspaceStore,
   readAuxScopeWindows,
+  readAuxScopeWindowsDetailed,
+  rehydrateEncryptedScopeWindows,
   writeAuxScopeWindows,
+  withStoreFileLock,
+  isSafeStorageUsable,
   classifyRuntimeItemForPersistence,
   buildScopeSnapshotFromRuntime,
   evaluatePersistedItemAuthority,

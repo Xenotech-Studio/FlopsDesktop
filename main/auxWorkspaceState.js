@@ -67,6 +67,14 @@ function createAuxWorkspaceState() {
   // Best-effort conversation title cache (published from main renderer).
   const conversationTitles = new Map();
 
+  // Authoritative main-window top conversation tab order (published from main renderer).
+  // Each aux window orders its hosted conversations as the exact relative subsequence
+  // of `mainConversationOrder`; any hosted conversation absent from `mainConversationOrder`
+  // (e.g., before main finishes loading) is retained stably after known conversations.
+  let mainConversationOrder = [];
+  let mainConversationOrderIndex = new Map();
+  let mainConversationOrderAccountKey = "";
+
   // itemKey -> ItemRecord
   // Only items currently placed in an aux window live here; items in `main` are
   // NOT duplicated here (reclaiming removes placement without touching logical ownership).
@@ -92,10 +100,79 @@ function createAuxWorkspaceState() {
     return conversationTitles.get(cid) || (cid === "__global__" ? "独立浏览" : cid);
   }
 
+  function sortAuxConvOrderInPlace(aux) {
+    if (!aux || !Array.isArray(aux.convOrder) || aux.convOrder.length <= 1) return false;
+    if (mainConversationOrderIndex.size === 0) return false;
+    const prev = aux.convOrder;
+    const known = [];
+    const unknown = [];
+    for (const cid of prev) {
+      if (mainConversationOrderIndex.has(cid)) {
+        known.push(cid);
+      } else {
+        unknown.push(cid);
+      }
+    }
+    known.sort((a, b) => mainConversationOrderIndex.get(a) - mainConversationOrderIndex.get(b));
+    const next = [...known, ...unknown];
+    if (next.length === prev.length && next.every((cid, i) => cid === prev[i])) {
+      return false;
+    }
+    aux.convOrder = next;
+    return true;
+  }
+
+  function setMainConversationOrder(orderList, { accountKey = undefined } = {}) {
+    if (!Array.isArray(orderList)) return { changed: false, affectedAuxWindowIds: [] };
+    const nextOrder = [];
+    const nextIndex = new Map();
+    for (const rawId of orderList) {
+      const cid = cleanId(rawId);
+      if (!cid || nextIndex.has(cid)) continue;
+      nextIndex.set(cid, nextOrder.length);
+      nextOrder.push(cid);
+    }
+    const nextAccountKey = accountKey !== undefined ? cleanId(accountKey) : mainConversationOrderAccountKey;
+    const orderUnchanged =
+      nextOrder.length === mainConversationOrder.length &&
+      nextOrder.every((cid, i) => cid === mainConversationOrder[i]) &&
+      nextAccountKey === mainConversationOrderAccountKey;
+    mainConversationOrder = nextOrder;
+    mainConversationOrderIndex = nextIndex;
+    mainConversationOrderAccountKey = nextAccountKey;
+    const affectedAuxWindowIds = [];
+    for (const [auxId, aux] of auxWindows.entries()) {
+      if (sortAuxConvOrderInPlace(aux)) affectedAuxWindowIds.push(auxId);
+    }
+    return {
+      changed: !orderUnchanged || affectedAuxWindowIds.length > 0,
+      affectedAuxWindowIds,
+    };
+  }
+
+  /**
+   * B-3: Clear mainConversationOrder on logout or account switch ONLY when the stored
+   * order does not already belong to the incoming account (preventing the async race
+   * where `env.identify(B)` finishes 1 tick after renderer already pushed B's order!).
+   */
+  function clearMainConversationOrderForAccountTransition(incomingAccountKey = "") {
+    const incoming = cleanId(incomingAccountKey);
+    if (incoming && mainConversationOrderAccountKey && mainConversationOrderAccountKey === incoming) {
+      return { changed: false, preservedIncoming: true, affectedAuxWindowIds: [] };
+    }
+    const res = setMainConversationOrder([], { accountKey: "" });
+    return { ...res, preservedIncoming: false };
+  }
+
   function setConversationTitles(titleMap) {
     if (!titleMap || typeof titleMap !== "object") return false;
     let changed = false;
+    if (Array.isArray(titleMap.__mainConvOrder__)) {
+      const orderRes = setMainConversationOrder(titleMap.__mainConvOrder__);
+      if (orderRes.changed) changed = true;
+    }
     for (const [rawId, rawTitle] of Object.entries(titleMap)) {
+      if (rawId === "__mainConvOrder__") continue;
       const cid = cleanId(rawId);
       const title = String(rawTitle == null ? "" : rawTitle).trim();
       if (!cid || !title) continue;
@@ -347,6 +424,7 @@ function createAuxWorkspaceState() {
 
     if (!targetAux.convOrder.includes(ownerConv)) {
       targetAux.convOrder.push(ownerConv);
+      sortAuxConvOrderInPlace(targetAux);
     }
     const bucket = targetAux.itemsByConv.get(ownerConv) || [];
     if (!bucket.includes(itemKey)) {
@@ -787,6 +865,10 @@ function createAuxWorkspaceState() {
     TEMPORARY_DEFAULTS,
     makeItemKey,
     setConversationTitles,
+    setMainConversationOrder,
+    clearMainConversationOrderForAccountTransition,
+    getMainConversationOrder: () => mainConversationOrder.slice(),
+    getMainConversationOrderAccountKey: () => mainConversationOrderAccountKey,
     setActiveConversation,
     placeItemInAux,
     reclaimItemToMain,

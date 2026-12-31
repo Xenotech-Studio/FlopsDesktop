@@ -34,7 +34,7 @@ if (PHASE) {
   const baseUrl = getArg("--server-url=");
   assert.ok(userDataDir && baseUrl, "child requires --user-data-dir and --server-url");
 
-  const { app, BrowserWindow, screen, ipcMain, nativeTheme, powerMonitor } = require("electron");
+  const { app, BrowserWindow, screen, safeStorage, ipcMain, nativeTheme, powerMonitor } = require("electron");
   app.setPath("userData", userDataDir);
   app.on("window-all-closed", () => {});
 
@@ -69,6 +69,7 @@ if (PHASE) {
       app,
       BrowserWindow,
       screen,
+      safeStorage,
       ipcMain,
       nativeTheme,
       powerMonitor,

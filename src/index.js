@@ -2504,15 +2504,106 @@ function App() {
     void auxApi.syncConversation(cid, { userInitiated: true }).catch(() => {});
   }, [conversationId, standaloneBrowserOpen, coreApi]);
 
+  const lastAuxOrderSigRef = useRef({ accountKey: "", sig: "" });
+  const auxOrderSendSeqRef = useRef(0);
+  const [auxPersistenceWarning, setAuxPersistenceWarning] = useState(null);
+
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
-    if (!auxApi || typeof auxApi.setConversationTitles !== "function") return;
+    if (!auxApi) return undefined;
+    let alive = true;
+    if (typeof auxApi.getState === "function") {
+      void Promise.resolve(auxApi.getState())
+        .then((res) => {
+          if (!alive) return;
+          if (res?.ok && res.state && Object.prototype.hasOwnProperty.call(res.state, "persistenceWarning")) {
+            setAuxPersistenceWarning(res.state.persistenceWarning || null);
+          }
+        })
+        .catch(() => {});
+    }
+    if (typeof auxApi.onGlobalState !== "function") return undefined;
+    const unsub = auxApi.onGlobalState((snap) => {
+      if (!alive || !snap || typeof snap !== "object") return;
+      if (Object.prototype.hasOwnProperty.call(snap, "persistenceWarning")) {
+        setAuxPersistenceWarning(snap.persistenceWarning || null);
+      }
+    });
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, [coreApi]);
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.setConversationTitles !== "function") return undefined;
+    if (!session || !sessionAccountKey) {
+      lastAuxOrderSigRef.current = { accountKey: "", sig: "" };
+      auxOrderSendSeqRef.current += 1;
+      return undefined;
+    }
+    let cancelled = false;
+    let retryTimer = null;
+    const retryDelays = [800, 2000, 4000];
+    let retryIdx = 0;
+
     const map = { __global__: "独立浏览器" };
     for (const item of [...(historyList || []), ...(conversationList || [])]) {
       if (item && item.id && item.title) map[item.id] = item.title;
     }
-    void auxApi.setConversationTitles(map).catch(() => {});
-  }, [conversationList, historyList, coreApi]);
+    const serverNorm = String(session.server_base_url || "").trim().replace(/\/+$/, "").toLowerCase();
+    const uidNorm = String(session.user_id || session.userId || "").trim();
+    const canonicalAccountKey = serverNorm && uidNorm ? `${serverNorm}::${uidNorm}` : sessionAccountKey;
+
+    const canSendOrder = !bootRestoring || (Array.isArray(conversationList) && conversationList.length > 0);
+    const orderIds = canSendOrder
+      ? (Array.isArray(conversationList) ? conversationList : [])
+          .map((c) => String(c?.id || "").trim())
+          .filter(Boolean)
+      : null;
+    const sig = orderIds ? orderIds.join("\0") : "";
+    const needsOrderSync = Boolean(
+      orderIds &&
+      (lastAuxOrderSigRef.current.accountKey !== canonicalAccountKey ||
+        lastAuxOrderSigRef.current.sig !== sig),
+    );
+
+    const seq = ++auxOrderSendSeqRef.current;
+    const dispatch = () => {
+      if (cancelled || seq !== auxOrderSendSeqRef.current) return;
+      const payload = needsOrderSync
+        ? { ...map, __mainConvOrder__: orderIds, __mainConvOrderAccountKey__: canonicalAccountKey }
+        : map;
+      void Promise.resolve(auxApi.setConversationTitles(payload))
+        .then((res) => {
+          if (cancelled || seq !== auxOrderSendSeqRef.current) return;
+          if (res && res.ok === false) {
+            if (needsOrderSync && retryIdx < retryDelays.length) {
+              const delay = retryDelays[retryIdx++];
+              retryTimer = setTimeout(dispatch, delay);
+            }
+            return;
+          }
+          // B-3: Latch signature ONLY after IPC succeeds!
+          if (needsOrderSync) {
+            lastAuxOrderSigRef.current = { accountKey: canonicalAccountKey, sig };
+          }
+        })
+        .catch(() => {
+          if (cancelled || seq !== auxOrderSendSeqRef.current) return;
+          if (needsOrderSync && retryIdx < retryDelays.length) {
+            const delay = retryDelays[retryIdx++];
+            retryTimer = setTimeout(dispatch, delay);
+          }
+        });
+    };
+    dispatch();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [conversationList, historyList, bootRestoring, session, sessionAccountKey, coreApi]);
 
   // 切离曾被手动标未读的活跃会话（换 tab 或离开聊天页去文档/项目/设置）时释放保护态，
   // 确保用户下一次切回该会话或返回聊天页时恢复正常自动已读。
@@ -4332,6 +4423,11 @@ function App() {
           ) : null}
 
           {session && error ? <p className="error-message">{error}</p> : null}
+          {session && auxPersistenceWarning?.message ? (
+            <p className="error-message" role="alert" data-aux-persistence-warning={auxPersistenceWarning.code || "error"}>
+              {auxPersistenceWarning.message}
+            </p>
+          ) : null}
 
           {!session && !guestBrowserOpen ? (
             <LoginForm

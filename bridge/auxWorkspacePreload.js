@@ -4,9 +4,10 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("flopsAuxWindow", {
   platform: process.platform,
-  ready: () => ipcRenderer.invoke("aux:ready"),
+  ready: (payload) => ipcRenderer.invoke("aux:ready", payload && typeof payload === "object" ? payload : {}),
   getState: () => ipcRenderer.invoke("aux:get-state"),
   setViewportBounds: (bounds) => ipcRenderer.invoke("aux:set-viewport-bounds", bounds),
+  captureViewportStill: (itemId) => ipcRenderer.invoke("aux:capture-viewport-still", { itemId }),
   notifyHandoffReady: (payload) => ipcRenderer.invoke("aux:handoff-shell-ready", payload || {}),
   onHandoffPlay: (cb) => {
     if (typeof cb !== "function") return () => {};

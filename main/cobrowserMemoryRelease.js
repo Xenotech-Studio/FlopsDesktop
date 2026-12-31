@@ -20,7 +20,7 @@ class MemoryReleaseCoordinator {
   }
 }
 
-function closeWebContentsSafely(wc, timeoutMs = 2500) {
+function closeWebContentsSafely(wc, timeoutMs = 2500, { onCloseError } = {}) {
   if (!wc || wc.isDestroyed()) return Promise.resolve(false);
   return new Promise(resolve => {
     let settled = false;
@@ -37,7 +37,12 @@ function closeWebContentsSafely(wc, timeoutMs = 2500) {
     const timer = setTimeout(() => finish(wc.isDestroyed()), timeoutMs);
     wc.once('will-prevent-unload', onPrevent);
     wc.once('destroyed', onDestroyed);
-    try { wc.close({ waitForBeforeUnload: true }); } catch { finish(false); }
+    try {
+      wc.close({ waitForBeforeUnload: true });
+    } catch (err) {
+      try { if (typeof onCloseError === 'function') onCloseError(err); } catch (_e) {}
+      finish(false);
+    }
   });
 }
 
