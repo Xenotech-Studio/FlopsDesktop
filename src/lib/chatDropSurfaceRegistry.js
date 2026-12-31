@@ -80,61 +80,106 @@ export function observeChatDropBlockingOverlays(hostEl, onChange) {
     }
   };
 
+  // Track mounted blocking overlays so attribute toggles (class/style/hidden/aria-hidden)
+  // on an outer portal backdrop/wrapper are caught via O(overlays) ancestor containment
+  // without O(subtree) querySelector scans during normal streaming churn.
+  const mountedOverlays = new Set();
+  const trackAddedOverlaySubtree = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    let found = false;
+    if (elementMatchesBlockingOverlay(node)) {
+      mountedOverlays.add(node);
+      found = true;
+    }
+    if (typeof node.querySelectorAll === "function") {
+      try {
+        const nested = node.querySelectorAll(BLOCKING_OVERLAY_SELECTOR);
+        for (const el of nested) {
+          mountedOverlays.add(el);
+          found = true;
+        }
+      } catch (_e) {}
+    }
+    return found;
+  };
+  const untrackRemovedOverlaySubtree = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    let removed = false;
+    for (const ov of Array.from(mountedOverlays)) {
+      if (ov === node || ov.isConnected === false || (typeof node.contains === "function" && node.contains(ov))) {
+        mountedOverlays.delete(ov);
+        removed = true;
+      }
+    }
+    if (removed) return true;
+    return nodeMatchesBlockingOverlay(node);
+  };
+  const targetContainsMountedOverlay = (target) => {
+    if (!target || target.nodeType !== 1 || mountedOverlays.size === 0 || typeof target.contains !== "function") {
+      return false;
+    }
+    for (const ov of Array.from(mountedOverlays)) {
+      if (ov.isConnected === false) {
+        mountedOverlays.delete(ov);
+        continue;
+      }
+      if (target.contains(ov)) return true;
+    }
+    return false;
+  };
+  try {
+    for (const existing of document.body.querySelectorAll(BLOCKING_OVERLAY_SELECTOR)) {
+      mountedOverlays.add(existing);
+    }
+  } catch (_e) {}
+
   const observer = new MutationObserver((records) => {
+    let shouldSchedule = false;
     for (const rec of records) {
       if (rec.type === "childList") {
-        let hit = false;
         for (const n of rec.addedNodes || []) {
-          if (nodeMatchesBlockingOverlay(n)) {
-            hit = true;
-            break;
-          }
+          if (trackAddedOverlaySubtree(n)) shouldSchedule = true;
         }
-        if (!hit) {
-          for (const n of rec.removedNodes || []) {
-            if (nodeMatchesBlockingOverlay(n)) {
-              hit = true;
-              break;
-            }
-          }
-        }
-        if (hit) {
-          schedule();
-          return;
+        for (const n of rec.removedNodes || []) {
+          if (untrackRemovedOverlaySubtree(n)) shouldSchedule = true;
         }
       } else if (rec.type === "attributes") {
         const target = rec.target;
         const attr = rec.attributeName || "";
-        // Avoid O(subtree) querySelector scans on attribute mutations: check O(1) matches()
-        // on the mutated element itself, or ancestor containment for visibility/blocking attrs.
+        if (attr === "aria-modal" || attr === "class") {
+          if (elementMatchesBlockingOverlay(target)) mountedOverlays.add(target);
+          else mountedOverlays.delete(target);
+        }
         if (
+          shouldSchedule ||
           attr === "aria-modal" ||
           attr === "inert" ||
           attr === "open" ||
           elementMatchesBlockingOverlay(target) ||
+          targetContainsMountedOverlay(target) ||
           (hostEl &&
             target &&
             target.nodeType === 1 &&
-            (attr === "aria-hidden" || attr === "hidden" || attr === "class") &&
             typeof target.contains === "function" &&
             target.contains(hostEl))
         ) {
-          schedule();
-          return;
+          shouldSchedule = true;
         }
       }
     }
+    if (shouldSchedule) schedule();
   });
 
   observer.observe(document.body, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["aria-modal", "aria-hidden", "inert", "hidden", "open", "class"],
+    attributeFilter: ["aria-modal", "aria-hidden", "inert", "hidden", "open", "style", "class"],
   });
 
   return () => {
     observer.disconnect();
+    mountedOverlays.clear();
     if (rafHandle !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafHandle);
       rafHandle = null;

@@ -26,6 +26,11 @@ function initializePasswordPreload() {
   const token = randomToken();
   let candidates = new Map();
   let sequence = 0;
+  // Track whether any password input currently exists in the DOM (visible or hidden).
+  // Kept updated by scan() and DOMContentLoaded so non-login pages skip attribute churn in O(1),
+  // while pre-mounted hidden password containers revealed via ancestor style/class/hidden/inert
+  // are still caught immediately even when candidates is currently empty or tab is unfocused.
+  let hasPasswordInDom = Boolean(document.querySelector?.('input[type="password"]'));
   const usable = el => el?.isConnected && !el.disabled && !el.readOnly &&
     !el.closest('[inert]') && el.getClientRects().length > 0 &&
     getComputedStyle(el).visibility === 'visible' && Number(getComputedStyle(el).opacity) > 0 &&
@@ -34,7 +39,9 @@ function initializePasswordPreload() {
   function scan() {
     const previous = candidates;
     candidates = new Map();
-    const passwords = [...document.querySelectorAll('input[type="password"]')].filter(usable);
+    const allPasswords = [...document.querySelectorAll('input[type="password"]')];
+    hasPasswordInDom = allPasswords.length > 0;
+    const passwords = allPasswords.filter(usable);
     for (const password of passwords) {
       if (password.autocomplete === 'new-password' || !allowedForm(password)) continue;
       if (passwords.filter(p => p.form === password.form).length !== 1) continue;
@@ -166,7 +173,12 @@ function initializePasswordPreload() {
     if (!node || node.nodeType !== 1) return false;
     const tag = node.tagName;
     if (tag === 'INPUT' || tag === 'FORM') return true;
-    return typeof node.getElementsByTagName === 'function' && node.getElementsByTagName('input').length > 0;
+    return typeof node.querySelector === 'function' && node.querySelector('input') !== null;
+  };
+  const containsPasswordInput = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === 'INPUT') return node.type === 'password';
+    return typeof node.querySelector === 'function' && node.querySelector('input[type="password"]') !== null;
   };
   const isCandidateOrActiveAncestor = (node) => {
     if (!node || node.nodeType !== 1 || typeof node.contains !== 'function') return false;
@@ -179,11 +191,13 @@ function initializePasswordPreload() {
   };
   const isFormRelevantMutation = (records) => {
     if (focus) return true;
-    const docFocused = document.hasFocus();
     for (const rec of records) {
       if (rec.type === 'childList') {
         for (const n of rec.addedNodes) {
-          if (isFormElementOrContainsInput(n)) return true;
+          if (isFormElementOrContainsInput(n)) {
+            if (containsPasswordInput(n)) hasPasswordInDom = true;
+            return true;
+          }
         }
         for (const n of rec.removedNodes) {
           if (isFormElementOrContainsInput(n)) return true;
@@ -192,8 +206,14 @@ function initializePasswordPreload() {
         const target = rec.target;
         if (!target || target.nodeType !== 1) continue;
         const tag = target.tagName;
-        if (tag === 'INPUT' || tag === 'FORM') return true;
-        if ((docFocused || candidates.size > 0) && isCandidateOrActiveAncestor(target)) return true;
+        if (tag === 'INPUT' || tag === 'FORM') {
+          if (tag === 'INPUT' && target.type === 'password') hasPasswordInDom = true;
+          return true;
+        }
+        // Catch pre-mounted hidden password containers revealed via ancestor style/class/hidden/inert
+        // as well as multi-password form state changes (e.g. second password revealed in same form).
+        if ((hasPasswordInDom || document.readyState === 'loading') && containsPasswordInput(target)) return true;
+        if ((document.hasFocus() || candidates.size > 0) && isCandidateOrActiveAncestor(target)) return true;
       }
     }
     return false;
@@ -206,7 +226,13 @@ function initializePasswordPreload() {
     attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'readonly', 'type', 'autocomplete', 'form', 'action'] });
   for (const event of ['DOMContentLoaded', 'resize']) onWindow(event, scheduleScan, true);
   const onTransitionOrAnimationEnd = (event) => {
-    if (focus || isFormElementOrContainsInput(event?.target) || isCandidateOrActiveAncestor(event?.target)) {
+    const target = event?.target;
+    if (
+      focus ||
+      isFormElementOrContainsInput(target) ||
+      isCandidateOrActiveAncestor(target) ||
+      (hasPasswordInDom && containsPasswordInput(target))
+    ) {
       scheduleScan();
     }
   };

@@ -316,7 +316,9 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   contain-intrinsic-size: 0 480px;
 }
 .chat-panel-layer:not(.is-active),
-.chat-panel-layer:not(.is-active) * {
+.chat-panel-layer:not(.is-active) *,
+.chat-panel-layer:not(.is-active) *::before,
+.chat-panel-layer:not(.is-active) *::after {
   animation-play-state: paused !important;
 }
 .chat-panel-layer.is-active {
