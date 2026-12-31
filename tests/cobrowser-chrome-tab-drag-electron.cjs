@@ -1183,7 +1183,115 @@ setTimeout(() => app.exit(0), 10000).unref();
     `);
     await until(() => !previewCtrl.isVisible(), 4000, "Escape cancels aux drag cleanly");
 
-    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (14/14 MainHarness+RealAux scenarios)");
+    // SCENARIO 15: Real Electron MULTI-CONVERSATION Aux Window (visible .aux-conv-bar ~36px)
+    //              excludes .aux-conv-bar from source container so preview window has NO ~24px
+    //              blank band above tab and preserves exact grab offset & CoBrowser-relative Y!
+    const convB = "conv-B";
+    await browserView.execCommand("conversation.attachUI", {}, { origin: "user", conversationId: convB });
+    const created3 = await browserView.execCommand("tab.new", { url: `${fixtureSrv.baseUrl}/?tag=gamma` }, { origin: "user", conversationId: convB });
+    const wid3 = created3.id;
+    const liveWin3 = bvProbe.windows.get(wid3);
+    await liveWin3._bootstrap;
+    await until(() => liveWin3.view.webContents.executeJavaScript("Boolean(window.__heap && window.__heap.token)").catch(() => false), 10000, "wid3 loaded");
+    const mergedMulti = auxWorkspace.detachOrMoveItem({
+      kind: "cobrowser",
+      itemId: wid3,
+      ownerConversationId: convB,
+      targetAuxWindowId: auxId14,
+      activateWindow: false,
+    });
+    assert.equal(mergedMulti.ok, true);
+    assert.equal(mergedMulti.auxWindowId, auxId14);
+
+    // Wait for real React AuxWorkspaceWindowRoot to render visible .aux-conv-bar + inner tab!
+    const multiAuxGeom = await until(
+      () =>
+        auxBw14.webContents
+          .executeJavaScript(`
+            (() => {
+              const convBar = document.getElementById('conv-bar');
+              const pane = document.querySelector('aside.aux-workspace-pane');
+              const tab = document.querySelector('[data-cobrowser-tab]');
+              if (!convBar || convBar.classList.contains('is-hidden') || !pane || !tab) return null;
+              const cr = convBar.getBoundingClientRect();
+              const pr = pane.getBoundingClientRect();
+              const tr = tab.getBoundingClientRect();
+              if (cr.height < 20 || pr.top < 20 || tr.width <= 0) return null;
+              return {
+                convBar: { top: cr.top, height: cr.height },
+                pane: { left: pr.left, top: pr.top, width: pr.width, height: pr.height },
+                tab: { left: tr.left, top: tr.top, width: tr.width, height: tr.height },
+              };
+            })()
+          `)
+          .catch(() => null),
+      6000,
+      "real multi-conversation AuxWorkspaceWindowRoot rendered visible .aux-conv-bar and inner tab",
+    );
+    assert.ok(multiAuxGeom.convBar.height >= 28, `multi-conv .aux-conv-bar visible (${multiAuxGeom.convBar.height}px)`);
+    assert.ok(multiAuxGeom.pane.top >= 28, `CoBrowser <aside> starts below .aux-conv-bar (${multiAuxGeom.pane.top}px)`);
+    const expectedMultiTabYInPane = Math.round(multiAuxGeom.tab.top - multiAuxGeom.pane.top);
+    const expectedMultiTabXInPane = Math.round(multiAuxGeom.tab.left - multiAuxGeom.pane.left);
+    assert.ok(expectedMultiTabYInPane >= 0 && expectedMultiTabYInPane < 20, `tab sits cleanly near top of CoBrowser <aside> (${expectedMultiTabYInPane}px, NOT ~44px)`);
+
+    const multiAuxContent = auxBw14.getContentBounds();
+    const multiGrabX = 36;
+    const multiGrabY = 12;
+    const multiDownX = Math.round(multiAuxGeom.tab.left + multiGrabX);
+    const multiDownY = Math.round(multiAuxGeom.tab.top + multiGrabY);
+    const multiDetachScreenX = multiAuxContent.x + multiDownX + 60;
+    const multiDetachScreenY = multiAuxContent.y + multiDownY + 140;
+    await auxBw14.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab]');
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 16, clientX: ${multiDownX}, clientY: ${multiDownY}, screenX: ${multiAuxContent.x + multiDownX}, screenY: ${multiAuxContent.y + multiDownY} }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 16, clientX: ${multiDownX + 60}, clientY: ${multiDownY + 140}, screenX: ${multiDetachScreenX}, screenY: ${multiDetachScreenY} }));
+      })();
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 5000, "multi-conv aux drag opens window preview");
+    const pv15 = previewCtrl.getWindow();
+    const pv15Bounds = pv15.getBounds();
+    const pv15Dom = await pv15.webContents.executeJavaScript(`
+      (() => {
+        const winEl = document.getElementById('pv-window').getBoundingClientRect();
+        const tabEl = document.querySelector('#pv-window .pv-tab-chip').getBoundingClientRect();
+        return {
+          win: { left: winEl.left, top: winEl.top, width: winEl.width, height: winEl.height },
+          tab: { left: tabEl.left, top: tabEl.top, width: tabEl.width, height: tabEl.height },
+        };
+      })()
+    `);
+    const pv15TabOffsetX = Math.round(pv15Dom.tab.left - pv15Dom.win.left);
+    const pv15TabOffsetY = Math.round(pv15Dom.tab.top - pv15Dom.win.top);
+    const pv15TabScreenX = Math.round(pv15Bounds.x + pv15Dom.tab.left);
+    const pv15TabScreenY = Math.round(pv15Bounds.y + pv15Dom.tab.top);
+    assert.ok(Math.abs(pv15TabOffsetX - expectedMultiTabXInPane) <= 2, `multi-conv aux preview tab X matches CoBrowser pane offset (${pv15TabOffsetX} vs ${expectedMultiTabXInPane})`);
+    assert.ok(Math.abs(pv15TabOffsetY - expectedMultiTabYInPane) <= 2, `multi-conv aux preview tab Y excludes .aux-conv-bar (${pv15TabOffsetY} vs ${expectedMultiTabYInPane}, NO 24px blank band!)`);
+    assert.ok(pv15TabOffsetY < 20, `multi-conv preview tabInsetY (${pv15TabOffsetY}px) has NO bloated 24px gap`);
+    assert.ok(Math.abs(pv15Dom.win.height - multiAuxGeom.pane.height) <= 2, `multi-conv preview height matches CoBrowser <aside> height (${pv15Dom.win.height} vs ${multiAuxGeom.pane.height})`);
+    assert.ok(Math.abs((multiDetachScreenX - pv15TabScreenX) - multiGrabX) <= 2, `multi-conv preview preserves exact grabX (${multiDetachScreenX - pv15TabScreenX} vs ${multiGrabX})`);
+    assert.ok(Math.abs((multiDetachScreenY - pv15TabScreenY) - multiGrabY) <= 2, `multi-conv preview preserves exact grabY (${multiDetachScreenY - pv15TabScreenY} vs ${multiGrabY})`);
+
+    // Move multi-conv aux drag into main chat area -> chip keeps exact (multiGrabX, multiGrabY) with 0 jump!
+    await auxBw14.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 16, clientX: ${multiDownX + 60}, clientY: ${multiDownY + 140}, screenX: ${chatScreenX}, screenY: ${chatScreenY} }));
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "chip", 4000, "multi-conv aux drag transitions smoothly into chat chip");
+    const pv15ChipBounds = pv15.getBounds();
+    const pv15ChipDom = await pv15.webContents.executeJavaScript(`
+      (() => {
+        const r = document.getElementById('pv-floating-chip').getBoundingClientRect();
+        return { left: r.left, top: r.top };
+      })()
+    `);
+    assert.ok(Math.abs((chatScreenX - Math.round(pv15ChipBounds.x + pv15ChipDom.left)) - multiGrabX) <= 2, "multi-conv aux->chat chip keeps exact grabX");
+    assert.ok(Math.abs((chatScreenY - Math.round(pv15ChipBounds.y + pv15ChipDom.top)) - multiGrabY) <= 2, "multi-conv aux->chat chip keeps exact grabY");
+    await auxBw14.webContents.executeJavaScript(`
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    `);
+    await until(() => !previewCtrl.isVisible(), 4000, "Escape cancels multi-conv aux drag cleanly");
+
+    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (15/15 MainHarness+RealAux scenarios)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();

@@ -2651,3 +2651,275 @@ test("Relative grab anchor + window tab offset preservation (1st/2nd/3rd/scrolle
   zoomMgr.cancelPointerDrag(dZoom.dragId, "done");
   zoomMgr.destroyAll();
 });
+
+test("P2-1 & P2-2: cross-display layout compression gates reveal atomically (zero 1-frame shift, 0-IPC normal move) & multi-conv static aux excludes conv-bar", async () => {
+  // 1. Real AuxWorkspaceManager + real createAuxDragPreviewController + real aux-drag-preview.html/js
+  //    across Display 1 (2560x1440) -> Display 2 (1024x768) triggering tabInsetX compression!
+  const html = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.html"), "utf8");
+  const preloadCode = fs.readFileSync(path.join(ROOT, "bridge", "auxDragPreviewPreload.js"), "utf8");
+  const previewScript = fs.readFileSync(path.join(ROOT, "bridge", "aux-drag-preview.js"), "utf8");
+
+  let bwRef = null;
+  class CrossDisplayPreviewBW {
+    constructor() {
+      this._destroyed = false;
+      this._bounds = { x: 0, y: 0, width: 544, height: 424 };
+      this._opacity = 0;
+      this._events = [];
+      this._didFinishLoadCbs = [];
+      this._mainIpcListeners = new Map();
+      this._rendererIpcListeners = new Map();
+      this._outboundQueue = [];
+      this._rafQueue = [];
+      let rafId = 0;
+      this._dom = new JSDOM(html, { url: "file:///preview.html" });
+      this._dom.window.requestAnimationFrame = (cb) => {
+        const id = ++rafId;
+        this._rafQueue.push({ id, cb });
+        return id;
+      };
+      this._dom.window.cancelAnimationFrame = (id) => {
+        this._rafQueue = this._rafQueue.filter((item) => item.id !== id);
+      };
+      this._dom.window.setTimeout = () => 0;
+      this._dom.window.clearTimeout = () => {};
+
+      const fakeIpcRenderer = {
+        on: (ch, fn) => {
+          if (!this._rendererIpcListeners.has(ch)) this._rendererIpcListeners.set(ch, new Set());
+          this._rendererIpcListeners.get(ch).add(fn);
+        },
+        removeListener: (ch, fn) => this._rendererIpcListeners.get(ch)?.delete(fn),
+        send: (ch, data) => {
+          for (const fn of this._mainIpcListeners.get(ch) || []) fn({}, data);
+        },
+      };
+      let exposedApi = null;
+      vm.runInNewContext(preloadCode, {
+        require: () => ({
+          contextBridge: { exposeInMainWorld: (name, api) => { if (name === "flopsDragPreview") exposedApi = api; } },
+          ipcRenderer: fakeIpcRenderer,
+        }),
+      });
+      this._dom.window.flopsDragPreview = exposedApi;
+      vm.runInNewContext(previewScript, {
+        window: this._dom.window,
+        document: this._dom.window.document,
+        URL: this._dom.window.URL,
+      });
+
+      this.webContents = {
+        ipc: {
+          on: (ch, fn) => {
+            if (!this._mainIpcListeners.has(ch)) this._mainIpcListeners.set(ch, new Set());
+            this._mainIpcListeners.get(ch).add(fn);
+          },
+        },
+        setWindowOpenHandler() {},
+        on() {},
+        once: (ev, fn) => {
+          if (ev === "did-finish-load") this._didFinishLoadCbs.push(fn);
+        },
+        send: (ch, data) => {
+          this._outboundQueue.push({ ch, data });
+        },
+      };
+      bwRef = this;
+    }
+    finishLoad() {
+      for (const fn of this._didFinishLoadCbs.splice(0)) fn();
+    }
+    deliverAll() {
+      const out = [];
+      while (this._outboundQueue.length > 0) {
+        const msg = this._outboundQueue.shift();
+        out.push(msg);
+        for (const fn of this._rendererIpcListeners.get(msg.ch) || []) fn({}, msg.data);
+      }
+      return out;
+    }
+    flushFrames() {
+      for (let pass = 0; pass < 4 && this._rafQueue.length > 0; pass += 1) {
+        const batch = this._rafQueue.splice(0);
+        for (const item of batch) item.cb(pass * 16);
+      }
+    }
+    tabLeftCss() {
+      return this._dom.window.document.documentElement.style.getPropertyValue("--pv-tab-left");
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setOpacity(v) {
+      this._opacity = v;
+      this._events.push({ type: "opacity", v, tabLeftCss: this.tabLeftCss(), bounds: { ...this._bounds } });
+    }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) {
+      this._bounds = b;
+      this._events.push({ type: "bounds", b, opacity: this._opacity, tabLeftCss: this.tabLeftCss() });
+    }
+    getBounds() { return this._bounds; }
+    showInactive() {
+      this._events.push({ type: "showInactive", opacity: this._opacity, tabLeftCss: this.tabLeftCss() });
+    }
+    hide() {}
+    destroy() { this._destroyed = true; }
+    on() {}
+    loadFile() { return Promise.resolve(); }
+  }
+
+  const bigDisplay = { workArea: { x: 0, y: 0, width: 2560, height: 1440 }, scaleFactor: 2 };
+  const smallDisplay = { workArea: { x: 2560, y: 0, width: 1024, height: 768 }, scaleFactor: 1 };
+  let curPt = { x: 1600, y: 360 };
+  const mockMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1600, height: 960 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1600, height: 960 }),
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1, send() {}, on() {} },
+  };
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: CrossDisplayPreviewBW,
+    appRoot: ROOT,
+    getMainWindow: () => mockMain,
+    getCursorScreenPoint: () => curPt,
+    isPointOccludedByExternalApp: () => false,
+    screen: {
+      getDisplayNearestPoint: (pt) => (pt && pt.x >= 2560 ? smallDisplay : bigDisplay),
+      getDisplayMatching: (r) => (r && r.x + r.width / 2 >= 2560 ? smallDisplay : bigDisplay),
+      getPrimaryDisplay: () => bigDisplay,
+      getAllDisplays: () => [bigDisplay, smallDisplay],
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "Wide Tab", url: "https://wide.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "Wide Tab", url: "https://wide.test", live: true }),
+      applyBounds() {},
+    },
+  });
+
+  // Start dragging rightmost tab of a wide 1500x900 container on bigDisplay
+  const d = mgr.startPointerDrag("main", {
+    kind: "cobrowser",
+    itemId: "w-wide",
+    ownerConversationId: "c1",
+    sourceTabSize: { width: 200, height: 28 },
+    grabOffset: { x: 140, y: 14 },
+    sourceTabOffset: { x: 1180, y: 12 },
+    sourceContainerSize: { width: 1500, height: 900 },
+  });
+  mgr.movePointerDrag("main", { dragId: d.dragId });
+  bwRef.finishLoad();
+  bwRef.deliverAll();
+  bwRef.flushFrames();
+  const pvCtrl = mgr.getDragPreviewController();
+  assert.equal(pvCtrl.isPresented(), true);
+  assert.equal(bwRef.tabLeftCss(), "1180px", "big display preserves exact 1180px tabLeft");
+  assert.ok(bwRef._opacity > 0.5);
+
+  // Normal same-display dragging MUST stay 0-IPC & never drop opacity to 0!
+  bwRef._events.length = 0;
+  curPt = { x: 1680, y: 400 };
+  mgr.movePointerDrag("main", { dragId: d.dragId });
+  curPt = { x: 1740, y: 420 };
+  mgr.movePointerDrag("main", { dragId: d.dragId });
+  assert.equal(bwRef._outboundQueue.length, 0, "normal every-frame move sends ZERO preview IPC");
+  assert.equal(pvCtrl.isPresented(), true, "normal move stays presented without re-gating");
+  assert.equal(bwRef._events.some((e) => e.type === "opacity" && e.v === 0), false, "normal move never hides opacity");
+
+  // Cross onto smaller Display 2 (1024x768) -> tabInsetX compresses -> MUST drop opacity=0 BEFORE resizing
+  // and reveal ONLY after renderer updates --pv-tab-left and ACKs `aux-preview:rendered`!
+  bwRef._events.length = 0;
+  curPt = { x: 2900, y: 320 };
+  mgr.movePointerDrag("main", { dragId: d.dragId });
+  assert.equal(pvCtrl.isPresented(), false, "cross-display layout compression gates reveal until renderer ACK");
+  assert.equal(bwRef._opacity, 0, "opacity dropped to 0 before mismatched resize could ever show");
+  const resizeEvent = bwRef._events.find((e) => e.type === "bounds");
+  assert.ok(resizeEvent && resizeEvent.opacity === 0, "setBounds ran strictly while opacity === 0 (zero 1-frame shift)");
+
+  // Pointer continues moving while gated -> latest cursor coordinate preserved!
+  curPt = { x: 2960, y: 350 };
+  mgr.movePointerDrag("main", { dragId: d.dragId });
+  assert.equal(pvCtrl.isPresented(), false);
+
+  // Deliver update & flush rAF -> reveals atomically with new compressed --pv-tab-left AND latest cursor bounds!
+  const sentCross = bwRef.deliverAll();
+  const compressedTabLeft = sentCross.at(-1).data.tabLeft;
+  assert.ok(compressedTabLeft > 0 && compressedTabLeft < 1180, `compressed tabLeft (${compressedTabLeft}px < 1180px)`);
+  bwRef.flushFrames();
+  assert.equal(pvCtrl.isPresented(), true, "revealed atomically after renderer ACK");
+  assert.equal(bwRef.tabLeftCss(), `${compressedTabLeft}px`);
+  assert.ok(bwRef._opacity > 0.5);
+  const finalBounds = pvCtrl.getLastBounds();
+  assert.equal(finalBounds.x + compressedTabLeft, curPt.x - 140, "cursor stays pinned at exact grabX after cross-display compression");
+  assert.equal(finalBounds.y + 12, curPt.y - 14, "cursor stays pinned at exact grabY after cross-display compression");
+
+  mgr.cancelPointerDrag(d.dragId, "done");
+  mgr.destroyAll();
+
+  // 2. P2-1 Static fallback multi-conversation aux shell excludes visible #conv-bar from sourceContainerRect!
+  const staticHtml = fs.readFileSync(path.join(ROOT, "bridge", "aux-workspace-window.html"), "utf8");
+  const staticJs = fs.readFileSync(path.join(ROOT, "bridge", "aux-workspace-window.js"), "utf8");
+  const sdom = new JSDOM(staticHtml, { url: "file:///aux-workspace-window.html" });
+  Object.defineProperty(sdom.window, "innerWidth", { value: 900, configurable: true });
+  Object.defineProperty(sdom.window, "innerHeight", { value: 680, configurable: true });
+  const staticStarts = [];
+  let stateCb = null;
+  sdom.window.flopsAuxWindow = {
+    platform: "darwin",
+    onState: (cb) => { stateCb = cb; return () => {}; },
+    onDragState: () => () => {},
+    onThemeChanged: () => () => {},
+    onPtrDragFeedback: () => () => {},
+    onPtrDragCancelled: () => () => {},
+    ready: async () => ({ ok: true }),
+    setViewportBounds: async () => ({ ok: true }),
+    updateDropSurfaces: async () => ({ ok: true }),
+    ptrDragStart: async (p) => { staticStarts.push(p); return { ok: true, dragId: "s-multi-1" }; },
+    ptrDragMove: async () => ({ ok: true, phase: "detached-preview" }),
+    ptrDragEnd: async () => ({ ok: true, action: "cancel" }),
+    ptrDragCancel: async () => ({ ok: true }),
+  };
+  vm.runInNewContext(staticJs, {
+    window: sdom.window,
+    document: sdom.window.document,
+    URLSearchParams: sdom.window.URLSearchParams,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout,
+    clearTimeout,
+  });
+  stateCb({
+    auxWindowId: "aux-static-multi",
+    displayMode: "active",
+    showConversationBar: true,
+    activeConversationId: "conv-A",
+    activeItemKey: "cobrowser:w1",
+    conversations: [
+      { conversationId: "conv-A", title: "Conv A", itemCount: 1, active: true },
+      { conversationId: "conv-B", title: "Conv B", itemCount: 1, active: false },
+    ],
+    items: [
+      { itemKey: "cobrowser:w1", kind: "cobrowser", itemId: "w1", ownerConversationId: "conv-A", title: "Multi Page", url: "https://multi.test" },
+    ],
+  });
+  const convBarEl = sdom.window.document.getElementById("conv-bar");
+  const innerBarEl = sdom.window.document.getElementById("inner-bar");
+  const staticTab = sdom.window.document.querySelector(".aux-inner-tab");
+  assert.ok(convBarEl && !convBarEl.classList.contains("is-hidden"), "multi-conv static shell shows #conv-bar");
+  convBarEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 900, height: 36, right: 900, bottom: 36 });
+  innerBarEl.getBoundingClientRect = () => ({ left: 0, top: 36, width: 900, height: 40, right: 900, bottom: 76 });
+  staticTab.getBoundingClientRect = () => ({ left: 92, top: 44, width: 160, height: 28, right: 252, bottom: 72 });
+  staticTab.dispatchEvent(new sdom.window.MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 152, clientY: 58 }));
+  sdom.window.dispatchEvent(new sdom.window.MouseEvent("pointermove", { bubbles: true, buttons: 1, clientX: 152, clientY: 96 }));
+  assert.equal(staticStarts.length, 1);
+  assert.deepEqual({ ...staticStarts[0].sourceTabOffset }, { x: 92, y: 8 }, "static multi-conv aux excludes 36px #conv-bar from sourceTabOffset.y");
+  assert.deepEqual({ ...staticStarts[0].sourceContainerSize }, { width: 900, height: 644 }, "static multi-conv aux excludes 36px #conv-bar from sourceContainerSize.height");
+  assert.deepEqual({ ...staticStarts[0].grabOffset }, { x: 60, y: 14 });
+  sdom.window.dispatchEvent(new sdom.window.MouseEvent("pointerup", { bubbles: true, button: 0, clientX: 152, clientY: 96 }));
+});

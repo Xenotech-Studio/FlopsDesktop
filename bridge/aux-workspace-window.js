@@ -204,9 +204,20 @@
     } catch (_e) {}
     const startX = Number(e.clientX) || 0;
     const startY = Number(e.clientY) || 0;
+    const innerBarRect = readClientRect(innerBarEl);
+    const convBarRect =
+      convBarEl && !convBarEl.classList.contains("is-hidden")
+        ? readClientRect(convBarEl)
+        : null;
+    const containerLeft = innerBarRect ? innerBarRect.x : 0;
+    const containerTop = innerBarRect
+      ? innerBarRect.y
+      : convBarRect
+        ? convBarRect.y + convBarRect.height
+        : 0;
     const sourceContainerSize = {
-      width: Math.round(window.innerWidth || 920),
-      height: Math.round(window.innerHeight || 660),
+      width: Math.max(1, Math.round((window.innerWidth || 920) - containerLeft)),
+      height: Math.max(1, Math.round((window.innerHeight || 660) - containerTop)),
     };
     const s = {
       pointerId: e.pointerId ?? null,
@@ -218,7 +229,10 @@
         ? { width: Math.round(rawTabRect.width), height: Math.round(rawTabRect.height) }
         : null,
       sourceTabOffset: rawTabRect
-        ? { x: Math.round(rawTabRect.left), y: Math.round(rawTabRect.top) }
+        ? {
+            x: Math.round(rawTabRect.left - containerLeft),
+            y: Math.round(rawTabRect.top - containerTop),
+          }
         : null,
       sourceContainerSize,
       grabOffset: rawTabRect

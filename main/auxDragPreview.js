@@ -56,6 +56,10 @@ function createAuxDragPreviewController({
   let currentDragId = "";
   let currentSessionSeq = 0;
   let currentMode = PREVIEW_MODES.WINDOW;
+  let currentTabLeft = null;
+  let currentTabTop = null;
+  let currentTabWidth = null;
+  let currentTabHeight = null;
   let nextRenderSeq = 0;
   let nextSessionSeq = 0;
   let awaitingRenderSeq = 0;
@@ -197,13 +201,16 @@ function createAuxDragPreviewController({
     if (!Number.isFinite(ackSeq) || ackSeq !== awaitingRenderSeq) return;
 
     awaitingRenderSeq = 0;
-    if (pendingBounds) {
-      applyBoundsStable(bw, pendingBounds);
-    }
-    if (!enforcePreviewWindowProperties(bw, currentMode, { hiddenOpacity: false })) {
-      return;
-    }
     if (!osWindowShown) {
+      // Keep opacity=0 across showInactive() so macOS AppKit's initial orderFront
+      // constrainFrameRect never visibly snaps a preview window upward near the Dock;
+      // immediately re-apply exact pendingBounds while still invisible before revealing.
+      if (!enforcePreviewWindowProperties(bw, currentMode, { hiddenOpacity: true })) {
+        return;
+      }
+      if (pendingBounds) {
+        applyBoundsStable(bw, pendingBounds);
+      }
       try {
         if (typeof bw.showInactive === "function") {
           bw.showInactive();
@@ -214,6 +221,12 @@ function createAuxDragPreviewController({
       } catch (_e) {
         return;
       }
+    }
+    if (pendingBounds) {
+      applyBoundsStable(bw, pendingBounds);
+    }
+    if (!enforcePreviewWindowProperties(bw, currentMode, { hiddenOpacity: false })) {
+      return;
     }
     presented = true;
   }
@@ -309,6 +322,10 @@ function createAuxDragPreviewController({
         currentDragId = "";
         currentSessionSeq = 0;
         currentMode = PREVIEW_MODES.WINDOW;
+        currentTabLeft = null;
+        currentTabTop = null;
+        currentTabWidth = null;
+        currentTabHeight = null;
         lastBounds = null;
         pendingBounds = null;
         pendingPayload = null;
@@ -342,10 +359,27 @@ function createAuxDragPreviewController({
     if (!bw || bw.isDestroyed()) return false;
     const nextMode = mode === PREVIEW_MODES.CHIP ? PREVIEW_MODES.CHIP : PREVIEW_MODES.WINDOW;
 
+    const normPositiveInt = (val) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+    };
+    const normTabLeft = normPositiveInt(tabLeft);
+    const normTabTop = normPositiveInt(tabTop);
+    const normTabWidth = normPositiveInt(tabWidth);
+    const normTabHeight = normPositiveInt(tabHeight);
+
     const sessionChanged = nextDragId !== currentDragId;
     const modeChanged = nextMode !== currentMode;
+    const tabGeometryChanged =
+      !sessionChanged &&
+      !modeChanged &&
+      nextMode === PREVIEW_MODES.WINDOW &&
+      (normTabLeft !== currentTabLeft ||
+        normTabTop !== currentTabTop ||
+        normTabWidth !== currentTabWidth ||
+        normTabHeight !== currentTabHeight);
     const wasPresented = presented;
-    const needsRenderGate = !wasPresented || sessionChanged || modeChanged;
+    const needsRenderGate = !wasPresented || sessionChanged || modeChanged || tabGeometryChanged;
 
     if (!enforcePreviewWindowProperties(bw, nextMode, { hiddenOpacity: needsRenderGate })) {
       return false;
@@ -363,6 +397,17 @@ function createAuxDragPreviewController({
 
     currentDragId = nextDragId;
     currentMode = nextMode;
+    if (nextMode === PREVIEW_MODES.WINDOW) {
+      currentTabLeft = normTabLeft;
+      currentTabTop = normTabTop;
+      currentTabWidth = normTabWidth;
+      currentTabHeight = normTabHeight;
+    } else if (sessionChanged) {
+      currentTabLeft = null;
+      currentTabTop = null;
+      currentTabWidth = null;
+      currentTabHeight = null;
+    }
     desiredVisible = true;
 
     const normalizedBounds = bounds ? normalizeRect(bounds) : null;
@@ -371,10 +416,10 @@ function createAuxDragPreviewController({
       lastBounds = normalizedBounds;
     }
 
-    // If switching window <-> chip while OS window is already shown (at opacity 0),
-    // pre-apply bounds while invisible so getBounds() matches the new mode immediately
-    // with zero clipped/stretched frame flash before renderer ACKs `aux-preview:rendered`.
-    if (normalizedBounds && (!needsRenderGate || (osWindowShown && modeChanged && !sessionChanged))) {
+    // If switching window <-> chip OR cross-display tab layout compression while OS window
+    // is already shown (at opacity 0), pre-apply bounds while invisible so getBounds() matches
+    // immediately with zero clipped/shifted frame flash before renderer ACKs `aux-preview:rendered`.
+    if (normalizedBounds && (!needsRenderGate || (osWindowShown && (modeChanged || tabGeometryChanged) && !sessionChanged))) {
       applyBoundsStable(bw, normalizedBounds);
     }
 
@@ -512,6 +557,10 @@ function createAuxDragPreviewController({
           currentDragId = "";
           currentSessionSeq = 0;
           currentMode = PREVIEW_MODES.WINDOW;
+          currentTabLeft = null;
+          currentTabTop = null;
+          currentTabWidth = null;
+          currentTabHeight = null;
         }
         return;
       }
@@ -534,6 +583,10 @@ function createAuxDragPreviewController({
         currentDragId = "";
         currentSessionSeq = 0;
         currentMode = PREVIEW_MODES.WINDOW;
+        currentTabLeft = null;
+        currentTabTop = null;
+        currentTabWidth = null;
+        currentTabHeight = null;
       }
     };
 
@@ -556,6 +609,10 @@ function createAuxDragPreviewController({
     currentDragId = "";
     currentSessionSeq = 0;
     currentMode = PREVIEW_MODES.WINDOW;
+    currentTabLeft = null;
+    currentTabTop = null;
+    currentTabWidth = null;
+    currentTabHeight = null;
     desiredVisible = false;
     presented = false;
     osWindowShown = false;

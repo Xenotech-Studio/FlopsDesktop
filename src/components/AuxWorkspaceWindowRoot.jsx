@@ -76,6 +76,7 @@ export default function AuxWorkspaceWindowRoot() {
     };
   }, [aux]);
 
+  const paneContainerRef = useRef(null);
   const viewportRef = useRef(null);
   const tabBarRef = useRef(null);
   const innerTabsTrackRef = useRef(null);
@@ -572,6 +573,7 @@ export default function AuxWorkspaceWindowRoot() {
 
       {/* Main CoBrowser workspace shell — reuses EXACT FlopsDesktop classes & shared components! */}
       <aside
+        ref={paneContainerRef}
         className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser aux-workspace-pane"
         data-addressbar-hidden={addressBarHidden ? "true" : "false"}
         aria-label="辅助浏览器工作区"
@@ -646,16 +648,22 @@ export default function AuxWorkspaceWindowRoot() {
                             ? (e, clickSuppressor) => {
                                 pointerDragRef.current?.begin(e, {
                                   getSourceTabStripRect: () => serializeClientRect(tabBarRef.current || innerTabsTrackRef.current),
-                                  getSourceContainerRect: () => ({
-                                    x: 0,
-                                    y: 0,
-                                    width: Math.round(window.innerWidth || 920),
-                                    height: Math.round(window.innerHeight || 660),
-                                  }),
-                                  getPreviewSize: () => ({
-                                    width: Math.round(window.innerWidth || 920),
-                                    height: Math.round(window.innerHeight || 660),
-                                  }),
+                                  getSourceContainerRect: () =>
+                                    serializeClientRect(paneContainerRef.current) || {
+                                      x: 0,
+                                      y: 0,
+                                      width: Math.round(window.innerWidth || 920),
+                                      height: Math.round(window.innerHeight || 660),
+                                    },
+                                  getPreviewSize: () => {
+                                    const pane = serializeClientRect(paneContainerRef.current);
+                                    return pane
+                                      ? { width: pane.width, height: pane.height }
+                                      : {
+                                          width: Math.round(window.innerWidth || 920),
+                                          height: Math.round(window.innerHeight || 660),
+                                        };
+                                  },
                                   buildStartPayload: () => ({
                                     kind: item.kind,
                                     itemId: item.itemId,
