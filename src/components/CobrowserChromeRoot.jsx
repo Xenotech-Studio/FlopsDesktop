@@ -999,6 +999,11 @@ export default function CobrowserChromeRoot() {
           <button type="button" className="cbchrome-item" onClick={() => openSettings("proxy")}>
             设置…
           </button>
+          {menuNotice ? (
+            <div className="cbchrome-note" role="alert" style={{ color: "#b91c1c", padding: "6px 10px", fontSize: 12 }}>
+              {menuNotice}
+            </div>
+          ) : null}
         </div>
       </>
     );

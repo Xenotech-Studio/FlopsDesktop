@@ -647,3 +647,266 @@ test("B2: Real ChatConversationPanel + CobrowserPane uncollapses collapsed CoBro
     }
   });
 });
+
+test("R1 + R2: Cold-mounted conversation waits for bootLoading (and times out cleanly), while disableLeftPane ProjectChatDock NEVER overrides management host", async () => {
+  const { router, ChatConversationPanel } = loadRealStack();
+  router.resetCobrowserManagementRouterForTests();
+
+  await withDom(async ({ win, doc }) => {
+    const mgmtListeners = new Set();
+    const ackCalls = [];
+
+    const mockFetch = async (rawUrl) => {
+      const url = String(rawUrl || "");
+      if (url.includes("/shared_tabs")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ shared_tabs: [], shared_selection: null }),
+          text: async () => "{}",
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+    };
+    win.fetch = mockFetch;
+    globalThis.fetch = mockFetch;
+
+    win.cobrowserManagement = {
+      passwordSurface: async () => ({ ok: true }),
+      history: async () => ({ ok: true, items: [] }),
+      data: async () => ({ ok: true, items: [] }),
+      permissions: async () => ({ ok: true, items: [] }),
+      onOpenTab: (cb) => {
+        mgmtListeners.add(cb);
+        return () => mgmtListeners.delete(cb);
+      },
+    };
+
+    let resolveColdConv = null;
+    const coldConvPromise = new Promise((res) => { resolveColdConv = res; });
+    const hangConvPromise = new Promise(() => {}); // intentionally never resolves for timeout test
+
+    const coreApi = {
+      getConversation: (id) => {
+        if (id === "conv-cold") return coldConvPromise;
+        if (id === "conv-hang") return hangConvPromise;
+        return Promise.resolve({
+          ok: true,
+          id,
+          title: `Title ${id}`,
+          cowriter_layout: { active_mode: "default" },
+          messages: [],
+          conversation: { id, title: `Title ${id}`, cowriter_layout: { active_mode: "default" }, messages: [] },
+        });
+      },
+      getConversationMeta: async (id) => ({
+        ok: true,
+        id,
+        title: `Title ${id}`,
+        cowriter_layout: { active_mode: "default" },
+        conversation: { id, title: `Title ${id}`, cowriter_layout: { active_mode: "default" } },
+      }),
+      patchCowriterLayout: async () => ({ ok: true }),
+      auxWorkspace: {
+        getState: async () => ({ ok: true, state: { placements: {}, auxWindows: [] } }),
+        onGlobalState: () => () => {},
+        onDragState: () => () => {},
+        onPtrDragFeedback: () => () => {},
+        onPtrDragCancelled: () => () => {},
+        updateDropSurfaces: async () => ({ ok: true }),
+      },
+      browser: {
+        identify: () => {},
+        attachUI: () => {},
+        detachUI: () => {},
+        setBounds: async () => ({ ok: true }),
+        setVisible: async () => ({ ok: true }),
+        onState: () => () => {},
+        onZoom: () => () => {},
+        onActivity: () => () => {},
+        onBookmarksChanged: () => () => {},
+        onBookmarkOpened: () => () => {},
+        onWebAuthnWaiting: () => () => {},
+        getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+        command: async (cmd, args, cid) => {
+          if (cmd === "management.openAck") {
+            ackCalls.push({ ...args, conversationId: cid });
+            return { ok: true };
+          }
+          if (cmd === "get_state") return { ok: true, result: { ok: true, tabs: [], activeId: null } };
+          if (cmd === "bookmarks.list") return { ok: true, result: { bookmarks: [] } };
+          return { ok: true, result: {} };
+        },
+      },
+    };
+    win.flopsCore = { ...coreApi, getCobrowserZoom: async () => ({ zoom: 1 }) };
+
+    const session = {
+      user_id: "u-1",
+      device_id: "dev-1",
+      server_base_url: "https://api.example.invalid",
+      access_token: "tok-r1r2",
+    };
+
+    // Realistic App + ChatTab + ProjectChatDock harness:
+    //  - Starts in Project view with ProjectChatDock rendering conv-dock (disableLeftPane=true)
+    //  - ChatTab renders conv-dock (disableLeftPane=false, hidden while in Project view)
+    //  - conv-cold and conv-hang are NOT mounted until openOrSelectConversation adds them (true cold mount!)
+    let customTimeoutMs = 4500;
+    function AppChatTabDockHarness() {
+      const [inProjectView, setInProjectView] = React.useState(true);
+      const [openConvs, setOpenConvs] = React.useState(["conv-dock"]);
+      const [activeCid, setActiveCid] = React.useState("conv-dock");
+
+      React.useEffect(() => {
+        const unregisterTop = router.registerTopLevelManagementRouter();
+        const off = win.cobrowserManagement.onOpenTab((payload) => {
+          const sendAck = (res) => {
+            if (!res?.requestId) return;
+            void coreApi.browser.command("management.openAck", res, res.conversationId || payload?.conversationId || "");
+          };
+          router.dispatchCobrowserManagementOpen(payload, {
+            timeoutMs: customTimeoutMs,
+            canRevealConversation: () => true,
+            revealConversation: (cid) => {
+              setInProjectView(false);
+              setOpenConvs((prev) => (prev.includes(cid) ? prev : [...prev, cid]));
+              setActiveCid(cid);
+              return true;
+            },
+            sendAck,
+          });
+        });
+        return () => {
+          off();
+          unregisterTop();
+        };
+      }, []);
+
+      const commonProps = {
+        session,
+        coreApi,
+        localDeviceId: "dev-1",
+        runtimeUp: true,
+        effectiveModelOptions: [],
+        conversationTitleById: { "conv-dock": "Dock Conv", "conv-cold": "Cold Conv", "conv-hang": "Hang Conv" },
+      };
+
+      return React.createElement(
+        "div",
+        { "data-in-project": String(inProjectView), "data-active-conv": activeCid },
+        // Real ChatTab conversation layers (disableLeftPane=false)
+        ...openConvs.map((cid) =>
+          React.createElement(
+            "div",
+            {
+              key: `chat:${cid}`,
+              "data-chat-panel": cid,
+              style: { display: !inProjectView && activeCid === cid ? "block" : "none" },
+            },
+            React.createElement(ChatConversationPanel, {
+              ...commonProps,
+              panelId: cid,
+              isActive: !inProjectView && activeCid === cid,
+              surfaceVisible: !inProjectView && activeCid === cid,
+            }),
+          ),
+        ),
+        // Real ProjectChatDock sidebar instance for conv-dock (disableLeftPane=true, mounted AFTER ChatTab!)
+        inProjectView
+          ? React.createElement(
+              "div",
+              { "data-project-dock": "conv-dock" },
+              React.createElement(ChatConversationPanel, {
+                ...commonProps,
+                panelId: "conv-dock",
+                disableLeftPane: true,
+                isActive: true,
+                surfaceVisible: true,
+              }),
+            )
+          : null,
+      );
+    }
+
+    const emitMgmt = async (payload) => {
+      await act(async () => {
+        for (const fn of [...mgmtListeners]) fn(payload);
+        await flush(8);
+      });
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    try {
+      await act(async () => {
+        root.render(React.createElement(AppChatTabDockHarness));
+        await flush(12);
+      });
+
+      // Verify ProjectChatDock is mounted for conv-dock
+      assert.ok(doc.querySelector('[data-project-dock="conv-dock"]'), "ProjectChatDock mounted for conv-dock");
+
+      // R2: While ProjectChatDock (disableLeftPane=true) is mounted AFTER ChatTab for the SAME conv-dock,
+      // aux triggers Passwords for conv-dock -> MUST NOT fail with left_pane_disabled; MUST leave Project view,
+      // activate ChatTab's real conv-dock panel, mount CobrowserPane, open passwords, and ACK ok:true!
+      await emitMgmt({ conversationId: "conv-dock", kind: "passwords", requestId: "req-r2-dock" });
+      assert.equal(doc.querySelector("[data-in-project]").getAttribute("data-in-project"), "false", "R2: exited Project view");
+      const r2Ack = ackCalls.find((a) => a.requestId === "req-r2-dock");
+      assert.ok(r2Ack && r2Ack.ok === true, `R2: expected ok:true ACK, got ${JSON.stringify(r2Ack)}`);
+      assert.ok(
+        doc.querySelector('[data-chat-panel="conv-dock"] [data-cobrowser-tab="internal:passwords"]'),
+        "R2: real ChatTab conv-dock panel opened internal:passwords tab",
+      );
+
+      // R1 (Cold mount): conv-cold is NOT mounted yet! getConversation("conv-cold") stays pending (bootLoading=true).
+      await emitMgmt({ conversationId: "conv-cold", kind: "settings", subpage: "history", requestId: "req-r1-cold" });
+      assert.equal(doc.querySelector("[data-active-conv]").getAttribute("data-active-conv"), "conv-cold", "R1: mounted conv-cold");
+      // While bootLoading=true, MUST NOT prematurely reject with conversation_loading!
+      assert.equal(
+        ackCalls.find((a) => a.requestId === "req-r1-cold"),
+        undefined,
+        "R1: MUST wait while bootLoading=true instead of prematurely rejecting",
+      );
+
+      // Now resolve getConversation("conv-cold") -> bootLoading transitions true -> false -> replays deferred request!
+      await act(async () => {
+        resolveColdConv({
+          ok: true,
+          id: "conv-cold",
+          title: "Cold Conv",
+          cowriter_layout: { active_mode: "default" },
+          messages: [],
+          conversation: {
+            id: "conv-cold",
+            title: "Cold Conv",
+            cowriter_layout: { active_mode: "default" },
+            messages: [],
+          },
+        });
+        await flush(14);
+      });
+      const r1Ack = ackCalls.find((a) => a.requestId === "req-r1-cold");
+      assert.ok(r1Ack && r1Ack.ok === true, `R1: expected deferred ok:true ACK after bootLoading settled, got ${JSON.stringify(r1Ack)}`);
+      const coldSurf = doc.querySelector('[data-chat-panel="conv-cold"] [data-testid="real-cobrowser-settings-surface"]');
+      assert.ok(coldSurf && coldSurf.getAttribute("data-section") === "history", "R1: cold-mounted conv-cold opened history management surface");
+
+      // R1 Timeout: conv-hang never finishes bootLoading -> cleanly ACKs conversation_load_timeout (never hangs/silent-drops!)
+      customTimeoutMs = 550;
+      await emitMgmt({ conversationId: "conv-hang", kind: "settings", subpage: "permissions", requestId: "req-r1-timeout" });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 700));
+        await flush(4);
+      });
+      const timeoutAck = ackCalls.find((a) => a.requestId === "req-r1-timeout");
+      assert.ok(
+        timeoutAck && timeoutAck.ok === false && timeoutAck.reason === "conversation_load_timeout" && timeoutAck.userMessage,
+        `R1 timeout: expected structured conversation_load_timeout ACK, got ${JSON.stringify(timeoutAck)}`,
+      );
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      router.resetCobrowserManagementRouterForTests();
+    }
+  });
+});

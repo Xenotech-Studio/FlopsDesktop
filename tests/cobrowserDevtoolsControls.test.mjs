@@ -37,7 +37,8 @@ test('DevTools control IPC is local-main-frame only and targets the visible conv
   const block = browserView.slice(start, end);
   assert.match(block, /event\.sender !== chromeView\.view\?\.webContents/);
   assert.match(block, /event\.senderFrame !== event\.sender\.mainFrame/);
-  assert.match(block, /activeWindowOf\(chromeView\.gkey \|\| ""\)/);
+  assert.match(block, /chromeTargetWindow\(\)/);
+  assert.match(browserView, /function chromeTargetWindow\(\)\s*\{[\s\S]*?return activeWindowOf\(chromeView\.gkey \|\| ""\);/);
   assert.match(block, /\["left", "right", "bottom", "undock", "close"\]/);
   assert.doesNotMatch(block, /remote-debugging-port|loadEnhancedDevTools/);
 });

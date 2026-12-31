@@ -1036,7 +1036,9 @@ export default function AuxWorkspaceWindowRoot() {
           className="aux-win-btn"
           title="最小化"
           aria-label="最小化"
-          onClick={() => void aux.windowMinimize?.()}
+          onClick={() => void Promise.resolve().then(() => aux.windowMinimize?.()).catch((err) => {
+            if (!isMissingIpcHandlerError(err)) console.error("[aux] windowMinimize error:", err);
+          })}
         >
           —
         </button>
@@ -1045,7 +1047,9 @@ export default function AuxWorkspaceWindowRoot() {
           className="aux-win-btn"
           title={maximized ? "还原" : "最大化"}
           aria-label={maximized ? "还原" : "最大化"}
-          onClick={() => void aux.windowToggleMaximize?.()}
+          onClick={() => void Promise.resolve().then(() => aux.windowToggleMaximize?.()).catch((err) => {
+            if (!isMissingIpcHandlerError(err)) console.error("[aux] windowToggleMaximize error:", err);
+          })}
         >
           {maximized ? "❐" : "□"}
         </button>
@@ -1054,7 +1058,9 @@ export default function AuxWorkspaceWindowRoot() {
           className="aux-win-btn aux-win-btn--close"
           title="关闭窗口（收回页面到主窗口）"
           aria-label="关闭窗口"
-          onClick={() => void aux.windowClose?.()}
+          onClick={() => void Promise.resolve().then(() => aux.windowClose?.()).catch((err) => {
+            if (!isMissingIpcHandlerError(err)) console.error("[aux] windowClose error:", err);
+          })}
         >
           ×
         </button>
@@ -1111,7 +1117,9 @@ export default function AuxWorkspaceWindowRoot() {
                   aria-selected={Boolean(conv.active)}
                   data-conversation-id={conv.conversationId}
                   className={`aux-conv-tab${conv.active ? " is-active" : ""}`}
-                  onClick={() => void aux?.syncConversation?.(conv.conversationId)}
+                  onClick={() => void Promise.resolve().then(() => aux?.syncConversation?.(conv.conversationId)).catch((err) => {
+                    reportAuxIpcError("syncConversation", err, { fallbackMessage: "切换对话失败", oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可切换对话" });
+                  })}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -1129,7 +1137,9 @@ export default function AuxWorkspaceWindowRoot() {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      void aux?.syncConversation?.(conv.conversationId);
+                      void Promise.resolve().then(() => aux?.syncConversation?.(conv.conversationId)).catch((err) => {
+                        reportAuxIpcError("syncConversation", err, { fallbackMessage: "切换对话失败", oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可切换对话" });
+                      });
                     }
                   }}
                 >
@@ -1293,7 +1303,9 @@ export default function AuxWorkspaceWindowRoot() {
                         ? `页面所属对话：${singleConvLabel}（点击同步主窗口）`
                         : `页面所属对话：${singleConvLabel}（与主窗口当前对话不同，点击将主窗口切回此对话）`
                     }
-                    onClick={() => void aux?.syncConversation?.(singleConv.conversationId)}
+                    onClick={() => void Promise.resolve().then(() => aux?.syncConversation?.(singleConv.conversationId)).catch((err) => {
+                      reportAuxIpcError("syncConversation", err, { fallbackMessage: "同步对话失败", oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可同步对话" });
+                    })}
                   >
                     {singleConvLabel}
                   </button>
@@ -1334,7 +1346,9 @@ export default function AuxWorkspaceWindowRoot() {
                         closeTitle="关闭标签页"
                         closeAriaLabel="关闭标签页"
                         canToggleActiveClick={item.kind === "cobrowser"}
-                        onClick={() => void aux?.selectInnerTab?.(item.itemKey)}
+                        onClick={() => void Promise.resolve().then(() => aux?.selectInnerTab?.(item.itemKey)).catch((err) => {
+                          reportAuxIpcError("selectInnerTab", err, { fallbackMessage: "切换标签页失败", oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可切换标签页" });
+                        })}
                         onActiveClick={toggleAddressBar}
                         onClose={() => void handleCloseInnerItem(item.itemKey)}
                         onContextMenu={(e) => {
@@ -1403,7 +1417,9 @@ export default function AuxWorkspaceWindowRoot() {
                                   },
                                   onReorderCommit: (slot) => {
                                     if (!slot || typeof slot.toIndexAfterRemoval !== "number") return;
-                                    void aux?.reorderInnerTab?.(item.ownerConversationId, item.itemKey, slot.toIndexAfterRemoval);
+                                    void Promise.resolve().then(() => aux?.reorderInnerTab?.(item.ownerConversationId, item.itemKey, slot.toIndexAfterRemoval)).catch((err) => {
+                                      if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] reorderInnerTab error:", err);
+                                    });
                                   },
                                   onSuppressClickStart: () => clickSuppressor?.markDragStart?.(),
                                   onSuppressClickEnd: () => clickSuppressor?.markDragEnd?.(),
@@ -1460,7 +1476,9 @@ export default function AuxWorkspaceWindowRoot() {
                                 e.preventDefault();
                                 e.stopPropagation();
                                 dropSettledInSelfRef.current = true;
-                                void aux?.reorderInnerTab?.(item.ownerConversationId, activeDragItemKeyRef.current, idx);
+                                void Promise.resolve().then(() => aux?.reorderInnerTab?.(item.ownerConversationId, activeDragItemKeyRef.current, idx)).catch((err) => {
+                                  if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] reorderInnerTab error:", err);
+                                });
                               }
                         }
                         onDragEnd={

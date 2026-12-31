@@ -356,7 +356,7 @@ function emitOpenManagementTab({ conversationId, kind, subpage = "", origin = ""
   return true;
 }
 
-function emitOpenManagementTabWithAck({ conversationId, kind, subpage = "", origin = "", targetWindowId = null, timeoutMs = 2500 } = {}) {
+function emitOpenManagementTabWithAck({ conversationId, kind, subpage = "", origin = "", targetWindowId = null, timeoutMs = 6000 } = {}) {
   const requestId = crypto.randomUUID();
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -366,7 +366,7 @@ function emitOpenManagementTabWithAck({ conversationId, kind, subpage = "", orig
         error: "main_unresponsive",
         userMessage: "主窗口未能响应管理页请求，请切回主窗口重试。",
       });
-    }, Math.max(500, Number(timeoutMs) || 2500));
+    }, Math.max(500, Number(timeoutMs) || 6000));
     timer.unref?.();
     pendingManagementOpens.set(requestId, { resolve, timer });
     const sent = emitOpenManagementTab({
@@ -1046,25 +1046,133 @@ function isAuxHosted(wid) {
     return false;
   }
 }
-async function detectBeforeUnloadListener(win) {
+/**
+ * Strict fail-closed safety gate for server-backed aux tab closes.
+ *
+ * Physical constraint in Electron 45 + Flops server protocol:
+ *  - `wc.close({ waitForBeforeUnload: true })` is one-shot and irreversibly destroys `wc`
+ *    if no frame prevents unload (no dry-run / prepare phase exists).
+ *  - Server `delete_batch` / `windows/close` is irreversible (no 2PC prepare/rollback).
+ *
+ * Therefore, for any tab that requires an authoritative server close:
+ *  1) NEVER destroy `wc` before the server accepts the close (eliminates zombie/destroyed-page
+ *     data loss on harmless `beforeunload` + server 500).
+ *  2) NEVER send an irreversible server delete/close unless we can PROVE with 100% certainty
+ *     that NO frame in the entire frame tree (`mainFrame` + ALL child `<iframe>`s) has any
+ *     `beforeunload` handler.
+ *  3) On ANY listener (harmless or blocking, top-level or `<iframe>`), ANY cross-origin
+ *     unverifiable `<iframe>`, ANY CDP/debugger unavailability, or active main-frame load:
+ *     FAIL CLOSED before touching `wc` OR the server, preserving identical `webContents.id`,
+ *     page JS/DOM state, server identity, and aux placement, while keeping right-click/drag-back
+ *     lossless reclaim fully available.
+ */
+async function verifySafeForServerBackedAuxClose(win) {
   const wc = win?.view?.webContents;
-  if (!wc || wc.isDestroyed()) return false;
+  if (!wc || wc.isDestroyed()) return { safe: true, alreadyDestroyed: true };
+  let frames;
   try {
-    await ensureDebugger(win);
-    if (!wc.debugger?.isAttached?.()) return null;
-    const runtime = await cdpBounded(win, "Runtime.evaluate", {
-      expression: "({ hasBeforeUnload: typeof window.onbeforeunload === 'function' })",
-      returnByValue: true,
-    }, 800);
-    if (runtime?.result?.value?.hasBeforeUnload === true) return true;
-    const windowObj = await cdpBounded(win, "Runtime.evaluate", { expression: "window" }, 800);
-    const objectId = windowObj?.result?.objectId;
-    if (!objectId) return null;
-    const listeners = await cdpBounded(win, "DOMDebugger.getEventListeners", { objectId }, 800);
-    if (listeners?.__error || listeners?.__timeout || !Array.isArray(listeners?.listeners)) return null;
-    return listeners.listeners.some((l) => l?.type === "beforeunload");
+    const mf = wc.mainFrame;
+    if (!mf || mf.isDestroyed()) {
+      return {
+        safe: false,
+        reason: "beforeunload_check_unavailable",
+        userMessage: "无法确认该网页是否存在未保存内容保护，为避免误丢数据已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+      };
+    }
+    frames = Array.isArray(mf.framesInSubtree) ? mf.framesInSubtree : [mf];
   } catch (_e) {
-    return null;
+    return {
+      safe: false,
+      reason: "beforeunload_check_unavailable",
+      userMessage: "无法确认该网页是否存在未保存内容保护，为避免误丢数据已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+    };
+  }
+  if (wc.isLoadingMainFrame?.()) {
+    return {
+      safe: false,
+      reason: "beforeunload_check_unavailable",
+      userMessage: "该网页正在加载中，暂无法确认未保存内容状态，已安全保留页面与云端标签；可稍后重试或右键/拖回主窗口。",
+    };
+  }
+  // Chromium top-frame DOMDebugger.getEventListeners cannot reliably enumerate subframe
+  // (same-origin or cross-origin iframe) beforeunload listeners across isolated frame contexts.
+  // Fail closed whenever any child frame is present so iframe unsaved content is NEVER lost.
+  if (frames.length > 1) {
+    return {
+      safe: false,
+      reason: "iframe_beforeunload_unverifiable",
+      userMessage: "该网页包含内嵌页面（iframe），无法安全验证其未保存内容保护，已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+    };
+  }
+
+  try {
+    if (!wc.debugger?.isAttached?.()) {
+      await ensureDebugger(win);
+    }
+  } catch (_e) {}
+  if (!wc.debugger?.isAttached?.()) {
+    return {
+      safe: false,
+      reason: "beforeunload_check_unavailable",
+      userMessage: "当前无法检测该网页的离开拦截状态（调试通道不可用），为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+    };
+  }
+
+  let windowObjId = null;
+  try {
+    const runtime = await cdpBounded(win, "Runtime.evaluate", {
+      expression: "({ hasBeforeUnload: typeof window.onbeforeunload === \"function\" })",
+      returnByValue: true,
+    }, 1000);
+    if (runtime?.__error || runtime?.__timeout || runtime?.exceptionDetails) {
+      return {
+        safe: false,
+        reason: "beforeunload_check_unavailable",
+        userMessage: "当前无法检测该网页的离开拦截状态，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+      };
+    }
+    if (runtime?.result?.value?.hasBeforeUnload === true) {
+      return {
+        safe: false,
+        reason: "beforeunload_uncertain_fail_closed",
+        userMessage: "该网页包含离开拦截监听，无法在辅助窗口保证与云端原子关闭，已安全保留页面与云端标签；请先保存内容，或右键/拖回主窗口处理。",
+      };
+    }
+    const winEval = await cdpBounded(win, "Runtime.evaluate", { expression: "window", returnByValue: false }, 1000);
+    windowObjId = winEval?.result?.objectId || null;
+    if (winEval?.__error || winEval?.__timeout || !windowObjId) {
+      return {
+        safe: false,
+        reason: "beforeunload_check_unavailable",
+        userMessage: "当前无法检测该网页的离开拦截状态，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+      };
+    }
+    const listeners = await cdpBounded(win, "DOMDebugger.getEventListeners", { objectId: windowObjId }, 1000);
+    if (listeners?.__error || listeners?.__timeout || !Array.isArray(listeners?.listeners)) {
+      return {
+        safe: false,
+        reason: "beforeunload_check_unavailable",
+        userMessage: "当前无法检测该网页的离开拦截监听，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+      };
+    }
+    if (listeners.listeners.some((l) => l && l.type === "beforeunload")) {
+      return {
+        safe: false,
+        reason: "beforeunload_uncertain_fail_closed",
+        userMessage: "该网页包含离开拦截监听，无法在辅助窗口保证与云端原子关闭，已安全保留页面与云端标签；请先保存内容，或右键/拖回主窗口处理。",
+      };
+    }
+    return { safe: true };
+  } catch (_e) {
+    return {
+      safe: false,
+      reason: "beforeunload_check_unavailable",
+      userMessage: "当前无法检测该网页的离开拦截状态，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
+    };
+  } finally {
+    if (windowObjId) {
+      void cdpBounded(win, "Runtime.releaseObject", { objectId: windowObjId }, 300).catch(() => {});
+    }
   }
 }
 
@@ -1090,37 +1198,93 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
     const wc = win.view && win.view.webContents;
     const { closeWebContentsSafely } = require("./cobrowserMemoryRelease");
 
-    // 1) Non-destructively check whether the page has a beforeunload handler.
-    //    - If present (or unknown for purely local pages): run closeWebContentsSafely FIRST
-    //      so beforeunload can block before any server mutation happens.
-    //    - If absent: run the authoritative server close protocol FIRST so a server/network
-    //      failure rolls back losslessly with the live WebContentsView intact!
     const hasSharedIdentity = Boolean(win.sharedTabId);
     const isPublishedNewtab = Boolean(isNewtabId(wid) && !pendingNewtabPublications.has(wid) && win._syncedAt);
     const isSyncedLegacy = Boolean(!hasSharedIdentity && !isNewtabId(wid) && !win._localOnly && targetConv !== GLOBAL_GROUP && win._syncedAt && syncEnabled());
     const needsServerClose = Boolean(hasSharedIdentity || isPublishedNewtab || isSyncedLegacy);
 
-    const hasBeforeUnload = wc && !wc.isDestroyed() ? await detectBeforeUnloadListener(win) : false;
-    let wcAlreadyClosed = !wc || wc.isDestroyed();
+    // Case 1: Purely local tab (no irreversible server record to desync).
+    // Let Chromium natively evaluate beforeunload across top frame and all iframes.
+    if (!needsServerClose) {
+      if (wc && !wc.isDestroyed()) {
+        const closed = await closeWebContentsSafely(wc, 2500);
+        if (!closed && !wc.isDestroyed()) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "beforeunload_prevented",
+            userMessage: "该网页阻止了关闭（可能存在未保存的内容），已安全保留页面。",
+          };
+        }
+      }
+      if (isNewtabId(wid)) {
+        const pending = pendingNewtabPublications.get(wid);
+        if (pending) pending.cancelled = true;
+      }
+      if (win._sharedClaimTimer) {
+        clearTimeout(win._sharedClaimTimer);
+        win._sharedClaimTimer = null;
+      }
+      if (win._backgroundClaimTimer) {
+        clearTimeout(win._backgroundClaimTimer);
+        win._backgroundClaimTimer = null;
+      }
+      const conv = convs.get(targetConv);
+      if (conv) {
+        const wasActive = conv.activeWindowId === wid;
+        const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
+        conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+        if (wasActive) {
+          conv.activeWindowId = nextActive;
+          if (!nextActive) conv._presentationSource = "user";
+        }
+        if (conv.agentWindowId === wid) conv.agentWindowId = null;
+        touchConv(targetConv);
+      }
+      win.sharedWith.delete(targetConv);
+      if (!convsReferencingWindow(wid).length) {
+        destroyWindow(wid, { forget: !win._localOnly && !isNewtabId(wid), alreadyClosed: !wc || wc.isDestroyed() });
+      } else {
+        applyBounds();
+        markWindowDirty(wid);
+        if (auxHostBridge) {
+          try { auxHostBridge.onWindowDestroyed?.(wid, targetConv); } catch (_e) {}
+        }
+      }
+      broadcastConvState(targetConv);
+      return { ok: true, closed: true, id: wid, ownerConversationId: targetConv };
+    }
 
-    if (!wcAlreadyClosed && (hasBeforeUnload === true || (!needsServerClose && hasBeforeUnload !== false))) {
-      const closed = await closeWebContentsSafely(wc, 2500);
-      if (!closed && !wc.isDestroyed()) {
+    // Case 2: Server-backed tab (shared_tabs_v2 / published newtab / synced legacy v1).
+    // Step A: Fail closed BEFORE mutating server OR touching wc if beforeunload absence
+    //         cannot be proven across the entire frame tree (main frame + all iframes).
+    if (wc && !wc.isDestroyed()) {
+      const safety = await verifySafeForServerBackedAuxClose(win);
+      if (!safety.safe) {
         return {
           ok: false,
           blocked: true,
-          reason: "beforeunload_prevented",
-          userMessage: "该网页阻止了关闭（可能存在未保存的内容），已安全保留页面。",
+          reason: safety.reason || "beforeunload_check_unavailable",
+          userMessage: safety.userMessage || "无法安全确认该网页是否存在未保存内容，已安全保留页面与云端标签；可右键或拖回主窗口处理。",
         };
       }
-      wcAlreadyClosed = true;
     }
 
-    // 2) Execute the exact main-window close protocol so closed tabs NEVER resurrect on poll/re-sync,
-    //    and multi-device shared tabs or shared-across-conversations tabs NEVER destroy other devices/conversations.
+    // Step B: Execute authoritative server close protocol FIRST while wc stays 100% live,
+    //         so any network/500/offline failure rolls back losslessly with identical wc.id & JS state!
     let closedSharedTab = null;
     let serverUnsharedOnly = false;
-    let shouldForgetLegacy = false;
+    const ensureStillHostedInAux = () => {
+      if (getWindow(wid) !== win || !isAuxHosted(wid)) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "close_cancelled_moved",
+          userMessage: "该标签页已离开此辅助窗口，已取消关闭并保留页面。",
+        };
+      }
+      return null;
+    };
 
     if (hasSharedIdentity) {
       if (!syncEnabled() || !selfExecutorId) {
@@ -1128,7 +1292,7 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
           ok: false,
           blocked: true,
           reason: "server_sync_unavailable",
-          userMessage: "当前未连接服务端，无法关闭共享标签，已安全保留页面。",
+          userMessage: "当前未连接服务端，无法关闭共享标签，已安全保留页面与云端标签。",
         };
       }
       const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
@@ -1151,9 +1315,12 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
           blocked: true,
           reason: "server_close_failed",
           error: String(err?.message || err),
-          userMessage: "关闭共享标签失败（无法连接服务器），已安全保留页面。",
+          userMessage: "关闭共享标签失败（无法连接服务器），已安全保留页面与云端标签。",
         };
       }
+
+      const movedAbort = ensureStillHostedInAux();
+      if (movedAbort) return movedAbort;
 
       if (!sharedRow) {
         closedSharedTab = {
@@ -1198,7 +1365,7 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
               blocked: true,
               reason: "server_close_failed",
               error: String(err?.message || err),
-              userMessage: "关闭本机共享标签实例失败（服务器未接受），已安全保留页面。",
+              userMessage: "关闭本机共享标签实例失败（服务器未接受），已安全保留页面与云端标签。",
             };
           }
         } else {
@@ -1231,46 +1398,45 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
               blocked: true,
               reason: "server_close_failed",
               error: String(err?.message || err),
-              userMessage: "关闭共享标签失败（服务器未接受），已安全保留页面。",
+              userMessage: "关闭共享标签失败（服务器未接受），已安全保留页面与云端标签。",
             };
           }
         }
       }
-    } else if (isNewtabId(wid)) {
-      const pending = pendingNewtabPublications.get(wid);
-      if (pending || !win._syncedAt) {
-        if (pending) pending.cancelled = true;
-      } else {
-        if (!syncEnabled()) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "server_sync_unavailable",
-            userMessage: "无法连接默认页的服务端记录，已安全保留页面。",
-          };
+    } else if (isPublishedNewtab) {
+      if (!syncEnabled()) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "server_sync_unavailable",
+          userMessage: "无法连接默认页的服务端记录，已安全保留页面。",
+        };
+      }
+      const movedAbort = ensureStillHostedInAux();
+      if (movedAbort) return movedAbort;
+      try {
+        const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
+        const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+          body: JSON.stringify({ conversation_id: targetConv, window_id: wid }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.status !== 403 && !res.ok) {
+          throw new Error(`HTTP ${res.status}`);
         }
-        try {
-          const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
-          const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
-            body: JSON.stringify({ conversation_id: targetConv, window_id: wid }),
-            signal: AbortSignal.timeout(5000),
-          });
-          if (res.status !== 403 && !res.ok) {
-            throw new Error(`HTTP ${res.status}`);
-          }
-        } catch (err) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "server_close_failed",
-            error: String(err?.message || err),
-            userMessage: "关闭默认页失败（服务器未接受），已安全保留页面。",
-          };
-        }
+      } catch (err) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "server_close_failed",
+          error: String(err?.message || err),
+          userMessage: "关闭默认页失败（服务器未接受），已安全保留页面。",
+        };
       }
     } else if (isSyncedLegacy) {
+      const movedAbort = ensureStillHostedInAux();
+      if (movedAbort) return movedAbort;
       try {
         const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
         const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
@@ -1295,8 +1461,6 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
           userMessage: "关闭标签页失败（服务器未接受），已安全保留页面。",
         };
       }
-    } else {
-      shouldForgetLegacy = true;
     }
 
     if (win._sharedClaimTimer) {
@@ -1308,7 +1472,24 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
       win._backgroundClaimTimer = null;
     }
 
-    // 3) Detach from conversation & destroy local WebContentsView (unless still referenced by another conversation).
+    // Step C: Close live WebContentsView gracefully via waitForBeforeUnload.
+    //         CRITICAL: NEVER discard the result and NEVER force-kill wc if the page
+    //         dynamically installed a blocking beforeunload handler during HTTP flight!
+    const remainingRefs = convsReferencingWindow(wid).filter((c) => c !== targetConv);
+    if (!serverUnsharedOnly && !remainingRefs.length && wc && !wc.isDestroyed()) {
+      const closed = await closeWebContentsSafely(wc, 2500);
+      if (!closed && !wc.isDestroyed()) {
+        broadcastConvState(targetConv, closedSharedTab ? { closedSharedTab } : undefined);
+        return {
+          ok: false,
+          blocked: true,
+          serverMutated: true,
+          reason: "beforeunload_prevented_after_server_close",
+          userMessage: "网页在关闭过程中触发了离开拦截，活体页面已保留未强杀（但服务端标签记录已变更，请先保存内容或右键收回主窗口）。",
+        };
+      }
+    }
+
     const conv = convs.get(targetConv);
     if (conv) {
       const wasActive = conv.activeWindowId === wid;
@@ -1322,12 +1503,8 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
       touchConv(targetConv);
     }
     if (win) win.sharedWith.delete(targetConv);
-    const remainingRefs = convsReferencingWindow(wid);
-    if (!serverUnsharedOnly && !remainingRefs.length) {
-      if (!wcAlreadyClosed && wc && !wc.isDestroyed()) {
-        await closeWebContentsSafely(wc, 1500);
-      }
-      destroyWindow(wid, { forget: shouldForgetLegacy, alreadyClosed: !wc || wc.isDestroyed() });
+    if (!serverUnsharedOnly && !convsReferencingWindow(wid).length) {
+      destroyWindow(wid, { forget: false, alreadyClosed: !wc || wc.isDestroyed() });
     } else {
       applyBounds();
       if (!hasSharedIdentity) markWindowDirty(wid);

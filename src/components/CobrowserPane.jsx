@@ -4291,7 +4291,7 @@ function OrdinaryCobrowserPane({
       applyPresentationMeta(data, effectEpoch);
     });
     return off;
-  }, [browser, myGroupKey, isCross, conversationId, convEpoch, targetDeviceId, setStateReadyFor, setTabs, setActiveId, applyPresentationMeta, applyIncomingSharedSelection]);
+  }, [browser, myGroupKey, isCross, conversationId, convEpoch, targetDeviceId, localDeviceId, fetchSharedTabs, setStateReadyFor, setTabs, setActiveId, applyPresentationMeta, applyIncomingSharedSelection]);
 
   // Opt-in local diagnostics only. The preload omits this capability unless
   // the main process was explicitly started with the diagnostics switch.

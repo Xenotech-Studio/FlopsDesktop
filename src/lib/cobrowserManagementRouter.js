@@ -6,14 +6,16 @@
  *  - main window's CoBrowser was locally collapsed (last tab moved to aux),
  *  - main window is currently in another collaborative editor (CoWriter/CoCoder/CoPlanner/default),
  *  - main window is viewing a different conversation or a non-chat page (Settings/Docs/Project),
+ *  - the target conversation is cold-mounting (waits for bootLoading to finish instead of rejecting),
+ *  - a disableLeftPane ProjectChatDock panel is mounted for the same conversation (never overrides hosts),
  *  - or main window is temporarily blocked/unauthenticated (explicit failure feedback, never silent drop).
  *
  * Never closes existing collaborative editors or webpages, and never bypasses session/permission checks.
  */
 
-const panelHosts = new Map(); // conversationId -> { revealForManagementTab }
+const panelHosts = new Map(); // conversationId -> Set<{ revealForManagementTab }>
 const paneConsumers = new Map(); // conversationId -> (spec) => void
-const pendingByConv = new Map(); // conversationId -> Array<{ spec, ack, timer }>
+const pendingByConv = new Map(); // conversationId -> Array<{ spec, ack, settled, timer }>
 const recentRequestIds = new Map(); // requestId -> timestamp
 
 let topLevelRouterCount = 0;
@@ -52,14 +54,26 @@ function settlePending(entry, result) {
   } catch (_e) {}
 }
 
+function getLatestHost(cid) {
+  const set = panelHosts.get(cid);
+  if (!set || set.size === 0) return null;
+  let last = null;
+  for (const h of set) last = h;
+  return last;
+}
+
 function drainPendingForConversation(conversationId) {
   const cid = String(conversationId || "").trim();
   const consumer = paneConsumers.get(cid);
   const queue = pendingByConv.get(cid);
   if (!consumer || !queue || queue.length === 0) return;
-  pendingByConv.delete(cid);
+  const remaining = [];
   for (const entry of queue) {
     if (entry.settled) continue;
+    if (entry.deferred) {
+      remaining.push(entry);
+      continue;
+    }
     try {
       consumer(entry.spec);
       settlePending(entry, { ok: true });
@@ -71,11 +85,13 @@ function drainPendingForConversation(conversationId) {
       });
     }
   }
+  if (remaining.length > 0) pendingByConv.set(cid, remaining);
+  else pendingByConv.delete(cid);
 }
 
 function notifyHostForPending(conversationId) {
   const cid = String(conversationId || "").trim();
-  const host = panelHosts.get(cid);
+  const host = getLatestHost(cid);
   const queue = pendingByConv.get(cid);
   if (!host || !queue || queue.length === 0) return;
   const remaining = [];
@@ -97,7 +113,11 @@ function notifyHostForPending(conversationId) {
         reason: res.reason || "host_rejected",
         userMessage: res.userMessage || "当前对话无法打开浏览器管理页。",
       });
+    } else if (res && res.deferred) {
+      entry.deferred = true;
+      remaining.push(entry);
     } else {
+      entry.deferred = false;
       remaining.push(entry);
     }
   }
@@ -121,17 +141,37 @@ export function hasTopLevelManagementRouter() {
 }
 
 export function hasRegisteredManagementHost(conversationId) {
-  return panelHosts.has(String(conversationId || "").trim());
+  const set = panelHosts.get(String(conversationId || "").trim());
+  return Boolean(set && set.size > 0);
 }
 
 export function registerCobrowserManagementHost(conversationId, host) {
   const cid = String(conversationId || "").trim();
   if (!cid || !host || typeof host.revealForManagementTab !== "function") return () => {};
-  panelHosts.set(cid, host);
+  let set = panelHosts.get(cid);
+  if (!set) {
+    set = new Set();
+    panelHosts.set(cid, set);
+  }
+  set.add(host);
   notifyHostForPending(cid);
   return () => {
-    if (panelHosts.get(cid) === host) panelHosts.delete(cid);
+    const cur = panelHosts.get(cid);
+    if (!cur) return;
+    cur.delete(host);
+    if (cur.size === 0) panelHosts.delete(cid);
   };
+}
+
+/**
+ * Called by an already-registered ChatConversationPanel when its readiness changes
+ * (e.g. cold-mount `bootLoading` finishes `true -> false`, or `conversationDeleted` updates)
+ * so any deferred management-tab requests are immediately re-evaluated without mis-rejecting.
+ */
+export function notifyCobrowserManagementHostReady(conversationId) {
+  const cid = String(conversationId || "").trim();
+  if (!cid) return;
+  notifyHostForPending(cid);
 }
 
 export function registerCobrowserManagementPane(conversationId, consumer) {
@@ -146,7 +186,7 @@ export function registerCobrowserManagementPane(conversationId, consumer) {
 
 export function dispatchCobrowserManagementOpen(
   payload,
-  { canRevealConversation = null, revealConversation = null, sendAck = null, timeoutMs = 4000 } = {},
+  { canRevealConversation = null, revealConversation = null, sendAck = null, timeoutMs = 4500 } = {},
 ) {
   const spec = normalizeSpec(payload);
   if (!spec) {
@@ -221,7 +261,8 @@ export function dispatchCobrowserManagementOpen(
     }
   }
 
-  const host = panelHosts.get(cid);
+  let deferred = false;
+  const host = getLatestHost(cid);
   if (host) {
     let revealRes = { ok: true };
     try {
@@ -242,9 +283,12 @@ export function dispatchCobrowserManagementOpen(
       ack(fail);
       return fail;
     }
+    if (revealRes && revealRes.deferred) {
+      deferred = true;
+    }
   }
 
-  if (paneConsumers.has(cid)) {
+  if (!deferred && paneConsumers.has(cid)) {
     try {
       paneConsumers.get(cid)(spec);
       ack({ ok: true });
@@ -256,7 +300,7 @@ export function dispatchCobrowserManagementOpen(
     }
   }
 
-  const entry = { spec, ack, settled: false, timer: null };
+  const entry = { spec, ack, settled: false, deferred, timer: null };
   entry.timer = setTimeout(() => {
     const q = pendingByConv.get(cid);
     if (q) {
@@ -266,16 +310,18 @@ export function dispatchCobrowserManagementOpen(
     }
     settlePending(entry, {
       ok: false,
-      reason: "pane_mount_timeout",
-      userMessage: "目标对话的浏览器管理页未能及时就绪，请切到主窗口重试。",
+      reason: entry.deferred ? "conversation_load_timeout" : "pane_mount_timeout",
+      userMessage: entry.deferred
+        ? "目标对话加载超时，未能及时打开管理页，请切到主窗口重试。"
+        : "目标对话的浏览器管理页未能及时就绪，请切到主窗口重试。",
     });
-  }, Math.max(500, Number(timeoutMs) || 4000));
+  }, Math.max(500, Number(timeoutMs) || 4500));
   entry.timer?.unref?.();
 
   const existing = pendingByConv.get(cid) || [];
   existing.push(entry);
   pendingByConv.set(cid, existing);
-  return { ok: true, pending: true };
+  return { ok: true, pending: true, ...(deferred ? { deferred: true } : {}) };
 }
 
 export function resetCobrowserManagementRouterForTests() {

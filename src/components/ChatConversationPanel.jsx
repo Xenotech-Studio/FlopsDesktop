@@ -155,6 +155,7 @@ import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import {
   dispatchCobrowserManagementOpen,
   hasTopLevelManagementRouter,
+  notifyCobrowserManagementHostReady,
   registerCobrowserManagementHost,
 } from "../lib/cobrowserManagementRouter.js";
 import {
@@ -5737,8 +5738,8 @@ function ChatConversationPanel({
     if (!hasPaneSessionForMgmtRef.current) {
       return { ok: false, reason: "no_session", userMessage: "当前未登录或会话未就绪，无法打开管理页。" };
     }
-    if (bootLoadingRef.current) {
-      return { ok: false, reason: "conversation_loading", userMessage: "对话正在加载中，请稍后再试。" };
+    if (bootLoadingRef.current || !loadedRef.current || !isActiveRef.current) {
+      return { ok: true, deferred: true };
     }
     cobrowserLocallyCollapsedRef.current = false;
     setCobrowserLocallyCollapsedConvId((prev) => (prev === cid ? "" : prev));
@@ -5753,7 +5754,9 @@ function ChatConversationPanel({
 
   useEffect(() => {
     const cid = String(panelId || "").trim();
-    if (!cid) return undefined;
+    // Never let a disableLeftPane panel (e.g. ProjectChatDock sidebar card) claim or
+    // overwrite the real conversation's management-tab host slot.
+    if (!cid || disableLeftPane) return undefined;
     const unregister = registerCobrowserManagementHost(cid, {
       revealForManagementTab: revealCobrowserForManagementTab,
     });
@@ -5780,7 +5783,9 @@ function ChatConversationPanel({
       offDirect?.();
       unregister?.();
     };
-  }, [panelId, coreApi, revealCobrowserForManagementTab]);
+  }, [panelId, disableLeftPane, coreApi, revealCobrowserForManagementTab]);
+
+  // Deferred management-tab replay runs below once showDocLayoutReady + loadedRef commit.
 
   /* 会话面板卸载时**不再销毁**本对话的浏览器窗口。
    *
@@ -6936,6 +6941,18 @@ function ChatConversationPanel({
   useEffect(() => {
     showDocLayoutCommittedRef.current = Boolean(showDocLayoutReady && loadedRef.current);
   }, [showDocLayoutReady, cocoderRoots, panelId]);
+  // Replay any deferred management-tab request once the panel is active and initial
+  // getConversation + hydrateLayout have committed (or immediately reject if deleted/logged out).
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid || disableLeftPane) return;
+    if (conversationDeleted || !hasPaneSessionForMgmt) {
+      notifyCobrowserManagementHostReady(cid);
+      return;
+    }
+    if (!isActive || bootLoading || !showDocLayoutReady || !loadedRef.current) return;
+    notifyCobrowserManagementHostReady(cid);
+  }, [panelId, disableLeftPane, isActive, bootLoading, showDocLayoutReady, hasPaneSessionForMgmt, conversationDeleted]);
   useEffect(() => {
     const cid = String(panelId || "").trim();
     if (!cid || disableLeftPane) return undefined;
