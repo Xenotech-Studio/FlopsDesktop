@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowRight, Cable, ChevronRight, Plus, RefreshCw, Square, X } from "lucide-react";
+import { ArrowRight, Cable, ChevronRight, Plus, RefreshCw, Search, Square, X } from "lucide-react";
 import { backdropDismiss } from "../cocoder-ui-core/lib/backdropDismiss.js";
 import { useEscClaim } from "../cocoder-ui-core/lib/escClaim.js";
 import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
@@ -162,6 +162,7 @@ export default function PortForwardDialogHost({
 }) {
   const [open, setOpen] = useState(false), [showAll, setShowAll] = useState(false);
   const [initialIds, setInitialIds] = useState([]), [selected, setSelected] = useState("");
+  const [deviceQuery, setDeviceQuery] = useState("");
   const [adding, setAdding] = useState(false), [sourcePort, setSourcePort] = useState(""), [targetPort, setTargetPort] = useState("");
   const [suggestedPort, setSuggestedPort] = useState(""), [formError, setFormError] = useState("");
   const suggestionRequest = useRef(0);
@@ -283,7 +284,16 @@ export default function PortForwardDialogHost({
   const rootIds = useMemo(() => unique(roots.map(deviceIdOf)).filter((id) => id !== localDeviceId), [roots, localDeviceId]);
   const primaryIds = initialIds.length ? initialIds : rootIds;
   const shown = useMemo(() => (showAll || !primaryIds.length ? allDevices : allDevices.filter((d) => primaryIds.includes(d.id))), [showAll, primaryIds, allDevices]);
+  const normalizedQuery = deviceQuery.trim().toLowerCase();
+  const filteredShown = useMemo(
+    () => (normalizedQuery ? shown.filter((d) => d.name.toLowerCase().includes(normalizedQuery)) : shown),
+    [shown, normalizedQuery],
+  );
   const hasMore = !showAll && allDevices.some((d) => !shown.some((s) => s.id === d.id));
+  const selectedDevice = useMemo(
+    () => shown.find((d) => d.id === selected) || allDevices.find((d) => d.id === selected) || null,
+    [shown, allDevices, selected],
+  );
   const cachedRemoteCounts = useMemo(() => {
     if (!state.remoteKnown) return null;
     const counts = new Map();
@@ -310,6 +320,14 @@ export default function PortForwardDialogHost({
     return () => tabs.removeEventListener("wheel", onTabsWheel);
   }, [open, onTabsWheel]);
   useEffect(() => {
+    const tabs = tabsRef.current;
+    if (!open || !tabs || !selected) return;
+    const active = tabs.querySelector('[role="tab"][aria-selected="true"]');
+    if (active && typeof active.scrollIntoView === "function") {
+      try { active.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_e) {}
+    }
+  }, [open, selected, showAll]);
+  useEffect(() => {
     if (!visible || fallbackOnly) return undefined;
     primaryPortForwardHostCount += 1;
     return () => {
@@ -326,7 +344,7 @@ export default function PortForwardDialogHost({
       }
       const ids = unique(event.detail?.initialDeviceIds || []).filter((id) => id !== localDeviceId);
       setInitialIds(ids); setShowAll(Boolean(event.detail?.showAllDevices));
-      setSelected(ids[0] || rootIds[0] || allDevices[0]?.id || ""); setAdding(false); setOpen(true);
+      setSelected(ids[0] || rootIds[0] || allDevices[0]?.id || ""); setDeviceQuery(""); setAdding(false); setOpen(true);
     };
     window.addEventListener(OPEN_EVENT, handler); return () => window.removeEventListener(OPEN_EVENT, handler);
   }, [visible, fallbackOnly, onBeforeOpen, rootIds, localDeviceId, allDevices]);
@@ -443,29 +461,149 @@ export default function PortForwardDialogHost({
     }
   }, [refreshRemote, selected, sourcePort, suggestedPort, targetPort]);
   if (!visible || !open) return null;
+  const isRefreshing = state.loading || busy || liveDevicesState.loading || (!local && remoteState.loading);
+  const showDeviceRail = shown.length > 0 || hasMore;
+  const showDeviceSearch = shown.length >= 5 || Boolean(deviceQuery);
+  const footerSummary = allDevices.length > 0
+    ? `${hasMore ? `已筛选 ${shown.length} / ${allDevices.length}` : `${allDevices.length}`} 台在线设备${localImports.length > 0 ? ` · 本机已连接 ${localImports.length} 项` : ""}`
+    : (liveDevicesState.loading ? "" : "暂无其他在线设备");
   return createPortal(<div className="cocoder-add-backdrop port-forward-backdrop" {...backdropDismiss(() => setOpen(false))}>
     <section className="cocoder-add-modal port-forward-dialog" role="dialog" aria-modal="true" aria-label="端口转发">
-      <header className="cocoder-add-header port-forward-header"><div><h2 className="cocoder-add-title">端口转发</h2><p>设备级配置，不绑定当前根目录</p></div><button className="cocoder-add-close" onClick={() => setOpen(false)} aria-label="关闭" title="关闭"><X size={16}/></button></header>
-      <div className="port-forward-tabs" role="tablist" ref={tabsRef}>{shown.map((d) => { const selectedCount = remoteState.deviceId === d.id && remoteState.status ? (remoteState.status.exports?.length || 0) : null; const count = selectedCount ?? cachedRemoteCounts?.get(d.id) ?? 0; return <button key={d.id} role="tab" aria-selected={selected === d.id} className={selected === d.id ? "is-active" : ""} onClick={() => setSelected(d.id)}>{d.name}{count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={12}/><b>{count}</b></span> : null}</button>; })}
-        {hasMore ? <button className="port-forward-more" aria-label="显示其余所有执行端" onClick={() => setShowAll(true)}><ChevronRight/><ChevronRight/></button> : null}</div>
-      <div className="port-forward-body">{state.message ? <p className="port-forward-message">{state.message}</p> : null}
-        {rows.map((row) => { const id = row.import || row.export;
-          const mapping = row.kind === "import" ? row : localImports.find((item) => item.export === row.export);
-          const sourcePort = row.kind === "import" ? row.remote_port : row.port;
-          const sourceDevice = row.kind === "import" ? deviceName(row.remote_device) : deviceName(local ? localDeviceId : selected);
-          const sourceListener = row.kind === "import" ? "unknown" : row.source_listener;
-          return <div className="port-forward-row" key={`${row.kind}:${id}`}><Cable size={14}/><div className="port-forward-route">
-            <strong><span>源端口</span>{sourceDevice}:{sourcePort || "—"}</strong>
-            <span><b>本机端口</b>{mapping?.local_port ? `127.0.0.1:${mapping.local_port}` : "未连接"}</span>
-          </div><span className={`port-forward-listener is-${sourceListener || "unknown"}`}><i/>{listenerLabel(sourceListener)}</span><code title={id}>{id}</code>
-            {row.kind === "remote" ? <><button disabled={busy || Boolean(mapping)} onClick={() => void act(() => api().importPort({ export: row.export }))}>{mapping ? "已连接" : "连接到本机"}</button><button className="port-forward-icon" disabled={busy} title="撤销远端转发" onClick={() => void act(() => api().deviceStop({ device_id: selected, id }))}><Square size={13}/></button></> : <button className="port-forward-icon" disabled={busy} title="停止转发" onClick={() => void act(() => api().stop({ id }))}><Square size={13}/></button>}</div>; })}
-        {!allDevices.length && liveDevicesState.error ? <p className="port-forward-message" role="alert">{liveDevicesState.error}</p> : null}
-        {!allDevices.length && liveDevicesState.loading ? <p className="port-forward-loading" role="status">正在读取设备列表…</p> : null}
-        {!local && remoteState.error ? <p className="port-forward-message" role="alert">{remoteState.error}</p> : null}
-        {!local && remoteState.loading && !rows.length ? <p className="port-forward-loading" role="status">正在读取端口转发…</p> : null}
-        {adding ? <><form className="port-forward-form" onSubmit={(e) => { e.preventDefault(); void createForward(); }}><input aria-label="源机端口" inputMode="numeric" value={sourcePort} onChange={(e) => setSourcePort(e.target.value.replace(/\D/g, "").slice(0, 5))} placeholder="源机端口" autoFocus/><ArrowRight className="port-forward-form-arrow" aria-hidden="true"/><input aria-label="本机端口" inputMode="numeric" value={targetPort} onChange={(e) => setTargetPort(e.target.value.replace(/\D/g, "").slice(0, 5))} placeholder={suggestedPort || "本机端口"}/><button disabled={busy || !sourcePort || !selected || (!targetPort && !suggestedPort)}>添加</button></form>{formError ? <p className="port-forward-message" role="alert">{formError}</p> : null}</>
-          : <button className="port-forward-add" disabled={!selected} onClick={() => setAdding(true)}><Plus size={16}/>增加端口转发</button>}
-      </div><footer><button disabled={state.loading || busy || liveDevicesState.loading || (!local && remoteState.loading)} onClick={() => { void refreshState(); void refreshDevices(); if (!local && selected) void refreshRemote(selected); }}><RefreshCw size={13}/>刷新</button></footer>
+      <header className="cocoder-add-header port-forward-header">
+        <div className="port-forward-header-copy">
+          <h2 className="cocoder-add-title">端口转发</h2>
+          <p>设备级配置，不绑定当前根目录</p>
+        </div>
+        <button type="button" className="cocoder-add-close" onClick={() => setOpen(false)} aria-label="关闭" title="关闭"><X size={16}/></button>
+      </header>
+      <div className={`port-forward-layout${showDeviceRail ? "" : " is-single-pane"}`}>
+        {showDeviceRail ? <aside className="port-forward-sidebar" aria-label="在线设备">
+          {showDeviceSearch ? <div className="port-forward-device-search">
+            <Search size={13} className="port-forward-device-search-icon" aria-hidden="true"/>
+            <input
+              type="text"
+              className="port-forward-device-search-input"
+              aria-label="筛选设备"
+              value={deviceQuery}
+              onChange={(e) => setDeviceQuery(e.target.value)}
+              placeholder="筛选设备…"
+            />
+            {deviceQuery ? <button type="button" className="port-forward-device-search-clear" aria-label="清空设备筛选" onClick={() => setDeviceQuery("")}><X size={12}/></button> : null}
+          </div> : null}
+          <div className="port-forward-tabs" role="tablist" aria-label="设备列表" ref={tabsRef}>
+            {filteredShown.map((d) => {
+              const selectedCount = remoteState.deviceId === d.id && remoteState.status ? (remoteState.status.exports?.length || 0) : null;
+              const count = selectedCount ?? cachedRemoteCounts?.get(d.id) ?? 0;
+              return <button key={d.id} type="button" role="tab" aria-selected={selected === d.id} title={d.name} className={selected === d.id ? "is-active" : ""} onClick={() => setSelected(d.id)}>
+                <span className="port-forward-tab-name">{d.name}</span>
+                {count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={11} aria-hidden="true"/><b>{count}</b></span> : null}
+              </button>;
+            })}
+            {normalizedQuery && !filteredShown.length ? <div className="port-forward-device-empty">
+              <span>未找到匹配设备</span>
+              <button type="button" onClick={() => setDeviceQuery("")}>清空</button>
+            </div> : null}
+          </div>
+          {hasMore ? <button className="port-forward-more" type="button" aria-label="显示其余所有执行端" onClick={() => setShowAll(true)}>
+            <span>显示全部 ({allDevices.length})</span>
+            <span className="port-forward-more-chevrons" aria-hidden="true"><ChevronRight size={13}/><ChevronRight size={13}/></span>
+          </button> : null}
+        </aside> : <div className="port-forward-tabs port-forward-tabs--empty" role="tablist" ref={tabsRef} hidden/>}
+        <div className="port-forward-content">
+          {selectedDevice ? <div className="port-forward-pane-head">
+            <div className="port-forward-pane-device" title={`${selectedDevice.name}（在线）`}>
+              <i className="port-forward-online-dot" aria-hidden="true"/>
+              <span>{selectedDevice.name}</span>
+            </div>
+            {(!remoteState.loading || rows.length > 0) && rows.length > 0 ? <span className="port-forward-pane-count">{rows.length} 项转发</span> : null}
+          </div> : null}
+          <div className="port-forward-body">
+            {state.message ? <p className="port-forward-message">{state.message}</p> : null}
+            {rows.map((row) => {
+              const id = row.import || row.export;
+              const mapping = row.kind === "import" ? row : localImports.find((item) => item.export === row.export);
+              const sourcePortNum = row.kind === "import" ? row.remote_port : row.port;
+              const sourceDevice = row.kind === "import" ? deviceName(row.remote_device) : deviceName(local ? localDeviceId : selected);
+              const sourceListener = row.kind === "import" ? "unknown" : row.source_listener;
+              const sourceText = `${sourceDevice}:${sourcePortNum || "—"}`;
+              return <div className="port-forward-row" key={`${row.kind}:${id}`} data-forward-id={id}>
+                <div className="port-forward-route">
+                  <div className="port-forward-route-line port-forward-route-source">
+                    <span className="port-forward-field-label">源端口</span>
+                    <strong className="port-forward-endpoint" title={sourceText}>
+                      <span className="port-forward-host">{sourceDevice}</span>
+                      <span className="port-forward-port">:{sourcePortNum || "—"}</span>
+                    </strong>
+                    <span className={`port-forward-listener is-${sourceListener || "unknown"}`} title={`源端监听状态：${listenerLabel(sourceListener)}`}>
+                      <i aria-hidden="true"/>{listenerLabel(sourceListener)}
+                    </span>
+                  </div>
+                  <div className="port-forward-route-line port-forward-route-local">
+                    <b className="port-forward-field-label">本机端口</b>
+                    <span className={`port-forward-local-addr${mapping?.local_port ? " is-connected" : ""}`}>
+                      {mapping?.local_port ? `127.0.0.1:${mapping.local_port}` : "未连接"}
+                    </span>
+                  </div>
+                </div>
+                <div className="port-forward-actions">
+                  {row.kind === "remote" ? <>
+                    <button
+                      type="button"
+                      className={`port-forward-connect-btn${mapping ? " is-connected" : ""}`}
+                      disabled={busy || Boolean(mapping)}
+                      onClick={() => void act(() => api().importPort({ export: row.export }))}
+                    >
+                      {mapping ? "已连接" : "连接到本机"}
+                    </button>
+                    <button
+                      type="button"
+                      className="port-forward-icon"
+                      disabled={busy}
+                      aria-label="撤销远端转发"
+                      title={`撤销远端转发 (${id})`}
+                      onClick={() => void act(() => api().deviceStop({ device_id: selected, id }))}
+                    >
+                      <Square size={12}/>
+                    </button>
+                  </> : <button
+                    type="button"
+                    className="port-forward-icon"
+                    disabled={busy}
+                    aria-label="停止转发"
+                    title={`停止转发 (${id})`}
+                    onClick={() => void act(() => api().stop({ id }))}
+                  >
+                    <Square size={12}/>
+                  </button>}
+                </div>
+              </div>;
+            })}
+            {!allDevices.length && liveDevicesState.error ? <p className="port-forward-message" role="alert">{liveDevicesState.error}</p> : null}
+            {!allDevices.length && liveDevicesState.loading ? <p className="port-forward-loading" role="status">正在读取设备列表…</p> : null}
+            {!local && remoteState.error ? <p className="port-forward-message" role="alert">{remoteState.error}</p> : null}
+            {!local && remoteState.loading && !rows.length ? <p className="port-forward-loading" role="status">正在读取端口转发…</p> : null}
+            {adding ? <div className="port-forward-form-wrap">
+              <form className="port-forward-form" onSubmit={(e) => { e.preventDefault(); void createForward(); }}>
+                <input aria-label="源机端口" inputMode="numeric" value={sourcePort} onChange={(e) => setSourcePort(e.target.value.replace(/\D/g, "").slice(0, 5))} placeholder="源机端口" autoFocus/>
+                <ArrowRight className="port-forward-form-arrow" size={14} aria-hidden="true"/>
+                <input aria-label="本机端口" inputMode="numeric" value={targetPort} onChange={(e) => setTargetPort(e.target.value.replace(/\D/g, "").slice(0, 5))} placeholder={suggestedPort || "本机端口"}/>
+                <div className="port-forward-form-actions">
+                  <button type="submit" className="port-forward-form-submit" disabled={busy || !sourcePort || !selected || (!targetPort && !suggestedPort)}>添加</button>
+                  <button type="button" className="port-forward-form-cancel" disabled={busy} aria-label="取消添加" title="取消" onClick={() => { setAdding(false); setSourcePort(""); setTargetPort(""); setSuggestedPort(""); setFormError(""); }}><X size={13}/></button>
+                </div>
+              </form>
+              {suggestedPort && !targetPort && !formError ? <p className="port-forward-form-hint">留空将使用建议本机端口 {suggestedPort}</p> : null}
+              {formError ? <p className="port-forward-message" role="alert">{formError}</p> : null}
+            </div> : <button type="button" className="port-forward-add" disabled={!selected} onClick={() => setAdding(true)}><Plus size={14}/>增加端口转发</button>}
+          </div>
+        </div>
+      </div>
+      <footer>
+        <span className="port-forward-footer-meta">{footerSummary}</span>
+        <button type="button" className="port-forward-refresh-btn" disabled={isRefreshing} onClick={() => { void refreshState(); void refreshDevices(); if (!local && selected) void refreshRemote(selected); }}>
+          <RefreshCw size={13} className={isRefreshing ? "is-spinning" : ""}/>刷新
+        </button>
+      </footer>
     </section>
   </div>, document.body);
 }
