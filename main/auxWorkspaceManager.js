@@ -9,6 +9,7 @@ const {
   PREVIEW_MODES,
   normalizeRect,
   clientRectToScreenRect,
+  computeWindowPreviewLayout,
   computePreviewBounds,
   computeChipPreviewBounds,
   resolvePointerDragTarget,
@@ -398,6 +399,41 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  function computeAllDisplayWorkAreas() {
+    try {
+      const all = deps?.screen?.getAllDisplays?.();
+      if (!Array.isArray(all) || all.length === 0) return null;
+      const rects = all.map((d) => normalizeRect(d?.workArea)).filter(Boolean);
+      return rects.length > 0 ? rects : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function scaleSizeToScreen(rawSize, zoomFactor = 1) {
+    if (!rawSize || typeof rawSize !== "object") return null;
+    const w = Number(rawSize.width);
+    const h = Number(rawSize.height);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+    const z = Number.isFinite(Number(zoomFactor)) && Number(zoomFactor) > 0 ? Number(zoomFactor) : 1;
+    return {
+      width: Math.max(1, Math.round(w * z)),
+      height: Math.max(1, Math.round(h * z)),
+    };
+  }
+
+  function scaleOffsetToScreen(rawOffset, zoomFactor = 1, { allowNegative = false } = {}) {
+    if (!rawOffset || typeof rawOffset !== "object") return null;
+    const x = Number(rawOffset.x);
+    const y = Number(rawOffset.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const z = Number.isFinite(Number(zoomFactor)) && Number(zoomFactor) > 0 ? Number(zoomFactor) : 1;
+    return {
+      x: allowNegative ? Math.round(x * z) : Math.max(0, Math.round(x * z)),
+      y: allowNegative ? Math.round(y * z) : Math.max(0, Math.round(y * z)),
+    };
+  }
+
   function screenToWindowClientPoint(windowId, screenPoint) {
     const cb = getWindowContentBounds(windowId);
     if (!cb || !screenPoint) return null;
@@ -637,19 +673,35 @@ function createAuxWorkspaceManager() {
     const preview = ensureDragPreview();
     if (resolved.previewMode === PREVIEW_MODES.WINDOW) {
       const workArea = computeDisplayWorkAreaForPoint(screenPoint);
-      const previewBounds = computePreviewBounds({
+      const layout = computeWindowPreviewLayout({
         screenPoint,
         grabOffset: session.grabOffset,
+        sourceTabSize: session.sourceTabSize,
+        sourceTabOffset: session.sourceTabOffset,
+        sourceContainerSize: session.sourceContainerSize,
+        title: session.title,
         size: session.previewSize,
         displayWorkArea: workArea,
+        platform: deps?.platform || process.platform,
       });
+      const previewBounds = layout.bounds;
       session.lastPreviewBounds = previewBounds;
       if (preview) {
+        const tabLayoutChanged =
+          session.lastWindowTabInsetX !== layout.tabInsetX ||
+          session.lastWindowTabInsetY !== layout.tabInsetY ||
+          session.lastWindowTabWidth !== layout.tabWidth ||
+          session.lastWindowTabHeight !== layout.tabHeight;
         const needsShow =
           !preview.isVisible() ||
           preview.getCurrentDragId() !== session.dragId ||
-          (typeof preview.getCurrentMode === "function" && preview.getCurrentMode() !== PREVIEW_MODES.WINDOW);
+          (typeof preview.getCurrentMode === "function" && preview.getCurrentMode() !== PREVIEW_MODES.WINDOW) ||
+          tabLayoutChanged;
         if (needsShow) {
+          session.lastWindowTabInsetX = layout.tabInsetX;
+          session.lastWindowTabInsetY = layout.tabInsetY;
+          session.lastWindowTabWidth = layout.tabWidth;
+          session.lastWindowTabHeight = layout.tabHeight;
           preview.show({
             dragId: session.dragId,
             mode: PREVIEW_MODES.WINDOW,
@@ -657,6 +709,10 @@ function createAuxWorkspaceManager() {
             url: session.url,
             faviconDataUrl: session.faviconDataUrl,
             snapshotDataUrl: session.snapshotDataUrl,
+            tabLeft: layout.tabInsetX,
+            tabTop: layout.tabInsetY,
+            tabWidth: layout.tabWidth,
+            tabHeight: layout.tabHeight,
             bounds: previewBounds,
           });
         } else {
@@ -665,12 +721,16 @@ function createAuxWorkspaceManager() {
       }
     } else if (resolved.previewMode === PREVIEW_MODES.CHIP) {
       // Entering valid chat area: collapse expanded window preview into a compact
-      // cursor-following webpage tab/chip pill (never overwrite `lastPreviewBounds`!).
+      // cursor-following webpage tab/chip pill preserving the exact original grab offset
+      // (never overwrite `lastPreviewBounds`!).
       const workArea = computeDisplayWorkAreaForPoint(screenPoint);
       const chipBounds = computeChipPreviewBounds({
         screenPoint,
         title: session.title,
+        grabOffset: session.grabOffset,
+        sourceTabSize: session.sourceTabSize,
         displayWorkArea: workArea,
+        allDisplayWorkAreas: computeAllDisplayWorkAreas(),
       });
       if (preview) {
         const needsShow =
@@ -684,6 +744,8 @@ function createAuxWorkspaceManager() {
             title: session.title,
             url: session.url,
             faviconDataUrl: session.faviconDataUrl,
+            tabWidth: chipBounds.width,
+            tabHeight: chipBounds.height,
             bounds: chipBounds,
           });
         } else {
@@ -779,6 +841,12 @@ function createAuxWorkspaceManager() {
     if (srcStrip) {
       tabStripClientRects.set(sourceWindowId, srcStrip);
     }
+    const srcZoom = getWindowZoomFactor(sourceWindowId);
+    const scaledSourceTabSize = scaleSizeToScreen(payload?.sourceTabSize, srcZoom);
+    const scaledGrabOffset = scaleOffsetToScreen(payload?.grabOffset, srcZoom);
+    const scaledSourceTabOffset = scaleOffsetToScreen(payload?.sourceTabOffset, srcZoom, { allowNegative: true });
+    const scaledSourceContainerSize = scaleSizeToScreen(payload?.sourceContainerSize, srcZoom);
+    const scaledPreviewSize = scaleSizeToScreen(payload?.previewSize, srcZoom);
 
     const session = {
       dragId,
@@ -793,8 +861,15 @@ function createAuxWorkspaceManager() {
       blockedReason,
       refDescriptor,
       sourceTabStripClientRect: srcStrip,
-      previewSize: payload?.previewSize || null,
-      grabOffset: payload?.grabOffset || null,
+      previewSize: scaledPreviewSize,
+      grabOffset: scaledGrabOffset,
+      sourceTabSize: scaledSourceTabSize,
+      sourceTabOffset: scaledSourceTabOffset,
+      sourceContainerSize: scaledSourceContainerSize,
+      lastWindowTabInsetX: null,
+      lastWindowTabInsetY: null,
+      lastWindowTabWidth: null,
+      lastWindowTabHeight: null,
       phase: DRAG_PHASES.TAB_STRIP,
       previewMode: PREVIEW_MODES.NONE,
       targetWindowId: sourceWindowId,

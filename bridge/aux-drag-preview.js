@@ -92,12 +92,39 @@
     if (skelUrlEl) skelUrlEl.textContent = "";
   }
 
+  function clearTabGeometryVars() {
+    const style = document.documentElement?.style;
+    if (!style) return;
+    style.removeProperty("--pv-tab-left");
+    style.removeProperty("--pv-tab-top");
+    style.removeProperty("--pv-tab-width");
+    style.removeProperty("--pv-tab-height");
+  }
+
+  function applyTabGeometryVars(payload) {
+    const style = document.documentElement?.style;
+    if (!style || !payload || typeof payload !== "object") return;
+    const setOrClear = (prop, val) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) {
+        style.setProperty(prop, `${Math.round(n)}px`);
+      } else {
+        style.removeProperty(prop);
+      }
+    };
+    setOrClear("--pv-tab-left", payload.tabLeft);
+    setOrClear("--pv-tab-top", payload.tabTop);
+    setOrClear("--pv-tab-width", payload.tabWidth);
+    setOrClear("--pv-tab-height", payload.tabHeight);
+  }
+
   function resetClearedState() {
     cancelPendingAck();
     activeDragId = "";
     activeSessionSeq = 0;
     clearAllMedia();
     clearAllText();
+    clearTabGeometryVars();
     document.documentElement.dataset.mode = "window";
     document.documentElement.dataset.cleared = "true";
   }
@@ -178,8 +205,14 @@
     if (payload.theme === "dark" || payload.theme === "light") {
       document.documentElement.dataset.theme = payload.theme;
     }
-    if (dotsEl && payload.platform) {
-      dotsEl.classList.toggle("is-hidden", payload.platform !== "darwin");
+    if (!payload.snapshotOnly && !payload.faviconOnly) {
+      applyTabGeometryVars(payload);
+    }
+    if (dotsEl && (!payload.snapshotOnly && !payload.faviconOnly)) {
+      const tabLeftNum = Number(payload.tabLeft);
+      const overlapsDots = Number.isFinite(tabLeftNum) && tabLeftNum > 0 && tabLeftNum < 64;
+      const nonDarwin = Boolean(payload.platform && payload.platform !== "darwin");
+      dotsEl.classList.toggle("is-hidden", nonDarwin || overlapsDots);
     }
 
     if (!payload.snapshotOnly && !payload.faviconOnly) {

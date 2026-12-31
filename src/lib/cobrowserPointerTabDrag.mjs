@@ -24,10 +24,10 @@
 export const POINTER_DRAG_START_THRESHOLD_PX = 5;
 
 const INTERACTIVE_DESCENDANT_SELECTOR = "button, a, input, select, textarea, [data-no-tab-toggle]";
-const LOCAL_STRIP_REATTACH_PAD_X = 12;
-const LOCAL_STRIP_REATTACH_PAD_Y = 10;
-const LOCAL_STRIP_STAY_PAD_X = 24;
-const LOCAL_STRIP_STAY_PAD_Y = 22;
+const LOCAL_STRIP_REATTACH_PAD_X = 6;
+const LOCAL_STRIP_REATTACH_PAD_Y = 5;
+const LOCAL_STRIP_STAY_PAD_X = 12;
+const LOCAL_STRIP_STAY_PAD_Y = 10;
 
 function isInteractiveDescendant(event) {
   if (!event) return false;
@@ -173,15 +173,52 @@ export function createCobrowserPointerTabDragController({
 
     const token = ++seq;
     const targetEl = event.currentTarget || null;
-    const tabRect = serializeClientRect(targetEl);
+    let rawTabRect = null;
+    try {
+      const r = targetEl?.getBoundingClientRect?.();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0) {
+        rawTabRect = r;
+      }
+    } catch (_e) {}
     const startClientX = Number(event.clientX) || 0;
     const startClientY = Number(event.clientY) || 0;
-    const grabOffset = tabRect
+    const sourceTabSize = rawTabRect
       ? {
-          x: Math.max(0, Math.round(startClientX - tabRect.x)),
-          y: Math.max(0, Math.round(startClientY - tabRect.y)),
+          width: Math.round(rawTabRect.width),
+          height: Math.round(rawTabRect.height),
         }
-      : { x: 64, y: 14 };
+      : null;
+    const grabOffset = rawTabRect
+      ? {
+          x: Math.round(Math.max(0, Math.min(rawTabRect.width, startClientX - rawTabRect.left))),
+          y: Math.round(Math.max(0, Math.min(rawTabRect.height, startClientY - rawTabRect.top))),
+        }
+      : null;
+    const sourceContainerRect =
+      typeof options.getSourceContainerRect === "function"
+        ? options.getSourceContainerRect()
+        : null;
+    const sourceContainerSize =
+      sourceContainerRect &&
+      Number.isFinite(sourceContainerRect.width) &&
+      Number.isFinite(sourceContainerRect.height) &&
+      sourceContainerRect.width > 0 &&
+      sourceContainerRect.height > 0
+        ? {
+            width: Math.round(sourceContainerRect.width),
+            height: Math.round(sourceContainerRect.height),
+          }
+        : null;
+    const sourceTabOffset =
+      rawTabRect &&
+      sourceContainerRect &&
+      Number.isFinite(sourceContainerRect.x) &&
+      Number.isFinite(sourceContainerRect.y)
+        ? {
+            x: Math.round(rawTabRect.left - sourceContainerRect.x),
+            y: Math.round(rawTabRect.top - sourceContainerRect.y),
+          }
+        : null;
 
     const session = {
       token,
@@ -190,6 +227,9 @@ export function createCobrowserPointerTabDragController({
       startClientX,
       startClientY,
       grabOffset,
+      sourceTabSize,
+      sourceTabOffset,
+      sourceContainerSize,
       started: false,
       completed: false,
       cancelled: false,
@@ -334,6 +374,9 @@ export function createCobrowserPointerTabDragController({
             sourceTabStripRect: stripRect,
             previewSize,
             grabOffset: session.grabOffset,
+            sourceTabSize: session.sourceTabSize,
+            sourceTabOffset: session.sourceTabOffset,
+            sourceContainerSize: session.sourceContainerSize,
             screenPoint: screenPointFromEvent(moveEv),
           }),
         )

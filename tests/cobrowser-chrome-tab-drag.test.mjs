@@ -33,12 +33,21 @@ const { act } = require("react");
 const {
   DRAG_PHASES,
   PREVIEW_MODES,
+  DRAG_START_DISTANCE_PX,
   CHIP_MIN_WIDTH,
+  CHIP_DEFAULT_MIN_WIDTH,
+  CHIP_DEFAULT_MAX_WIDTH,
   CHIP_MAX_WIDTH,
+  CHIP_MIN_HEIGHT,
   CHIP_HEIGHT,
+  CHIP_MAX_HEIGHT,
   TAB_STRIP_DETACH_PAD_Y,
+  TAB_STRIP_DETACH_PAD_X,
   TAB_STRIP_REATTACH_PAD_Y,
+  TAB_STRIP_REATTACH_PAD_X,
   clientRectToScreenRect,
+  resolveDraggedTabChipMetrics,
+  computeWindowPreviewLayout,
   computePreviewBounds,
   computeChipPreviewBounds,
   resolvePointerDragTarget,
@@ -1655,24 +1664,27 @@ test("Windows release exact-query timeout/crash NEVER falls back to stale move-t
 });
 
 test("Chat-area compact cursor-following tab chip: enter, follow, leave->restore, drop, Esc cancel, invalid target, favicon/fallback & zero chat drop-hint banner", async () => {
-  // 1. Pure chip geometry: compact sizing, cursor offset, long title cap, and workArea edge clamping
+  // 1. Pure chip geometry: compact sizing, cursor-anchored positioning, long title cap, and smooth edge clamping
   const shortChip = computeChipPreviewBounds({
     screenPoint: { x: 400, y: 300 },
     title: "Docs",
     displayWorkArea: { x: 0, y: 0, width: 1440, height: 900 },
   });
   assert.equal(shortChip.height, CHIP_HEIGHT);
-  assert.ok(shortChip.width >= CHIP_MIN_WIDTH && shortChip.width < CHIP_MAX_WIDTH);
-  assert.ok(shortChip.x > 400 && shortChip.y > 300, "chip sits cleanly beside cursor");
+  assert.ok(shortChip.width >= CHIP_DEFAULT_MIN_WIDTH && shortChip.width < CHIP_DEFAULT_MAX_WIDTH);
+  assert.ok(
+    shortChip.x <= 400 && shortChip.x + shortChip.width >= 400 && shortChip.y <= 300 && shortChip.y + shortChip.height >= 300,
+    "chip anchors directly under cursor (centered when grabOffset omitted)",
+  );
 
   const longChip = computeChipPreviewBounds({
     screenPoint: { x: 1420, y: 888 },
     title: "这是一个非常非常长的网页标题用于验证胶囊最大宽度与省略号截断逻辑不会撑破屏幕边缘",
     displayWorkArea: { x: 0, y: 0, width: 1440, height: 900 },
   });
-  assert.equal(longChip.width, CHIP_MAX_WIDTH, "long title caps chip width at CHIP_MAX_WIDTH");
-  assert.ok(longChip.x + longChip.width <= 1440, "chip flips inside right display edge");
-  assert.ok(longChip.y + longChip.height <= 900, "chip flips inside bottom display edge");
+  assert.equal(longChip.width, CHIP_DEFAULT_MAX_WIDTH, "long title caps estimated chip width at CHIP_DEFAULT_MAX_WIDTH");
+  assert.ok(longChip.x + longChip.width <= 1440, "chip clamps smoothly inside right display edge");
+  assert.ok(longChip.y + longChip.height <= 900, "chip clamps smoothly inside bottom display edge");
 
   // 2. State model: CHAT_REF uses previewMode=chip, DETACHED_PREVIEW uses previewMode=window, others use none
   const baseTargetArgs = {
@@ -2331,4 +2343,311 @@ test("P2-1 / render-gate: preview clear wipes all text/mode/media, gates showIna
   assert.equal(bw3.isDestroyed(), true, "suspend destroys preview BrowserWindow cleanly");
 
   mgr.destroyAll();
+});
+
+test("Relative grab anchor + window tab offset preservation (1st/2nd/3rd/scrolled tabs, zoom, multi-display, shortened detach threshold)", async () => {
+  // 1. Chip exact grab-point preservation across left/center/right & top/bottom click positions
+  const workArea = { x: 0, y: 0, width: 1920, height: 1080 };
+  const tabSize = { width: 200, height: 28 };
+  for (const grab of [
+    { x: 12, y: 5 },
+    { x: 100, y: 14 },
+    { x: 176, y: 24 },
+  ]) {
+    const pt = { x: 900, y: 420 };
+    const b = computeChipPreviewBounds({
+      screenPoint: pt,
+      title: "Architecture Spec",
+      sourceTabSize: tabSize,
+      grabOffset: grab,
+      displayWorkArea: workArea,
+    });
+    assert.equal(b.width, 200, "chip renders at exact source tab width");
+    assert.equal(b.height, 28, "chip renders at exact source tab height");
+    assert.equal(pt.x - b.x, grab.x, `cursor X stays at exact grab offset ${grab.x}`);
+    assert.equal(pt.y - b.y, grab.y, `cursor Y stays at exact grab offset ${grab.y}`);
+  }
+
+  // Oversized source tab clamped to [CHIP_MAX_WIDTH x CHIP_MAX_HEIGHT] proportionally keeps cursor INSIDE chip!
+  const oversized = resolveDraggedTabChipMetrics({
+    title: "Huge",
+    sourceTabSize: { width: 400, height: 60 },
+    grabOffset: { x: 340, y: 45 },
+  });
+  assert.equal(oversized.width, CHIP_MAX_WIDTH);
+  assert.equal(oversized.height, CHIP_MAX_HEIGHT);
+  assert.equal(oversized.anchorX, Math.round((340 / 400) * CHIP_MAX_WIDTH));
+  assert.equal(oversized.anchorY, Math.round((45 / 60) * CHIP_MAX_HEIGHT));
+  assert.ok(oversized.anchorX > 0 && oversized.anchorX < oversized.width);
+  assert.ok(oversized.anchorY > 0 && oversized.anchorY < oversized.height);
+
+  // 2. Expanded window preview dual invariants:
+  //    (i) cursor stays at exact grab offset inside dragged tab
+  //    (ii) dragged tab stays at exact original offset inside CoBrowser container (1st, 2nd, 3rd tab!)
+  //    (iii) window <-> chip transition has ZERO pixel jump on the tab pill!
+  const containerSize = { width: 760, height: 720 };
+  for (const tc of [
+    { label: "first-tab", tabOffset: { x: 88, y: 12 }, grab: { x: 32, y: 10 } },
+    { label: "second-tab", tabOffset: { x: 294, y: 12 }, grab: { x: 110, y: 15 } },
+    { label: "third-tab", tabOffset: { x: 500, y: 14 }, grab: { x: 170, y: 22 } },
+  ]) {
+    const pt = { x: 1100, y: 360 };
+    const winLayout = computeWindowPreviewLayout({
+      screenPoint: pt,
+      grabOffset: tc.grab,
+      sourceTabSize: tabSize,
+      sourceTabOffset: tc.tabOffset,
+      sourceContainerSize: containerSize,
+      title: "Page",
+      displayWorkArea: workArea,
+      platform: "darwin",
+    });
+    const chipBounds = computeChipPreviewBounds({
+      screenPoint: pt,
+      title: "Page",
+      grabOffset: tc.grab,
+      sourceTabSize: tabSize,
+      displayWorkArea: workArea,
+    });
+    assert.equal(winLayout.bounds.width, 760, `${tc.label}: preview preserves container width`);
+    assert.equal(winLayout.bounds.height, 720, `${tc.label}: preview preserves container height`);
+    assert.equal(winLayout.tabInsetX, tc.tabOffset.x, `${tc.label}: tab keeps exact original X offset inside virtual window`);
+    assert.equal(winLayout.tabInsetY, tc.tabOffset.y, `${tc.label}: tab keeps exact original Y offset inside virtual window`);
+    // Screen coordinates of tab pill inside window preview MUST equal screen coordinates of floating chat chip!
+    assert.equal(winLayout.bounds.x + winLayout.tabInsetX, chipBounds.x, `${tc.label}: 0px horizontal jump on window<->chip`);
+    assert.equal(winLayout.bounds.y + winLayout.tabInsetY, chipBounds.y, `${tc.label}: 0px vertical jump on window<->chip`);
+    assert.equal(winLayout.tabWidth, chipBounds.width);
+    assert.equal(winLayout.tabHeight, chipBounds.height);
+    // Verify cursor relative to tab pill (no double counting of tabInset + grabOffset!)
+    assert.equal(pt.x - (winLayout.bounds.x + winLayout.tabInsetX), tc.grab.x);
+    assert.equal(pt.y - (winLayout.bounds.y + winLayout.tabInsetY), tc.grab.y);
+  }
+
+  // Wide container shrunk for smaller display keeps rightmost tab inside window AND preserves 0px window<->chip jump!
+  const smallDisplay = { x: 0, y: 0, width: 1024, height: 768 };
+  const shrunkPt = { x: 700, y: 240 };
+  const shrunkWin = computeWindowPreviewLayout({
+    screenPoint: shrunkPt,
+    grabOffset: { x: 140, y: 12 },
+    sourceTabSize: { width: 200, height: 28 },
+    sourceTabOffset: { x: 1240, y: 12 },
+    sourceContainerSize: { width: 1500, height: 900 },
+    displayWorkArea: smallDisplay,
+    platform: "darwin",
+  });
+  const shrunkChip = computeChipPreviewBounds({
+    screenPoint: shrunkPt,
+    grabOffset: { x: 140, y: 12 },
+    sourceTabSize: { width: 200, height: 28 },
+    displayWorkArea: smallDisplay,
+  });
+  assert.ok(shrunkWin.tabInsetX + shrunkWin.tabWidth <= shrunkWin.bounds.width - 8, "shrunk window keeps rightmost tab inside header");
+  assert.equal(shrunkWin.bounds.x + shrunkWin.tabInsetX, shrunkChip.x, "0px jump even after display-shrunk compression");
+  assert.equal(shrunkWin.bounds.y + shrunkWin.tabInsetY, shrunkChip.y);
+
+  // 3. Multi-display seam vs outer edge clamping (no snap-jump across monitors!)
+  const mon1 = { x: 0, y: 0, width: 1920, height: 1080 };
+  const mon2 = { x: 1920, y: 0, width: 1920, height: 1080 };
+  const seamChip = computeChipPreviewBounds({
+    screenPoint: { x: 1890, y: 300 },
+    sourceTabSize: { width: 200, height: 28 },
+    grabOffset: { x: 40, y: 14 },
+    displayWorkArea: mon1,
+    allDisplayWorkAreas: [mon1, mon2],
+  });
+  assert.equal(seamChip.x, 1850, "chip straddles multi-display seam cleanly without clamping/snapping");
+  const outerEdgeChip = computeChipPreviewBounds({
+    screenPoint: { x: 3810, y: 300 },
+    sourceTabSize: { width: 200, height: 28 },
+    grabOffset: { x: 40, y: 14 },
+    displayWorkArea: mon2,
+    allDisplayWorkAreas: [mon1, mon2],
+  });
+  assert.equal(outerEdgeChip.x, 3640, "outer right desktop edge clamps gently without flipping");
+  assert.equal(outerEdgeChip.y, 286, "vertical anchor stays exact when only X clamps");
+
+  // 4. Shortened detach threshold + hysteresis + click protection (5px start threshold untouched!)
+  assert.equal(DRAG_START_DISTANCE_PX, 5, "pointerdown 5px drag start threshold preserved for click/jitter safety");
+  assert.equal(TAB_STRIP_DETACH_PAD_Y, 10, "vertical detach cushion shortened conservatively from 22px to 10px");
+  assert.equal(TAB_STRIP_DETACH_PAD_X, 12, "horizontal detach cushion halved from 24px to 12px");
+  assert.equal(TAB_STRIP_REATTACH_PAD_Y, 5, "vertical reattach cushion preserves 5px hysteresis band");
+  assert.equal(TAB_STRIP_REATTACH_PAD_X, 6, "horizontal reattach cushion preserves 6px hysteresis band");
+
+  const strip = { x: 100, y: 40, width: 420, height: 32 };
+  const topMain = { windowId: "main", kind: "main" };
+  // Within shortened vertical cushion (strip bottom 72 + 8 = 80 <= 82) -> stays in TAB_STRIP for reordering
+  assert.equal(
+    resolvePointerDragTarget({
+      screenPoint: { x: 240, y: strip.y + strip.height + 8 },
+      prevPhase: DRAG_PHASES.TAB_STRIP,
+      sourceWindowId: "main",
+      sourceTabStripRect: strip,
+      topWindowHit: topMain,
+    }).phase,
+    DRAG_PHASES.TAB_STRIP,
+  );
+  // Just past shortened vertical cushion (+12px, previously still stuck inside 22px!) -> detaches immediately!
+  assert.equal(
+    resolvePointerDragTarget({
+      screenPoint: { x: 240, y: strip.y + strip.height + 12 },
+      prevPhase: DRAG_PHASES.TAB_STRIP,
+      sourceWindowId: "main",
+      sourceTabStripRect: strip,
+      topWindowHit: topMain,
+    }).phase,
+    DRAG_PHASES.DETACHED_PREVIEW,
+  );
+  // Hysteresis band (+7px: > 5px reattach, <= 10px detach) holds DETACHED_PREVIEW without flicker!
+  assert.equal(
+    resolvePointerDragTarget({
+      screenPoint: { x: 240, y: strip.y + strip.height + 7 },
+      prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
+      sourceWindowId: "main",
+      sourceTabStripRect: strip,
+      topWindowHit: topMain,
+    }).phase,
+    DRAG_PHASES.DETACHED_PREVIEW,
+  );
+  // Re-entering within 4px (<= 5px reattach) re-attaches cleanly to TAB_STRIP!
+  assert.equal(
+    resolvePointerDragTarget({
+      screenPoint: { x: 240, y: strip.y + strip.height + 4 },
+      prevPhase: DRAG_PHASES.DETACHED_PREVIEW,
+      sourceWindowId: "main",
+      sourceTabStripRect: strip,
+      topWindowHit: topMain,
+    }).phase,
+    DRAG_PHASES.TAB_STRIP,
+  );
+  // Horizontal detach just past shortened 12px cushion (+14px, previously stuck until >24px!)
+  assert.equal(
+    resolvePointerDragTarget({
+      screenPoint: { x: strip.x + strip.width + 14, y: strip.y + 16 },
+      prevPhase: DRAG_PHASES.TAB_STRIP,
+      sourceWindowId: "main",
+      sourceTabStripRect: strip,
+      topWindowHit: topMain,
+    }).phase,
+    DRAG_PHASES.DETACHED_PREVIEW,
+  );
+
+  // 5. Controller captures scrolled tab offset + AuxWorkspaceManager scales by zoomFactor (1.25x)
+  //    and passes --pv-tab-left/top/width/height to preview renderer (cleared on onClear!)
+  const startPayloads = [];
+  const win = makeFakeWindow();
+  const scrolledTab = makeFakeTabElement({ left: 236, top: 62, width: 160, height: 28 });
+  const dragCtrl = createCobrowserPointerTabDragController({
+    win,
+    getAuxApi: () => ({
+      ptrDragStart: async (p) => { startPayloads.push(p); return { ok: true, dragId: "d-scroll" }; },
+      ptrDragMove: async () => ({ ok: true, phase: "detached-preview" }),
+      ptrDragEnd: async () => ({ ok: true, action: "cancel" }),
+      ptrDragCancel: async () => ({ ok: true }),
+    }),
+  });
+  // Container left=100, top=50 -> scrolled tab sits at offset (136, 12); click at (236+120, 62+20) -> grab (120, 20)
+  dragCtrl.begin(
+    { button: 0, pointerId: 1, clientX: 356, clientY: 82, screenX: 456, screenY: 182, currentTarget: scrolledTab },
+    {
+      getSourceTabStripRect: () => ({ x: 100, y: 50, width: 480, height: 40 }),
+      getSourceContainerRect: () => ({ x: 100, y: 50, width: 640, height: 560 }),
+    },
+  );
+  // 4px micro-jitter MUST NOT trigger drag start (5px threshold intact!)
+  win.dispatch("pointermove", { pointerId: 1, buttons: 1, clientX: 359, clientY: 84, screenX: 459, screenY: 184 });
+  assert.equal(startPayloads.length, 0, "4px jitter does not start drag");
+  // 8px movement starts drag with exact scrolled tab geometry
+  win.dispatch("pointermove", { pointerId: 1, buttons: 1, clientX: 356, clientY: 90, screenX: 456, screenY: 190 });
+  assert.equal(startPayloads.length, 1);
+  assert.deepEqual(startPayloads[0].sourceTabSize, { width: 160, height: 28 });
+  assert.deepEqual(startPayloads[0].grabOffset, { x: 120, y: 20 });
+  assert.deepEqual(startPayloads[0].sourceTabOffset, { x: 136, y: 12 });
+  assert.deepEqual(startPayloads[0].sourceContainerSize, { width: 640, height: 560 });
+  win.dispatch("pointerup", { pointerId: 1, clientX: 356, clientY: 90, screenX: 456, screenY: 190 });
+
+  // End-to-end zoom=1.25 through AuxWorkspaceManager + mockPreview verifying scaled DIP offsets & zero window<->chip jump
+  const shown = [];
+  let pvVis = false;
+  let pvMode = PREVIEW_MODES.NONE;
+  let pvId = "";
+  const mockPreview = {
+    warm() {},
+    show(o) { pvVis = true; pvMode = o.mode; pvId = o.dragId; shown.push(o); return true; },
+    move() { return true; },
+    hide() { pvVis = false; pvMode = PREVIEW_MODES.NONE; return true; },
+    destroy() {},
+    isVisible: () => pvVis,
+    getCurrentDragId: () => pvId,
+    getCurrentMode: () => (pvVis ? pvMode : PREVIEW_MODES.NONE),
+  };
+  let curPt = { x: 1300, y: 320 };
+  const mockZoomMain = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    on() {},
+    webContents: { id: 1, isDestroyed: () => false, getZoomFactor: () => 1.25, send() {}, on() {} },
+  };
+  const zoomMgr = createAuxWorkspaceManager();
+  zoomMgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: class {},
+    appRoot: ROOT,
+    getMainWindow: () => mockZoomMain,
+    getCursorScreenPoint: () => curPt,
+    isPointOccludedByExternalApp: () => false,
+    dragPreview: mockPreview,
+    screen: {
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }),
+      getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 2560, height: 1440 } }],
+    },
+    browserView: {
+      isWindowAuxEligible: (wid) => ({ ok: true, summary: { id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "Zoomed Tab", url: "https://zoom.test", live: true } }),
+      getAuxWindowSummary: (wid) => ({ id: wid, globalId: `local:${wid}`, ownerConversationId: "c1", title: "Zoomed Tab", url: "https://zoom.test", live: true }),
+      applyBounds() {},
+    },
+  });
+  zoomMgr.setDropSurfacesForTest({
+    windowId: "main",
+    docVisible: true,
+    tabStripRect: { x: 20, y: 12, width: 400, height: 32 },
+    chatArea: { conversationId: "c1", canAcceptRef: true, docVisible: true, rect: { x: 500, y: 20, width: 450, height: 600 } },
+  });
+  const dZoom = zoomMgr.startPointerDrag("main", {
+    kind: "cobrowser",
+    itemId: "w-zoom",
+    ownerConversationId: "c1",
+    sourceTabSize: { width: 160, height: 28 }, // * 1.25 => 200 x 35 DIP
+    grabOffset: { x: 120, y: 16 }, // * 1.25 => 150 x 20 DIP
+    sourceTabOffset: { x: 200, y: 12 }, // * 1.25 => 250 x 15 DIP
+    sourceContainerSize: { width: 640, height: 560 }, // * 1.25 => 800 x 700 DIP
+  });
+  curPt = { x: 1500, y: 400 };
+  zoomMgr.movePointerDrag("main", { dragId: dZoom.dragId });
+  const winShow = shown.at(-1);
+  assert.equal(winShow.mode, PREVIEW_MODES.WINDOW);
+  assert.equal(winShow.tabLeft, 250, "zoomed sourceTabOffset.x scaled by 1.25");
+  assert.equal(winShow.tabTop, 15, "zoomed sourceTabOffset.y scaled by 1.25");
+  assert.equal(winShow.tabWidth, 200, "zoomed sourceTabSize.width scaled by 1.25");
+  assert.equal(winShow.tabHeight, 35, "zoomed sourceTabSize.height scaled by 1.25");
+  assert.equal(winShow.bounds.width, 800);
+  assert.equal(winShow.bounds.height, 700);
+  assert.equal(winShow.bounds.x, 1500 - (250 + 150));
+  assert.equal(winShow.bounds.y, 400 - (15 + 20));
+
+  // Enter chat area at exact point (800, 300) -> chip preserves exact scaled grab (150, 20) & size (200, 35)
+  curPt = { x: 800, y: 300 };
+  zoomMgr.movePointerDrag("main", { dragId: dZoom.dragId });
+  const chipShow = shown.at(-1);
+  assert.equal(chipShow.mode, PREVIEW_MODES.CHIP);
+  assert.equal(chipShow.bounds.width, 200);
+  assert.equal(chipShow.bounds.height, 35);
+  assert.equal(chipShow.bounds.x, 800 - 150);
+  assert.equal(chipShow.bounds.y, 300 - 20);
+  zoomMgr.cancelPointerDrag(dZoom.dragId, "done");
+  zoomMgr.destroyAll();
 });

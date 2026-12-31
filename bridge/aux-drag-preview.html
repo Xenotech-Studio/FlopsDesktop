@@ -62,9 +62,6 @@
       opacity: 0;
       visibility: hidden;
     }
-    html[data-mode="chip"] .pv-stage {
-      align-items: center;
-    }
     .pv-window {
       flex: 1;
       min-width: 0;
@@ -81,20 +78,20 @@
       display: none;
     }
     .pv-header {
-      height: 40px;
-      padding: 0 12px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
+      position: relative;
+      height: calc(var(--pv-tab-top, 7px) + var(--pv-tab-height, 28px) + 6px);
       background: var(--pv-bar);
       border-bottom: 1px solid var(--pv-border);
       flex: 0 0 auto;
+      overflow: hidden;
     }
     .pv-dots {
+      position: absolute;
+      left: 12px;
+      top: calc(var(--pv-tab-top, 7px) - 1px + (var(--pv-tab-height, 28px) - 11px) / 2);
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      flex: 0 0 auto;
     }
     .pv-dots.is-hidden {
       display: none;
@@ -109,9 +106,13 @@
     .pv-dot--yellow { background: #febc2e; }
     .pv-dot--green { background: #28c840; }
     .pv-tab-chip {
-      height: 28px;
-      max-width: 280px;
-      min-width: 110px;
+      position: absolute;
+      left: calc(var(--pv-tab-left, 68px) - 1px);
+      top: calc(var(--pv-tab-top, 7px) - 1px);
+      width: var(--pv-tab-width, 180px);
+      height: var(--pv-tab-height, 28px);
+      min-width: 96px;
+      max-width: calc(100% - 8px);
       padding: 0 11px 0 8px;
       border-radius: 999px;
       background: var(--pv-tab);
@@ -234,7 +235,7 @@
     .pv-floating-chip {
       display: none;
       width: 100%;
-      height: 28px;
+      height: 100%;
       padding: 0 11px 0 8px;
       border-radius: 999px;
       background: var(--pv-chip-bg);

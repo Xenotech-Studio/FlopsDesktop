@@ -14,15 +14,24 @@
  *      (d) Detached translucent window preview (only when tab is lossless-transfer eligible)
  * 3. Live WebContentsView is NEVER detached or mutated during drag; only mouse-up
  *    commits an atomic placement or reference insertion.
+ * 4. Dual relative-position invariant across BOTH window preview and chat chip:
+ *      (i) Pointer stays at the exact initial pointerdown grab offset inside the dragged tab.
+ *     (ii) Inside the translucent window preview, the dragged tab stays at its original
+ *          offset within the source CoBrowser area (preserving left controls/padding and
+ *          preceding tabs' horizontal distance), so window <-> chip transitions have 0px tab jump.
  */
 
 const MAIN_HOST_ID = "main";
 
+// Pointer movement threshold from pointerdown to initiate a drag (protects clicks & jitter).
 const DRAG_START_DISTANCE_PX = 5;
-const TAB_STRIP_DETACH_PAD_Y = 22;
-const TAB_STRIP_DETACH_PAD_X = 24;
-const TAB_STRIP_REATTACH_PAD_Y = 10;
-const TAB_STRIP_REATTACH_PAD_X = 12;
+// Extra cushion outside sourceTabStripRect before leaving TAB_STRIP into DETACHED_PREVIEW/CHAT_REF.
+// Tuned conservatively (~halved from 22/24px -> 10/12px) for quicker Chrome-like tear-off
+// while keeping a safe corridor for horizontal tab reordering and anti-flicker hysteresis.
+const TAB_STRIP_DETACH_PAD_Y = 10;
+const TAB_STRIP_DETACH_PAD_X = 12;
+const TAB_STRIP_REATTACH_PAD_Y = 5;
+const TAB_STRIP_REATTACH_PAD_X = 6;
 const TARGET_TAB_STRIP_PAD_X = 16;
 const TARGET_TAB_STRIP_PAD_Y = 18;
 const CHAT_AREA_HYSTERESIS_PX = 6;
@@ -31,16 +40,23 @@ const PREVIEW_DEFAULT_WIDTH = 920;
 const PREVIEW_DEFAULT_HEIGHT = 660;
 const PREVIEW_MIN_WIDTH = 460;
 const PREVIEW_MIN_HEIGHT = 360;
+const PREVIEW_MAX_WIDTH = 1440;
+const PREVIEW_MAX_HEIGHT = 1080;
 const PREVIEW_OPACITY = 0.84;
-const PREVIEW_ANCHOR_X_RATIO = 0.22;
-const PREVIEW_ANCHOR_Y_PX = 20;
+const PREVIEW_WINDOW_TAB_INSET_X_DARWIN = 68;
+const PREVIEW_WINDOW_TAB_INSET_X_DEFAULT = 13;
+const PREVIEW_WINDOW_TAB_DEFAULT_INSET_Y = 7;
+const PREVIEW_WINDOW_TAB_MIN_INSET_Y = 4;
+const PREVIEW_WINDOW_TAB_MAX_INSET_Y = 24;
 
 const CHIP_HEIGHT = 30;
-const CHIP_MIN_WIDTH = 116;
-const CHIP_MAX_WIDTH = 240;
+const CHIP_MIN_HEIGHT = 24;
+const CHIP_MAX_HEIGHT = 44;
+const CHIP_MIN_WIDTH = 96;
+const CHIP_DEFAULT_MIN_WIDTH = 116;
+const CHIP_DEFAULT_MAX_WIDTH = 240;
+const CHIP_MAX_WIDTH = 280;
 const CHIP_OPACITY = 0.96;
-const CHIP_CURSOR_OFFSET_X = 14;
-const CHIP_CURSOR_OFFSET_Y = 14;
 
 const PREVIEW_MODES = Object.freeze({
   NONE: "none",
@@ -116,29 +132,102 @@ function normalizePreviewSize(rawSize) {
   return {
     width: Math.max(
       PREVIEW_MIN_WIDTH,
-      Math.min(1280, Math.round(Number.isFinite(w) && w > 0 ? w : PREVIEW_DEFAULT_WIDTH)),
+      Math.min(PREVIEW_MAX_WIDTH, Math.round(Number.isFinite(w) && w > 0 ? w : PREVIEW_DEFAULT_WIDTH)),
     ),
     height: Math.max(
       PREVIEW_MIN_HEIGHT,
-      Math.min(860, Math.round(Number.isFinite(h) && h > 0 ? h : PREVIEW_DEFAULT_HEIGHT)),
+      Math.min(PREVIEW_MAX_HEIGHT, Math.round(Number.isFinite(h) && h > 0 ? h : PREVIEW_DEFAULT_HEIGHT)),
     ),
   };
 }
 
+function estimateChipWidthFromTitle(title = "") {
+  const rawTitle = String(title || "").trim() || "浏览器标签页";
+  let textWidth = 0;
+  for (let i = 0; i < Math.min(rawTitle.length, 48); i += 1) {
+    const code = rawTitle.charCodeAt(i);
+    textWidth += code > 0xff ? 12 : 7;
+  }
+  return Math.max(CHIP_DEFAULT_MIN_WIDTH, Math.min(CHIP_DEFAULT_MAX_WIDTH, Math.round(textWidth + 46)));
+}
+
 /**
- * Compute screen-space bounds for the cursor-following translucent preview window.
- * Keeps cursor positioned over the preview window's tab header (Chrome feel) and
- * allows smooth cross-display movement without trapping on the originating screen.
+ * Single source of truth for the dragged tab pill's rendered dimensions and
+ * pointer anchor offset (shared identically by compact chat chip AND expanded
+ * translucent window preview's header tab pill so transitions never jump).
  */
-function computePreviewBounds({
+function resolveDraggedTabChipMetrics({
+  title = "",
+  sourceTabSize = null,
+  grabOffset = null,
+} = {}) {
+  const rawSrcW = Number(sourceTabSize?.width);
+  const rawSrcH = Number(sourceTabSize?.height);
+  const hasSourceSize = Number.isFinite(rawSrcW) && rawSrcW > 0 && Number.isFinite(rawSrcH) && rawSrcH > 0;
+
+  const width = hasSourceSize
+    ? Math.max(CHIP_MIN_WIDTH, Math.min(CHIP_MAX_WIDTH, Math.round(rawSrcW)))
+    : estimateChipWidthFromTitle(title);
+  const height = hasSourceSize
+    ? Math.max(CHIP_MIN_HEIGHT, Math.min(CHIP_MAX_HEIGHT, Math.round(rawSrcH)))
+    : CHIP_HEIGHT;
+
+  const rawGrabX = Number(grabOffset?.x);
+  const rawGrabY = Number(grabOffset?.y);
+  const hasGrab = Number.isFinite(rawGrabX) && Number.isFinite(rawGrabY);
+
+  let anchorX;
+  let anchorY;
+  if (hasGrab) {
+    const clampedGrabX = Math.max(0, rawGrabX);
+    const clampedGrabY = Math.max(0, rawGrabY);
+    if (hasSourceSize && Math.round(rawSrcW) !== width) {
+      // Source tab had to be clamped to [CHIP_MIN_WIDTH..CHIP_MAX_WIDTH]:
+      // proportionally preserve relative horizontal grab ratio so cursor never lands outside chip.
+      anchorX = Math.max(0, Math.min(width, Math.round((clampedGrabX / rawSrcW) * width)));
+    } else {
+      anchorX = Math.max(0, Math.min(width, Math.round(clampedGrabX)));
+    }
+    if (hasSourceSize && Math.round(rawSrcH) !== height) {
+      anchorY = Math.max(0, Math.min(height, Math.round((clampedGrabY / rawSrcH) * height)));
+    } else {
+      anchorY = Math.max(0, Math.min(height, Math.round(clampedGrabY)));
+    }
+  } else {
+    anchorX = Math.round(width / 2);
+    anchorY = Math.round(height / 2);
+  }
+
+  return { width, height, anchorX, anchorY };
+}
+
+/**
+ * Compute full screen-space layout for the expanded translucent window preview,
+ * simultaneously preserving:
+ *   1. Pointer position relative to the dragged tab (`anchorX`, `anchorY`).
+ *   2. Dragged tab position relative to the virtual preview window (`tabInsetX`, `tabInsetY`)
+ *      matching its original position in the source CoBrowser container (including left
+ *      controls/padding, preceding tabs, and horizontal scroll state).
+ */
+function computeWindowPreviewLayout({
   screenPoint,
   grabOffset = null,
+  sourceTabSize = null,
+  sourceTabOffset = null,
+  sourceContainerSize = null,
+  title = "",
   size = null,
   displayWorkArea = null,
+  platform = process.platform,
 } = {}) {
   const ptX = Number(screenPoint?.x);
   const ptY = Number(screenPoint?.y);
-  const normSize = normalizePreviewSize(size);
+  const rawContainerW = Number(sourceContainerSize?.width);
+  const rawContainerH = Number(sourceContainerSize?.height);
+  const hasSourceContainer =
+    Number.isFinite(rawContainerW) && rawContainerW > 0 && Number.isFinite(rawContainerH) && rawContainerH > 0;
+
+  const normSize = normalizePreviewSize(hasSourceContainer ? sourceContainerSize : size);
   let width = normSize.width;
   let height = normSize.height;
 
@@ -147,56 +236,137 @@ function computePreviewBounds({
     height = Math.min(height, Math.max(PREVIEW_MIN_HEIGHT, Math.round(displayWorkArea.height * 0.92)));
   }
 
-  const rawOffsetX = Number(grabOffset?.x);
-  const rawOffsetY = Number(grabOffset?.y);
-  const anchorX = Number.isFinite(rawOffsetX)
-    ? Math.max(48, Math.min(Math.round(width * 0.45), Math.round(rawOffsetX + 76)))
-    : Math.round(width * PREVIEW_ANCHOR_X_RATIO);
-  const anchorY = Number.isFinite(rawOffsetY)
-    ? Math.max(12, Math.min(34, Math.round(rawOffsetY + 6)))
-    : PREVIEW_ANCHOR_Y_PX;
+  const chip = resolveDraggedTabChipMetrics({ title, sourceTabSize, grabOffset });
+  const maxAllowedTabWidth = Math.max(CHIP_MIN_WIDTH, width - 24);
+  const tabWidth = Math.min(chip.width, maxAllowedTabWidth);
+  const tabHeight = chip.height;
+  const anchorX =
+    tabWidth !== chip.width
+      ? Math.max(0, Math.min(tabWidth, Math.round((chip.anchorX / Math.max(1, chip.width)) * tabWidth)))
+      : chip.anchorX;
+  const anchorY = chip.anchorY;
 
-  const x = Number.isFinite(ptX) ? Math.round(ptX - anchorX) : 120;
-  const y = Number.isFinite(ptY) ? Math.round(ptY - anchorY) : 100;
+  const rawTabOffsetX = Number(sourceTabOffset?.x);
+  const rawTabOffsetY = Number(sourceTabOffset?.y);
+  const hasTabOffsetX = Number.isFinite(rawTabOffsetX);
+  const hasTabOffsetY = Number.isFinite(rawTabOffsetY);
 
-  return { x, y, width, height };
+  const maxTabInsetX = Math.max(1, width - tabWidth - 8);
+  let tabInsetX;
+  if (hasTabOffsetX) {
+    let candidateX = Math.max(1, Math.round(rawTabOffsetX));
+    // Keep exact original horizontal offset whenever the tab fits inside the preview window.
+    // Only compress proportionally if the source container was shrunk for a smaller display.
+    if (candidateX > maxTabInsetX) {
+      if (hasSourceContainer && rawContainerW > width) {
+        candidateX = Math.round(candidateX * (width / rawContainerW));
+      }
+      candidateX = Math.max(1, Math.min(maxTabInsetX, candidateX));
+    }
+    tabInsetX = candidateX;
+  } else {
+    const fallbackX = platform === "darwin" ? PREVIEW_WINDOW_TAB_INSET_X_DARWIN : PREVIEW_WINDOW_TAB_INSET_X_DEFAULT;
+    tabInsetX = Math.max(1, Math.min(maxTabInsetX, fallbackX));
+  }
+
+  const tabInsetY = hasTabOffsetY
+    ? Math.max(PREVIEW_WINDOW_TAB_MIN_INSET_Y, Math.min(PREVIEW_WINDOW_TAB_MAX_INSET_Y, Math.round(rawTabOffsetY)))
+    : PREVIEW_WINDOW_TAB_DEFAULT_INSET_Y;
+
+  // Vector sum WITHOUT double counting:
+  //   windowOrigin + tabInset == tabOrigin
+  //   tabOrigin + anchor == screenPoint
+  // => windowOrigin == screenPoint - (tabInset + anchor)
+  const x = Number.isFinite(ptX) ? Math.round(ptX - (tabInsetX + anchorX)) : 120;
+  const y = Number.isFinite(ptY) ? Math.round(ptY - (tabInsetY + anchorY)) : 100;
+
+  return {
+    bounds: { x, y, width, height },
+    tabInsetX,
+    tabInsetY,
+    tabWidth,
+    tabHeight,
+    anchorX,
+    anchorY,
+  };
+}
+
+/**
+ * Compute screen-space bounds for the cursor-following translucent preview window.
+ */
+function computePreviewBounds(options = {}) {
+  return computeWindowPreviewLayout(options).bounds;
+}
+
+function pointCoveredByAnyRect(x, y, rects) {
+  if (!Array.isArray(rects) || rects.length === 0) return false;
+  for (const r of rects) {
+    if (isFiniteRect(r) && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Compute screen-space bounds for the compact cursor-following webpage tab/chip
- * shown when hovering over a valid chat content area (replaces expanded window
- * preview with zero extra drop-hint banners).
+ * shown when hovering over a valid chat content area.
+ *
+ * Preserves the exact initial pointerdown grab offset inside the tab body so:
+ *   - cursor stays at the same relative position inside the tab pill
+ *   - window <-> chip transitions have 0px tab jump
+ *   - outer screen edges clamp smoothly without flipping/jumping
+ *   - multi-display seams allow smooth straddling without snapping across monitors
  */
 function computeChipPreviewBounds({
   screenPoint,
   title = "",
+  grabOffset = null,
+  sourceTabSize = null,
   displayWorkArea = null,
+  allDisplayWorkAreas = null,
 } = {}) {
   const ptX = Number(screenPoint?.x);
   const ptY = Number(screenPoint?.y);
-  const rawTitle = String(title || "").trim() || "浏览器标签页";
-  let textWidth = 0;
-  for (let i = 0; i < Math.min(rawTitle.length, 48); i += 1) {
-    const code = rawTitle.charCodeAt(i);
-    textWidth += code > 0xff ? 12 : 7;
-  }
-  const width = Math.max(CHIP_MIN_WIDTH, Math.min(CHIP_MAX_WIDTH, Math.round(textWidth + 46)));
-  const height = CHIP_HEIGHT;
+  const { width, height, anchorX, anchorY } = resolveDraggedTabChipMetrics({
+    title,
+    sourceTabSize,
+    grabOffset,
+  });
 
-  let x = Number.isFinite(ptX) ? Math.round(ptX + CHIP_CURSOR_OFFSET_X) : 120;
-  let y = Number.isFinite(ptY) ? Math.round(ptY + CHIP_CURSOR_OFFSET_Y) : 100;
+  let x = Number.isFinite(ptX) ? Math.round(ptX - anchorX) : 120;
+  let y = Number.isFinite(ptY) ? Math.round(ptY - anchorY) : 100;
 
   if (isFiniteRect(displayWorkArea) && Number.isFinite(ptX) && Number.isFinite(ptY)) {
+    const minX = displayWorkArea.x;
     const maxX = displayWorkArea.x + displayWorkArea.width - width;
+    const minY = displayWorkArea.y;
     const maxY = displayWorkArea.y + displayWorkArea.height - height;
-    if (x > maxX) {
-      x = Math.round(ptX - width - CHIP_CURSOR_OFFSET_X);
+    const otherAreas = Array.isArray(allDisplayWorkAreas)
+      ? allDisplayWorkAreas.filter(
+          (r) =>
+            isFiniteRect(r) &&
+            !(
+              r.x === displayWorkArea.x &&
+              r.y === displayWorkArea.y &&
+              r.width === displayWorkArea.width &&
+              r.height === displayWorkArea.height
+            ),
+        )
+      : [];
+
+    // Smooth edge clamping (NEVER flip): only clamp an edge if no adjacent display covers it.
+    if (x < minX && !pointCoveredByAnyRect(x, ptY, otherAreas)) {
+      x = minX;
+    } else if (x > maxX && !pointCoveredByAnyRect(x + width - 1, ptY, otherAreas)) {
+      x = Math.max(minX, maxX);
     }
-    if (y > maxY) {
-      y = Math.round(ptY - height - CHIP_CURSOR_OFFSET_Y);
+
+    if (y < minY && !pointCoveredByAnyRect(ptX, y, otherAreas)) {
+      y = minY;
+    } else if (y > maxY && !pointCoveredByAnyRect(ptX, y + height - 1, otherAreas)) {
+      y = Math.max(minY, maxY);
     }
-    x = Math.max(displayWorkArea.x, Math.min(x, maxX));
-    y = Math.max(displayWorkArea.y, Math.min(y, maxY));
   }
 
   return { x, y, width, height };
@@ -405,13 +575,22 @@ module.exports = {
   PREVIEW_DEFAULT_HEIGHT,
   PREVIEW_MIN_WIDTH,
   PREVIEW_MIN_HEIGHT,
+  PREVIEW_MAX_WIDTH,
+  PREVIEW_MAX_HEIGHT,
   PREVIEW_OPACITY,
+  PREVIEW_WINDOW_TAB_INSET_X_DARWIN,
+  PREVIEW_WINDOW_TAB_INSET_X_DEFAULT,
+  PREVIEW_WINDOW_TAB_DEFAULT_INSET_Y,
+  PREVIEW_WINDOW_TAB_MIN_INSET_Y,
+  PREVIEW_WINDOW_TAB_MAX_INSET_Y,
   CHIP_HEIGHT,
+  CHIP_MIN_HEIGHT,
+  CHIP_MAX_HEIGHT,
   CHIP_MIN_WIDTH,
+  CHIP_DEFAULT_MIN_WIDTH,
+  CHIP_DEFAULT_MAX_WIDTH,
   CHIP_MAX_WIDTH,
   CHIP_OPACITY,
-  CHIP_CURSOR_OFFSET_X,
-  CHIP_CURSOR_OFFSET_Y,
   PREVIEW_MODES,
   DRAG_PHASES,
   isFiniteRect,
@@ -419,6 +598,8 @@ module.exports = {
   clientRectToScreenRect,
   pointInRect,
   normalizePreviewSize,
+  resolveDraggedTabChipMetrics,
+  computeWindowPreviewLayout,
   computePreviewBounds,
   computeChipPreviewBounds,
   resolvePointerDragTarget,

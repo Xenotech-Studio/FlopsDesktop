@@ -323,6 +323,7 @@ function OrdinaryCobrowserPane({
   onLocalRestoreFromAuxRef.current = onLocalRestoreFromAux;
   const auxDragTokenRef = useRef(0);
   const [incomingMainTabStripDrop, setIncomingMainTabStripDrop] = useState(false);
+  const paneContainerRef = useRef(null);
   const cobrowserBarRef = useRef(null);
   useEffect(() => {
     setLocalMainSharedOverrideId("");
@@ -1876,7 +1877,10 @@ function OrdinaryCobrowserPane({
       if (!id || !pointerTabDragRef.current) return;
       pointerTabDragRef.current.begin(e, {
         getSourceTabStripRect: () => serializeClientRect(cobrowserBarRef.current || tabsTrackRef.current),
+        getSourceContainerRect: () => serializeClientRect(paneContainerRef.current || viewportWrapRef.current),
         getPreviewSize: () => {
+          const pane = serializeClientRect(paneContainerRef.current);
+          if (pane) return { width: pane.width, height: pane.height };
           const vp = serializeClientRect(viewportWrapRef.current);
           return vp ? { width: Math.max(640, vp.width), height: Math.max(480, vp.height + 76) } : null;
         },
@@ -5494,6 +5498,7 @@ function OrdinaryCobrowserPane({
 
   return (
     <aside
+      ref={paneContainerRef}
       className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser"
       data-addressbar-hidden={showAddressBar ? "false" : "true"}
       aria-label="浏览器工作区"

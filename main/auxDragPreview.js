@@ -328,6 +328,10 @@ function createAuxDragPreviewController({
     url,
     faviconDataUrl = undefined,
     snapshotDataUrl = undefined,
+    tabLeft = undefined,
+    tabTop = undefined,
+    tabWidth = undefined,
+    tabHeight = undefined,
     bounds,
   }) {
     clearHideTimer();
@@ -403,6 +407,10 @@ function createAuxDragPreviewController({
       platform,
       title: String(title || ""),
       url: String(url || ""),
+      ...(Number.isFinite(Number(tabLeft)) && Number(tabLeft) > 0 ? { tabLeft: Math.round(Number(tabLeft)) } : {}),
+      ...(Number.isFinite(Number(tabTop)) && Number(tabTop) > 0 ? { tabTop: Math.round(Number(tabTop)) } : {}),
+      ...(Number.isFinite(Number(tabWidth)) && Number(tabWidth) > 0 ? { tabWidth: Math.round(Number(tabWidth)) } : {}),
+      ...(Number.isFinite(Number(tabHeight)) && Number(tabHeight) > 0 ? { tabHeight: Math.round(Number(tabHeight)) } : {}),
       ...(sessionChanged || faviconDataUrl !== undefined ? { faviconDataUrl: validFavicon } : {}),
       ...(sessionChanged || snapshotDataUrl !== undefined ? { snapshotDataUrl: validSnap } : {}),
     };

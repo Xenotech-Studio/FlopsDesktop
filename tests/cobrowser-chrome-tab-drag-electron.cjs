@@ -176,6 +176,7 @@ function MainHarness() {
   const [chatHover, setChatHover] = useState(null);
   const [insertedRefs, setInsertedRefs] = useState([]);
   const [cancelledEvents, setCancelledEvents] = useState([]);
+  const paneRef = useRef(null);
   const barRef = useRef(null);
   const chatRef = useRef(null);
   const composerRef = useRef(null);
@@ -263,9 +264,10 @@ function MainHarness() {
 
   return (
     <div style={{ display: "flex", width: "100vw", height: "100vh", overflow: "hidden" }}>
-      <div style={{ width: 520, height: "100%", display: "flex", flexDirection: "column" }}>
+      <div ref={paneRef} data-testid="main-cobrowser-pane" style={{ width: 520, height: "100%", display: "flex", flexDirection: "column" }}>
         {tabStripOpen ? (
-          <div ref={barRef} data-testid="main-tab-strip" style={{ height: 42, display: "flex", gap: 6, padding: "4px 10px" }}>
+          <div ref={barRef} data-testid="main-tab-strip" style={{ height: 42, display: "flex", alignItems: "center", gap: 6, padding: "4px 10px" }}>
+            <div data-testid="lead-spacer" style={{ width: 72, height: 28, flex: "0 0 auto" }} />
             {tabs.map((t) => (
               <CobrowserTabItem
                 key={t.id}
@@ -276,7 +278,8 @@ function MainHarness() {
                 onPointerDown={(e, sup) => {
                   dragCtrlRef.current.begin(e, {
                     getSourceTabStripRect: () => serializeClientRect(barRef.current),
-                    getPreviewSize: () => ({ width: 640, height: 460 }),
+                    getSourceContainerRect: () => serializeClientRect(paneRef.current),
+                    getPreviewSize: () => serializeClientRect(paneRef.current) || { width: 640, height: 460 },
                     buildStartPayload: () => ({
                       kind: "cobrowser",
                       itemId: t.id,
@@ -484,6 +487,7 @@ app.whenReady().then(async () => {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        backgroundThrottling: false,
       },
     });
     mainWin.webContents.on("console-message", (_ev, level, msg) => {
@@ -1032,7 +1036,154 @@ setTimeout(() => app.exit(0), 10000).unref();
     assert.ok(acctBDom.addr.includes("tag=beta"), `expected beta URL, got ${acctBDom.addr}`);
     await mainWin.webContents.executeJavaScript(`window.flopsCore.auxWorkspace.ptrDragCancel(${JSON.stringify(dAcctB.dragId)}, "done")`);
 
-    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (13/13 MainHarness+RealAux scenarios)");
+    // SCENARIO 14: Real Electron pixel-accurate dual anchor + 2nd-tab offset + shortened detach threshold
+    //              across BOTH Main Window and Aux Window (distinguishing tab body from PREVIEW_STAGE_PAD)!
+    auxWorkspace.configure({ useStaticAuxShell: false });
+    await mainWin.webContents.executeJavaScript("window.__harness.setTabStripOpen(true); window.__harness.setSurfaceVisible(true); true;");
+    await wait(120);
+    const mainGeom = await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const pane = document.querySelector('[data-testid="main-cobrowser-pane"]').getBoundingClientRect();
+        const bar = document.querySelector('[data-testid="main-tab-strip"]').getBoundingClientRect();
+        const t1 = document.querySelector('[data-cobrowser-tab="${wid1}"]').getBoundingClientRect();
+        const t2 = document.querySelector('[data-cobrowser-tab="${wid2}"]').getBoundingClientRect();
+        return {
+          pane: { left: pane.left, top: pane.top, width: pane.width, height: pane.height },
+          bar: { left: bar.left, top: bar.top, width: bar.width, height: bar.height },
+          t1: { left: t1.left, top: t1.top, width: t1.width, height: t1.height },
+          t2: { left: t2.left, top: t2.top, width: t2.width, height: t2.height },
+        };
+      })()
+    `);
+    const grabX2 = Math.round(mainGeom.t2.width * 0.72);
+    const grabY2 = Math.round(mainGeom.t2.height * 0.65);
+    const expectedTabOffsetX2 = Math.round(mainGeom.t2.left - mainGeom.pane.left);
+    const expectedTabOffsetY2 = Math.round(mainGeom.t2.top - mainGeom.pane.top);
+    assert.ok(expectedTabOffsetX2 > mainGeom.t1.width + 60, `2nd tab sits past lead spacer + 1st tab (${expectedTabOffsetX2}px)`);
+
+    // Pull straight down just 14px past tab strip bottom (past shortened 10px detach pad, well under old 22px!)
+    const downClientX = Math.round(mainGeom.t2.left + grabX2);
+    const downClientY = Math.round(mainGeom.t2.top + grabY2);
+    const detachClientY = Math.round(mainGeom.bar.top + mainGeom.bar.height + 14);
+    const detachScreenX = mainContent.x + downClientX;
+    const detachScreenY = mainContent.y + detachClientY;
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab="${wid2}"]');
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 14, clientX: ${downClientX}, clientY: ${downClientY}, screenX: ${mainContent.x + downClientX}, screenY: ${mainContent.y + downClientY} }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 14, clientX: ${downClientX}, clientY: ${detachClientY}, screenX: ${detachScreenX}, screenY: ${detachScreenY} }));
+      })();
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 5000, "shortened detach pad (14px below strip) immediately presents window preview for 2nd tab");
+    const pv14 = previewCtrl.getWindow();
+    const pv14WinBounds = pv14.getBounds();
+    const pv14DomRects = await pv14.webContents.executeJavaScript(`
+      (() => {
+        const winEl = document.getElementById('pv-window').getBoundingClientRect();
+        const tabEl = document.querySelector('#pv-window .pv-tab-chip').getBoundingClientRect();
+        return {
+          win: { left: winEl.left, top: winEl.top, width: winEl.width, height: winEl.height },
+          tab: { left: tabEl.left, top: tabEl.top, width: tabEl.width, height: tabEl.height },
+        };
+      })()
+    `);
+    const renderedWinTabScreenX = Math.round(pv14WinBounds.x + pv14DomRects.tab.left);
+    const renderedWinTabScreenY = Math.round(pv14WinBounds.y + pv14DomRects.tab.top);
+    const renderedTabOffsetInWinX = Math.round(pv14DomRects.tab.left - pv14DomRects.win.left);
+    const renderedTabOffsetInWinY = Math.round(pv14DomRects.tab.top - pv14DomRects.win.top);
+    assert.ok(Math.abs((detachScreenX - renderedWinTabScreenX) - grabX2) <= 2, `window preview cursor X inside 2nd tab (${detachScreenX - renderedWinTabScreenX} vs ${grabX2})`);
+    assert.ok(Math.abs((detachScreenY - renderedWinTabScreenY) - grabY2) <= 2, `window preview cursor Y inside 2nd tab (${detachScreenY - renderedWinTabScreenY} vs ${grabY2})`);
+    assert.ok(Math.abs(renderedTabOffsetInWinX - expectedTabOffsetX2) <= 2, `2nd tab keeps original X offset inside virtual window (${renderedTabOffsetInWinX} vs ${expectedTabOffsetX2})`);
+    assert.ok(Math.abs(renderedTabOffsetInWinY - expectedTabOffsetY2) <= 2, `2nd tab keeps original Y offset inside virtual window (${renderedTabOffsetInWinY} vs ${expectedTabOffsetY2})`);
+
+    // Move into chat area -> switches to compact chip preserving exact grab point (grabX2, grabY2) inside chip body!
+    const chatClientX = 780;
+    const chatClientY = 220;
+    const chatScreenX = mainContent.x + chatClientX;
+    const chatScreenY = mainContent.y + chatClientY;
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 14, clientX: ${chatClientX}, clientY: ${chatClientY}, screenX: ${chatScreenX}, screenY: ${chatScreenY} }));
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "chip", 4000, "2nd tab collapses to chip in chat area");
+    const pv14ChipBounds = pv14.getBounds();
+    const pv14ChipDom = await pv14.webContents.executeJavaScript(`
+      (() => {
+        const chipEl = document.getElementById('pv-floating-chip').getBoundingClientRect();
+        return { left: chipEl.left, top: chipEl.top, width: chipEl.width, height: chipEl.height };
+      })()
+    `);
+    const renderedChipScreenX = Math.round(pv14ChipBounds.x + pv14ChipDom.left);
+    const renderedChipScreenY = Math.round(pv14ChipBounds.y + pv14ChipDom.top);
+    assert.ok(Math.abs(pv14ChipDom.left - PREVIEW_STAGE_PAD) <= 1, `chip body starts cleanly inside PREVIEW_STAGE_PAD (${pv14ChipDom.left})`);
+    assert.ok(Math.abs((chatScreenX - renderedChipScreenX) - grabX2) <= 2, `chip cursor X matches exact original grabX (${chatScreenX - renderedChipScreenX} vs ${grabX2})`);
+    assert.ok(Math.abs((chatScreenY - renderedChipScreenY) - grabY2) <= 2, `chip cursor Y matches exact original grabY (${chatScreenY - renderedChipScreenY} vs ${grabY2})`);
+    assert.ok(Math.abs(pv14ChipDom.width - mainGeom.t2.width) <= 2, `chip width matches source tab width (${pv14ChipDom.width} vs ${mainGeom.t2.width})`);
+    assert.ok(Math.abs(pv14ChipDom.height - mainGeom.t2.height) <= 2, `chip height matches source tab height (${pv14ChipDom.height} vs ${mainGeom.t2.height})`);
+
+    // Leave chat area back to window -> tab pill screen coordinate has 0 jump relative to cursor!
+    const leaveClientX = 240;
+    const leaveClientY = 260;
+    const leaveScreenX = mainContent.x + leaveClientX;
+    const leaveScreenY = mainContent.y + leaveClientY;
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 14, clientX: ${leaveClientX}, clientY: ${leaveClientY}, screenX: ${leaveScreenX}, screenY: ${leaveScreenY} }));
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 4000, "leaving chat restores window preview with same dual anchor");
+    const pv14LeaveBounds = pv14.getBounds();
+    const pv14LeaveTab = await pv14.webContents.executeJavaScript(`
+      (() => {
+        const r = document.querySelector('#pv-window .pv-tab-chip').getBoundingClientRect();
+        return { left: r.left, top: r.top };
+      })()
+    `);
+    assert.ok(Math.abs((leaveScreenX - Math.round(pv14LeaveBounds.x + pv14LeaveTab.left)) - grabX2) <= 2, "zero jump restoring window preview X");
+    assert.ok(Math.abs((leaveScreenY - Math.round(pv14LeaveBounds.y + pv14LeaveTab.top)) - grabY2) <= 2, "zero jump restoring window preview Y");
+
+    // Release outside -> tear off to real Aux window, then verify Aux -> Main Chat drag also preserves Aux tab grab anchor!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, buttons: 0, pointerId: 14, clientX: ${leaveClientX}, clientY: ${leaveClientY}, screenX: ${leaveScreenX}, screenY: ${leaveScreenY} }));
+    `);
+    const auxId14 = await until(() => auxWorkspace.getGlobalSnapshot().auxWindows[0]?.auxWindowId || "", 6000, "aux window created for aux-anchor test");
+    const auxBw14 = auxWorkspace.getHostBrowserWindow(auxId14);
+    await until(
+      () => auxBw14.webContents.executeJavaScript(`Boolean(document.querySelector('[data-cobrowser-tab]'))`).catch(() => false),
+      6000,
+      "AuxWorkspaceWindowRoot rendered tab for anchor test",
+    );
+    const auxContent14 = auxBw14.getContentBounds();
+    const auxTabRect = await auxBw14.webContents.executeJavaScript(`
+      (() => {
+        const r = document.querySelector('[data-cobrowser-tab]').getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      })()
+    `);
+    const auxGrabX = 22;
+    const auxGrabY = 10;
+    const auxDownX = Math.round(auxTabRect.left + auxGrabX);
+    const auxDownY = Math.round(auxTabRect.top + auxGrabY);
+    await auxBw14.webContents.executeJavaScript(`
+      (() => {
+        const tab = document.querySelector('[data-cobrowser-tab]');
+        tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 15, clientX: ${auxDownX}, clientY: ${auxDownY}, screenX: ${auxContent14.x + auxDownX}, screenY: ${auxContent14.y + auxDownY} }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 15, clientX: ${auxDownX}, clientY: ${auxDownY + 20}, screenX: ${chatScreenX}, screenY: ${chatScreenY} }));
+      })();
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "chip", 5000, "aux tab dragged over main chat shows anchored chip");
+    const pvAuxChipBounds = previewCtrl.getWindow().getBounds();
+    const pvAuxChipDom = await previewCtrl.getWindow().webContents.executeJavaScript(`
+      (() => {
+        const r = document.getElementById('pv-floating-chip').getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      })()
+    `);
+    assert.ok(Math.abs((chatScreenX - Math.round(pvAuxChipBounds.x + pvAuxChipDom.left)) - auxGrabX) <= 2, `aux->chat chip preserves exact left-edge grabX (${chatScreenX - Math.round(pvAuxChipBounds.x + pvAuxChipDom.left)} vs ${auxGrabX})`);
+    assert.ok(Math.abs((chatScreenY - Math.round(pvAuxChipBounds.y + pvAuxChipDom.top)) - auxGrabY) <= 2, `aux->chat chip preserves exact grabY (${chatScreenY - Math.round(pvAuxChipBounds.y + pvAuxChipDom.top)} vs ${auxGrabY})`);
+    await auxBw14.webContents.executeJavaScript(`
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    `);
+    await until(() => !previewCtrl.isVisible(), 4000, "Escape cancels aux drag cleanly");
+
+    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (14/14 MainHarness+RealAux scenarios)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();

@@ -646,6 +646,12 @@ export default function AuxWorkspaceWindowRoot() {
                             ? (e, clickSuppressor) => {
                                 pointerDragRef.current?.begin(e, {
                                   getSourceTabStripRect: () => serializeClientRect(tabBarRef.current || innerTabsTrackRef.current),
+                                  getSourceContainerRect: () => ({
+                                    x: 0,
+                                    y: 0,
+                                    width: Math.round(window.innerWidth || 920),
+                                    height: Math.round(window.innerHeight || 660),
+                                  }),
                                   getPreviewSize: () => ({
                                     width: Math.round(window.innerWidth || 920),
                                     height: Math.round(window.innerHeight || 660),

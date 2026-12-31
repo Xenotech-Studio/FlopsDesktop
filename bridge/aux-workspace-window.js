@@ -195,16 +195,38 @@
     if (activePtrSession) cancelPtrSession("superseded");
 
     const tabEl = e.currentTarget;
-    const tabRect = readClientRect(tabEl);
+    let rawTabRect = null;
+    try {
+      const r = tabEl?.getBoundingClientRect?.();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0) {
+        rawTabRect = r;
+      }
+    } catch (_e) {}
+    const startX = Number(e.clientX) || 0;
+    const startY = Number(e.clientY) || 0;
+    const sourceContainerSize = {
+      width: Math.round(window.innerWidth || 920),
+      height: Math.round(window.innerHeight || 660),
+    };
     const s = {
       pointerId: e.pointerId ?? null,
       tabEl,
       item,
-      startX: Number(e.clientX) || 0,
-      startY: Number(e.clientY) || 0,
-      grabOffset: tabRect
-        ? { x: Math.max(0, Math.round(e.clientX - tabRect.x)), y: Math.max(0, Math.round(e.clientY - tabRect.y)) }
-        : { x: 64, y: 14 },
+      startX,
+      startY,
+      sourceTabSize: rawTabRect
+        ? { width: Math.round(rawTabRect.width), height: Math.round(rawTabRect.height) }
+        : null,
+      sourceTabOffset: rawTabRect
+        ? { x: Math.round(rawTabRect.left), y: Math.round(rawTabRect.top) }
+        : null,
+      sourceContainerSize,
+      grabOffset: rawTabRect
+        ? {
+            x: Math.round(Math.max(0, Math.min(rawTabRect.width, startX - rawTabRect.left))),
+            y: Math.round(Math.max(0, Math.min(rawTabRect.height, startY - rawTabRect.top))),
+          }
+        : null,
       started: false,
       completed: false,
       cancelled: false,
@@ -255,8 +277,11 @@
             url: item.url,
             canLosslessTransfer: true,
             sourceTabStripRect: readClientRect(innerBarEl || innerTabsEl),
-            previewSize: { width: Math.round(window.innerWidth || 920), height: Math.round(window.innerHeight || 660) },
+            previewSize: s.sourceContainerSize,
             grabOffset: s.grabOffset,
+            sourceTabSize: s.sourceTabSize,
+            sourceTabOffset: s.sourceTabOffset,
+            sourceContainerSize: s.sourceContainerSize,
             screenPoint: { x: Math.round(mv.screenX), y: Math.round(mv.screenY) },
           }),
         )
