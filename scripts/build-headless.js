@@ -117,6 +117,14 @@ writeFile(
 
 fs.mkdirSync(releaseDir, { recursive: true });
 verifyLinks(stagedDir);
+run(process.execPath, [
+  path.join("scripts", "verify-headless-bundle.cjs"),
+  stagedDir,
+  "--platform",
+  platformKey,
+  "--arch",
+  archKey,
+], { cwd: rootDir });
 
 if (process.platform === "win32") {
   // 用系统自带 PowerShell Compress-Archive，避免引第三方 archiver 依赖。
