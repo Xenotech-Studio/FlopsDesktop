@@ -903,21 +903,7 @@ export default function PortForwardDialogHost({
                     onKeyDown={onPinReorderKeyDown}
                   >
                     <span className="port-forward-tab-name">{d.name}</span>
-                    {count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={11} aria-hidden="true"/><b>{count}</b></span> : null}
                   </button>
-                  {isCountUnknown ? <UsageHoverTooltip
-                    content="暂无法确认转发数量"
-                    placement="above"
-                    align="end"
-                    showDelayMs={0}
-                    hideDelayMs={0}
-                    viewportAware
-                    openOnFocus
-                    className="port-forward-unknown-tooltip-trigger"
-                    panelClassName="port-forward-stop-tooltip"
-                  >
-                    <span className="port-forward-tab-unknown" aria-label="暂无法确认转发数量">?</span>
-                  </UsageHoverTooltip> : null}
                   <UsageHoverTooltip
                     content={pinTooltip}
                     placement="above"
@@ -947,6 +933,30 @@ export default function PortForwardDialogHost({
                       </button>
                     )}
                   </UsageHoverTooltip>
+                  {count > 0 ? <span
+                    className="port-forward-tab-count"
+                    aria-label={`${count} 项端口转发`}
+                    onClick={() => {
+                      if (suppressTabClickRef.current) {
+                        suppressTabClickRef.current = false;
+                        return;
+                      }
+                      setSelected(d.id);
+                    }}
+                  ><Cable size={11} aria-hidden="true"/><b>{count}</b></span> : null}
+                  {isCountUnknown ? <UsageHoverTooltip
+                    content="暂无法确认转发数量"
+                    placement="above"
+                    align="end"
+                    showDelayMs={0}
+                    hideDelayMs={0}
+                    viewportAware
+                    openOnFocus
+                    className="port-forward-unknown-tooltip-trigger"
+                    panelClassName="port-forward-stop-tooltip"
+                  >
+                    <span className="port-forward-tab-unknown" aria-label="暂无法确认转发数量">?</span>
+                  </UsageHoverTooltip> : null}
                 </div>
                 {showPinDivider ? <div className="port-forward-pin-divider" aria-hidden="true"/> : null}
               </React.Fragment>;

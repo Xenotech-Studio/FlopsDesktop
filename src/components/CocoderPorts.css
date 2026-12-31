@@ -172,10 +172,10 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
   min-height: 31px;
-  padding-right: 4px;
+  padding-right: 6px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
@@ -231,12 +231,12 @@
 .port-forward-device-main {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 29px;
-  padding: 4px 4px 4px 12px;
+  padding: 4px 2px 4px 11px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -278,7 +278,7 @@
   opacity: 0;
   transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
-.port-forward-device-item.is-active .port-forward-pin-btn {
+.port-forward-device-item.is-active .port-forward-pin-btn:not(.is-pinned) {
   opacity: 0.45;
 }
 .port-forward-device-item:hover .port-forward-pin-btn,
@@ -331,6 +331,11 @@
   font-size: 11px;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+}
+.port-forward-device-item.is-draggable .port-forward-tab-count {
+  cursor: inherit;
 }
 .port-forward-tab-count b {
   font-weight: 600;

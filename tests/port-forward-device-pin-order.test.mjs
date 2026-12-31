@@ -292,6 +292,19 @@ test("UI: active-forward devices float up, pin persists locally, offline/rename 
       const initialActive = getActiveId();
       assert.ok(initialActive, "a remote device must be selected");
 
+      // 1b. On rows with a forward count badge, PIN sits strictly to the LEFT of the count badge (never overlapping)
+      const h20sItem = itemOf("dev-h20s");
+      const h20sPinTrigger = h20sItem.querySelector(".port-forward-pin-tooltip-trigger");
+      const h20sCountBadge = h20sItem.querySelector(".port-forward-tab-count");
+      assert.ok(h20sPinTrigger && h20sCountBadge, "H20s row must render both pin button and count badge");
+      assert.ok(
+        Boolean(h20sPinTrigger.compareDocumentPosition(h20sCountBadge) & win.Node.DOCUMENT_POSITION_FOLLOWING),
+        "PIN button must precede the forward count badge",
+      );
+      assert.equal(h20sItem.querySelector('[role="tab"]').textContent.trim(), "H20s");
+      assert.equal(itemOf("dev-dele1").querySelector(".port-forward-tab-count"), null);
+      assert.ok(pinBtnOf("dev-dele1"), "rows without count badge still render PIN button");
+
       // 2. Pin button uses instant UsageHoverTooltip with no native title
       const dele1Pin = pinBtnOf("dev-dele1");
       const dele1Trigger = dele1Pin.closest(".port-forward-pin-tooltip-trigger");
