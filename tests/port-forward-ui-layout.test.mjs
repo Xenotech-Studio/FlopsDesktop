@@ -282,9 +282,46 @@ test("Port rows hide internal ID from visible content while keeping data-forward
       assert.ok(!rows[0].textContent.includes("ex__connected01"), "internal ID must not clutter visible row text");
       assert.ok(!rows[1].textContent.includes("ex__unconnected02"), "internal ID must not clutter visible row text");
 
-      // Preserved safely in data attribute & stop tooltip
+      // Preserved in data attribute only; stop button uses custom instant tooltip without native title or internal ID
       assert.equal(rows[0].getAttribute("data-forward-id"), "ex__connected01");
-      assert.ok(rows[0].querySelector(".port-forward-icon")?.getAttribute("title")?.includes("ex__connected01"));
+      const stopBtn0 = rows[0].querySelector(".port-forward-icon");
+      const trigger0 = stopBtn0.closest(".port-forward-stop-tooltip-trigger");
+      assert.ok(trigger0, "stop button must be wrapped in UsageHoverTooltip trigger");
+      assert.equal(stopBtn0.getAttribute("title"), null, "stop button must not set native title");
+      assert.equal(trigger0.getAttribute("title"), null, "tooltip wrapper must not set native title");
+      assert.equal(stopBtn0.getAttribute("aria-label"), "撤销远端转发");
+
+      // Immediate custom tooltip on hover (0ms delay, no internal ID)
+      assert.equal(doc.querySelector('[role="tooltip"].port-forward-stop-tooltip'), null);
+      await act(async () => {
+        trigger0.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
+      });
+      const hoverTip = doc.querySelector('[role="tooltip"].port-forward-stop-tooltip');
+      assert.ok(hoverTip, "hovering stop button must immediately render custom tooltip without delay");
+      assert.equal(hoverTip.textContent.trim(), "撤销远端转发");
+      assert.ok(!hoverTip.textContent.includes("ex__connected01"), "tooltip must not expose internal ID");
+
+      // Immediate hide on mouse leave (0ms delay)
+      await act(async () => {
+        trigger0.dispatchEvent(new win.MouseEvent("mouseout", { bubbles: true }));
+      });
+      assert.equal(doc.querySelector('[role="tooltip"].port-forward-stop-tooltip'), null);
+
+      // Keyboard focus opens tooltip immediately with aria-describedby and hides on blur
+      await act(async () => {
+        stopBtn0.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }));
+      });
+      const focusTip = doc.querySelector('[role="tooltip"].port-forward-stop-tooltip');
+      assert.ok(focusTip, "keyboard focus on stop button must show custom tooltip");
+      assert.equal(focusTip.textContent.trim(), "撤销远端转发");
+      assert.ok(focusTip.id, "focus tooltip must have an id");
+      assert.equal(stopBtn0.getAttribute("aria-describedby"), focusTip.id);
+
+      await act(async () => {
+        stopBtn0.dispatchEvent(new win.FocusEvent("focusout", { bubbles: true }));
+      });
+      assert.equal(doc.querySelector('[role="tooltip"].port-forward-stop-tooltip'), null);
+      assert.equal(stopBtn0.getAttribute("aria-describedby"), null);
 
       // Connected row shows 127.0.0.1:8828 and disabled "已连接"
       assert.ok(rows[0].textContent.includes("127.0.0.1:8828"));
@@ -382,4 +419,6 @@ test("CSS removes bloated 520px min-height, fixes header alignment, and adapts d
   assert.match(css, /html\[data-theme="dark"\]\s+\.port-forward-dialog/);
   assert.match(css, /@media\s*\(max-width:\s*560px\)/);
   assert.match(css, /var\(--color-accent,\s*#2563eb\)/);
+  assert.match(css, /\.usage-hover-tooltip-panel\.port-forward-stop-tooltip\s*\{[^}]*z-index:\s*100080/s);
+  assert.match(css, /\.usage-hover-tooltip-panel\.port-forward-stop-tooltip\s*\{[^}]*pointer-events:\s*none/s);
 });

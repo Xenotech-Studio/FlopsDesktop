@@ -6,6 +6,7 @@ import { useEscClaim } from "../cocoder-ui-core/lib/escClaim.js";
 import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { isMissingIpcHandlerError } from "../lib/auxIpcError.mjs";
+import UsageHoverTooltip from "../flops-chat-ui/UsageHoverTooltip.jsx";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
 import "./CocoderPorts.css";
 
@@ -555,26 +556,56 @@ export default function PortForwardDialogHost({
                     >
                       {mapping ? "已连接" : "连接到本机"}
                     </button>
-                    <button
-                      type="button"
-                      className="port-forward-icon"
-                      disabled={busy}
-                      aria-label="撤销远端转发"
-                      title={`撤销远端转发 (${id})`}
-                      onClick={() => void act(() => api().deviceStop({ device_id: selected, id }))}
+                    <UsageHoverTooltip
+                      content="撤销远端转发"
+                      placement="above"
+                      align="end"
+                      showDelayMs={0}
+                      hideDelayMs={0}
+                      viewportAware
+                      openOnFocus
+                      focusableChild
+                      className="port-forward-stop-tooltip-trigger"
+                      panelClassName="port-forward-stop-tooltip"
                     >
-                      <Square size={12}/>
-                    </button>
-                  </> : <button
-                    type="button"
-                    className="port-forward-icon"
-                    disabled={busy}
-                    aria-label="停止转发"
-                    title={`停止转发 (${id})`}
-                    onClick={() => void act(() => api().stop({ id }))}
+                      {({ describedBy }) => (
+                        <button
+                          type="button"
+                          className="port-forward-icon"
+                          disabled={busy}
+                          aria-label="撤销远端转发"
+                          aria-describedby={describedBy}
+                          onClick={() => void act(() => api().deviceStop({ device_id: selected, id }))}
+                        >
+                          <Square size={12} aria-hidden="true"/>
+                        </button>
+                      )}
+                    </UsageHoverTooltip>
+                  </> : <UsageHoverTooltip
+                    content="停止转发"
+                    placement="above"
+                    align="end"
+                    showDelayMs={0}
+                    hideDelayMs={0}
+                    viewportAware
+                    openOnFocus
+                    focusableChild
+                    className="port-forward-stop-tooltip-trigger"
+                    panelClassName="port-forward-stop-tooltip"
                   >
-                    <Square size={12}/>
-                  </button>}
+                    {({ describedBy }) => (
+                      <button
+                        type="button"
+                        className="port-forward-icon"
+                        disabled={busy}
+                        aria-label="停止转发"
+                        aria-describedby={describedBy}
+                        onClick={() => void act(() => api().stop({ id }))}
+                      >
+                        <Square size={12} aria-hidden="true"/>
+                      </button>
+                    )}
+                  </UsageHoverTooltip>}
                 </div>
               </div>;
             })}

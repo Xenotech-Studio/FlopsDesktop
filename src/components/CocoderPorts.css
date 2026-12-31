@@ -556,6 +556,26 @@
   background: rgba(220, 38, 38, 0.08);
   color: #dc2626;
 }
+.port-forward-stop-tooltip-trigger {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+/* 覆盖 UsageHoverTooltip 默认 z-index(3000)，确保浮层显示在弹窗遮罩(100060)之上且紧凑单行、不拦截指针。 */
+.usage-hover-tooltip-panel.port-forward-stop-tooltip {
+  z-index: 100080;
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  border-radius: 6px;
+  pointer-events: none;
+  color: var(--color-text-strong, #171717);
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, #e5e5e5);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.04);
+}
 
 .port-forward-connect-btn:disabled:not(.is-connected),
 .port-forward-icon:disabled,
@@ -797,6 +817,12 @@ html[data-theme="dark"] .port-forward-icon:hover:not(:disabled) {
   border-color: rgba(248, 113, 113, 0.36);
   background: rgba(248, 113, 113, 0.12);
   color: #f87171;
+}
+html[data-theme="dark"] .usage-hover-tooltip-panel.port-forward-stop-tooltip {
+  color: var(--color-text, #ededed);
+  background: var(--dt-hover, #303030);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 html[data-theme="dark"] .port-forward-message {
   border-color: rgba(248, 113, 113, 0.28);
