@@ -39,6 +39,7 @@ def endpoints(tmp_path, monkeypatch):
     monkeypatch.setenv("SSL_CERT_FILE", str(cert))
     monkeypatch.setattr(policy, "_effective", True)
     monkeypatch.setattr(policy, "_error", None)
+    policy.reset_route_cache()
     attempts, requests = [], []
     state = {"failure": None}
 
@@ -126,6 +127,7 @@ def endpoints(tmp_path, monkeypatch):
         try:
             yield state, attempts, requests
         finally:
+            policy.reset_route_cache()
             server.shutdown()
             server.server_close()
 
@@ -159,7 +161,9 @@ def test_relay_with_concurrent_authenticated_requests_and_ws(endpoints, failure)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(post, range(8))) == [{"host": RELAY}] * 8
-    assert attempts.count(policy._PRIMARY) == attempts.count(RELAY) == 8
+    primary_after_batch = attempts.count(policy._PRIMARY)
+    assert 1 <= primary_after_batch <= 4
+    assert attempts.count(RELAY) == 8
     assert sorted(requests) == [
         (RELAY, f"/post/{i}", "Bearer fixture-token", json.dumps({"number": i}).encode()) for i in range(8)
     ]
@@ -184,6 +188,8 @@ def test_relay_with_concurrent_authenticated_requests_and_ws(endpoints, failure)
     assert [hit[0:2] for hit in requests[before_login:before_login + 2]] == [
         (RELAY, "/api/srp/login/challenge"), (RELAY, "/api/srp/login/proof"),
     ]
+    # All follow-up HTTP/streaming/WS/SRP requests reused the cached relay route without retrying primary.
+    assert attempts.count(policy._PRIMARY) == primary_after_batch
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="test executes the Bash launcher")
