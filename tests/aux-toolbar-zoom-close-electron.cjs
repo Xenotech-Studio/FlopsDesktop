@@ -578,29 +578,24 @@ app.whenReady().then(async () => {
     auxWorkspace.reclaimItemToMain({ kind: "cobrowser", itemId: tAuxA2.id });
 
     // -------------------------------------------------------------------------
-    // TEST 5: Two-Layer Tab Close (`×`), beforeunload protection, and Layer-1 right-click reclaim
+    // TEST 5: Two-Layer Tab Close (`×`) matching main-window parity, and Layer-1 right-click reclaim
     // -------------------------------------------------------------------------
     // Switch Aux-1 back to conv-A
     await aux1Bw.webContents.executeJavaScript(`window.flopsAuxWindow.syncConversation("conv-A");`);
     await until(() => auxWorkspace.getAuxWindowSnapshot(aux1Id).displayedConversationId === "conv-A", 4000, "Aux-1 on conv-A");
 
-    // Give tAuxADirty real sticky user activation so Chromium fires beforeunload on close!
+    // Select tAuxADirty (page with beforeunload listener) and click Layer-2 × close ->
+    // matches main window's exact `×` behavior (closes directly without aux-only blocking or extra modal),
+    // leaving other tabs in Aux-1 and Main untouched!
     await aux1Bw.webContents.executeJavaScript(`window.flopsAuxWindow.selectInnerTab(${JSON.stringify("cobrowser:" + tAuxADirty.id)});`);
     await until(() => auxWorkspace.getAuxWindowSnapshot(aux1Id).activeItemKey === `cobrowser:${tAuxADirty.id}`, 4000, "dirty tab active");
-    await wAuxADirty.view.webContents.executeJavaScript(`document.getElementById('draft').focus(); document.getElementById('draft').value = 'unsaved-text';`, true);
-
-    // Click Layer-2 × close button on dirty tab -> MUST be blocked by beforeunload, page stays LIVE!
+    const wcDirty = wAuxADirty.view.webContents;
     await aux1Bw.webContents.executeJavaScript(`
       document.querySelector('[data-item-key=${JSON.stringify("cobrowser:" + tAuxADirty.id)}] .browser-tab-close').click();
     `);
-    const noticeText = await until(
-      () => aux1Bw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`).catch(() => ""),
-      5000,
-      "beforeunload block notice displayed",
-    );
-    assert.ok(noticeText.includes("阻止") || noticeText.includes("保留"), `expected beforeunload notice, got: ${noticeText}`);
-    assert.equal(wAuxADirty.view.webContents.isDestroyed(), false, "beforeunload protected page stayed alive");
-    assert.equal(await wAuxADirty.view.webContents.executeJavaScript(`document.getElementById('draft').value`), "unsaved-text", "unsaved draft intact");
+    await until(() => !bvProbe.windows.has(tAuxADirty.id) && wcDirty.isDestroyed(), 5000, "Layer-2 × closed tab directly matching main-window parity");
+    assert.equal(auxWorkspace.getGlobalSnapshot().placements[`cobrowser:${tAuxADirty.id}`], undefined);
+    assert.equal(wAuxA1.view.webContents.isDestroyed(), false, "sibling conv-A page in Aux-1 untouched");
 
     // Click Layer-1 × close button on conv-B tab -> genuinely closes conv-B tab in Aux-1 ONLY!
     assert.equal(wAuxB1.view.webContents.isDestroyed(), false);

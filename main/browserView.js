@@ -1047,135 +1047,49 @@ function isAuxHosted(wid) {
   }
 }
 /**
- * Strict fail-closed safety gate for server-backed aux tab closes.
+ * N1 recovery helper: if an authoritative server close/delete already mutated or removed
+ * `win.sharedTabId` on the server, yet the live `WebContentsView` must be preserved
+ * (for example, the user dragged/reclaimed the tab back to the main window while the
+ * close POST was in flight), detach the window from the dead cloud identity and mark it
+ * as an unsynced local-only window (`sharedTabId = ""`, `_localOnly = true`, `_syncedAt = 0`).
  *
- * Physical constraint in Electron 45 + Flops server protocol:
- *  - `wc.close({ waitForBeforeUnload: true })` is one-shot and irreversibly destroys `wc`
- *    if no frame prevents unload (no dry-run / prepare phase exists).
- *  - Server `delete_batch` / `windows/close` is irreversible (no 2PC prepare/rollback).
- *
- * Therefore, for any tab that requires an authoritative server close:
- *  1) NEVER destroy `wc` before the server accepts the close (eliminates zombie/destroyed-page
- *     data loss on harmless `beforeunload` + server 500).
- *  2) NEVER send an irreversible server delete/close unless we can PROVE with 100% certainty
- *     that NO frame in the entire frame tree (`mainFrame` + ALL child `<iframe>`s) has any
- *     `beforeunload` handler.
- *  3) On ANY listener (harmless or blocking, top-level or `<iframe>`), ANY cross-origin
- *     unverifiable `<iframe>`, ANY CDP/debugger unavailability, or active main-frame load:
- *     FAIL CLOSED before touching `wc` OR the server, preserving identical `webContents.id`,
- *     page JS/DOM state, server identity, and aux placement, while keeping right-click/drag-back
- *     lossless reclaim fully available.
+ * Without this, main window's `CobrowserPane.jsx` skips any local tab carrying a non-empty
+ * `sharedTabId` (`if (t.sharedTabId) continue;`), turning the reclaimed live page invisible.
  */
-async function verifySafeForServerBackedAuxClose(win) {
-  const wc = win?.view?.webContents;
-  if (!wc || wc.isDestroyed()) return { safe: true, alreadyDestroyed: true };
-  let frames;
-  try {
-    const mf = wc.mainFrame;
-    if (!mf || mf.isDestroyed()) {
-      return {
-        safe: false,
-        reason: "beforeunload_check_unavailable",
-        userMessage: "无法确认该网页是否存在未保存内容保护，为避免误丢数据已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-      };
-    }
-    frames = Array.isArray(mf.framesInSubtree) ? mf.framesInSubtree : [mf];
-  } catch (_e) {
-    return {
-      safe: false,
-      reason: "beforeunload_check_unavailable",
-      userMessage: "无法确认该网页是否存在未保存内容保护，为避免误丢数据已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-    };
+function preserveRescuedLocalWindowAfterServerDelete(win, targetConv, closedSharedTab = null) {
+  if (!win) return;
+  if (win.sharedTabId) {
+    win.sharedTabId = "";
+    win.sharedGeneration = 0;
+    win.sharedCanonicalRevision = 0;
+    win.sharedCanonicalUrl = "";
+    win.instanceId = "";
   }
-  if (wc.isLoadingMainFrame?.()) {
-    return {
-      safe: false,
-      reason: "beforeunload_check_unavailable",
-      userMessage: "该网页正在加载中，暂无法确认未保存内容状态，已安全保留页面与云端标签；可稍后重试或右键/拖回主窗口。",
-    };
-  }
-  // Chromium top-frame DOMDebugger.getEventListeners cannot reliably enumerate subframe
-  // (same-origin or cross-origin iframe) beforeunload listeners across isolated frame contexts.
-  // Fail closed whenever any child frame is present so iframe unsaved content is NEVER lost.
-  if (frames.length > 1) {
-    return {
-      safe: false,
-      reason: "iframe_beforeunload_unverifiable",
-      userMessage: "该网页包含内嵌页面（iframe），无法安全验证其未保存内容保护，已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-    };
-  }
-
-  try {
-    if (!wc.debugger?.isAttached?.()) {
-      await ensureDebugger(win);
-    }
-  } catch (_e) {}
-  if (!wc.debugger?.isAttached?.()) {
-    return {
-      safe: false,
-      reason: "beforeunload_check_unavailable",
-      userMessage: "当前无法检测该网页的离开拦截状态（调试通道不可用），为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-    };
-  }
-
-  let windowObjId = null;
-  try {
-    const runtime = await cdpBounded(win, "Runtime.evaluate", {
-      expression: "({ hasBeforeUnload: typeof window.onbeforeunload === \"function\" })",
-      returnByValue: true,
-    }, 1000);
-    if (runtime?.__error || runtime?.__timeout || runtime?.exceptionDetails) {
-      return {
-        safe: false,
-        reason: "beforeunload_check_unavailable",
-        userMessage: "当前无法检测该网页的离开拦截状态，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-      };
-    }
-    if (runtime?.result?.value?.hasBeforeUnload === true) {
-      return {
-        safe: false,
-        reason: "beforeunload_uncertain_fail_closed",
-        userMessage: "该网页包含离开拦截监听，无法在辅助窗口保证与云端原子关闭，已安全保留页面与云端标签；请先保存内容，或右键/拖回主窗口处理。",
-      };
-    }
-    const winEval = await cdpBounded(win, "Runtime.evaluate", { expression: "window", returnByValue: false }, 1000);
-    windowObjId = winEval?.result?.objectId || null;
-    if (winEval?.__error || winEval?.__timeout || !windowObjId) {
-      return {
-        safe: false,
-        reason: "beforeunload_check_unavailable",
-        userMessage: "当前无法检测该网页的离开拦截状态，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-      };
-    }
-    const listeners = await cdpBounded(win, "DOMDebugger.getEventListeners", { objectId: windowObjId }, 1000);
-    if (listeners?.__error || listeners?.__timeout || !Array.isArray(listeners?.listeners)) {
-      return {
-        safe: false,
-        reason: "beforeunload_check_unavailable",
-        userMessage: "当前无法检测该网页的离开拦截监听，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-      };
-    }
-    if (listeners.listeners.some((l) => l && l.type === "beforeunload")) {
-      return {
-        safe: false,
-        reason: "beforeunload_uncertain_fail_closed",
-        userMessage: "该网页包含离开拦截监听，无法在辅助窗口保证与云端原子关闭，已安全保留页面与云端标签；请先保存内容，或右键/拖回主窗口处理。",
-      };
-    }
-    return { safe: true };
-  } catch (_e) {
-    return {
-      safe: false,
-      reason: "beforeunload_check_unavailable",
-      userMessage: "当前无法检测该网页的离开拦截状态，为避免误丢未保存内容已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-    };
-  } finally {
-    if (windowObjId) {
-      void cdpBounded(win, "Runtime.releaseObject", { objectId: windowObjId }, 300).catch(() => {});
-    }
-  }
+  win._localOnly = true;
+  win._syncedAt = 0;
+  applyBounds();
+  broadcastConvState(targetConv, closedSharedTab ? { closedSharedTab } : undefined);
 }
 
+/**
+ * Unified aux-window tab close (`×` button on Layer-2 webpage tabs & Layer-1 conv tabs).
+ *
+ * Strictly matches main window's actual production close semantics (`CobrowserPane.jsx`
+ * `deleteSharedTabs` / `closeOne` / `tab.close` + `destroyWindow`):
+ *  - Ordinary webpages, pages containing iframes, pages currently loading, pages with
+ *    CDP unavailable, and pages with harmless or non-modal listeners close directly
+ *    without aux-only pre-check blocks or extra confirmation modals.
+ *  - `shared_tabs_v2` (single-device and multi-device) calls `POST /api/cobrowser/shared_tabs/delete_batch`
+ *    directly on `×`, matching `CobrowserPane.jsx`'s `onClose={() => void deleteSharedTabs([shared], ...)}`.
+ *  - Published default tabs & synced legacy v1 tabs call `POST /api/cobrowser/windows/close`
+ *    (tolerating 403 as already removed and honoring `action === "unshared"`).
+ *  - Unpublished local default tabs & local-only/standalone tabs close locally without server POST.
+ *  - Server failures (500 / network error / timeout / malformed non-JSON / `ok: false`) NEVER
+ *    destroy the live `WebContentsView` and keep the page visibly mounted with honest error reporting.
+ *  - N2 mid-flight drag/reclaim protection: checks `hostAuxId` BOTH before mutating POST (zero POST
+ *    if moved during preflight GET) AND after POST completes (never destroys a transferred page;
+ *    runs N1 `preserveRescuedLocalWindowAfterServerDelete` so the reclaimed page stays visible in main).
+ */
 async function closeAuxTab(rawWid, ownerConversationId = "") {
   const wid = normalizeObjectId(rawWid);
   const win = getWindow(wid);
@@ -1183,116 +1097,54 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
   if (win._auxCloseInFlight) {
     return { ok: false, blocked: true, reason: "close_in_progress", userMessage: "该标签页正在关闭中。" };
   }
-  if (win.pendingDialog || win.pendingShowDocument || (lastWebAuthnWaiting?.windowId && lastWebAuthnWaiting.windowId === wid)) {
-    return {
-      ok: false,
-      blocked: true,
-      reason: "pending_confirmation",
-      userMessage: "该页面仍有待处理的弹窗或权限确认，请先处理后再关闭。",
-    };
-  }
 
   win._auxCloseInFlight = true;
+  const entryAuxId = (() => {
+    try { return String(auxHostBridge?.getHostAuxId?.(wid) || ""); } catch (_e) { return ""; }
+  })();
+
   try {
     const targetConv = groupKeyOf(ownerConversationId || win.ownerConversationId);
     const wc = win.view && win.view.webContents;
-    const { closeWebContentsSafely } = require("./cobrowserMemoryRelease");
 
     const hasSharedIdentity = Boolean(win.sharedTabId);
     const isPublishedNewtab = Boolean(isNewtabId(wid) && !pendingNewtabPublications.has(wid) && win._syncedAt);
-    const isSyncedLegacy = Boolean(!hasSharedIdentity && !isNewtabId(wid) && !win._localOnly && targetConv !== GLOBAL_GROUP && win._syncedAt && syncEnabled());
-    const needsServerClose = Boolean(hasSharedIdentity || isPublishedNewtab || isSyncedLegacy);
+    const isSyncedLegacy = Boolean(
+      !hasSharedIdentity &&
+      !isNewtabId(wid) &&
+      !win._localOnly &&
+      targetConv !== GLOBAL_GROUP &&
+      win._syncedAt &&
+      syncEnabled(),
+    );
 
-    // Case 1: Purely local tab (no irreversible server record to desync).
-    // Let Chromium natively evaluate beforeunload across top frame and all iframes.
-    if (!needsServerClose) {
-      if (wc && !wc.isDestroyed()) {
-        const closed = await closeWebContentsSafely(wc, 2500);
-        if (!closed && !wc.isDestroyed()) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "beforeunload_prevented",
-            userMessage: "该网页阻止了关闭（可能存在未保存的内容），已安全保留页面。",
-          };
+    const checkStillHostedInSameAux = () => {
+      if (getWindow(wid) !== win) return false;
+      if (!isAuxHosted(wid)) return false;
+      if (entryAuxId) {
+        try {
+          const curAuxId = String(auxHostBridge?.getHostAuxId?.(wid) || "");
+          if (curAuxId !== entryAuxId) return false;
+        } catch (_e) {
+          return false;
         }
       }
-      if (isNewtabId(wid)) {
-        const pending = pendingNewtabPublications.get(wid);
-        if (pending) pending.cancelled = true;
-      }
-      if (win._sharedClaimTimer) {
-        clearTimeout(win._sharedClaimTimer);
-        win._sharedClaimTimer = null;
-      }
-      if (win._backgroundClaimTimer) {
-        clearTimeout(win._backgroundClaimTimer);
-        win._backgroundClaimTimer = null;
-      }
-      const conv = convs.get(targetConv);
-      if (conv) {
-        const wasActive = conv.activeWindowId === wid;
-        const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
-        conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-        if (wasActive) {
-          conv.activeWindowId = nextActive;
-          if (!nextActive) conv._presentationSource = "user";
-        }
-        if (conv.agentWindowId === wid) conv.agentWindowId = null;
-        touchConv(targetConv);
-      }
-      win.sharedWith.delete(targetConv);
-      if (!convsReferencingWindow(wid).length) {
-        destroyWindow(wid, { forget: !win._localOnly && !isNewtabId(wid), alreadyClosed: !wc || wc.isDestroyed() });
-      } else {
-        applyBounds();
-        markWindowDirty(wid);
-        if (auxHostBridge) {
-          try { auxHostBridge.onWindowDestroyed?.(wid, targetConv); } catch (_e) {}
-        }
-      }
-      broadcastConvState(targetConv);
-      return { ok: true, closed: true, id: wid, ownerConversationId: targetConv };
-    }
+      return true;
+    };
 
-    // Case 2: Server-backed tab (shared_tabs_v2 / published newtab / synced legacy v1).
-    // Step A: Fail closed BEFORE mutating server OR touching wc if beforeunload absence
-    //         cannot be proven across the entire frame tree (main frame + all iframes).
-    if (wc && !wc.isDestroyed()) {
-      const safety = await verifySafeForServerBackedAuxClose(win);
-      if (!safety.safe) {
-        return {
-          ok: false,
-          blocked: true,
-          reason: safety.reason || "beforeunload_check_unavailable",
-          userMessage: safety.userMessage || "无法安全确认该网页是否存在未保存内容，已安全保留页面与云端标签；可右键或拖回主窗口处理。",
-        };
-      }
-    }
-
-    // Step B: Execute authoritative server close protocol FIRST while wc stays 100% live,
-    //         so any network/500/offline failure rolls back losslessly with identical wc.id & JS state!
     let closedSharedTab = null;
     let serverUnsharedOnly = false;
-    const ensureStillHostedInAux = () => {
-      if (getWindow(wid) !== win || !isAuxHosted(wid)) {
-        return {
-          ok: false,
-          blocked: true,
-          reason: "close_cancelled_moved",
-          userMessage: "该标签页已离开此辅助窗口，已取消关闭并保留页面。",
-        };
-      }
-      return null;
-    };
+    let serverMutated = false;
+    let shouldForgetLegacy = false;
 
     if (hasSharedIdentity) {
       if (!syncEnabled() || !selfExecutorId) {
+        applyBounds();
         return {
           ok: false,
           blocked: true,
           reason: "server_sync_unavailable",
-          userMessage: "当前未连接服务端，无法关闭共享标签，已安全保留页面与云端标签。",
+          userMessage: "删除共享标签失败：缺少连接信息，已保留页面。",
         };
       }
       const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
@@ -1306,137 +1158,145 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
         if (!listRes.ok) {
           throw new Error(`HTTP ${listRes.status}`);
         }
-        const listData = await listRes.json().catch(() => null);
-        const rows = Array.isArray(listData?.shared_tabs) ? listData.shared_tabs : [];
-        sharedRow = rows.find((r) => r && String(r.shared_tab_id || "") === String(win.sharedTabId)) || null;
+        let listData = null;
+        try { listData = await listRes.json(); } catch (_e) { listData = null; }
+        if (!listData || typeof listData !== "object" || !Array.isArray(listData.shared_tabs)) {
+          throw new Error("invalid_server_response");
+        }
+        sharedRow = listData.shared_tabs.find((r) => r && String(r.shared_tab_id || "") === String(win.sharedTabId)) || null;
       } catch (err) {
+        applyBounds();
         return {
           ok: false,
           blocked: true,
           reason: "server_close_failed",
           error: String(err?.message || err),
-          userMessage: "关闭共享标签失败（无法连接服务器），已安全保留页面与云端标签。",
+          userMessage: "删除共享标签失败（网络或服务器未接受请求），已保留页面。",
         };
       }
 
-      const movedAbort = ensureStillHostedInAux();
-      if (movedAbort) return movedAbort;
+      // N2 check #1: if tab was dragged/reclaimed during preflight GET, abort with zero server POST.
+      if (!checkStillHostedInSameAux()) {
+        applyBounds();
+        return {
+          ok: false,
+          blocked: true,
+          serverMutated: false,
+          reason: "close_cancelled_moved",
+          userMessage: "该标签页已离开此辅助窗口，已取消关闭并保留页面。",
+        };
+      }
 
       if (!sharedRow) {
+        // Already deleted on server (e.g. concurrent close on another device).
         closedSharedTab = {
           sharedTabId: String(win.sharedTabId),
           generation: Number(win.sharedGeneration || 0),
           mode: "deleted",
         };
+        serverMutated = true;
       } else {
         const effectiveGen = Number(sharedRow.generation || win.sharedGeneration || 0);
-        const instances = Array.isArray(sharedRow.instances) ? sharedRow.instances : [];
-        const otherDeviceInstances = instances.filter(
-          (inst) => inst && inst.device_id && String(inst.device_id) !== String(selfExecutorId),
-        );
-        if (otherDeviceInstances.length > 0) {
-          const prevLocalClosedGen = locallyClosedSharedTabs.get(win.sharedTabId);
-          locallyClosedSharedTabs.set(win.sharedTabId, effectiveGen);
+        try {
+          const delRes = await businessFetch(`${base}/api/cobrowser/shared_tabs/delete_batch`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              conversation_id: targetConv,
+              targets: [{ shared_tab_id: win.sharedTabId, generation: effectiveGen }],
+            }),
+            signal: AbortSignal.timeout(5000),
+          });
+          let delData = null;
+          let validJson = false;
           try {
-            const closeRes = await businessFetch(`${base}/api/cobrowser/shared_tabs/instances/close`, {
-              method: "POST",
-              headers,
-              body: JSON.stringify({
-                shared_tab_id: win.sharedTabId,
-                generation: effectiveGen,
-                device_id: selfExecutorId,
-              }),
-              signal: AbortSignal.timeout(5000),
-            });
-            const closeData = await closeRes.json().catch(() => null);
-            if (!closeRes.ok || closeData?.ok === false) {
-              throw new Error(String(closeData?.detail || closeData?.error || `HTTP ${closeRes.status}`));
-            }
-            closedSharedTab = {
-              sharedTabId: String(win.sharedTabId),
-              generation: effectiveGen,
-              mode: "local_closed",
-            };
-          } catch (err) {
-            if (prevLocalClosedGen === undefined) locallyClosedSharedTabs.delete(win.sharedTabId);
-            else locallyClosedSharedTabs.set(win.sharedTabId, prevLocalClosedGen);
-            return {
-              ok: false,
-              blocked: true,
-              reason: "server_close_failed",
-              error: String(err?.message || err),
-              userMessage: "关闭本机共享标签实例失败（服务器未接受），已安全保留页面与云端标签。",
-            };
+            delData = await delRes.json();
+            validJson = delData !== null && typeof delData === "object";
+          } catch (_e) {
+            validJson = false;
           }
-        } else {
-          try {
-            const delRes = await businessFetch(`${base}/api/cobrowser/shared_tabs/delete_batch`, {
-              method: "POST",
-              headers,
-              body: JSON.stringify({
-                conversation_id: targetConv,
-                targets: [{ shared_tab_id: win.sharedTabId, generation: effectiveGen }],
-              }),
-              signal: AbortSignal.timeout(5000),
-            });
-            const delData = await delRes.json().catch(() => null);
-            if (!delRes.ok || delData?.ok === false) {
-              throw new Error(String(delData?.detail || delData?.error || `HTTP ${delRes.status}`));
-            }
-            const convObj = convs.get(targetConv);
-            if (convObj && delData?.shared_selection && typeof delData.shared_selection === "object") {
-              convObj._sharedSelection = delData.shared_selection;
-            }
-            closedSharedTab = {
-              sharedTabId: String(win.sharedTabId),
-              generation: effectiveGen,
-              mode: "deleted",
-            };
-          } catch (err) {
-            return {
-              ok: false,
-              blocked: true,
-              reason: "server_close_failed",
-              error: String(err?.message || err),
-              userMessage: "关闭共享标签失败（服务器未接受），已安全保留页面与云端标签。",
-            };
+          if (!delRes.ok || !validJson || delData.ok === false) {
+            throw new Error(String(delData?.detail || delData?.error || (!delRes.ok ? `HTTP ${delRes.status}` : "invalid_server_response")));
           }
+          const convObj = convs.get(targetConv);
+          if (convObj && delData.shared_selection && typeof delData.shared_selection === "object") {
+            convObj._sharedSelection = delData.shared_selection;
+          }
+          closedSharedTab = {
+            sharedTabId: String(win.sharedTabId),
+            generation: effectiveGen,
+            mode: "deleted",
+          };
+          serverMutated = true;
+        } catch (err) {
+          applyBounds();
+          return {
+            ok: false,
+            blocked: true,
+            reason: "server_close_failed",
+            error: String(err?.message || err),
+            userMessage: "删除共享标签失败（网络或服务器未接受请求），已保留页面。",
+          };
         }
       }
-    } else if (isPublishedNewtab) {
-      if (!syncEnabled()) {
-        return {
-          ok: false,
-          blocked: true,
-          reason: "server_sync_unavailable",
-          userMessage: "无法连接默认页的服务端记录，已安全保留页面。",
-        };
-      }
-      const movedAbort = ensureStillHostedInAux();
-      if (movedAbort) return movedAbort;
-      try {
-        const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
-        const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
-          body: JSON.stringify({ conversation_id: targetConv, window_id: wid }),
-          signal: AbortSignal.timeout(5000),
-        });
-        if (res.status !== 403 && !res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+    } else if (isNewtabId(wid)) {
+      const pending = pendingNewtabPublications.get(wid);
+      if (pending || !win._syncedAt) {
+        if (pending) pending.cancelled = true;
+      } else {
+        if (!syncEnabled()) {
+          applyBounds();
+          return {
+            ok: false,
+            blocked: true,
+            reason: "server_sync_unavailable",
+            userMessage: "无法连接默认页的服务端记录，已保留页面。",
+          };
         }
-      } catch (err) {
-        return {
-          ok: false,
-          blocked: true,
-          reason: "server_close_failed",
-          error: String(err?.message || err),
-          userMessage: "关闭默认页失败（服务器未接受），已安全保留页面。",
-        };
+        if (!checkStillHostedInSameAux()) {
+          applyBounds();
+          return {
+            ok: false,
+            blocked: true,
+            serverMutated: false,
+            reason: "close_cancelled_moved",
+            userMessage: "该标签页已离开此辅助窗口，已取消关闭并保留页面。",
+          };
+        }
+        try {
+          const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
+          const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+            body: JSON.stringify({ conversation_id: targetConv, window_id: wid }),
+            signal: AbortSignal.timeout(5000),
+          });
+          if (res.status !== 403 && !res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          serverMutated = true;
+        } catch (err) {
+          applyBounds();
+          return {
+            ok: false,
+            blocked: true,
+            reason: "server_close_failed",
+            error: String(err?.message || err),
+            userMessage: "关闭默认页失败（网络或服务器未接受请求），已保留页面。",
+          };
+        }
       }
     } else if (isSyncedLegacy) {
-      const movedAbort = ensureStillHostedInAux();
-      if (movedAbort) return movedAbort;
+      if (!checkStillHostedInSameAux()) {
+        applyBounds();
+        return {
+          ok: false,
+          blocked: true,
+          serverMutated: false,
+          reason: "close_cancelled_moved",
+          userMessage: "该标签页已离开此辅助窗口，已取消关闭并保留页面。",
+        };
+      }
       try {
         const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
         const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
@@ -1448,19 +1308,49 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
         if (res.status !== 403 && !res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
-        const data = res.status === 403 ? null : await res.json().catch(() => null);
+        let data = null;
+        if (res.status !== 403) {
+          try { data = await res.json(); } catch (_e) { throw new Error("invalid_server_response"); }
+          if (data !== null && typeof data === "object" && data.ok === false) {
+            throw new Error(String(data.detail || data.error || "close_rejected"));
+          }
+        }
         if (String(data?.action || "") === "unshared") {
           serverUnsharedOnly = true;
         }
+        serverMutated = true;
       } catch (err) {
+        applyBounds();
         return {
           ok: false,
           blocked: true,
           reason: "server_close_failed",
           error: String(err?.message || err),
-          userMessage: "关闭标签页失败（服务器未接受），已安全保留页面。",
+          userMessage: "关闭标签页失败（网络或服务器未接受请求），已保留页面。",
         };
       }
+    } else {
+      shouldForgetLegacy = !win._localOnly && !isNewtabId(wid);
+    }
+
+    // N2 check #2: if the user dragged/reclaimed the tab out of this aux window while the
+    // server POST was in flight, NEVER destroy the transferred live WebContentsView!
+    // Apply N1 recovery so the transferred page remains visible in main window's tab bar.
+    if (!checkStillHostedInSameAux()) {
+      if (serverMutated && getWindow(wid) === win && (!wc || !wc.isDestroyed())) {
+        preserveRescuedLocalWindowAfterServerDelete(win, targetConv, closedSharedTab);
+      } else {
+        applyBounds();
+      }
+      return {
+        ok: false,
+        blocked: true,
+        serverMutated,
+        reason: "close_cancelled_moved",
+        userMessage: serverMutated
+          ? "关闭请求提交期间标签页已移出此窗口，已保留活体页面未关闭（原云端记录已同步移除）。"
+          : "该标签页已离开此辅助窗口，已取消关闭并保留页面。",
+      };
     }
 
     if (win._sharedClaimTimer) {
@@ -1470,24 +1360,6 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
     if (win._backgroundClaimTimer) {
       clearTimeout(win._backgroundClaimTimer);
       win._backgroundClaimTimer = null;
-    }
-
-    // Step C: Close live WebContentsView gracefully via waitForBeforeUnload.
-    //         CRITICAL: NEVER discard the result and NEVER force-kill wc if the page
-    //         dynamically installed a blocking beforeunload handler during HTTP flight!
-    const remainingRefs = convsReferencingWindow(wid).filter((c) => c !== targetConv);
-    if (!serverUnsharedOnly && !remainingRefs.length && wc && !wc.isDestroyed()) {
-      const closed = await closeWebContentsSafely(wc, 2500);
-      if (!closed && !wc.isDestroyed()) {
-        broadcastConvState(targetConv, closedSharedTab ? { closedSharedTab } : undefined);
-        return {
-          ok: false,
-          blocked: true,
-          serverMutated: true,
-          reason: "beforeunload_prevented_after_server_close",
-          userMessage: "网页在关闭过程中触发了离开拦截，活体页面已保留未强杀（但服务端标签记录已变更，请先保存内容或右键收回主窗口）。",
-        };
-      }
     }
 
     const conv = convs.get(targetConv);
@@ -1502,9 +1374,11 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
       if (conv.agentWindowId === wid) conv.agentWindowId = null;
       touchConv(targetConv);
     }
-    if (win) win.sharedWith.delete(targetConv);
+    win.sharedWith.delete(targetConv);
+
     if (!serverUnsharedOnly && !convsReferencingWindow(wid).length) {
-      destroyWindow(wid, { forget: false, alreadyClosed: !wc || wc.isDestroyed() });
+      // Exact same entity teardown as main window's sharedtab.reap / window.reap / tab.close.
+      destroyWindow(wid, { forget: shouldForgetLegacy });
     } else {
       applyBounds();
       if (!hasSharedIdentity) markWindowDirty(wid);

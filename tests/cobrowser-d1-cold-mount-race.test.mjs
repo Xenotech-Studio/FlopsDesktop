@@ -552,3 +552,136 @@ test("D1 companion: genuine drag-out after all data ready (main visible 1 -> 0) 
     }
   });
 });
+
+test("N1 real CobrowserPane: rescued live local tab (sharedTabId cleared & metaSyncedAt=0 after mid-flight server delete) remains visible across subsequent server polls", async () => {
+  const CobrowserPane = loadRealCobrowserPane();
+
+  await withDom(async ({ win, doc }) => {
+    let browserStateCb = null;
+    let sharedTabsList = [
+      {
+        shared_tab_id: "st-rescued",
+        title: "Rescued Page",
+        canonical_url: "https://rescued.example.com/",
+        generation: 1,
+        instances: [{ device_id: "dev-1", instance_id: "inst-rescued" }],
+      },
+    ];
+
+    const mockFetch = async (rawUrl) => {
+      const url = String(rawUrl || "");
+      if (url.includes("/shared_tabs")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ shared_tabs: sharedTabsList, shared_selection: null }),
+          text: async () => JSON.stringify({ shared_tabs: sharedTabsList }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ windows: [] }), text: async () => '{"windows":[]}' };
+    };
+    win.fetch = mockFetch;
+    globalThis.fetch = mockFetch;
+
+    win.flopsCore = {
+      getCobrowserZoom: async () => ({ zoom: 1 }),
+      auxWorkspace: {
+        getState: async () => ({ ok: true, state: { placements: {}, auxWindows: [] } }),
+        onGlobalState: () => () => {},
+        onDragState: () => () => {},
+      },
+      browser: {
+        identify: () => {},
+        attachUI: () => {},
+        detachUI: () => {},
+        setBounds: async () => ({ ok: true }),
+        setVisible: async () => ({ ok: true }),
+        onState: (cb) => { browserStateCb = cb; return () => { browserStateCb = null; }; },
+        onZoom: () => () => {},
+        onActivity: () => () => {},
+        onBookmarksChanged: () => () => {},
+        onBookmarkOpened: () => () => {},
+        onWebAuthnWaiting: () => () => {},
+        getWebAuthnWaiting: async () => ({ ok: true, waiting: null }),
+        command: async (cmd) => {
+          if (cmd === "get_state") {
+            return {
+              ok: true,
+              result: {
+                ok: true,
+                tabs: [
+                  {
+                    id: "win-rescued",
+                    sharedTabId: "st-rescued",
+                    metaSyncedAt: 0,
+                    title: "Rescued Page",
+                    url: "https://rescued.example.com/",
+                    ownerConversationId: "conv-n1",
+                  },
+                ],
+                activeId: "win-rescued",
+              },
+            };
+          }
+          if (cmd === "bookmarks.list") return { ok: true, result: { bookmarks: [] } };
+          return { ok: true, result: {} };
+        },
+      },
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(CobrowserPane, {
+            conversationId: "conv-n1",
+            layoutMode: "cobrowser",
+            activeLayoutModes: ["cobrowser"],
+            paneActive: true,
+            hideModeSwitcher: true,
+            session: {
+              device_id: "dev-1",
+              server_base_url: "https://api.example.invalid",
+              access_token: "tok-n1",
+              user_id: "u-1",
+            },
+          }),
+        );
+        await flushMicrotasks();
+      });
+
+      // Server deletes st-rescued while live page was reclaimed back to main;
+      // N1 recovery broadcasts browser:state with sharedTabId="" and metaSyncedAt=0 alongside closedSharedTab.
+      sharedTabsList = [];
+      await act(async () => {
+        browserStateCb?.({
+          groupKey: "conv-n1",
+          tabs: [
+            {
+              id: "win-rescued",
+              sharedTabId: "",
+              metaSyncedAt: 0,
+              title: "Rescued Page",
+              url: "https://rescued.example.com/",
+              ownerConversationId: "conv-n1",
+            },
+          ],
+          activeId: "win-rescued",
+          closedSharedTab: { sharedTabId: "st-rescued", generation: 1, mode: "deleted" },
+        });
+        await flushMicrotasks();
+      });
+
+      // The dead shared chip is gone, AND the rescued live local tab MUST remain visibly rendered!
+      assert.equal(doc.querySelector('[data-cobrowser-tab="st-rescued"]'), null, "dead shared chip removed");
+      assert.ok(
+        doc.querySelector('[data-cobrowser-tab="dev-1:win-rescued"]'),
+        "N1: rescued live local tab MUST stay visible in main CobrowserPane tab bar",
+      );
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
+});

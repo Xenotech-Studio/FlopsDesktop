@@ -2319,6 +2319,7 @@ function createAuxWorkspaceManager() {
     if (typeof deps?.browserView?.closeAuxTab === "function") {
       const closeRes = await deps.browserView.closeAuxTab(existing.itemId, existing.ownerConversationId);
       if (!closeRes || !closeRes.ok) {
+        deps?.browserView?.applyBounds?.();
         return closeRes || { ok: false, blocked: true, reason: "close_failed", userMessage: "关闭网页失败，已安全保留页面。" };
       }
       // Ensure placement is cleaned up even if mock closeAuxTab did not invoke onWindowDestroyed.
