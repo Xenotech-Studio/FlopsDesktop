@@ -320,7 +320,22 @@ const passwordTabSurface = {
   corners: null,
   targetWindowId: null,
 };
-function emitOpenManagementTab({ conversationId, kind, subpage = "", origin = "", targetWindowId = null }) {
+const pendingManagementOpens = new Map(); // requestId -> { resolve, timer }
+
+function settlePendingManagementOpen(requestId, result) {
+  const id = String(requestId || "").trim();
+  if (!id) return false;
+  const entry = pendingManagementOpens.get(id);
+  if (!entry) return false;
+  pendingManagementOpens.delete(id);
+  if (entry.timer) clearTimeout(entry.timer);
+  try {
+    entry.resolve(result && typeof result === "object" ? result : { ok: Boolean(result) });
+  } catch (_e) {}
+  return true;
+}
+
+function emitOpenManagementTab({ conversationId, kind, subpage = "", origin = "", targetWindowId = null, requestId = "" }) {
   const rawKind = String(kind || "").trim().toLowerCase();
   const normalizedKind = LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? "settings" : rawKind;
   if (normalizedKind !== "passwords" && normalizedKind !== "settings") return false;
@@ -336,8 +351,40 @@ function emitOpenManagementTab({ conversationId, kind, subpage = "", origin = ""
     ...(normalizedKind === "settings" ? { subpage: normalizedSubpage } : {}),
     origin: normalizedKind === "settings" && normalizedSubpage === "data" ? String(origin || "") : "",
     targetWindowId: normalizedKind === "passwords" ? (targetWindowId || null) : null,
+    ...(requestId ? { requestId: String(requestId) } : {}),
   });
   return true;
+}
+
+function emitOpenManagementTabWithAck({ conversationId, kind, subpage = "", origin = "", targetWindowId = null, timeoutMs = 2500 } = {}) {
+  const requestId = crypto.randomUUID();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingManagementOpens.delete(requestId);
+      resolve({
+        ok: false,
+        error: "main_unresponsive",
+        userMessage: "主窗口未能响应管理页请求，请切回主窗口重试。",
+      });
+    }, Math.max(500, Number(timeoutMs) || 2500));
+    timer.unref?.();
+    pendingManagementOpens.set(requestId, { resolve, timer });
+    const sent = emitOpenManagementTab({
+      conversationId,
+      kind,
+      subpage,
+      origin,
+      targetWindowId,
+      requestId,
+    });
+    if (!sent) {
+      settlePendingManagementOpen(requestId, {
+        ok: false,
+        error: "main_window_unavailable",
+        userMessage: "主窗口当前不可用，无法打开管理页。",
+      });
+    }
+  });
 }
 let passwordManager = null;
 let passkeyManager = null;
@@ -999,10 +1046,35 @@ function isAuxHosted(wid) {
     return false;
   }
 }
+async function detectBeforeUnloadListener(win) {
+  const wc = win?.view?.webContents;
+  if (!wc || wc.isDestroyed()) return false;
+  try {
+    await ensureDebugger(win);
+    if (!wc.debugger?.isAttached?.()) return null;
+    const runtime = await cdpBounded(win, "Runtime.evaluate", {
+      expression: "({ hasBeforeUnload: typeof window.onbeforeunload === 'function' })",
+      returnByValue: true,
+    }, 800);
+    if (runtime?.result?.value?.hasBeforeUnload === true) return true;
+    const windowObj = await cdpBounded(win, "Runtime.evaluate", { expression: "window" }, 800);
+    const objectId = windowObj?.result?.objectId;
+    if (!objectId) return null;
+    const listeners = await cdpBounded(win, "DOMDebugger.getEventListeners", { objectId }, 800);
+    if (listeners?.__error || listeners?.__timeout || !Array.isArray(listeners?.listeners)) return null;
+    return listeners.listeners.some((l) => l?.type === "beforeunload");
+  } catch (_e) {
+    return null;
+  }
+}
+
 async function closeAuxTab(rawWid, ownerConversationId = "") {
   const wid = normalizeObjectId(rawWid);
   const win = getWindow(wid);
   if (!win) return { ok: false, blocked: true, reason: "window_not_found", userMessage: "未找到待关闭的标签页。" };
+  if (win._auxCloseInFlight) {
+    return { ok: false, blocked: true, reason: "close_in_progress", userMessage: "该标签页正在关闭中。" };
+  }
   if (win.pendingDialog || win.pendingShowDocument || (lastWebAuthnWaiting?.windowId && lastWebAuthnWaiting.windowId === wid)) {
     return {
       ok: false,
@@ -1011,45 +1083,269 @@ async function closeAuxTab(rawWid, ownerConversationId = "") {
       userMessage: "该页面仍有待处理的弹窗或权限确认，请先处理后再关闭。",
     };
   }
-  const targetConv = groupKeyOf(ownerConversationId || win.ownerConversationId);
-  const wc = win.view && win.view.webContents;
-  if (wc && !wc.isDestroyed()) {
+
+  win._auxCloseInFlight = true;
+  try {
+    const targetConv = groupKeyOf(ownerConversationId || win.ownerConversationId);
+    const wc = win.view && win.view.webContents;
     const { closeWebContentsSafely } = require("./cobrowserMemoryRelease");
-    const closed = await closeWebContentsSafely(wc, 2500);
-    if (!closed && !wc.isDestroyed()) {
-      return {
-        ok: false,
-        blocked: true,
-        reason: "beforeunload_prevented",
-        userMessage: "该网页阻止了关闭（可能存在未保存的内容），已安全保留页面。",
-      };
+
+    // 1) Non-destructively check whether the page has a beforeunload handler.
+    //    - If present (or unknown for purely local pages): run closeWebContentsSafely FIRST
+    //      so beforeunload can block before any server mutation happens.
+    //    - If absent: run the authoritative server close protocol FIRST so a server/network
+    //      failure rolls back losslessly with the live WebContentsView intact!
+    const hasSharedIdentity = Boolean(win.sharedTabId);
+    const isPublishedNewtab = Boolean(isNewtabId(wid) && !pendingNewtabPublications.has(wid) && win._syncedAt);
+    const isSyncedLegacy = Boolean(!hasSharedIdentity && !isNewtabId(wid) && !win._localOnly && targetConv !== GLOBAL_GROUP && win._syncedAt && syncEnabled());
+    const needsServerClose = Boolean(hasSharedIdentity || isPublishedNewtab || isSyncedLegacy);
+
+    const hasBeforeUnload = wc && !wc.isDestroyed() ? await detectBeforeUnloadListener(win) : false;
+    let wcAlreadyClosed = !wc || wc.isDestroyed();
+
+    if (!wcAlreadyClosed && (hasBeforeUnload === true || (!needsServerClose && hasBeforeUnload !== false))) {
+      const closed = await closeWebContentsSafely(wc, 2500);
+      if (!closed && !wc.isDestroyed()) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "beforeunload_prevented",
+          userMessage: "该网页阻止了关闭（可能存在未保存的内容），已安全保留页面。",
+        };
+      }
+      wcAlreadyClosed = true;
     }
-  }
-  // WebContents closed cleanly (or was already destroyed): detach from conversation & clean up records.
-  const conv = convs.get(targetConv);
-  if (conv) {
-    const wasActive = conv.activeWindowId === wid;
-    const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
-    conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-    if (wasActive) {
-      conv.activeWindowId = nextActive;
-      if (!nextActive) conv._presentationSource = "user";
+
+    // 2) Execute the exact main-window close protocol so closed tabs NEVER resurrect on poll/re-sync,
+    //    and multi-device shared tabs or shared-across-conversations tabs NEVER destroy other devices/conversations.
+    let closedSharedTab = null;
+    let serverUnsharedOnly = false;
+    let shouldForgetLegacy = false;
+
+    if (hasSharedIdentity) {
+      if (!syncEnabled() || !selfExecutorId) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "server_sync_unavailable",
+          userMessage: "当前未连接服务端，无法关闭共享标签，已安全保留页面。",
+        };
+      }
+      const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
+      const headers = { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` };
+      let sharedRow = null;
+      try {
+        const listRes = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(targetConv)}`, {
+          headers: { Authorization: headers.Authorization },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!listRes.ok) {
+          throw new Error(`HTTP ${listRes.status}`);
+        }
+        const listData = await listRes.json().catch(() => null);
+        const rows = Array.isArray(listData?.shared_tabs) ? listData.shared_tabs : [];
+        sharedRow = rows.find((r) => r && String(r.shared_tab_id || "") === String(win.sharedTabId)) || null;
+      } catch (err) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "server_close_failed",
+          error: String(err?.message || err),
+          userMessage: "关闭共享标签失败（无法连接服务器），已安全保留页面。",
+        };
+      }
+
+      if (!sharedRow) {
+        closedSharedTab = {
+          sharedTabId: String(win.sharedTabId),
+          generation: Number(win.sharedGeneration || 0),
+          mode: "deleted",
+        };
+      } else {
+        const effectiveGen = Number(sharedRow.generation || win.sharedGeneration || 0);
+        const instances = Array.isArray(sharedRow.instances) ? sharedRow.instances : [];
+        const otherDeviceInstances = instances.filter(
+          (inst) => inst && inst.device_id && String(inst.device_id) !== String(selfExecutorId),
+        );
+        if (otherDeviceInstances.length > 0) {
+          const prevLocalClosedGen = locallyClosedSharedTabs.get(win.sharedTabId);
+          locallyClosedSharedTabs.set(win.sharedTabId, effectiveGen);
+          try {
+            const closeRes = await businessFetch(`${base}/api/cobrowser/shared_tabs/instances/close`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                shared_tab_id: win.sharedTabId,
+                generation: effectiveGen,
+                device_id: selfExecutorId,
+              }),
+              signal: AbortSignal.timeout(5000),
+            });
+            const closeData = await closeRes.json().catch(() => null);
+            if (!closeRes.ok || closeData?.ok === false) {
+              throw new Error(String(closeData?.detail || closeData?.error || `HTTP ${closeRes.status}`));
+            }
+            closedSharedTab = {
+              sharedTabId: String(win.sharedTabId),
+              generation: effectiveGen,
+              mode: "local_closed",
+            };
+          } catch (err) {
+            if (prevLocalClosedGen === undefined) locallyClosedSharedTabs.delete(win.sharedTabId);
+            else locallyClosedSharedTabs.set(win.sharedTabId, prevLocalClosedGen);
+            return {
+              ok: false,
+              blocked: true,
+              reason: "server_close_failed",
+              error: String(err?.message || err),
+              userMessage: "关闭本机共享标签实例失败（服务器未接受），已安全保留页面。",
+            };
+          }
+        } else {
+          try {
+            const delRes = await businessFetch(`${base}/api/cobrowser/shared_tabs/delete_batch`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                conversation_id: targetConv,
+                targets: [{ shared_tab_id: win.sharedTabId, generation: effectiveGen }],
+              }),
+              signal: AbortSignal.timeout(5000),
+            });
+            const delData = await delRes.json().catch(() => null);
+            if (!delRes.ok || delData?.ok === false) {
+              throw new Error(String(delData?.detail || delData?.error || `HTTP ${delRes.status}`));
+            }
+            const convObj = convs.get(targetConv);
+            if (convObj && delData?.shared_selection && typeof delData.shared_selection === "object") {
+              convObj._sharedSelection = delData.shared_selection;
+            }
+            closedSharedTab = {
+              sharedTabId: String(win.sharedTabId),
+              generation: effectiveGen,
+              mode: "deleted",
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              blocked: true,
+              reason: "server_close_failed",
+              error: String(err?.message || err),
+              userMessage: "关闭共享标签失败（服务器未接受），已安全保留页面。",
+            };
+          }
+        }
+      }
+    } else if (isNewtabId(wid)) {
+      const pending = pendingNewtabPublications.get(wid);
+      if (pending || !win._syncedAt) {
+        if (pending) pending.cancelled = true;
+      } else {
+        if (!syncEnabled()) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "server_sync_unavailable",
+            userMessage: "无法连接默认页的服务端记录，已安全保留页面。",
+          };
+        }
+        try {
+          const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
+          const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+            body: JSON.stringify({ conversation_id: targetConv, window_id: wid }),
+            signal: AbortSignal.timeout(5000),
+          });
+          if (res.status !== 403 && !res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "server_close_failed",
+            error: String(err?.message || err),
+            userMessage: "关闭默认页失败（服务器未接受），已安全保留页面。",
+          };
+        }
+      }
+    } else if (isSyncedLegacy) {
+      try {
+        const base = String(serverSync.baseUrl || "").replace(/\/+$/, "");
+        const res = await businessFetch(`${base}/api/cobrowser/windows/close`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+          body: JSON.stringify({ conversation_id: targetConv, window_id: globalWindowId(wid) }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.status !== 403 && !res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = res.status === 403 ? null : await res.json().catch(() => null);
+        if (String(data?.action || "") === "unshared") {
+          serverUnsharedOnly = true;
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "server_close_failed",
+          error: String(err?.message || err),
+          userMessage: "关闭标签页失败（服务器未接受），已安全保留页面。",
+        };
+      }
+    } else {
+      shouldForgetLegacy = true;
     }
-    if (conv.agentWindowId === wid) conv.agentWindowId = null;
-    touchConv(targetConv);
-  }
-  if (win) win.sharedWith.delete(targetConv);
-  if (!convsReferencingWindow(wid).length) {
-    destroyWindow(wid, { forget: true, alreadyClosed: true });
-  } else {
-    applyBounds();
-    markWindowDirty(wid);
-    if (auxHostBridge) {
-      try { auxHostBridge.onWindowDestroyed?.(wid, targetConv); } catch (_e) {}
+
+    if (win._sharedClaimTimer) {
+      clearTimeout(win._sharedClaimTimer);
+      win._sharedClaimTimer = null;
     }
+    if (win._backgroundClaimTimer) {
+      clearTimeout(win._backgroundClaimTimer);
+      win._backgroundClaimTimer = null;
+    }
+
+    // 3) Detach from conversation & destroy local WebContentsView (unless still referenced by another conversation).
+    const conv = convs.get(targetConv);
+    if (conv) {
+      const wasActive = conv.activeWindowId === wid;
+      const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
+      conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+      if (wasActive) {
+        conv.activeWindowId = nextActive;
+        if (!nextActive) conv._presentationSource = "user";
+      }
+      if (conv.agentWindowId === wid) conv.agentWindowId = null;
+      touchConv(targetConv);
+    }
+    if (win) win.sharedWith.delete(targetConv);
+    const remainingRefs = convsReferencingWindow(wid);
+    if (!serverUnsharedOnly && !remainingRefs.length) {
+      if (!wcAlreadyClosed && wc && !wc.isDestroyed()) {
+        await closeWebContentsSafely(wc, 1500);
+      }
+      destroyWindow(wid, { forget: shouldForgetLegacy, alreadyClosed: !wc || wc.isDestroyed() });
+    } else {
+      applyBounds();
+      if (!hasSharedIdentity) markWindowDirty(wid);
+      if (auxHostBridge) {
+        try { auxHostBridge.onWindowDestroyed?.(wid, targetConv); } catch (_e) {}
+      }
+    }
+    broadcastConvState(targetConv, closedSharedTab ? { closedSharedTab } : undefined);
+    return {
+      ok: true,
+      closed: true,
+      id: wid,
+      ownerConversationId: targetConv,
+      ...(closedSharedTab ? { sharedCloseMode: closedSharedTab.mode, sharedTabId: closedSharedTab.sharedTabId } : {}),
+    };
+  } finally {
+    if (win) win._auxCloseInFlight = false;
   }
-  broadcastConvState(targetConv);
-  return { ok: true, closed: true, id: wid, ownerConversationId: targetConv };
 }
 
 function getAuxWindowSummary(rawWid) {
@@ -5500,7 +5796,7 @@ function convWindowsPayload(conv) {
 }
 
 /** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / agent 瞬时态 / 视图跟随开关）。 */
-function broadcastConvState(gkey) {
+function broadcastConvState(gkey, extra = null) {
   if (chromeView.visible && chromeView.gkey === gkey && ["proxy", "proxyFailures"].includes(chromeView.mode)) {
     applyBounds();
     sendChromePresent();
@@ -5515,6 +5811,7 @@ function broadcastConvState(gkey) {
       controlHolder: conv.controlHolder,
       followAgent: !!conv.followAgent,
       ...convWindowsPayload(conv),
+      ...(extra && typeof extra === "object" ? extra : {}),
     });
     recordPresentation(gkey, 'state-broadcast');
   } catch (_e) {}
@@ -6423,10 +6720,13 @@ function buildPageContextMenu(win, params) {
   return Menu.buildFromTemplate(t);
 }
 
-function browserPagePreferences() {
+function browserPagePreferences(initialZoomFactor = null) {
   const ses = session.fromPartition(BROWSER_PARTITION);
   registerDialogPreload(ses);
   registerAppRegionPreload(ses);
+  const startZoom = Number.isFinite(Number(initialZoomFactor)) && Number(initialZoomFactor) > 0
+    ? settings.normalizeCobrowserZoom(initialZoomFactor)
+    : cobrowserZoom;
   return {
     preload: path.join(__dirname, "..", "bridge", "cobrowserWebApiPreload.js"),
     contextIsolation: true,
@@ -6438,8 +6738,8 @@ function browserPagePreferences() {
     additionalArguments: ["--flops-cobrowser", DIALOG_FLAG],
     // 全机共用一个持久化分区：登录一次，这台机器上所有对话的窗口都认。
     partition: BROWSER_PARTITION,
-    // 新建窗口首帧即带用户当前缩放，避免 isolated 模式下首次加载先 100% 再跳回用户缩放。
-    zoomFactor: cobrowserZoom,
+    // 新建窗口首帧即带目标宿主缩放，避免 isolated 模式下首次加载先 100% 或主窗比例再跳回辅窗缩放。
+    zoomFactor: startZoom,
   };
 }
 
@@ -6460,7 +6760,7 @@ function popupNavigationOptions({ referrer, postBody }) {
 }
 
 function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false, allowWithoutMain = false,
-  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = "", instanceId = "", iconScopeRevoked = false }) {
+  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = "", instanceId = "", iconScopeRevoked = false, initialZoomFactor = null }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin && !allowWithoutMain) throw new Error("main window not available");
@@ -6472,7 +6772,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   if (guest != null && !isLiveWebContents(guest)) throw new Error("invalid popup WebContents");
   const view = new WebContentsView({
     ...(guest ? { webContents: guest } : {}),
-    webPreferences: { ...popupOptions?.webPreferences, ...browserPagePreferences() },
+    webPreferences: { ...popupOptions?.webPreferences, ...browserPagePreferences(initialZoomFactor) },
   });
   // Native newtab uses the cover's theme color; ordinary transparent documents
   // keep the browser's white default rather than getting black text on dark gray.
@@ -7724,12 +8024,12 @@ function publishLocalNewtab(win) {
   void run();
 }
 
-async function createDefaultSession(ownerConvId, localFirst = false, insertAfter = '') {
+async function createDefaultSession(ownerConvId, localFirst = false, insertAfter = '', initialZoomFactor = null) {
   // No conversation means no shared tab-object (e.g. standalone bridge probes).
-  if (ownerConvId === GLOBAL_GROUP) return createWindow({ ownerConvId, url: "about:blank", passive: false });
+  if (ownerConvId === GLOBAL_GROUP) return createWindow({ ownerConvId, url: "about:blank", passive: false, initialZoomFactor });
   if (localFirst) {
     const win = createWindow({ ownerConvId, url: HOME_URL, passive: false,
-      id: `newtab-${crypto.randomBytes(8).toString('hex')}` });
+      id: `newtab-${crypto.randomBytes(8).toString('hex')}`, initialZoomFactor });
     win._syncedAt = 0;
     if (insertAfter) win._insertion = { anchor: insertAfter, before: false, sequence: ++tabInsertionSequence };
     publishLocalNewtab(win);
@@ -7818,7 +8118,7 @@ async function restoreSession(id, info, conversationId) {
 }
 
 function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls,
-  sharedTabId = '', sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = '', instanceId = '', localOnly = false } = {}) {
+  sharedTabId = '', sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = '', instanceId = '', localOnly = false, initialZoomFactor = null } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -7831,7 +8131,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
     rememberRestoreInfo(objId, info);
     if (alive) { repairBlankSession(alive, info); return alive; }
     const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId,
-      sharedTabId, sharedGeneration, sharedCanonicalRevision, sharedCanonicalUrl, instanceId });
+      sharedTabId, sharedGeneration, sharedCanonicalRevision, sharedCanonicalUrl, instanceId, initialZoomFactor });
     win.title = info.title; win._faviconEventUrls = info.faviconUrls || []; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
     win._iconScopeEpoch = info.faviconUrls?.length && getIconAccountScope() !== 'signed-out' ? getIconAccountScopeEpoch() : 0;
     win._faviconPageUrl = info.url;
@@ -7840,7 +8140,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
   // legacy id（早期的进程内自增 win-N）：不可复用作 object 身份，分配一个新的。
   // 这里**不做任何服务端清理** —— legacy 记录由一次性脚本
   // backend/scripts/purge_legacy_cobrowser.py 统一清掉，代码里不留常驻清理机制。
-  return createWindow({ ownerConvId, url, passive, localOnly });
+  return createWindow({ ownerConvId, url, passive, localOnly, initialZoomFactor });
 }
 
 /** 把窗口挂进某对话（owner 或 share）；asShare=false 由调用语义决定（owner 打开 vs 引用）。
@@ -11912,6 +12212,15 @@ async function runCommand(command, a, gkey, ctx) {
     }
 
     // 窗口（= 标签）
+    case "management.openAck": {
+      const settled = settlePendingManagementOpen(a.requestId, {
+        ok: a.ok !== false,
+        error: a.error || a.reason || "",
+        reason: a.reason || a.error || "",
+        userMessage: a.userMessage || "",
+      });
+      return { ok: true, settled };
+    }
     case "tab.list":
       return { ok: true, ...convWindowsPayload(conv) };
     case "tab.reorder": {
@@ -11935,10 +12244,13 @@ async function runCommand(command, a, gkey, ctx) {
       // Explicit new-tab commands append by default. Only a caller supplying a
       // real opener anchor requests adjacency; selection alone is not provenance.
       const insertAfter = !a.windowId ? (a.insertAfter || '') : '';
+      const initialZoomFactor = Number.isFinite(Number(a.initialZoomFactor)) && Number(a.initialZoomFactor) > 0
+        ? settings.normalizeCobrowserZoom(a.initialZoomFactor)
+        : null;
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
-        ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user', insertAfter)
+        ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user', insertAfter, initialZoomFactor)
         : a.windowId ? await restoreSession(a.windowId, { ownerConvId, url: a.url, title: a.title, faviconUrls: a.faviconUrls }, gkey)
-        : ensureSession(a.windowId, { ownerConvId, url: a.url, localOnly: a.localOnly === true && ctx.origin === 'user' });
+        : ensureSession(a.windowId, { ownerConvId, url: a.url, localOnly: a.localOnly === true && ctx.origin === 'user', initialZoomFactor });
       if (!win) return { ok: false, error: 'Window closed during restoration' };
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
@@ -13084,6 +13396,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "sharedtab.reap_many" ||
     command === "sharedtab.adopt" ||
     command === "sharedtab.manage" ||
+    command === "management.openAck" ||
     command === "env.identify";
 
   if (origin !== "agent" || isControlOrMeta) {
@@ -13499,9 +13812,9 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle('cobrowserChrome:openPortForward', event => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
     const fromAux = Boolean(chromeView.hostAuxId);
-    const mw = getMainWindow();
-    mw?.webContents.send('core:ports:open');
+    getMainWindow()?.webContents.send('core:ports:open');
     hideChromeView('port-forward');
+    const mw = getMainWindow();
     if (fromAux && mw && !mw.isDestroyed()) {
       try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
     }
@@ -13701,7 +14014,7 @@ function registerIpcHandlers(ipcMain) {
     }
     return { ok: true };
   });
-  ipcMain.handle('cobrowserChrome:openTab', (event, payload) => {
+  ipcMain.handle('cobrowserChrome:openTab', async (event, payload) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
     const rawKind = String(payload?.kind || '').trim().toLowerCase();
     const kind = LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? 'settings' : rawKind;
@@ -13715,15 +14028,25 @@ function registerIpcHandlers(ipcMain) {
     const activeWin = chromeTargetWindow();
     const origin = kind === 'settings' && subpage === 'data' ? (dataOrigin(payload?.origin || '') || '') : '';
     const targetWindowId = kind === 'passwords' ? (activeWin?.id || null) : null;
-    hideChromeView('open-management-tab');
-    const ok = emitOpenManagementTab({ conversationId: gkey, kind, subpage, origin, targetWindowId });
-    if (ok && fromAux) {
+    if (!fromAux) {
+      hideChromeView('open-management-tab');
+      const ok = emitOpenManagementTab({ conversationId: gkey, kind, subpage, origin, targetWindowId });
+      return { ok };
+    }
+    const res = await emitOpenManagementTabWithAck({ conversationId: gkey, kind, subpage, origin, targetWindowId });
+    if (res?.ok) {
+      hideChromeView('open-management-tab');
       const mw = getMainWindow();
       if (mw && !mw.isDestroyed()) {
         try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
       }
+      return { ok: true };
     }
-    return { ok };
+    return {
+      ok: false,
+      error: res?.error || res?.reason || 'open_failed',
+      userMessage: res?.userMessage || '主窗口当前无法打开该管理页，请切回主窗口重试。',
+    };
   });
   ipcMain.handle('cobrowserManagement:passwordSurface', (event, payload = {}) => {
     if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
@@ -14075,30 +14398,39 @@ module.exports = {
   hideAuxChromeIfHosted,
   getPublicProxyState: (wid) => cobrowserProxy.publicState(wid),
   listBookmarks: () => bookmarkManager.list(),
-  openManagementTabFromAux: ({ conversationId, kind, subpage = "", origin = "", targetWindowId = null } = {}) => {
+  openManagementTabFromAux: async ({ conversationId, kind, subpage = "", origin = "", targetWindowId = null } = {}) => {
     const rawKind = String(kind || "").trim().toLowerCase();
     const resolvedKind = LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? "settings" : rawKind;
-    if (resolvedKind !== "passwords" && resolvedKind !== "settings") return { ok: false, error: "unsupported" };
+    if (resolvedKind !== "passwords" && resolvedKind !== "settings") {
+      return { ok: false, error: "unsupported", userMessage: "不支持打开该类型的管理页。" };
+    }
     const resolvedSubpage = resolvedKind === "settings"
       ? (LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? rawKind : String(subpage || "").trim().toLowerCase())
       : "";
-    if (resolvedKind === "settings" && !INTERNAL_SETTINGS_SUBPAGES.has(resolvedSubpage)) return { ok: false, error: "unsupported" };
+    if (resolvedKind === "settings" && !INTERNAL_SETTINGS_SUBPAGES.has(resolvedSubpage)) {
+      return { ok: false, error: "unsupported", userMessage: "不支持打开该子管理页。" };
+    }
     const gkey = groupKeyOf(conversationId);
     const resolvedOrigin = resolvedKind === "settings" && resolvedSubpage === "data" ? (dataOrigin(origin || "") || "") : "";
-    const ok = emitOpenManagementTab({
+    const res = await emitOpenManagementTabWithAck({
       conversationId: gkey,
       kind: resolvedKind,
       subpage: resolvedSubpage,
       origin: resolvedOrigin,
       targetWindowId: resolvedKind === "passwords" ? (targetWindowId || null) : null,
     });
-    if (ok) {
+    if (res?.ok) {
       const mw = getMainWindow();
       if (mw && !mw.isDestroyed()) {
         try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
       }
+      return { ok: true };
     }
-    return { ok };
+    return {
+      ok: false,
+      error: res?.error || res?.reason || "open_failed",
+      userMessage: res?.userMessage || "主窗口当前无法打开该管理页，请切回主窗口重试。",
+    };
   },
   getAuxWindowSummary,
   isWindowAuxEligible,

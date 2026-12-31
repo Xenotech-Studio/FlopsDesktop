@@ -13,6 +13,7 @@ import {
   serializeClientRect,
 } from "../lib/cobrowserPointerTabDrag.mjs";
 import { ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
+import { describeAuxIpcError, isMissingIpcHandlerError } from "../lib/auxIpcError.mjs";
 import "./AuxWorkspaceWindowRoot.css";
 
 function getInitialQueryParams() {
@@ -95,14 +96,28 @@ export default function AuxWorkspaceWindowRoot() {
       ...(hasRefs
         ? {
             externalReferenceAction: (payload) =>
-              Promise.resolve().then(() => aux.externalReferenceAction(payload)).catch(() => null),
+              Promise.resolve()
+                .then(() => aux.externalReferenceAction(payload))
+                .catch((err) => {
+                  if (!isMissingIpcHandlerError(err)) {
+                    console.error("[aux] externalReferenceAction error:", err);
+                  }
+                  return { ok: false, error: err?.message || "external_reference_failed" };
+                }),
             onExternalReferences: (cb) => aux.onExternalReferences(cb),
           }
         : {}),
       ...(hasWaits
         ? {
             externalWaitAction: (payload) =>
-              Promise.resolve().then(() => aux.externalWaitAction(payload)).catch(() => null),
+              Promise.resolve()
+                .then(() => aux.externalWaitAction(payload))
+                .catch((err) => {
+                  if (!isMissingIpcHandlerError(err)) {
+                    console.error("[aux] externalWaitAction error:", err);
+                  }
+                  return { ok: false, error: err?.message || "external_wait_failed" };
+                }),
             onExternalWaits: (cb) => aux.onExternalWaits(cb),
           }
         : {}),
@@ -174,12 +189,54 @@ export default function AuxWorkspaceWindowRoot() {
     }, 3600);
   }, []);
 
-  const handleOpenPortForward = useCallback(() => {
+  const reportAuxIpcError = useCallback(
+    (tag, err, { fallbackMessage, oldMainMessage = "", notify = true, channelPrefix = "aux:" } = {}) => {
+      const info = describeAuxIpcError(err, { fallbackMessage, oldMainMessage, channelPrefix });
+      if (!info.isOldMain) {
+        console.error(`[aux] ${tag} error:`, err);
+      }
+      if (notify && info.message) {
+        showNavNotice(info.message);
+      }
+      return info;
+    },
+    [showNavNotice],
+  );
+
+  const handleOpenPortForward = useCallback(async () => {
     if (!aux?.openPortForward) return;
-    void Promise.resolve().then(() => aux.openPortForward()).catch(() => {
-      showNavNotice("当前运行的主进程版本较旧，重启应用后即可打开端口转发");
-    });
-  }, [aux, showNavNotice]);
+    try {
+      const res = await aux.openPortForward();
+      if (res && res.ok === false) {
+        console.error("[aux] openPortForward failed:", res);
+        showNavNotice(res.userMessage || (res.error ? `打开端口转发失败：${res.error}` : "打开端口转发失败"));
+      }
+    } catch (err) {
+      reportAuxIpcError("openPortForward", err, {
+        fallbackMessage: "打开端口转发失败",
+        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可打开端口转发",
+      });
+    }
+  }, [aux, showNavNotice, reportAuxIpcError]);
+
+  const handleOpenManagementTab = useCallback(
+    async (payload, label = "管理页") => {
+      if (!aux?.openManagementTab) return;
+      try {
+        const res = await aux.openManagementTab(payload);
+        if (res && res.ok === false) {
+          console.error("[aux] openManagementTab failed:", res);
+          showNavNotice(res.userMessage || (res.error ? `打开${label}失败：${res.error}` : `无法打开${label}`));
+        }
+      } catch (err) {
+        reportAuxIpcError("openManagementTab", err, {
+          fallbackMessage: `打开${label}失败`,
+          oldMainMessage: `当前运行的主进程版本较旧，重启应用后即可打开${label}`,
+        });
+      }
+    },
+    [aux, showNavNotice, reportAuxIpcError],
+  );
 
   // Theme sync with main window (drives html[data-theme="dark"] rules in app.css/theme-desktop.css)
   useEffect(() => {
@@ -282,24 +339,44 @@ export default function AuxWorkspaceWindowRoot() {
       try { tabEl.addEventListener("transitionend", finish); } catch (_e) {}
       h.timer = setTimeout(() => finish(null), durationMs + 70);
     });
-    void aux.ready?.().then((res) => {
-      if (alive && res?.ok && res.state) {
-        setAuxState(res.state);
-      }
-    }).catch(() => {});
-    void aux.listBookmarks?.().then((res) => {
-      if (alive && Array.isArray(res?.bookmarks)) setBookmarks(res.bookmarks);
-    }).catch(() => {});
-    void aux.getProxyState?.().then((res) => {
-      if (alive && res?.state && typeof res.state === "object") setProxyState(res.state);
-    }).catch(() => {});
-    void aux.getZoom?.().then((res) => {
-      const z = Number(res?.zoom);
-      if (alive && Number.isFinite(z) && z > 0) {
-        auxZoomRef.current = z;
-        setAuxZoom(z);
-      }
-    }).catch(() => {});
+    void Promise.resolve()
+      .then(() => aux.ready?.())
+      .then((res) => {
+        if (alive && res?.ok && res.state) {
+          setAuxState(res.state);
+        }
+      })
+      .catch((err) => {
+        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] ready error:", err);
+      });
+    void Promise.resolve()
+      .then(() => aux.listBookmarks?.())
+      .then((res) => {
+        if (alive && Array.isArray(res?.bookmarks)) setBookmarks(res.bookmarks);
+      })
+      .catch((err) => {
+        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] listBookmarks error:", err);
+      });
+    void Promise.resolve()
+      .then(() => aux.getProxyState?.())
+      .then((res) => {
+        if (alive && res?.state && typeof res.state === "object") setProxyState(res.state);
+      })
+      .catch((err) => {
+        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] getProxyState error:", err);
+      });
+    void Promise.resolve()
+      .then(() => aux.getZoom?.())
+      .then((res) => {
+        const z = Number(res?.zoom);
+        if (alive && Number.isFinite(z) && z > 0) {
+          auxZoomRef.current = z;
+          setAuxZoom(z);
+        }
+      })
+      .catch((err) => {
+        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] getZoom error:", err);
+      });
     return () => {
       alive = false;
       offState?.();
@@ -528,22 +605,46 @@ export default function AuxWorkspaceWindowRoot() {
       !tabContextMenu,
     );
     if (!hasNativePage) {
-      void Promise.resolve().then(() => aux.setViewportBounds?.(null)).catch(() => {});
+      void Promise.resolve()
+        .then(() => aux.setViewportBounds?.(null))
+        .then((res) => {
+          if (res && res.ok === false && res.error && res.error !== "not_found") {
+            console.error("[aux] setViewportBounds(null) failed:", res);
+          }
+        })
+        .catch((err) => {
+          if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] setViewportBounds(null) error:", err);
+        });
       return;
     }
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      void Promise.resolve().then(() => aux.setViewportBounds?.(null)).catch(() => {});
+      void Promise.resolve()
+        .then(() => aux.setViewportBounds?.(null))
+        .catch((err) => {
+          if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] setViewportBounds(empty) error:", err);
+        });
       return;
     }
-    void Promise.resolve().then(() => aux.setViewportBounds?.({
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
-    })).catch(() => {});
+    void Promise.resolve()
+      .then(() =>
+        aux.setViewportBounds?.({
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        }),
+      )
+      .then((res) => {
+        if (res && res.ok === false && res.error && res.error !== "not_found") {
+          console.error("[aux] setViewportBounds failed:", res);
+        }
+      })
+      .catch((err) => {
+        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] setViewportBounds error:", err);
+      });
   }, [aux, auxState, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, tabContextMenu, addressBarHidden]);
 
   useLayoutEffect(() => {
@@ -644,17 +745,26 @@ export default function AuxWorkspaceWindowRoot() {
   const handleBrowserAction = useCallback(
     async (action, args = {}) => {
       if (!aux || !activeItem) return null;
-      const res = await aux.browserAction(activeItem.itemId, action, args);
-      if (res && !res.ok && res.error) {
-        const msg =
-          res.error === "disallowed_protocol" || res.error === "internal_management_url_disallowed"
-            ? "出于安全限制，辅助窗口地址栏仅允许访问 http/https 网页或搜索词。"
-            : `操作失败：${res.error}`;
-        showNavNotice(msg);
+      try {
+        const res = await aux.browserAction(activeItem.itemId, action, args);
+        if (res && !res.ok && res.error) {
+          console.error(`[aux] browserAction(${action}) failed:`, res);
+          const msg =
+            res.error === "disallowed_protocol" || res.error === "internal_management_url_disallowed"
+              ? "出于安全限制，辅助窗口地址栏仅允许访问 http/https 网页或搜索词。"
+              : `操作失败：${res.error}`;
+          showNavNotice(msg);
+        }
+        return res;
+      } catch (err) {
+        reportAuxIpcError(`browserAction(${action})`, err, {
+          fallbackMessage: "页面操作失败",
+          oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可执行此操作",
+        });
+        return { ok: false, error: err?.message || "browser_action_error" };
       }
-      return res;
     },
-    [aux, activeItem, showNavNotice],
+    [aux, activeItem, showNavNotice, reportAuxIpcError],
   );
 
   const handleReload = useCallback(
@@ -697,15 +807,19 @@ export default function AuxWorkspaceWindowRoot() {
     setCreatingTab(true);
     try {
       const res = await aux.newTab();
-      if (res && res.ok === false && res.error) {
-        showNavNotice(`新建标签页失败：${res.error}`);
+      if (res && res.ok === false) {
+        console.error("[aux] newTab failed:", res);
+        showNavNotice(res.userMessage || (res.error ? `新建标签页失败：${res.error}` : "新建标签页失败"));
       }
-    } catch (_e) {
-      showNavNotice("新建标签页失败，请重试");
+    } catch (err) {
+      reportAuxIpcError("newTab", err, {
+        fallbackMessage: "新建标签页失败",
+        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可在辅助窗口新建标签页",
+      });
     } finally {
       setCreatingTab(false);
     }
-  }, [aux, creatingTab, showNavNotice]);
+  }, [aux, creatingTab, showNavNotice, reportAuxIpcError]);
 
   const computeChromeToggleViewport = useCallback((btnRef) => {
     const vp = viewportRef.current;
@@ -738,12 +852,22 @@ export default function AuxWorkspaceWindowRoot() {
           ...(anchorX != null ? { anchorX } : {}),
           ...(page ? { page } : {}),
         });
+        if (res && res.ok === false) {
+          setChromeMenuOpen(false);
+          console.error(`[aux] toggleChrome(${mode}) failed:`, res);
+          showNavNotice(res.userMessage || (res.error ? `打开菜单失败：${res.error}` : "无法打开菜单"));
+          return;
+        }
         setChromeMenuOpen(Boolean(res?.visible));
-      } catch (_e) {
+      } catch (err) {
         setChromeMenuOpen(false);
+        reportAuxIpcError(`toggleChrome(${mode})`, err, {
+          fallbackMessage: "打开菜单失败",
+          oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可使用该菜单",
+        });
       }
     },
-    [aux, computeChromeToggleViewport],
+    [aux, computeChromeToggleViewport, showNavNotice, reportAuxIpcError],
   );
 
   const applyAuxZoom = useCallback(
@@ -752,15 +876,28 @@ export default function AuxWorkspaceWindowRoot() {
       const z = normalizeZoom(next);
       auxZoomRef.current = z;
       setAuxZoom(z);
-      void aux.setZoom(z).then((res) => {
-        const applied = Number(res?.zoom);
-        if (Number.isFinite(applied) && applied > 0) {
-          auxZoomRef.current = applied;
-          setAuxZoom(applied);
-        }
-      }).catch(() => {});
+      void Promise.resolve()
+        .then(() => aux.setZoom(z))
+        .then((res) => {
+          if (res && res.ok === false) {
+            console.error("[aux] setZoom failed:", res);
+            showNavNotice(res.userMessage || (res.error ? `调整显示比例失败：${res.error}` : "调整显示比例失败"));
+            return;
+          }
+          const applied = Number(res?.zoom);
+          if (Number.isFinite(applied) && applied > 0) {
+            auxZoomRef.current = applied;
+            setAuxZoom(applied);
+          }
+        })
+        .catch((err) => {
+          reportAuxIpcError("setZoom", err, {
+            fallbackMessage: "调整显示比例失败",
+            oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可调整显示比例",
+          });
+        });
     },
-    [aux],
+    [aux, showNavNotice, reportAuxIpcError],
   );
 
   // Dismiss right-click tab context menu on outside pointer/click, Escape, blur, or conversation/tab switch.
@@ -798,12 +935,23 @@ export default function AuxWorkspaceWindowRoot() {
       if (!aux || !itemKey) return;
       try {
         const res = await aux.closeItem?.(itemKey);
-        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-      } catch (_e) {
-        showNavNotice("当前运行的主进程版本较旧，重启应用后即可关闭标签页");
+        if (res?.blocked) {
+          if (res.reason && res.reason !== "beforeunload_prevented" && res.reason !== "pending_confirmation") {
+            console.error("[aux] closeItem blocked:", res);
+          }
+          showNavNotice(res.userMessage || (res.error ? `关闭标签页失败：${res.error}` : "未能关闭标签页，已安全保留页面。"));
+        } else if (res && res.ok === false) {
+          console.error("[aux] closeItem failed:", res);
+          showNavNotice(res.userMessage || (res.error ? `关闭标签页失败：${res.error}` : "关闭标签页失败，已安全保留页面。"));
+        }
+      } catch (err) {
+        reportAuxIpcError("closeItem", err, {
+          fallbackMessage: "关闭标签页失败",
+          oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可关闭标签页",
+        });
       }
     },
-    [aux, showNavNotice],
+    [aux, showNavNotice, reportAuxIpcError],
   );
 
   const handleCloseConversationTabs = useCallback(
@@ -811,12 +959,21 @@ export default function AuxWorkspaceWindowRoot() {
       if (!aux || !conversationId) return;
       try {
         const res = await aux.closeConversation?.(conversationId);
-        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-      } catch (_e) {
-        showNavNotice("当前运行的主进程版本较旧，重启应用后即可关闭该对话标签");
+        if (res?.blocked) {
+          console.warn("[aux] closeConversation partially/fully blocked:", res);
+          showNavNotice(res.userMessage || (res.error ? `关闭该对话标签失败：${res.error}` : "部分页面未能关闭，已安全保留。"));
+        } else if (res && res.ok === false) {
+          console.error("[aux] closeConversation failed:", res);
+          showNavNotice(res.userMessage || (res.error ? `关闭该对话标签失败：${res.error}` : "关闭该对话标签失败，已安全保留页面。"));
+        }
+      } catch (err) {
+        reportAuxIpcError("closeConversation", err, {
+          fallbackMessage: "关闭该对话标签失败",
+          oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可关闭该对话标签",
+        });
       }
     },
-    [aux, showNavNotice],
+    [aux, showNavNotice, reportAuxIpcError],
   );
 
   // Clicking anywhere in the aux shell outside toolbar buttons dismisses the open chrome menu.
@@ -827,7 +984,18 @@ export default function AuxWorkspaceWindowRoot() {
       if (proxyBtnRef.current?.contains(ev.target)) return;
       if (bookmarkBtnRef.current?.contains(ev.target)) return;
       if (bookmarkListBtnRef.current?.contains(ev.target)) return;
-      void Promise.resolve().then(() => aux?.dismissChrome?.()).catch(() => {});
+      void Promise.resolve()
+        .then(() => aux?.dismissChrome?.())
+        .then((res) => {
+          if (res && res.ok === false && res.error) {
+            console.error("[aux] dismissChrome failed:", res);
+          }
+        })
+        .catch((err) => {
+          if (!isMissingIpcHandlerError(err, "aux:")) {
+            console.error("[aux] dismissChrome error:", err);
+          }
+        });
       setChromeMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
@@ -1012,9 +1180,22 @@ export default function AuxWorkspaceWindowRoot() {
                 onClick={() => {
                   const cid = tabContextMenu.conversationId;
                   setTabContextMenu(null);
-                  void aux?.reclaimConversation?.(cid, true).then((res) => {
-                    if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-                  });
+                  void Promise.resolve()
+                    .then(() => aux?.reclaimConversation?.(cid, true))
+                    .then((res) => {
+                      if (res?.blocked) {
+                        showNavNotice(res.userMessage || "未能收回该对话页面");
+                      } else if (res && res.ok === false) {
+                        console.error("[aux] reclaimConversation failed:", res);
+                        showNavNotice(res.userMessage || (res.error ? `收回失败：${res.error}` : "未能收回该对话页面"));
+                      }
+                    })
+                    .catch((err) => {
+                      reportAuxIpcError("reclaimConversation", err, {
+                        fallbackMessage: "收回该对话页面失败",
+                        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可收回该对话页面",
+                      });
+                    });
                 }}
               >
                 <ArrowDownToLine size={12} className="cobrowser-tab-ctx-dropdown__icon" aria-hidden />
@@ -1045,9 +1226,22 @@ export default function AuxWorkspaceWindowRoot() {
                 onClick={() => {
                   const key = tabContextMenu.itemKey;
                   setTabContextMenu(null);
-                  void aux?.reclaimItem?.(key, true).then((res) => {
-                    if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-                  });
+                  void Promise.resolve()
+                    .then(() => aux?.reclaimItem?.(key, true))
+                    .then((res) => {
+                      if (res?.blocked) {
+                        showNavNotice(res.userMessage || "未能收回该页面");
+                      } else if (res && res.ok === false) {
+                        console.error("[aux] reclaimItem failed:", res);
+                        showNavNotice(res.userMessage || (res.error ? `收回失败：${res.error}` : "未能收回该页面"));
+                      }
+                    })
+                    .catch((err) => {
+                      reportAuxIpcError("reclaimItem", err, {
+                        fallbackMessage: "收回页面失败",
+                        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可收回页面",
+                      });
+                    });
                 }}
               >
                 <ArrowDownToLine size={12} className="cobrowser-tab-ctx-dropdown__icon" aria-hidden />
@@ -1347,9 +1541,22 @@ export default function AuxWorkspaceWindowRoot() {
                 className="cobrowser-control-btn aux-reclaim-btn"
                 title="将当前页面无损收回主窗口（不关闭页面、不改变对话归属）"
                 onClick={() =>
-                  void aux?.reclaimItem?.(activeItem.itemKey, true).then((res) => {
-                    if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-                  })
+                  void Promise.resolve()
+                    .then(() => aux?.reclaimItem?.(activeItem.itemKey, true))
+                    .then((res) => {
+                      if (res?.blocked) {
+                        showNavNotice(res.userMessage || "未能收回该页面");
+                      } else if (res && res.ok === false) {
+                        console.error("[aux] reclaimItem failed:", res);
+                        showNavNotice(res.userMessage || (res.error ? `收回失败：${res.error}` : "未能收回该页面"));
+                      }
+                    })
+                    .catch((err) => {
+                      reportAuxIpcError("reclaimItem", err, {
+                        fallbackMessage: "收回页面失败",
+                        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可收回页面",
+                      });
+                    })
                 }
               >
                 <ArrowDownToLine size={13} strokeWidth={2.2} aria-hidden />
@@ -1418,11 +1625,7 @@ export default function AuxWorkspaceWindowRoot() {
                 proxyOn={proxyOn}
                 onProxyClick={() => void toggleAuxChromeMode("proxy", proxyBtnRef)}
                 passwordsDisabled={!aux?.openManagementTab}
-                onPasswordsClick={() =>
-                  void Promise.resolve().then(() => aux?.openManagementTab?.({ kind: "passwords" })).catch(() => {
-                    showNavNotice("当前运行的主进程版本较旧，重启应用后即可打开密码管理");
-                  })
-                }
+                onPasswordsClick={() => void handleOpenManagementTab({ kind: "passwords" }, "密码管理")}
                 bookmarkListBtnRef={bookmarkListBtnRef}
                 onBookmarkListClick={() => void toggleAuxChromeMode("bookmarks", bookmarkListBtnRef)}
                 moreBtnRef={moreBtnRef}

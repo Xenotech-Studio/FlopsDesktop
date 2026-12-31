@@ -291,109 +291,113 @@ test("D1 cold-mount race: auxWorkspace.getState + sharedTabs resolving BEFORE lo
     };
 
     const root = createRoot(doc.getElementById("root"));
-    await act(async () => {
-      root.render(
-        React.createElement(CobrowserPane, {
-          conversationId: "conv-d1",
-          layoutMode: "cobrowser",
-          activeLayoutModes: ["cobrowser", "cocoder"],
-          paneActive: true,
-          hideModeSwitcher: true,
-          onLocalCollapseEmpty: (info) => collapseCalls.push(info),
-          onMinimizePane: () => minimizeCalls.push(true),
-          session: {
-            device_id: "dev-1",
-            server_base_url: "https://api.example.invalid",
-            access_token: "tok-d1",
-            user_id: "u-1",
-          },
-        }),
-      );
-    });
-
-    // Step 1: auxWorkspace.getState resolves FIRST (win-shared-1 is already hosted in aux-1)
-    await act(async () => {
-      auxStateDef.resolve({
-        ok: true,
-        state: {
-          placements: {
-            "cobrowser:win-shared-1": {
-              kind: "cobrowser",
-              itemId: "win-shared-1",
-              itemKey: "cobrowser:win-shared-1",
-              ownerConversationId: "conv-d1",
-              hostWindowId: "aux-1",
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(CobrowserPane, {
+            conversationId: "conv-d1",
+            layoutMode: "cobrowser",
+            activeLayoutModes: ["cobrowser", "cocoder"],
+            paneActive: true,
+            hideModeSwitcher: true,
+            onLocalCollapseEmpty: (info) => collapseCalls.push(info),
+            onMinimizePane: () => minimizeCalls.push(true),
+            session: {
+              device_id: "dev-1",
+              server_base_url: "https://api.example.invalid",
+              access_token: "tok-d1",
+              user_id: "u-1",
             },
-          },
-          auxWindows: [{ auxWindowId: "aux-1" }],
-        },
+          }),
+        );
       });
-      await flushMicrotasks();
-    });
 
-    // Step 2: remote sharedTabs + serverWindows resolve SECOND while local browser.get_state is STILL pending!
-    await act(async () => {
-      sharedTabsDef.resolve({
-        shared_tabs: [
-          {
-            shared_tab_id: "st-1",
-            title: "Detached Shared Page",
-            canonical_url: "https://detached.example.com/",
-            generation: 1,
-            instances: [{ device_id: "dev-1", window_id: "win-shared-1" }],
-          },
-        ],
-        shared_selection: { shared_tab_id: "st-1", revision: 1 },
-      });
-      serverWindowsDef.resolve({ windows: [] });
-      await flushMicrotasks();
-    });
-
-    // Confirm the exact D1 transient state occurred: st-1 was transiently unfiltered while local get_state was pending
-    assert.ok(
-      doc.querySelector('[data-cobrowser-tab="st-1"]'),
-      "D1 precondition: st-1 is transiently visible before local browser.get_state maps win-shared-1 -> st-1",
-    );
-    assert.equal(collapseCalls.length, 0, "must not collapse before local browser.get_state resolves");
-    assert.equal(minimizeCalls.length, 0);
-
-    // Step 3: local browser.get_state finally resolves with the live local window linked to st-1
-    await act(async () => {
-      localGetStateDef.resolve({
-        ok: true,
-        result: {
+      // Step 1: auxWorkspace.getState resolves FIRST (win-shared-1 is already hosted in aux-1)
+      await act(async () => {
+        auxStateDef.resolve({
           ok: true,
-          tabs: [
+          state: {
+            placements: {
+              "cobrowser:win-shared-1": {
+                kind: "cobrowser",
+                itemId: "win-shared-1",
+                itemKey: "cobrowser:win-shared-1",
+                ownerConversationId: "conv-d1",
+                hostWindowId: "aux-1",
+              },
+            },
+            auxWindows: [{ auxWindowId: "aux-1" }],
+          },
+        });
+        await flushMicrotasks();
+      });
+
+      // Step 2: remote sharedTabs + serverWindows resolve SECOND while local browser.get_state is STILL pending!
+      // Use real server shared_tabs shape (instance_id + device_id without local Electron window_id)
+      // to exercise the true cold-mount race before local browser.get_state maps win-shared-1 -> st-1.
+      await act(async () => {
+        sharedTabsDef.resolve({
+          shared_tabs: [
             {
-              id: "win-shared-1",
-              sharedTabId: "st-1",
+              shared_tab_id: "st-1",
               title: "Detached Shared Page",
-              url: "https://detached.example.com/",
-              ownerConversationId: "conv-d1",
+              canonical_url: "https://detached.example.com/",
+              generation: 1,
+              instances: [{ device_id: "dev-1", instance_id: "inst-1" }],
             },
           ],
-          activeId: "win-shared-1",
-        },
+          shared_selection: { shared_tab_id: "st-1", revision: 1 },
+        });
+        serverWindowsDef.resolve({ windows: [] });
+        await flushMicrotasks();
       });
-      await flushMicrotasks();
-    });
 
-    // Now st-1 is filtered out of main (hosted in aux-1), main visible count is 0
-    assert.equal(doc.querySelector('[data-cobrowser-tab="st-1"]'), null, "st-1 hidden from main after local tabs arrive");
+      // Confirm the exact D1 transient state occurred: st-1 was transiently unfiltered while local get_state was pending
+      assert.ok(
+        doc.querySelector('[data-cobrowser-tab="st-1"]'),
+        "D1 precondition: st-1 is transiently visible before local browser.get_state maps win-shared-1 -> st-1",
+      );
+      assert.equal(collapseCalls.length, 0, "must not collapse before local browser.get_state resolves");
+      assert.equal(minimizeCalls.length, 0);
 
-    // CRITICAL D1 assertion: user explicitly switched to Browser while all tabs were already in aux ->
-    // MUST stay in Browser with normal blank viewport, NOT kicked back out, and NO "已移出" placeholder!
-    assert.equal(collapseCalls.length, 0, "D1: reverse arrival order MUST NOT kick user out via onLocalCollapseEmpty");
-    assert.equal(minimizeCalls.length, 0, "D1: reverse arrival order MUST NOT minimize Browser pane");
-    assert.equal(
-      doc.body.textContent.includes("已移出"),
-      false,
-      "MUST NOT render any '已移出' placeholder text",
-    );
+      // Step 3: local browser.get_state finally resolves with the live local window linked to st-1
+      await act(async () => {
+        localGetStateDef.resolve({
+          ok: true,
+          result: {
+            ok: true,
+            tabs: [
+              {
+                id: "win-shared-1",
+                sharedTabId: "st-1",
+                title: "Detached Shared Page",
+                url: "https://detached.example.com/",
+                ownerConversationId: "conv-d1",
+              },
+            ],
+            activeId: "win-shared-1",
+          },
+        });
+        await flushMicrotasks();
+      });
 
-    await act(async () => {
-      root.unmount();
-    });
+      // Now st-1 is filtered out of main (hosted in aux-1), main visible count is 0
+      assert.equal(doc.querySelector('[data-cobrowser-tab="st-1"]'), null, "st-1 hidden from main after local tabs arrive");
+
+      // CRITICAL D1 assertion: user explicitly switched to Browser while all tabs were already in aux ->
+      // MUST stay in Browser with normal blank viewport, NOT kicked back out, and NO "已移出" placeholder!
+      assert.equal(collapseCalls.length, 0, "D1: reverse arrival order MUST NOT kick user out via onLocalCollapseEmpty");
+      assert.equal(minimizeCalls.length, 0, "D1: reverse arrival order MUST NOT minimize Browser pane");
+      assert.equal(
+        doc.body.textContent.includes("已移出"),
+        false,
+        "MUST NOT render any '已移出' placeholder text",
+      );
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+    }
   });
 });
 
@@ -500,49 +504,51 @@ test("D1 companion: genuine drag-out after all data ready (main visible 1 -> 0) 
     };
 
     const root = createRoot(doc.getElementById("root"));
-    await act(async () => {
-      root.render(
-        React.createElement(CobrowserPane, {
-          conversationId: "conv-d1-move",
-          layoutMode: "cobrowser",
-          activeLayoutModes: ["cobrowser", "cocoder"],
-          paneActive: true,
-          hideModeSwitcher: true,
-          onLocalCollapseEmpty: (info) => collapseCalls.push(info),
-          session: {
-            device_id: "dev-1",
-            server_base_url: "https://api.example.invalid",
-            access_token: "tok-d1",
-            user_id: "u-1",
-          },
-        }),
-      );
-      await flushMicrotasks();
-    });
-
-    assert.equal(collapseCalls.length, 0, "tab visible in main -> must not collapse yet");
-
-    // Now move the tab out into aux-1 -> mainVisibleTabCount transitions legitimately from 1 -> 0
-    await act(async () => {
-      auxGlobalCb?.({
-        placements: {
-          "cobrowser:win-main-1": {
-            kind: "cobrowser",
-            itemId: "win-main-1",
-            itemKey: "cobrowser:win-main-1",
-            ownerConversationId: "conv-d1-move",
-            hostWindowId: "aux-1",
-          },
-        },
-        auxWindows: [{ auxWindowId: "aux-1" }],
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(CobrowserPane, {
+            conversationId: "conv-d1-move",
+            layoutMode: "cobrowser",
+            activeLayoutModes: ["cobrowser", "cocoder"],
+            paneActive: true,
+            hideModeSwitcher: true,
+            onLocalCollapseEmpty: (info) => collapseCalls.push(info),
+            session: {
+              device_id: "dev-1",
+              server_base_url: "https://api.example.invalid",
+              access_token: "tok-d1",
+              user_id: "u-1",
+            },
+          }),
+        );
+        await flushMicrotasks();
       });
-      await flushMicrotasks();
-    });
 
-    assert.equal(collapseCalls.length, 1, "genuine drag-out of last main tab must still auto-collapse");
+      assert.equal(collapseCalls.length, 0, "tab visible in main -> must not collapse yet");
 
-    await act(async () => {
-      root.unmount();
-    });
+      // Now move the tab out into aux-1 -> mainVisibleTabCount transitions legitimately from 1 -> 0
+      await act(async () => {
+        auxGlobalCb?.({
+          placements: {
+            "cobrowser:win-main-1": {
+              kind: "cobrowser",
+              itemId: "win-main-1",
+              itemKey: "cobrowser:win-main-1",
+              ownerConversationId: "conv-d1-move",
+              hostWindowId: "aux-1",
+            },
+          },
+          auxWindows: [{ auxWindowId: "aux-1" }],
+        });
+        await flushMicrotasks();
+      });
+
+      assert.equal(collapseCalls.length, 1, "genuine drag-out of last main tab must still auto-collapse");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+    }
   });
 });

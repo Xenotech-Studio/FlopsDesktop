@@ -48,6 +48,11 @@ import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPa
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, resolveEffectivePresentation, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { decideEmptyMainPaneAfterAuxMove, filterMainVisibleCobrowserTabs, pickMainFallbackAfterAuxMove } from "./auxTabDisplayFilter.mjs";
+import {
+  hasRegisteredManagementHost,
+  hasTopLevelManagementRouter,
+  registerCobrowserManagementPane,
+} from "../lib/cobrowserManagementRouter.js";
 import { openPortForwardDialog } from "./CocoderPorts.jsx";
 import { CobrowserAddressTrailingControls, CobrowserBookmarkStarButton } from "./CobrowserAddressBarControls.jsx";
 import {
@@ -2353,19 +2358,39 @@ function OrdinaryCobrowserPane({
   }, [activeInternalTabId, managementBridge, sharedTabs, onClosePane]);
 
   useEffect(() => {
-    if (!managementBridge?.onOpenTab) return undefined;
-    return managementBridge.onOpenTab((payload) => {
-      if (!payload || !payload.kind) return;
-      const targetGroup = String(payload.conversationId || "").trim();
-      if (targetGroup && targetGroup !== myGroupKey) return;
+    const unregisterPane = registerCobrowserManagementPane(myGroupKey, (spec) => {
       openInternalTab({
-        kind: payload.kind,
-        ...(Object.prototype.hasOwnProperty.call(payload, "subpage") ? { subpage: payload.subpage || "" } : {}),
-        ...(Object.prototype.hasOwnProperty.call(payload, "origin") ? { origin: payload.origin || "" } : {}),
-        ...(payload.kind === "passwords" ? { targetWindowId: payload.targetWindowId || null } : {}),
+        kind: spec.kind,
+        ...(Object.prototype.hasOwnProperty.call(spec, "subpage") ? { subpage: spec.subpage || "" } : {}),
+        ...(Object.prototype.hasOwnProperty.call(spec, "origin") ? { origin: spec.origin || "" } : {}),
+        ...(spec.kind === "passwords" ? { targetWindowId: spec.targetWindowId || null } : {}),
       });
     });
-  }, [managementBridge, myGroupKey, openInternalTab]);
+    const offDirect =
+      managementBridge?.onOpenTab
+        ? managementBridge.onOpenTab((payload) => {
+            if (hasTopLevelManagementRouter() || hasRegisteredManagementHost(myGroupKey)) return;
+            if (!payload || !payload.kind) return;
+            const targetGroup = String(payload.conversationId || "").trim();
+            if (targetGroup && targetGroup !== myGroupKey) return;
+            openInternalTab({
+              kind: payload.kind,
+              ...(Object.prototype.hasOwnProperty.call(payload, "subpage") ? { subpage: payload.subpage || "" } : {}),
+              ...(Object.prototype.hasOwnProperty.call(payload, "origin") ? { origin: payload.origin || "" } : {}),
+              ...(payload.kind === "passwords" ? { targetWindowId: payload.targetWindowId || null } : {}),
+            });
+            if (payload.requestId) {
+              void Promise.resolve()
+                .then(() => browser?.command?.("management.openAck", { requestId: payload.requestId, ok: true }, myGroupKey))
+                .catch(() => {});
+            }
+          })
+        : null;
+    return () => {
+      offDirect?.();
+      unregisterPane?.();
+    };
+  }, [managementBridge, myGroupKey, openInternalTab, browser]);
 
   const onMoreClick = useCallback(async () => {
     if (isCross && !activeInternalTab) {
@@ -3793,13 +3818,13 @@ function OrdinaryCobrowserPane({
     if (auxCollapseVisitRef.current.key !== visitKey) {
       auxCollapseVisitRef.current = { key: visitKey, observedMainVisible: false };
     }
-    if (auxGlobalStateReady && mainVisibleTabCount > 0) {
+    if (auxGlobalStateReady && localBrowserStateReady && mainVisibleTabCount > 0) {
       auxCollapseVisitRef.current.observedMainVisible = true;
     }
     if (!allLocalTabsHiddenInAux) {
       auxCollapsedForConvRef.current = "";
     }
-  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, mainVisibleTabCount, conversationId, convEpoch]);
+  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, localBrowserStateReady, mainVisibleTabCount, conversationId, convEpoch]);
   useEffect(() => {
     if (isCross || hiddenAuxTabCount <= 0) return;
     const activeLegacyHidden = Boolean(activeId && isLocalIdAuxHidden(activeId));
@@ -3813,6 +3838,7 @@ function OrdinaryCobrowserPane({
       (selectedSharedTab && !auxHiddenSharedIds.has(String(selectedSharedTab.shared_tab_id || ""))) ||
       (mainVisibleActiveId && mainVisibleAllTabs.some((t) => t.isCurrentDevice && t.localId === mainVisibleActiveId)),
     );
+    if (activeInternalTab) return;
     if (!allLocalTabsHiddenInAux && !activeLegacyHidden && !activeSharedHidden && hasVisibleMainSelection) return;
 
     const fallback = pickMainFallbackAfterAuxMove({
@@ -4239,6 +4265,23 @@ function OrdinaryCobrowserPane({
       setActiveId(data.activeId || null, effectEpoch);
       if (data.sharedSelection && typeof data.sharedSelection === "object") {
         applyIncomingSharedSelection(data.sharedSelection, "state", effectEpoch);
+      }
+      if (data.closedSharedTab && typeof data.closedSharedTab === "object") {
+        const closedId = String(data.closedSharedTab.sharedTabId || "").trim();
+        const closedGen = Number(data.closedSharedTab.generation || 0);
+        const closedMode = String(data.closedSharedTab.mode || "");
+        if (closedId) {
+          if (closedMode === "deleted") {
+            setSharedTabs((prev) => prev.filter((row) => row?.shared_tab_id !== closedId), effectEpoch);
+            setSharedChoice((prev) => (prev?.shared_tab_id === closedId ? null : prev), effectEpoch);
+          } else if (closedMode === "local_closed" && closedGen > 0) {
+            locallyClosedSharedTabsRef.current.set(closedId, closedGen);
+            setSharedChoice((prev) => (prev?.shared_tab_id === closedId
+              ? { ...prev, instances: (prev.instances || []).filter((inst) => inst?.device_id !== localDeviceId) }
+              : prev), effectEpoch);
+          }
+          void fetchSharedTabs();
+        }
       }
       const syncError = data.tabs?.find(t => t.metaSyncError)?.metaSyncError;
       if (syncError) setCmdError(syncError);

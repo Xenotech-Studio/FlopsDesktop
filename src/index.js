@@ -56,6 +56,12 @@ import {
   handleAuxDeliverShowDocument,
   scrubComposerDraftCoordinatorMemory,
 } from "./lib/cobrowserShowDocBridge.js";
+import {
+  dispatchCobrowserManagementOpen,
+  registerTopLevelManagementRouter,
+} from "./lib/cobrowserManagementRouter.js";
+import PortForwardDialogHost from "./components/CocoderPorts.jsx";
+import { cocoderListDevices } from "./cocoder-ui-core/lib/cocoderFs.js";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
@@ -2405,6 +2411,61 @@ function App() {
     });
   }, [coreApi]);
 
+  // 4) App-level CoBrowser management-tab routing (`cobrowserManagement:open`: passwords,
+  //    settings, history, permissions, site data, proxy) so requests from auxiliary windows
+  //    work even when main window's CoBrowser was locally collapsed (last tab moved to aux)
+  //    or main window is viewing another conversation / non-chat page, without closing any
+  //    existing collaborative editors or bypassing session/blocking-overlay guards.
+  useEffect(() => {
+    const managementBridge = typeof window !== "undefined" ? window.cobrowserManagement : null;
+    if (!managementBridge || typeof managementBridge.onOpenTab !== "function") return undefined;
+    const unregisterTop = registerTopLevelManagementRouter();
+    const offOpen = managementBridge.onOpenTab((payload) => {
+      const sendAck = (result) => {
+        if (!result?.requestId) return;
+        void Promise.resolve()
+          .then(() => coreApi?.browser?.command?.("management.openAck", result, result.conversationId || payload?.conversationId || ""))
+          .catch(() => {});
+      };
+      dispatchCobrowserManagementOpen(payload, {
+        canRevealConversation: canRevealConversationForShowDoc,
+        revealConversation: (cid) => {
+          const clean = String(cid || "").trim();
+          if (!canRevealConversationForShowDoc(clean)) return false;
+          clearChatTabShowDocBlockersRef.current?.();
+          setStandaloneBrowserOpen(false);
+          setSelectedProject(null);
+          setDocsOpen(false);
+          setActiveTab("chat");
+          if (typeof openOrSelectConversationRef.current === "function") {
+            openOrSelectConversationRef.current(clean);
+          } else {
+            setConversationId(clean);
+          }
+          return true;
+        },
+        sendAck,
+      });
+    });
+    return () => {
+      offOpen?.();
+      unregisterTop?.();
+    };
+  }, [coreApi, canRevealConversationForShowDoc]);
+
+  // Fallback devices list for App-level PortForwardDialogHost (handles aux / chrome
+  // `core:ports:open` even when main window is on a non-chat page with no active panel).
+  const [fallbackPortDevices, setFallbackPortDevices] = useState([]);
+  const refreshFallbackPortDevices = useCallback(() => {
+    const s = sessionForShowDocRef.current;
+    if (!s || !s.access_token || !s.server_base_url) return;
+    void cocoderListDevices({ session: s })
+      .then((rows) => {
+        if (Array.isArray(rows)) setFallbackPortDevices(rows);
+      })
+      .catch(() => {});
+  }, []);
+
   // 主/辅窗口当前对话双向联动（接收端不抢焦点、未聚焦时不提前清未读、消费单调 seq 防乱序）。
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
@@ -4571,6 +4632,14 @@ function App() {
         session={session}
         onLogout={handleLogout}
         onVisibleChange={setEncryptionReloginVisible}
+      />
+      <PortForwardDialogHost
+        visible={true}
+        fallbackOnly={true}
+        devices={fallbackPortDevices}
+        roots={[]}
+        localDeviceId={runtimeInfo?.device?.device_id || session?.device_id || ""}
+        onBeforeOpen={refreshFallbackPortDevices}
       />
       {/* 档 B 对话访问授权 / 批量标题解密授权卡：已改真挂起 + 对话流内嵌（在 ChatConversationPanel
           消息流尾部渲染），不再挂 App 顶层全屏弹窗。 */}

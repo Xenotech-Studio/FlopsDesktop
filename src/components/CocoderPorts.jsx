@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ArrowRight, Cable, ChevronRight, Plus, RefreshCw, Square, X } from "lucide-react";
 import { backdropDismiss } from "../cocoder-ui-core/lib/backdropDismiss.js";
 import { useEscClaim } from "../cocoder-ui-core/lib/escClaim.js";
+import { isMissingIpcHandlerError } from "../lib/auxIpcError.mjs";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
 import "./CocoderPorts.css";
 
@@ -18,6 +19,9 @@ const emit = () => {
 const sameValue = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 const unsupportedOverrideBridges = new WeakSet();
+let lastLoggedStatusError = "";
+let lastLoggedRemoteError = "";
+let primaryPortForwardHostCount = 0;
 
 async function refreshState(bridgeOverride = null) {
   if (bridgeOverride && unsupportedOverrideBridges.has(bridgeOverride)) return undefined;
@@ -33,21 +37,47 @@ async function refreshState(bridgeOverride = null) {
     .then(() => bridge.status())
     .catch((err) => {
       const msg = String(err?.message || err || "");
-      if (bridgeOverride && msg.includes("No handler registered")) {
+      if (bridgeOverride && isMissingIpcHandlerError(err, "aux:")) {
         unsupportedOverrideBridges.add(bridgeOverride);
+        return { ok: false, error: "ipc_missing_handler", message: msg || "当前运行的主进程版本较旧" };
       }
-      return { ok: false, error: "ipc_error", message: msg || "当前 Core 不支持端口转发" };
+      if (msg !== lastLoggedStatusError) {
+        lastLoggedStatusError = msg;
+        console.error("[CocoderPorts] status refresh failed:", err);
+      }
+      return { ok: false, error: "ipc_error", message: msg || "读取端口转发状态失败" };
     });
   const remotePromise = typeof bridge.remoteList === "function"
-    ? Promise.resolve().then(() => bridge.remoteList()).catch(() => ({ ok: false, skipped: true }))
+    ? Promise.resolve().then(() => bridge.remoteList()).catch((err) => {
+        if (isMissingIpcHandlerError(err)) return { ok: false, skipped: true };
+        const msg = String(err?.message || err || "");
+        if (msg !== lastLoggedRemoteError) {
+          lastLoggedRemoteError = msg;
+          console.error("[CocoderPorts] remoteList refresh failed:", err);
+        }
+        return { ok: false, skipped: false, error: "ipc_error", message: msg };
+      })
     : Promise.resolve({ ok: false, skipped: true });
   refreshFlight = Promise.all([statusPromise, remotePromise]).then(([status, remote]) => {
+    if (status?.ok) {
+      lastLoggedStatusError = "";
+    } else if (status && status.error !== "ipc_missing_handler" && status.error !== "ipc_error" && status.error !== "unavailable") {
+      const errKey = String(status.message || status.error || "status_error");
+      if (errKey !== lastLoggedStatusError) {
+        lastLoggedStatusError = errKey;
+        console.error("[CocoderPorts] status returned failure:", status);
+      }
+    }
+    if (remote?.ok) {
+      lastLoggedRemoteError = "";
+    }
     const next = { status: status?.ok ? status.result : null,
       remote: remote?.ok && Array.isArray(remote.result) ? remote.result : (remote?.skipped ? snapshot.remote : []),
       remoteKnown: Boolean(remote?.skipped ? snapshot.remoteKnown : (remote?.ok && Array.isArray(remote.result))),
       message: status?.ok ? "" : (status?.message || "当前 Core 不支持端口转发"), loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
   }).catch((err) => {
+    console.error("[CocoderPorts] refreshState unexpected error:", err);
     const next = { ...snapshot, status: null, message: String(err?.message || "当前 Core 不支持端口转发"), loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
   }).finally(() => { refreshFlight = null; });
@@ -55,8 +85,10 @@ async function refreshState(bridgeOverride = null) {
 }
 
 export function openPortForwardDialog(detail = {}) {
+  const payload = detail && typeof detail === "object" ? { ...detail, _handled: false } : { _handled: false };
   const CE = (typeof window !== "undefined" && window.CustomEvent) || CustomEvent;
-  window.dispatchEvent(new CE(OPEN_EVENT, { detail }));
+  window.dispatchEvent(new CE(OPEN_EVENT, { detail: payload }));
+  return Boolean(payload._handled);
 }
 export function usePortForwardState(enabled = true, portsBridge = null) {
   const [state, setState] = useState({ ...snapshot });
@@ -114,7 +146,7 @@ const readableRemoteError = (result) => {
 };
 const listenerLabel = (value) => value === "listening" ? "正在监听" : value === "not_listening" ? "未监听" : "无法确认";
 
-export default function PortForwardDialogHost({ visible, devices = [], roots = [], localDeviceId = "" }) {
+export default function PortForwardDialogHost({ visible, devices = [], roots = [], localDeviceId = "", fallbackOnly = false, onBeforeOpen = null }) {
   const [open, setOpen] = useState(false), [showAll, setShowAll] = useState(false);
   const [initialIds, setInitialIds] = useState([]), [selected, setSelected] = useState("");
   const [adding, setAdding] = useState(false), [sourcePort, setSourcePort] = useState(""), [targetPort, setTargetPort] = useState("");
@@ -163,18 +195,33 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
     return () => tabs.removeEventListener("wheel", onTabsWheel);
   }, [open, onTabsWheel]);
   useEffect(() => {
+    if (!visible || fallbackOnly) return undefined;
+    primaryPortForwardHostCount += 1;
+    return () => {
+      primaryPortForwardHostCount = Math.max(0, primaryPortForwardHostCount - 1);
+    };
+  }, [visible, fallbackOnly]);
+  useEffect(() => {
     if (!visible) return undefined;
     const handler = (event) => {
+      if (fallbackOnly && primaryPortForwardHostCount > 0) return;
+      if (event.detail && typeof event.detail === "object") event.detail._handled = true;
+      if (typeof onBeforeOpen === "function") {
+        try { onBeforeOpen(); } catch (_e) {}
+      }
       const ids = unique(event.detail?.initialDeviceIds || []).filter((id) => id !== localDeviceId);
       setInitialIds(ids); setShowAll(Boolean(event.detail?.showAllDevices));
       setSelected(ids[0] || rootIds[0] || allDevices[0]?.id || ""); setAdding(false); setOpen(true);
     };
     window.addEventListener(OPEN_EVENT, handler); return () => window.removeEventListener(OPEN_EVENT, handler);
-  }, [visible, rootIds, localDeviceId, allDevices]);
+  }, [visible, fallbackOnly, onBeforeOpen, rootIds, localDeviceId, allDevices]);
   useEffect(() => {
     if (!visible) return undefined;
-    return api()?.onOpenRequested?.(() => openPortForwardDialog({ showAllDevices: true }));
-  }, [visible]);
+    return api()?.onOpenRequested?.(() => {
+      if (fallbackOnly && primaryPortForwardHostCount > 0) return;
+      openPortForwardDialog({ showAllDevices: true });
+    });
+  }, [visible, fallbackOnly]);
   useEffect(() => {
     if (!visible || !open) return undefined;
     const closeOnEscape = (event) => { if (event.key === "Escape") setOpen(false); };

@@ -528,16 +528,48 @@ export default function CobrowserChromeRoot() {
     [zoom, applyZoom],
   );
 
-  const openSettings = useCallback((page = "") => {
-    const subpage = typeof page === "string" ? page : "";
+  const [menuNotice, setMenuNotice] = useState("");
+  useEffect(() => {
+    if (!present) setMenuNotice("");
+  }, [present, mode]);
+
+  const openManagementTab = useCallback((kind, options = {}) => {
+    const opts = typeof options === "string" ? { origin: options } : (options || {});
+    const subpage = typeof opts.subpage === "string" ? opts.subpage : "";
+    const origin = typeof opts.origin === "string" ? opts.origin : "";
     if (bridge?.openTab) {
-      void bridge.openTab({ kind: "settings", subpage });
+      setMenuNotice("");
+      void Promise.resolve()
+        .then(() => bridge.openTab({
+          kind,
+          ...(kind === "settings" ? { subpage } : {}),
+          ...(kind === "data" || (kind === "settings" && subpage === "data") ? { origin } : {}),
+        }))
+        .then((res) => {
+          if (res && res.ok === false) {
+            setMenuNotice(res.userMessage || (res.error ? `无法打开管理页：${res.error}` : "无法打开管理页"));
+          }
+        })
+        .catch((err) => {
+          console.error("[CobrowserChromeRoot] openTab error:", err);
+          setMenuNotice(`打开管理页失败：${err?.message || "未知错误"}`);
+        });
       return;
     }
-    try {
-      bridge?.setMode?.("settings", subpage);
-    } catch (_e) {}
+    if (kind === "settings") {
+      if (subpage === "data") bridge?.setMode?.(origin ? "site" : "data");
+      else if (subpage === "history") bridge?.setMode?.("history");
+      else if (subpage === "permissions") bridge?.setMode?.("permissions");
+      else bridge?.setMode?.("settings", subpage);
+    } else if (kind === "data") bridge?.setMode?.(origin ? "site" : "data");
+    else if (kind === "history") bridge?.setMode?.("history");
+    else if (kind === "permissions") bridge?.setMode?.("permissions");
   }, [bridge]);
+
+  const openSettings = useCallback((page = "") => {
+    const subpage = typeof page === "string" ? page : "";
+    openManagementTab("settings", { subpage });
+  }, [openManagementTab]);
 
   // 代理状态（随 present 下发）：一台服务器 + 三种模式。切模式即刻生效于整条 persist:flopsbrowser
   // 分区；已打开的页面要刷新才会走新线路 —— 与 Chrome 换代理同理，所以切完顺手收起菜单。
@@ -754,27 +786,6 @@ export default function CobrowserChromeRoot() {
       return "";
     }
   }, [activePage?.url]);
-  const openManagementTab = useCallback((kind, options = {}) => {
-    const opts = typeof options === "string" ? { origin: options } : (options || {});
-    const subpage = typeof opts.subpage === "string" ? opts.subpage : "";
-    const origin = typeof opts.origin === "string" ? opts.origin : "";
-    if (bridge?.openTab) {
-      void bridge.openTab({
-        kind,
-        ...(kind === "settings" ? { subpage } : {}),
-        ...(kind === "data" || (kind === "settings" && subpage === "data") ? { origin } : {}),
-      });
-      return;
-    }
-    if (kind === "settings") {
-      if (subpage === "data") bridge?.setMode?.(origin ? "site" : "data");
-      else if (subpage === "history") bridge?.setMode?.("history");
-      else if (subpage === "permissions") bridge?.setMode?.("permissions");
-      else bridge?.setMode?.("settings", subpage);
-    } else if (kind === "data") bridge?.setMode?.(origin ? "site" : "data");
-    else if (kind === "history") bridge?.setMode?.("history");
-    else if (kind === "permissions") bridge?.setMode?.("permissions");
-  }, [bridge]);
 
   const styleTag = <style>{CSS}</style>;
 
@@ -1098,6 +1109,11 @@ export default function CobrowserChromeRoot() {
           <ShieldCheck size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
           <span className="cbchrome-item-label">网站权限</span>
         </button>
+        {menuNotice ? (
+          <div className="cbchrome-note" role="alert" style={{ color: "#b91c1c", padding: "6px 10px", fontSize: 12 }}>
+            {menuNotice}
+          </div>
+        ) : null}
       </div>
     </>
   );

@@ -55,7 +55,8 @@ test('both browser entries open the same all-device dialog and count-driven icon
 });
 
 test('remote creation and revoke use the selected device control chain', () => {
-  assert.match(ports, /deviceExport\(\{ device_id: selected, port:/);
+  assert.match(ports, /const deviceId = selected/);
+  assert.match(ports, /deviceExport\?\.\(\{ device_id: deviceId, port:/);
   assert.match(ports, /deviceStop\(\{ device_id: selected, id \}\)/);
   assert.match(ports, /deviceStatus\?\.\(\{ device_id: deviceId \}\)/);
 });

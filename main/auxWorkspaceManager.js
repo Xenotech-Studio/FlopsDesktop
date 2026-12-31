@@ -3410,9 +3410,17 @@ function createAuxWorkspaceManager() {
         return { ok: false, error: "unavailable" };
       }
       try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-new-tab"); } catch (_e) {}
+      const hostRec = hostWindows.get(auxId);
+      const hostZoom = hostRec && Number.isFinite(Number(hostRec.zoomFactor)) && Number(hostRec.zoomFactor) > 0
+        ? Number(hostRec.zoomFactor)
+        : null;
       const created = await deps.browserView.execCommand(
         "tab.new",
-        { url: "flops://newtab", localFirst: true },
+        {
+          url: "flops://newtab",
+          localFirst: true,
+          ...(hostZoom != null ? { initialZoomFactor: hostZoom } : {}),
+        },
         { origin: "user", conversationId: targetConvId },
       );
       if (!created || !created.ok || !created.id) {
@@ -3514,25 +3522,27 @@ function createAuxWorkspaceManager() {
       }
       const mw = ensureMainWindowAvailable();
       if (!mw || mw.isDestroyed() || mw.webContents?.isDestroyed?.()) {
-        return { ok: false, error: "main_window_unavailable" };
+        return { ok: false, error: "main_window_unavailable", userMessage: "主窗口当前不可用，无法打开端口转发。" };
       }
       try {
         mw.webContents.send("core:ports:open");
         if (mw.isMinimized?.()) mw.restore();
         mw.show?.();
         mw.focus?.();
-      } catch (_e) {}
+      } catch (err) {
+        return { ok: false, error: String(err?.message || "open_failed"), userMessage: "无法在主窗口打开端口转发。" };
+      }
       return { ok: true };
     });
 
-    ipcMain.handle("aux:open-management-tab", (event, payload) => {
+    ipcMain.handle("aux:open-management-tab", async (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
       const snap = state.getAuxWindowSnapshot(auxId);
       const activeItem = (snap?.items || []).find((i) => i.itemKey === snap.activeItemKey) || snap?.items?.[0] || null;
       const conversationId = String(snap?.displayedConversationId || activeItem?.ownerConversationId || "").trim();
       if (typeof deps?.browserView?.openManagementTabFromAux !== "function") {
-        return { ok: false, error: "unavailable" };
+        return { ok: false, error: "unavailable", userMessage: "当前环境不支持在主窗口打开管理页。" };
       }
       try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-open-management-tab"); } catch (_e) {}
       return deps.browserView.openManagementTabFromAux({

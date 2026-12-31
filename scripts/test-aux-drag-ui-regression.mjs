@@ -466,6 +466,7 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
 
   const ptrDragMod = await import("../src/lib/cobrowserPointerTabDrag.mjs");
   const zoomMod = await import("../src/lib/cobrowserZoom.mjs");
+  const auxIpcErrorMod = await import("../src/lib/auxIpcError.mjs");
   const tabDragSessionMod = { exports: {} };
   new Function("require", "module", "exports", compileCjs("src/flops-chat-ui/tabDragSession.js"))(
     (id) => require(id),
@@ -491,6 +492,7 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
       if (id.endsWith("cobrowserShowDocBridge.js")) return auxBridgeMod.exports;
       if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragMod;
       if (id.endsWith("cobrowserZoom.mjs")) return zoomMod;
+      if (id.endsWith("auxIpcError.mjs")) return auxIpcErrorMod;
       if (id.endsWith("tabDragSession.js")) return tabDragSessionMod.exports;
       if (id.endsWith(".css")) return {};
       return require(id);
@@ -5805,6 +5807,7 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
   );
   const ptrDragModB1 = await import("../src/lib/cobrowserPointerTabDrag.mjs");
   const zoomModB1 = await import("../src/lib/cobrowserZoom.mjs");
+  const auxIpcErrorModB1 = await import("../src/lib/auxIpcError.mjs");
   const tabDragSessionModB1 = { exports: {} };
   new Function("require", "module", "exports", compileFile("src/flops-chat-ui/tabDragSession.js"))(
     (id) => require(id),
@@ -5830,6 +5833,7 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
       if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
       if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragModB1;
       if (id.endsWith("cobrowserZoom.mjs")) return zoomModB1;
+      if (id.endsWith("auxIpcError.mjs")) return auxIpcErrorModB1;
       if (id.endsWith("tabDragSession.js")) return tabDragSessionModB1.exports;
       if (id.endsWith(".css")) return {};
       return require(id);
@@ -7700,6 +7704,7 @@ test("REAL CobrowserPane: never prematurely collapses during remote shared-tab o
   const cobrowserAddressBarControls = loadRealModule("src/components/CobrowserAddressBarControls.jsx", (id) => {
     if (id === "react") return React;
     if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.includes("cobrowserManagementRouter")) return loadRealModule("src/lib/cobrowserManagementRouter.js", () => ({}));
     if (id.includes("CocoderPorts")) return { CocoderPortIndicator: StubComp, openPortForwardDialog: noop };
     return {};
   });
@@ -7761,6 +7766,7 @@ test("REAL CobrowserPane: never prematurely collapses during remote shared-tab o
     if (id.includes("browserOcclusionRegistry")) return { useBrowserOcclusionClaim: noop, useIsBrowserOccluded: () => false, isBrowserOccluded: () => false };
     if (id.includes("localSettings")) return { lsGet: () => null, lsSet: noop, LS_KEYS: {} };
     if (id.includes("nativeViewportVisibility")) return { useNativeViewportPresence: () => ({ onScreen: true, occluded: false, rectKey: "1" }), useViewportSurfacePresence: () => ({ onScreen: true, rect: { x: 0, y: 0, width: 400, height: 300 } }), probeAnchor: () => ({ onScreen: true, rect: { x: 0, y: 0, width: 400, height: 300 } }), probeSurfaceVisible: () => ({ onScreen: true, rect: { x: 0, y: 0, width: 400, height: 300 } }) };
+    if (id.includes("cobrowserManagementRouter")) return loadRealModule("src/lib/cobrowserManagementRouter.js", () => ({}));
     if (id.includes("CocoderPorts")) return { CocoderPortIndicator: StubComp, openPortForwardDialog: noop };
     if (id.includes("flops-chat-ui")) return { TAB_DRAG_MIMES: { BROWSER: "application/x-flops-browser-tab" }, applyTabReorder: (x) => x, computeTabReorderSlot: () => null, tabDragSession: { startSession: () => 1, endSession: noop, cancelSession: noop, setReorderTarget: noop, getVisibleReorderTarget: () => null, commitReorder: noop } };
     if (id.includes("cobrowserAuxDragGuard")) return { createCobrowserAuxDragGuard: () => ({ start: () => 1, markTabSessionEnded: noop, finishOnDragEnd: async () => ({ action: "noop" }), cancelCurrent: noop }) };

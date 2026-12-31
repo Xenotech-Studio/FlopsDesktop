@@ -153,6 +153,11 @@ import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootMod
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import {
+  dispatchCobrowserManagementOpen,
+  hasTopLevelManagementRouter,
+  registerCobrowserManagementHost,
+} from "../lib/cobrowserManagementRouter.js";
+import {
   registerCobrowserShowDocHost,
   resolveCobrowserShowDocPath,
   allocateComposerDraftTimestamp,
@@ -5704,6 +5709,78 @@ function ChatConversationPanel({
       }
     });
   }, [panelId, disableLeftPane, localRestoreCobrowserFromAux]);
+
+  // Register this conversation panel as the management-tab host so requests from auxiliary
+  // windows (passwords/settings/history/permissions/site-data/proxy) can uncollapse a locally
+  // collapsed CoBrowser pane or switch locally to CoBrowser WITHOUT closing any existing
+  // collaborative editors (CoWriter/CoCoder/CoPlanner) or mutating server layout/webpages.
+  const conversationDeletedRef = useRef(conversationDeleted);
+  conversationDeletedRef.current = conversationDeleted;
+  const hasPaneSessionForMgmt =
+    !disableLeftPane &&
+    String(session?.access_token || "").trim().length > 0 &&
+    String(session?.server_base_url || "").trim().length > 0;
+  const hasPaneSessionForMgmtRef = useRef(hasPaneSessionForMgmt);
+  hasPaneSessionForMgmtRef.current = hasPaneSessionForMgmt;
+
+  const revealCobrowserForManagementTab = useCallback(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid) {
+      return { ok: false, reason: "no_conversation", userMessage: "当前对话尚未就绪，无法打开管理页。" };
+    }
+    if (conversationDeletedRef.current) {
+      return { ok: false, reason: "conversation_deleted", userMessage: "该对话已被删除，无法打开管理页。" };
+    }
+    if (disableLeftPane) {
+      return { ok: false, reason: "left_pane_disabled", userMessage: "当前视图不支持打开浏览器管理页。" };
+    }
+    if (!hasPaneSessionForMgmtRef.current) {
+      return { ok: false, reason: "no_session", userMessage: "当前未登录或会话未就绪，无法打开管理页。" };
+    }
+    if (bootLoadingRef.current) {
+      return { ok: false, reason: "conversation_loading", userMessage: "对话正在加载中，请稍后再试。" };
+    }
+    cobrowserLocallyCollapsedRef.current = false;
+    setCobrowserLocallyCollapsedConvId((prev) => (prev === cid ? "" : prev));
+    cobrowserLocalCollapseReturnRef.current = null;
+    setWorkspaceMinimized(false);
+    setCobrowserOpen(true);
+    if (chatLayoutModeRef.current !== "cobrowser") {
+      setChatLayoutMode("cobrowser");
+    }
+    return { ok: true };
+  }, [panelId, disableLeftPane, setWorkspaceMinimized]);
+
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid) return undefined;
+    const unregister = registerCobrowserManagementHost(cid, {
+      revealForManagementTab: revealCobrowserForManagementTab,
+    });
+    const managementBridge = typeof window !== "undefined" ? window.cobrowserManagement : null;
+    const offDirect =
+      managementBridge && typeof managementBridge.onOpenTab === "function"
+        ? managementBridge.onOpenTab((payload) => {
+            if (hasTopLevelManagementRouter()) return;
+            const targetCid = String(payload?.conversationId || "").trim();
+            if (targetCid && targetCid !== cid) return;
+            const sendAck = (result) => {
+              if (!result?.requestId) return;
+              void Promise.resolve()
+                .then(() => coreApi?.browser?.command?.("management.openAck", result, targetCid || cid))
+                .catch(() => {});
+            };
+            dispatchCobrowserManagementOpen(
+              { ...payload, conversationId: targetCid || cid },
+              { sendAck },
+            );
+          })
+        : null;
+    return () => {
+      offDirect?.();
+      unregister?.();
+    };
+  }, [panelId, coreApi, revealCobrowserForManagementTab]);
 
   /* 会话面板卸载时**不再销毁**本对话的浏览器窗口。
    *
@@ -14201,7 +14278,7 @@ function ChatConversationPanel({
             treeHeaderActions={treeDrawerPinAction}
             session={session}
             sessionId={panelId}
-            localDeviceId={session?.device_id || ""}
+            localDeviceId={localDeviceId || session?.device_id || ""}
             roots={cocoderRoots}
             devices={cocoderDevices}
             deviceLabels={cocoderDeviceLabels}
