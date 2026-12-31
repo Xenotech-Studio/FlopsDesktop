@@ -15,7 +15,7 @@
     "electron": "electron .",
     "fuse:dev": "node scripts/fuse-dev.cjs",
     "predev": "node scripts/check-dev-idle.cjs",
-    "dev": "concurrently \"yarn start\" \"wait-on http://localhost:4000 && node scripts/dev-app.cjs\"",
+    "dev": "node scripts/dev.cjs",
     "dev:force": "yarn dev",
     "cli": "node scripts/run-cli-dev.js",
     "build": "node ./scripts/build-all.js",

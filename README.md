@@ -15,8 +15,8 @@ macOS 正式构建与首次签名/公证配置见 [macOS 构建与公证](docs/b
 执行期间不要同时启动 dev 或运行 yarn install。脚本锁只防止两个脚本并发，不阻止外部启动应用。
 
 `yarn install` 重装/更新 Electron 时会还原原装二进制（普通无变更 install 不一定重装），之后须重跑
-`yarn fuse:dev`，**再**启动 `yarn dev`。没有自动接入 postinstall/predev；现有 predev 有进程清理逻辑，
-请先自行退出实例。开启过加密的 profile 不应再用 fuse 关闭的二进制打开。
+`yarn fuse:dev`，**再**启动 `yarn dev`。没有自动接入 postinstall/predev。macOS 启动时的进程确认和内核复用规则见
+[开发版启动说明](docs/macos-development-identity.md#existing-instances-and-data)。开启过加密的 profile 不应再用 fuse 关闭的二进制打开。
 脚本失败后不要启动签名不完整的副本，重跑脚本可补签；必要时退出所有实例后重装 Electron 再启用。
 
 dev 可用 OSCrypt/Keychain 加密，不要求正式 Developer ID 才能尝试，但 ad-hoc 不是跨版本稳定身份。

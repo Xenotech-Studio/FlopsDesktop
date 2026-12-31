@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync, spawn } = require('node:child_process');
+const { assertNoSharedRuntime } = require('./check-dev-idle.cjs');
 const { enable } = require('./fuse-dev.cjs');
 const root = path.resolve(__dirname, '..');
 const PRESENTATION_DIAGNOSTICS_ENV = 'FLOPS_COBROWSER_PRESENTATION_DIAGNOSTICS';
@@ -36,38 +37,36 @@ async function prepare() {
   await enable(appPath);
   return path.join(appPath, 'Contents/MacOS/Electron');
 }
-function assertNoSharedRuntime(runCommand = run, inspect = spawnSync) {
-  const processes = runCommand('/bin/ps', ['-axo', 'pid=,command=']);
-  const conflicts = processes.split('\n').filter(line =>
-    /(?:FlopsDesktop\.app\/Contents\/MacOS\/|FlopsDesktop\/node_modules\/electron\/dist\/Electron\.app\/Contents\/MacOS\/Electron|FlopsDesktop\/python_core\/runtime\.py)/.test(line)
-    && !line.includes(' --type=') && !line.includes('--flops-identity-probe'));
-  const endpoint = new URL(process.env.FLOPS_RUNTIME_URL || 'http://127.0.0.1:18300');
-  const port = endpoint.port || (endpoint.protocol === 'https:' ? '443' : '80');
-  const listener = inspect('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 15000 });
-  if (listener.error || listener.stderr?.trim() || ![0, 1].includes(listener.status)) throw Error('Cannot inspect runtime port; refusing startup.');
-  if (listener.stdout?.trim()) conflicts.push(`runtime port ${port}: PID ${listener.stdout.trim()}`);
-  if (conflicts.length) throw Error(`Existing Desktop/core may share persistent data. Exit it yourself before yarn dev; nothing was stopped.\n${conflicts.join('\n')}`);
-}
 function developmentSwitches(env = process.env) {
   return [
     '--flops-development-instance',
     ...(env[PRESENTATION_DIAGNOSTICS_ENV] === '1' ? ['--cobrowser-presentation-diagnostics'] : []),
   ];
 }
-async function main() {
-  if (process.argv.includes('--prepare-only')) { console.log(await prepare()); return; }
-  if (process.platform === 'darwin') assertNoSharedRuntime();
+async function launchDevApp({ supervised = false, isStopping = () => false } = {}) {
+  if (process.platform === 'darwin') await assertNoSharedRuntime();
   const executable = await prepare();
-  if (process.platform === 'darwin') assertNoSharedRuntime();
+  const reusablePid = process.platform === 'darwin' ? await assertNoSharedRuntime() : undefined;
+  if (isStopping()) return;
+  if (reusablePid) console.log(`[dev] 复用开发版 Core (PID ${reusablePid})`);
   console.log(`[dev] executable: ${executable}`);
   console.log('[dev] --flops-development-instance; normal FlopsDesktop data; ad-hoc signature on macOS');
   const switches = developmentSwitches();
+  if (supervised) switches.push('--flops-dev-supervised');
   if (switches.includes('--cobrowser-presentation-diagnostics')) {
     console.log(`[dev] CoBrowser presentation diagnostics enabled by ${PRESENTATION_DIAGNOSTICS_ENV}=1`);
   }
-  const child = spawn(executable, [root, ...switches], { cwd: root, stdio: 'inherit' });
+  return spawn(executable, [root, ...switches], {
+    cwd: root, detached: supervised,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
+    stdio: supervised ? ['pipe', 'pipe', 'inherit'] : 'inherit',
+  });
+}
+async function main() {
+  if (process.argv.includes('--prepare-only')) { console.log(await prepare()); return; }
+  const child = await launchDevApp();
   child.on('error', error => { console.error(error); process.exitCode = 1; });
   child.on('exit', code => { process.exitCode = code ?? 1; });
 }
-module.exports = { prepare, bundleInfo, assertNoSharedRuntime, developmentSwitches, PRESENTATION_DIAGNOSTICS_ENV };
+module.exports = { prepare, bundleInfo, launchDevApp, developmentSwitches, PRESENTATION_DIAGNOSTICS_ENV };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

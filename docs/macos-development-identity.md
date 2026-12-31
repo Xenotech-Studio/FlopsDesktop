@@ -16,11 +16,18 @@ build, Developer ID signature, notarization, or permission migration.
 
 ## Existing instances and data
 
-Default `predev` no longer terminates processes. `dev:force` is a compatibility
-alias for `dev`, with no force-kill behavior. On macOS the preflight checks Desktop
-processes and the configured Core listening port; occupied or uninspectable state
-aborts. The launcher checks again after webpack is ready. Exit existing UI/Core
-manually before starting development. No automatic data migration or deletion runs.
+On macOS, Ctrl+C in the `yarn dev` terminal closes Electron, including its tray,
+and stops this run's webpack server. The detached Core keeps running. The next
+`yarn dev` reuses a healthy `desktop-dev` Core without prompting when the listener,
+lock file and `/health` agree on its identity. Restart Core to load Python changes.
+
+For an existing Desktop, this project's webpack server or a conflicting Core
+(including `desktop-packaged`), the launcher lists the processes and asks for
+confirmation. Enter `y` to stop the listed processes and continue. This may
+interrupt background tasks. The launcher sends SIGTERM first and may force
+termination after a timeout. Enter `n` or press Return to cancel. The same rules
+apply to `dev:force`. Unknown listeners and processes owned by another user
+require manual resolution. The launcher checks again before starting Electron.
 
 The normal product userData and Core storage behavior is retained. These are not
 isolated dev profiles, and dev can change persistent production data when launched.

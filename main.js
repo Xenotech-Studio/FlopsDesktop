@@ -160,6 +160,8 @@ app.setName("FlopsDesktop");
 
 /** 未打包（如 `yarn dev`）：不自动开 DevTools；F12 独立窗口、Shift+F12 窗口内右侧停靠 */
 const IS_UNPACKAGED = !app.isPackaged;
+const IS_SUPERVISED_DEV = process.platform === "darwin" && IS_UNPACKAGED &&
+  process.argv.includes("--flops-dev-supervised");
 const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const TRAY_STARTUP_ARG = "--tray-startup";
 const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
@@ -363,7 +365,12 @@ async function relaunchApp({ coreAlreadyStopped = false } = {}) {
   if (!coreAlreadyStopped) {
     try { await runtime.stopCoreServiceFromUi(); } catch (_e) {}
   }
-  app.relaunch();
+  if (IS_SUPERVISED_DEV) {
+    // 由开发启动脚本在当前实例退出后重启，保留终端的退出控制。
+    console.log("[flops-dev] relaunch requested");
+  } else {
+    app.relaunch();
+  }
   app.quit();
 }
 
@@ -1703,6 +1710,16 @@ app.on("before-quit", (event) => {
   runtime.stopRuntimeStatusMonitor();
   destroyTray();
 });
+
+if (IS_SUPERVISED_DEV) {
+  // Ctrl+C 关闭启动脚本的管道，走完整的桌面退出流程，保留独立运行的 Core。
+  process.stdin.once("end", () => {
+    if (isForceQuitRequested) return;
+    isForceQuitRequested = true;
+    app.quit();
+  });
+  process.stdin.resume();
+}
 
 app.on("window-all-closed", () => {
   if (process.platform === "darwin" && !isQuitting) {
