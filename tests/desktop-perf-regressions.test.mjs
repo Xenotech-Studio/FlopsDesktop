@@ -8,7 +8,6 @@ import { JSDOM } from "jsdom";
 
 import { createGlobalTabFocusController } from "../src/lib/globalTabFocusNav.mjs";
 import { observeChatDropBlockingOverlays } from "../src/lib/chatDropSurfaceRegistry.js";
-import { observeMove } from "../src/lib/nativeViewportVisibility.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(here, "..");
@@ -266,6 +265,16 @@ test("chatDropSurfaceRegistry avoids subtree querySelector on streaming churn wh
     dynBackdrop.classList.add("is-hidden");
     await sleep(30);
     assert.equal(changes, 5, "toggling class on dynamically mounted backdrop wrapper must notify observer");
+
+    // Removing a blocking overlay class in-place (without unmounting DOM) must also notify
+    const jsDialog = dynBackdrop.firstElementChild;
+    jsDialog.classList.remove("cobrowser-jsdialog");
+    await sleep(30);
+    assert.equal(changes, 6, "removing .cobrowser-jsdialog class in-place must notify observer");
+
+    overlay.classList.remove("chat-tab-overlay");
+    await sleep(30);
+    assert.equal(changes, 7, "removing .chat-tab-overlay class in-place must notify observer");
     assert.equal(qsCalls, 0, "attribute checks on backdrops/overlays must stay O(overlays) with ZERO querySelector calls");
   } finally {
     stop();
@@ -276,184 +285,6 @@ test("chatDropSurfaceRegistry avoids subtree querySelector on streaming churn wh
     globalThis.requestAnimationFrame = prevRAF;
     globalThis.cancelAnimationFrame = prevCAF;
     dom.window.close();
-  }
-});
-
-test("observeMove prevents infinite loops without permanently dying, handles subpixel ease-out, ratio===0 re-entry, and resets retries on convergence", async () => {
-  const prevDoc = globalThis.document;
-  const prevIO = globalThis.IntersectionObserver;
-  const prevRO = globalThis.ResizeObserver;
-
-  const createdIOs = [];
-  class FakeIntersectionObserver {
-    constructor(cb, options) {
-      this.cb = cb;
-      this.options = options;
-      this.disconnected = false;
-      createdIOs.push(this);
-    }
-    observe() {}
-    disconnect() {
-      this.disconnected = true;
-    }
-    emit(ratio) {
-      if (this.disconnected) return;
-      this.cb([{ intersectionRatio: ratio }]);
-    }
-  }
-
-  let roInstance = null;
-  class FakeResizeObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.disconnected = false;
-      roInstance = this;
-    }
-    observe() {}
-    disconnect() {
-      this.disconnected = true;
-    }
-    trigger() {
-      if (!this.disconnected) this.cb([]);
-    }
-  }
-
-  globalThis.document = { documentElement: { clientWidth: 1440, clientHeight: 900 } };
-  globalThis.IntersectionObserver = FakeIntersectionObserver;
-  globalThis.ResizeObserver = FakeResizeObserver;
-
-  try {
-    // Defect 1A: 3 stationary clipped/subpixel calibrations fall back to passive coarse IO (NEVER permanently dead)
-    // and wake up immediately when the element actually moves later.
-    {
-      createdIOs.length = 0;
-      let left = 600.25;
-      let moveCount = 0;
-      const el = {
-        isConnected: true,
-        getBoundingClientRect: () => ({ left, top: 84.75, width: 500.5, height: 700.25 }),
-      };
-      const stop = observeMove(el, () => { moveCount += 1; });
-      createdIOs[0].emit(0.998);
-      createdIOs[1].emit(0.997);
-      createdIOs[2].emit(0.996);
-      // Fallback coarse observer must stay alive (NOT allDisconnected) and emit 0 spurious moves
-      const fallbackIo = createdIOs[createdIOs.length - 1];
-      assert.equal(fallbackIo.disconnected, false, "passive fallback observer must stay connected");
-      assert.ok(Array.isArray(fallbackIo.options.threshold), "fallback must use coarse multi-threshold array");
-      fallbackIo.emit(0.996); // initial passive settle -> zero recursion
-      assert.equal(createdIOs.length, 4, "passive fallback initial settle must not recreate IO");
-      assert.equal(moveCount, 0, "stationary clipped calibration must not fire spurious onMove");
-
-      // Element later translates (drawer opens) -> fallback wakes and restores full tracking!
-      left = 896;
-      fallbackIo.emit(0.5);
-      assert.equal(moveCount, 1, "element moving after fallback must immediately wake observeMove and fire onMove");
-      assert.equal(createdIOs[createdIOs.length - 1].disconnected, false);
-      stop();
-    }
-
-    // Defect 1B: Subpixel ease-out start (4 consecutive frames moving <0.5px where Math.round stays 29)
-    // must keep re-framing IO and track the subsequent full translation.
-    {
-      createdIOs.length = 0;
-      let left = 29.0;
-      let moveCount = 0;
-      const el = {
-        isConnected: true,
-        getBoundingClientRect: () => ({ left, top: 84, width: 600, height: 700 }),
-      };
-      const stop = observeMove(el, () => { moveCount += 1; });
-      createdIOs[0].emit(1); // settle
-      for (const nextLeft of [29.1, 29.2, 29.3, 29.4]) {
-        left = nextLeft;
-        const latest = createdIOs[createdIOs.length - 1];
-        latest.emit(0.999);
-        assert.ok(createdIOs.length > 1 && !createdIOs[createdIOs.length - 1].disconnected, "must keep re-framing on subpixel move");
-        createdIOs[createdIOs.length - 1].emit(1);
-      }
-      // Now accelerate across whole pixels
-      for (const nextLeft of [35, 140, 316]) {
-        left = nextLeft;
-        createdIOs[createdIOs.length - 1].emit(0.8);
-        createdIOs[createdIOs.length - 1].emit(1);
-      }
-      assert.equal(moveCount, 3, "full translation after subpixel ease-out start must be tracked completely");
-      stop();
-    }
-
-    // Defect 1C: ratio === 0 off-screen must not spin AND must re-capture when element returns to viewport
-    {
-      createdIOs.length = 0;
-      let left = -1000;
-      let moveCount = 0;
-      const el = {
-        isConnected: true,
-        getBoundingClientRect: () => ({ left, top: 84, width: 600, height: 700 }),
-      };
-      const stop = observeMove(el, () => { moveCount += 1; });
-      // Initial off-screen ratio=0 -> single 100ms retry at th=1e-7
-      createdIOs[0].emit(0);
-      await sleep(130);
-      assert.equal(createdIOs.length, 2);
-      assert.equal(createdIOs[1].options.threshold, 1e-7);
-      // Still ratio=0 at th=1e-7: must NOT be swallowed by 1e-4 epsilon; switches to passive viewport IO
-      createdIOs[1].emit(0);
-      await sleep(130);
-      assert.equal(createdIOs.length, 3, "off-screen ratio===0 must transition to passive viewport fallback without infinite polling");
-      const offscreenIo = createdIOs[2];
-      assert.equal(offscreenIo.disconnected, false);
-      assert.equal(offscreenIo.options.rootMargin, undefined, "off-screen fallback must observe default viewport");
-      offscreenIo.emit(0); // settle off-screen
-      assert.equal(moveCount, 0, "stationary off-screen element must fire 0 spurious onMove");
-
-      // Element moves back into viewport at a new position!
-      left = 316;
-      offscreenIo.emit(0.5);
-      assert.equal(moveCount, 1, "returning from off-screen must immediately re-capture and fire onMove");
-      stop();
-    }
-
-    // Defect 1D: Normal convergence resets consecutiveStaticRetries so sporadic jitter never accumulates
-    {
-      createdIOs.length = 0;
-      let moveCount = 0;
-      const el = {
-        isConnected: true,
-        getBoundingClientRect: () => ({ left: 100, top: 84, width: 600, height: 700 }),
-      };
-      const stop = observeMove(el, () => { moveCount += 1; });
-      for (let cycle = 0; cycle < 5; cycle += 1) {
-        const cur = createdIOs[createdIOs.length - 1];
-        cur.emit(1); // normal convergence resets retry counter
-        cur.emit(0.95); // single transient jitter
-        const reframed = createdIOs[createdIOs.length - 1];
-        assert.equal(typeof reframed.options.threshold, "number", "retry counter must reset after convergence, staying in precise mode");
-      }
-      assert.equal(moveCount, 0);
-      stop();
-    }
-
-    // Zero-size element waits via ResizeObserver (zero polling) and wakes on non-zero resize
-    {
-      createdIOs.length = 0;
-      roInstance = null;
-      let rect = { left: 0, top: 0, width: 0, height: 0 };
-      let moveCount = 0;
-      const el = { isConnected: true, getBoundingClientRect: () => rect };
-      const stop = observeMove(el, () => { moveCount += 1; });
-      assert.ok(roInstance, "zero-size element should attach ResizeObserver instead of polling");
-      assert.equal(createdIOs.length, 0);
-      rect = { left: 29, top: 84, width: 600, height: 700 };
-      roInstance.trigger();
-      assert.equal(moveCount, 1, "waking from zero-size to visible must report move");
-      assert.equal(createdIOs.length, 1, "waking from zero-size must arm IntersectionObserver");
-      stop();
-    }
-  } finally {
-    globalThis.document = prevDoc;
-    globalThis.IntersectionObserver = prevIO;
-    globalThis.ResizeObserver = prevRO;
   }
 });
 

@@ -148,7 +148,7 @@ export function observeChatDropBlockingOverlays(hostEl, onChange) {
         const attr = rec.attributeName || "";
         if (attr === "aria-modal" || attr === "class") {
           if (elementMatchesBlockingOverlay(target)) mountedOverlays.add(target);
-          else mountedOverlays.delete(target);
+          else if (mountedOverlays.delete(target)) shouldSchedule = true;
         }
         if (
           shouldSchedule ||

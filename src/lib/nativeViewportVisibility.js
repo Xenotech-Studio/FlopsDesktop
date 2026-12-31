@@ -147,155 +147,37 @@ export function anyCobrowserAnchorOverlaps(rect) {
  *   RO 触发 0 次 / IO 触发 1 次 / **移动观察器 20 次**，left 轨迹 29→316 平滑收敛到终点。
  * 20 次≈每帧一次，所以视图是跟着动画走的，不是最后跳一下。
  */
-const OBSERVE_MOVE_RATIO_EPSILON = 1e-4;
-const OBSERVE_MOVE_MAX_STATIC_RETRIES = 2;
-const OBSERVE_MOVE_COARSE_THRESHOLDS = [0, 0.05, 0.25, 0.5, 0.75, 0.95, 1];
-const OBSERVE_MOVE_OFFSCREEN_THRESHOLDS = [1e-7, 0.5, 1];
-
-export function observeMove(element, onMove) {
+function observeMove(element, onMove) {
   let io = null;
-  let zeroSizeRo = null;
   let timeoutId = 0;
-  let disposed = false;
-  let lastReportedRectKey = "";
-  let lastExactRectKey = "";
-  let consecutiveStaticRetries = 0;
   const root = document.documentElement;
-  const disconnectObservers = () => {
+  const cleanup = () => {
     clearTimeout(timeoutId);
-    timeoutId = 0;
     if (io) io.disconnect();
     io = null;
-    if (zeroSizeRo) zeroSizeRo.disconnect();
-    zeroSizeRo = null;
-  };
-  const cleanup = () => {
-    disposed = true;
-    disconnectObservers();
-  };
-  const readRectKeys = (r) => ({
-    reported: `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`,
-    exact: `${r.left.toFixed(2)},${r.top.toFixed(2)},${r.width.toFixed(2)},${r.height.toFixed(2)}`,
-  });
-  // 静止态连续校准超限时降级为无自激的被动多阈值观察器（不永久断连）：
-  // 静止期间零重框、零定时轮询，一旦元素发生真实位移跨过任一阈值立即恢复逐帧精准追踪。
-  const armPassiveFallback = (options, wakeOnlyWhenIntersecting = false) => {
-    disconnectObservers();
-    if (disposed || !element || element.isConnected === false) return;
-    let isFirst = true;
-    const cb = (entries) => {
-      if (disposed || !entries || !entries.length) return;
-      const ratio = entries[0].intersectionRatio;
-      if (isFirst) {
-        isFirst = false;
-        if (wakeOnlyWhenIntersecting && ratio > 0) {
-          consecutiveStaticRetries = 0;
-          refresh(false, 1);
-        }
-        return;
-      }
-      if (wakeOnlyWhenIntersecting && ratio <= 0) return;
-      consecutiveStaticRetries = 0;
-      refresh(false, 1);
-    };
-    try {
-      io = new IntersectionObserver(cb, options);
-      io.observe(element);
-    } catch (_e) {
-      io = null;
-    }
   };
   function refresh(skip, threshold) {
-    if (disposed) return;
-    disconnectObservers();
-    if (!element || element.isConnected === false) return;
-    const rect = element.getBoundingClientRect();
-    const { left, top, width, height } = rect;
-    const keys = readRectKeys(rect);
-    const exactMoved = Boolean(lastExactRectKey) && keys.exact !== lastExactRectKey;
-    const reportedMoved = Boolean(lastReportedRectKey) && keys.reported !== lastReportedRectKey;
-    if (exactMoved) {
-      consecutiveStaticRetries = 0;
-    }
-    const isInitial = !lastReportedRectKey;
-    lastExactRectKey = keys.exact;
-    lastReportedRectKey = keys.reported;
-    if (!skip && (reportedMoved || isInitial)) {
-      onMove();
-    }
+    cleanup();
+    const { left, top, width, height } = element.getBoundingClientRect();
+    if (!skip) onMove();
     if (!width || !height) {
-      // 元素此刻没有尺寸（祖先 display:none 等）：优先用 ResizeObserver 事件唤醒，
-      // 避免常驻 500ms 轮询；仅在无 ResizeObserver 时回退到有限重试。
-      if (typeof ResizeObserver === "function") {
-        try {
-          zeroSizeRo = new ResizeObserver(() => {
-            if (disposed) return;
-            const r = element.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
-              consecutiveStaticRetries = 0;
-              refresh(false, 1);
-            }
-          });
-          zeroSizeRo.observe(element);
-          return;
-        } catch (_e) {
-          zeroSizeRo = null;
-        }
-      }
-      if (consecutiveStaticRetries < OBSERVE_MOVE_MAX_STATIC_RETRIES) {
-        consecutiveStaticRetries += 1;
-        timeoutId = setTimeout(() => refresh(true, 1), 500 * consecutiveStaticRetries);
-      }
+      // 元素此刻没有尺寸（祖先 display:none 等）：没法取景，过一会儿自查一次，
+      // 否则观察器就此长眠 —— 元素恢复尺寸后再也不会通知。
+      timeoutId = setTimeout(() => refresh(true, 1), 500);
       return;
     }
     const rootMargin =
       `${-Math.floor(top)}px ${-Math.floor(root.clientWidth - (left + width))}px ` +
       `${-Math.floor(root.clientHeight - (top + height))}px ${-Math.floor(left)}px`;
     const th = Math.max(0, Math.min(1, threshold)) || 1;
-    // 阈值极小（如 1e-7）时不得被固定 1e-4 容差吞掉。
-    const eps = th < 1e-3 ? th / 2 : OBSERVE_MOVE_RATIO_EPSILON;
     let isFirst = true;
     const cb = (entries) => {
-      if (disposed || !entries || !entries.length) return;
       const ratio = entries[0].intersectionRatio;
-      if (Math.abs(ratio - th) > eps) {
-        if (!isFirst) {
-          const cur = element.getBoundingClientRect();
-          const curKeys = readRectKeys(cur);
-          if (curKeys.exact !== lastExactRectKey) {
-            // 哪怕是亚像素起步/收尾（<0.5px）也必须立即重框，防止 IO 卡在阈值下方失明。
-            consecutiveStaticRetries = 0;
-            return refresh(false, 1);
-          }
-          consecutiveStaticRetries += 1;
-          if (consecutiveStaticRetries <= OBSERVE_MOVE_MAX_STATIC_RETRIES) {
-            return refresh(true, 1);
-          }
-          // 静止状态仍反复跌破阈值：降级为被动多阈值监听（永不永久自杀，且不再高频重框）。
-          armPassiveFallback({ rootMargin, threshold: OBSERVE_MOVE_COARSE_THRESHOLDS }, false);
-          return;
-        }
-        // 首帧就不等于目标比例：仅做阈值校准（skip=true，不触发虚假 onMove）。
-        if (ratio === 0) {
-          consecutiveStaticRetries += 1;
-          if (consecutiveStaticRetries === 1) {
-            timeoutId = setTimeout(() => refresh(true, 1e-7), 100);
-          } else {
-            // 确实在当前取景框外/离屏：切入基于默认视口的被动入屏监听，零轮询，
-            // 元素后续移回视口任意新位置时立即恢复精准追踪。
-            armPassiveFallback({ threshold: OBSERVE_MOVE_OFFSCREEN_THRESHOLDS }, true);
-          }
-          return;
-        }
-        consecutiveStaticRetries += 1;
-        if (consecutiveStaticRetries > OBSERVE_MOVE_MAX_STATIC_RETRIES) {
-          armPassiveFallback({ rootMargin, threshold: OBSERVE_MOVE_COARSE_THRESHOLDS }, false);
-          return;
-        }
-        refresh(true, ratio);
-      } else {
-        // 正常收敛：重置静止重试计数，避免长会话跨时间偶发抖动单调累积。
-        consecutiveStaticRetries = 0;
+      if (ratio !== th) {
+        if (!isFirst) return refresh(false, 1);
+        // 首帧就不等于目标比例：元素处在视口边缘，按实测比例重新取景后再观察
+        if (ratio === 0) timeoutId = setTimeout(() => refresh(false, 1e-7), 100);
+        else refresh(false, ratio);
       }
       isFirst = false;
     };
