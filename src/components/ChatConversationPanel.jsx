@@ -18,7 +18,18 @@ import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationRef
 import { useComposerReferences, useConversationReferencePaste, useInsertConversationReference } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { MoveHorizontal, Pin } from "lucide-react";
+import { ArrowUpRight, MoveHorizontal, Pin } from "lucide-react";
+import { filterMainVisibleItemsByKind } from "./auxTabDisplayFilter.mjs";
+import {
+  applyCocoderDomHandoff,
+  applyCowriterDocHandoffBeforeMount,
+  consumeMainReclaimHandoff,
+  extractCocoderDomHandoff,
+  extractCowriterDocHandoff,
+  extractFlowtaskHandoff,
+  makeAuxItemKey,
+  stashMainReclaimHandoff,
+} from "../lib/auxWorkspaceHandoff.js";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
@@ -7959,6 +7970,12 @@ function ChatConversationPanel({
    * 顶部对话 / 文档 / 网页 / 代码标签拖入聊天 composer：在精确插入光标处落入对应既有引用类型，
    * 复用既有身份与权限语义（不做正文拷贝或纯文本降级）。
    */
+  const auxRefInsertCallbacksRef = useRef({
+    insertCocoderSelectionRef: null,
+    handlePickSelectionAsChatRef: null,
+    insertFlowtaskTaskRef: null,
+  });
+
   const handleDropTabRef = useCallback(
     (refDesc) => {
       if (!refDesc || !composerAccessRef.current.act) return;
@@ -8018,6 +8035,36 @@ function ChatConversationPanel({
           deviceId: refDesc.deviceId,
           path: p,
           name: refDesc.name,
+        });
+        return;
+      }
+      if (refDesc.kind === "local_file_lines") {
+        const p = String(refDesc.path || "").trim();
+        if (!p) return;
+        auxRefInsertCallbacksRef.current.insertCocoderSelectionRef?.({
+          deviceId: refDesc.deviceId,
+          path: p,
+          name: refDesc.name,
+          lineStart: refDesc.lineStart,
+          lineEnd: refDesc.lineEnd,
+          text: refDesc.text,
+        });
+        return;
+      }
+      if (refDesc.kind === "flowdoc_selection") {
+        auxRefInsertCallbacksRef.current.handlePickSelectionAsChatRef?.({
+          docId: refDesc.docId,
+          title: refDesc.title,
+          selectionMd: refDesc.selectionMd,
+        });
+        return;
+      }
+      if (refDesc.kind === "flowtask_task") {
+        auxRefInsertCallbacksRef.current.insertFlowtaskTaskRef?.({
+          taskId: refDesc.taskId,
+          projectId: refDesc.projectId,
+          title: refDesc.title,
+          mode: refDesc.mode || "task",
         });
       }
     },
@@ -12294,6 +12341,484 @@ function ChatConversationPanel({
 
   const welcomeAgentCount = Array.isArray(welcomeAgentPickerOptions) ? welcomeAgentPickerOptions.length : 0;
 
+  auxRefInsertCallbacksRef.current = {
+    insertCocoderSelectionRef,
+    handlePickSelectionAsChatRef,
+    insertFlowtaskTaskRef,
+  };
+
+  /* ── Auxiliary Workspace Windows (CoCoder / FlowDoc / FlowTask) display-layer filtering,
+   *    live-state handoff, drag-out, reclaim, and aux-close synchronization ── */
+  const [auxPlacements, setAuxPlacements] = useState({});
+  const [auxWindowList, setAuxWindowList] = useState([]);
+  const [auxCollabNotice, setAuxCollabNotice] = useState("");
+  const auxCollabNoticeTimerRef = useRef(null);
+  const [cocoderHandoffNonce, setCocoderHandoffNonce] = useState(0);
+  const cocoderPaneShellRef = useRef(null);
+  const cowriterPaneShellRef = useRef(null);
+  const coplannerPaneShellRef = useRef(null);
+  const auxHtml5DragRef = useRef({ dragId: "", promise: null, kind: "", itemId: "" });
+
+  const showAuxCollabNotice = useCallback((msg) => {
+    const text = String(msg || "").trim();
+    if (!text) return;
+    setAuxCollabNotice(text);
+    if (auxCollabNoticeTimerRef.current) clearTimeout(auxCollabNoticeTimerRef.current);
+    auxCollabNoticeTimerRef.current = setTimeout(() => {
+      auxCollabNoticeTimerRef.current = null;
+      setAuxCollabNotice("");
+    }, 3600);
+  }, []);
+  useEffect(() => () => {
+    if (auxCollabNoticeTimerRef.current) clearTimeout(auxCollabNoticeTimerRef.current);
+  }, []);
+
+  const closeCocoderFileRef = useRef(closeCocoderFile);
+  closeCocoderFileRef.current = closeCocoderFile;
+  const removeCowriterDocRef = useRef(removeCowriterDoc);
+  removeCowriterDocRef.current = removeCowriterDoc;
+  const closeCoplannerProjectRef = useRef(closeCoplannerProject);
+  closeCoplannerProjectRef.current = closeCoplannerProject;
+  const selectCocoderFileRef = useRef(selectCocoderFile);
+  selectCocoderFileRef.current = selectCocoderFile;
+  const onSelectCowriterDocTabRef = useRef(onSelectCowriterDocTab);
+  onSelectCowriterDocTabRef.current = onSelectCowriterDocTab;
+  const openCoplannerProjectRef = useRef(openCoplannerProject);
+  openCoplannerProjectRef.current = openCoplannerProject;
+
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi) return undefined;
+    let alive = true;
+    const cid = String(panelId || "").trim();
+    const applySnap = (snap) => {
+      if (!alive || !snap || typeof snap !== "object") return;
+      if (snap.placements && typeof snap.placements === "object") {
+        setAuxPlacements(snap.placements);
+      }
+      if (Array.isArray(snap.auxWindows)) {
+        setAuxWindowList(snap.auxWindows);
+      }
+      if (snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object") {
+        for (const [k, handoff] of Object.entries(snap.reclaimHandoffByKey)) {
+          stashMainReclaimHandoff(k, handoff);
+          if (handoff?.kind === "cowriter" && handoff.docId && cid && k.startsWith(`cowriter:${cid}::`)) {
+            applyCowriterDocHandoffBeforeMount(handoff.docId, cid, handoff);
+          }
+        }
+      }
+      if (cid && Array.isArray(snap.reclaimedItems) && snap.reclaimedItems.length > 0) {
+        const mine = snap.reclaimedItems.filter((it) => it && String(it.ownerConversationId) === cid);
+        for (const it of mine) {
+          if (it.kind === "cocoder") {
+            setCocoderHandoffNonce((n) => n + 1);
+            if (snap.activateInMain !== false) {
+              setChatLayoutMode("cocoder");
+              selectCocoderFileRef.current?.(it.itemId);
+            }
+          } else if (it.kind === "cowriter") {
+            if (snap.activateInMain !== false) {
+              setChatLayoutMode("cowriter");
+              onSelectCowriterDocTabRef.current?.(it.itemId);
+            }
+          } else if (it.kind === "coplanner") {
+            if (snap.activateInMain !== false) {
+              setChatLayoutMode("coplanner");
+              openCoplannerProjectRef.current?.(it.itemId);
+            }
+          }
+        }
+      }
+      if (cid && Array.isArray(snap.closedAuxItems) && snap.closedAuxItems.length > 0) {
+        const closedMine = snap.closedAuxItems.filter((it) => it && String(it.ownerConversationId) === cid);
+        for (const it of closedMine) {
+          if (it.kind === "cocoder" && it.itemId) closeCocoderFileRef.current?.(it.itemId);
+          else if (it.kind === "cowriter" && it.itemId) removeCowriterDocRef.current?.(it.itemId);
+          else if (it.kind === "coplanner" && it.itemId) closeCoplannerProjectRef.current?.(it.itemId);
+        }
+      }
+    };
+    if (typeof auxApi.getState === "function") {
+      void Promise.resolve(auxApi.getState())
+        .then((res) => {
+          if (res?.ok && res.state) applySnap(res.state);
+        })
+        .catch(() => {});
+    }
+    const offGlobal = typeof auxApi.onGlobalState === "function" ? auxApi.onGlobalState(applySnap) : null;
+    return () => {
+      alive = false;
+      offGlobal?.();
+    };
+  }, [coreApi, panelId]);
+
+  const visibleCowriterOpenDocIds = useMemo(
+    () =>
+      filterMainVisibleItemsByKind({
+        items: cowriterOpenDocIds,
+        kind: "cowriter",
+        getItemId: (id) => String(id || ""),
+        placements: auxPlacements,
+        ownerConversationId: panelId,
+      }).visible,
+    [cowriterOpenDocIds, auxPlacements, panelId],
+  );
+  const effectiveCowriterActiveDocId = useMemo(() => {
+    if (cowriterActiveDocId && visibleCowriterOpenDocIds.includes(cowriterActiveDocId)) {
+      return cowriterActiveDocId;
+    }
+    return visibleCowriterOpenDocIds[0] || null;
+  }, [cowriterActiveDocId, visibleCowriterOpenDocIds]);
+
+  const visibleCoplannerOpenProjectIds = useMemo(
+    () =>
+      filterMainVisibleItemsByKind({
+        items: coplannerOpenProjectIds,
+        kind: "coplanner",
+        getItemId: (id) => String(id || ""),
+        placements: auxPlacements,
+        ownerConversationId: panelId,
+      }).visible,
+    [coplannerOpenProjectIds, auxPlacements, panelId],
+  );
+  const effectiveCoplannerActiveProjectId = useMemo(() => {
+    if (coplannerActiveProjectId && visibleCoplannerOpenProjectIds.includes(coplannerActiveProjectId)) {
+      return coplannerActiveProjectId;
+    }
+    return visibleCoplannerOpenProjectIds[0] || null;
+  }, [coplannerActiveProjectId, visibleCoplannerOpenProjectIds]);
+
+  const visibleCocoderOpenFiles = useMemo(
+    () =>
+      filterMainVisibleItemsByKind({
+        items: cocoderOpenFiles,
+        kind: "cocoder",
+        getItemId: (f) => (f?.kind === "file" ? String(f.key || "") : ""),
+        placements: auxPlacements,
+        ownerConversationId: panelId,
+      }).visible,
+    [cocoderOpenFiles, auxPlacements, panelId],
+  );
+  const effectiveCocoderActiveFileKey = useMemo(() => {
+    if (cocoderActiveFileKey && visibleCocoderOpenFiles.some((f) => f.key === cocoderActiveFileKey)) {
+      return cocoderActiveFileKey;
+    }
+    return visibleCocoderOpenFiles[0]?.key || null;
+  }, [cocoderActiveFileKey, visibleCocoderOpenFiles]);
+  const effectiveCocoderActiveFile = useMemo(() => {
+    if (!effectiveCocoderActiveFileKey) return null;
+    const f = visibleCocoderOpenFiles.find((x) => x.key === effectiveCocoderActiveFileKey);
+    return f && f.kind === "file" ? { deviceId: f.deviceId, path: f.path } : null;
+  }, [effectiveCocoderActiveFileKey, visibleCocoderOpenFiles]);
+
+  // Apply stashed unsaved CoCoder handoff (buffer/cursor/scroll) when a reclaimed file becomes active in main.
+  useEffect(() => {
+    if (!cocoderVisible || !effectiveCocoderActiveFileKey || !panelId) return undefined;
+    const itemKey = makeAuxItemKey("cocoder", effectiveCocoderActiveFileKey, panelId);
+    const handoff = consumeMainReclaimHandoff(itemKey);
+    if (!handoff || !cocoderPaneShellRef.current) return undefined;
+    return applyCocoderDomHandoff(cocoderPaneShellRef.current, handoff);
+  }, [cocoderVisible, effectiveCocoderActiveFileKey, panelId, cocoderHandoffNonce]);
+
+  // Publish active non-cobrowser left-pane tab strip bounds so dragging back from aux windows docks cleanly!
+  useEffect(() => {
+    const auxApi = coreApi?.auxWorkspace;
+    if (!auxApi || typeof auxApi.updateDropSurfaces !== "function") return undefined;
+    const activeShell =
+      isActive && surfaceVisible
+        ? cocoderVisible
+          ? cocoderPaneShellRef.current
+          : cowriterVisible
+            ? cowriterPaneShellRef.current
+            : coplannerVisible
+              ? coplannerPaneShellRef.current
+              : null
+        : null;
+    if (!activeShell) return undefined;
+    const syncStrip = () => {
+      const bar = activeShell.querySelector(".cowriter-doc-floating-bar");
+      const rect = serializeClientRect(bar);
+      if (rect) void auxApi.updateDropSurfaces({ tabStripRect: rect }).catch(() => {});
+    };
+    syncStrip();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncStrip) : null;
+    ro?.observe(activeShell);
+    window.addEventListener("resize", syncStrip);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncStrip);
+    };
+  }, [coreApi, isActive, surfaceVisible, cocoderVisible, cowriterVisible, coplannerVisible]);
+
+  const detachCowriterDocToAux = useCallback(
+    async (docId, opts = {}) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cid = String(panelId || "").trim();
+      if (!auxApi?.detachItem || !cid || !docId) return;
+      const extracted = extractCowriterDocHandoff(docId, cid, cowriterPaneShellRef.current, {
+        docKind: opts.docKind || "",
+        title: opts.title || "",
+      });
+      if (!extracted.ok) {
+        showAuxCollabNotice(extracted.userMessage || "当前文档暂不支持跨窗迁移");
+        return;
+      }
+      const res = await auxApi.detachItem({
+        kind: "cowriter",
+        itemId: String(docId),
+        ownerConversationId: cid,
+        title: opts.title || "",
+        meta: { docKind: opts.docKind || "" },
+        handoffState: extracted.handoff,
+        targetAuxWindowId: opts.targetAuxWindowId || "",
+      });
+      if (res && !res.ok) {
+        showAuxCollabNotice(res.userMessage || "移出文档到辅助窗口失败");
+      }
+    },
+    [coreApi, panelId, showAuxCollabNotice],
+  );
+
+  const handleCowriterAuxDragStart = useCallback(
+    (docId, info = {}) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cid = String(panelId || "").trim();
+      if (!auxApi?.dragStart || !cid || !docId) return;
+      const extracted = info.isDraft
+        ? { ok: false, userMessage: "AI 正在流式创建中的文档草稿暂不支持跨窗迁移，待文档落库完成后可拖出。" }
+        : extractCowriterDocHandoff(docId, cid, cowriterPaneShellRef.current, {
+            docKind: info.docKind || "",
+            title: info.title || "",
+          });
+      const promise = auxApi
+        .dragStart({
+          kind: "cowriter",
+          itemId: String(docId),
+          ownerConversationId: cid,
+          title: info.title || "",
+          meta: { docKind: info.docKind || "" },
+          handoffState: extracted.ok ? extracted.handoff : null,
+          canLosslessTransfer: extracted.ok,
+          blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
+        })
+        .then((r) => {
+          if (r?.ok && r.dragSession?.dragId) auxHtml5DragRef.current.dragId = r.dragSession.dragId;
+          return r;
+        })
+        .catch(() => null);
+      auxHtml5DragRef.current = { dragId: "", promise, kind: "cowriter", itemId: String(docId) };
+    },
+    [coreApi, panelId],
+  );
+
+  const handleCowriterAuxDragEnd = useCallback(
+    (_docId, e) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cur = auxHtml5DragRef.current;
+      auxHtml5DragRef.current = { dragId: "", promise: null, kind: "", itemId: "" };
+      if (!auxApi || !cur.promise) return;
+      const dropEffect = String(e?.dataTransfer?.dropEffect || "none").toLowerCase();
+      const screenPoint =
+        e && Number.isFinite(e.screenX) && Number.isFinite(e.screenY) && (e.screenX !== 0 || e.screenY !== 0)
+          ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
+          : null;
+      void Promise.resolve(cur.promise).then((res) => {
+        const dragId = res?.dragSession?.dragId || cur.dragId || "";
+        if (!dragId) return;
+        if (dropEffect !== "none") {
+          void auxApi.dragCancel?.(dragId, { reason: "accepted-drop" });
+          return;
+        }
+        void auxApi
+          .dragComplete?.({ dragId, screenPoint, settledInSource: false, cancelled: false })
+          .then((done) => {
+            if (done?.blocked && done.userMessage) showAuxCollabNotice(done.userMessage);
+          });
+      });
+    },
+    [coreApi, showAuxCollabNotice],
+  );
+
+  const detachCoplannerProjectToAux = useCallback(
+    async (pid, opts = {}) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cid = String(panelId || "").trim();
+      if (!auxApi?.detachItem || !cid || !pid) return;
+      const extracted = extractFlowtaskHandoff(coplannerPaneShellRef.current, {
+        projectId: String(pid),
+        title: opts.title || String(pid),
+      });
+      if (!extracted.ok) {
+        showAuxCollabNotice(extracted.userMessage || "当前项目正在编辑，暂无法跨窗迁移");
+        return;
+      }
+      const res = await auxApi.detachItem({
+        kind: "coplanner",
+        itemId: String(pid),
+        ownerConversationId: cid,
+        title: opts.title || String(pid),
+        meta: { projectId: String(pid) },
+        handoffState: extracted.handoff,
+        targetAuxWindowId: opts.targetAuxWindowId || "",
+      });
+      if (res && !res.ok) {
+        showAuxCollabNotice(res.userMessage || "移出项目到辅助窗口失败");
+      }
+    },
+    [coreApi, panelId, showAuxCollabNotice],
+  );
+
+  const detachCocoderFileToAux = useCallback(
+    async (fileKey, opts = {}) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cid = String(panelId || "").trim();
+      if (!auxApi?.detachItem || !cid || !fileKey) return;
+      const file = cocoderOpenFiles.find((f) => f.key === fileKey);
+      if (!file || file.kind !== "file") {
+        showAuxCollabNotice("CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持无损跨窗迁移，已阻止拖出。");
+        return;
+      }
+      const isOffline = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
+      const isActiveTab = file.key === effectiveCocoderActiveFileKey;
+      const extracted = isActiveTab
+        ? extractCocoderDomHandoff(cocoderPaneShellRef.current, {
+            safeMode: cocoderSafeMode,
+            offline: isOffline,
+            file,
+          })
+        : { ok: true, dirty: false, extChanged: false, offlineDirty: false, handoff: { kind: "cocoder", safeMode: cocoderSafeMode, dirty: false, deviceId: file.deviceId, path: file.path } };
+      if (!extracted.ok) {
+        showAuxCollabNotice(extracted.userMessage || "当前代码文件状态暂不支持跨窗迁移");
+        return;
+      }
+      const res = await auxApi.detachItem({
+        kind: "cocoder",
+        itemId: file.key,
+        ownerConversationId: cid,
+        title: file.name,
+        meta: {
+          fileKind: "file",
+          deviceId: file.deviceId,
+          path: file.path,
+          name: file.name,
+          safeMode: cocoderSafeMode,
+          deviceName: cocoderDeviceLabels[file.deviceId] || "",
+          workspaceRoot: cocoderDeviceWorkspaceRoots[file.deviceId] || "",
+          dirty: Boolean(extracted.dirty),
+          offlineDirty: Boolean(extracted.offlineDirty),
+          extChanged: Boolean(extracted.extChanged),
+        },
+        handoffState: extracted.handoff,
+        targetAuxWindowId: opts.targetAuxWindowId || "",
+      });
+      if (res && !res.ok) {
+        showAuxCollabNotice(res.userMessage || "移出代码文件到辅助窗口失败");
+      }
+    },
+    [
+      coreApi,
+      panelId,
+      cocoderOpenFiles,
+      cocoderOfflineDeviceIds,
+      effectiveCocoderActiveFileKey,
+      cocoderSafeMode,
+      cocoderDeviceLabels,
+      cocoderDeviceWorkspaceRoots,
+      showAuxCollabNotice,
+    ],
+  );
+
+  const handleCocoderWrapperDragStart = useCallback(
+    (e) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cid = String(panelId || "").trim();
+      if (!auxApi?.dragStart || !cid) return;
+      const tabEl = e.target?.closest?.("[data-cocoder-tab]");
+      if (!tabEl) return;
+      const fileKey = String(tabEl.getAttribute("data-cocoder-tab") || "").trim();
+      if (!fileKey) return;
+      const file = cocoderOpenFiles.find((f) => f.key === fileKey);
+      const isOrdinaryFile = Boolean(file && file.kind === "file");
+      const isOffline = Boolean(isOrdinaryFile && cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
+      const isActiveTab = isOrdinaryFile && file.key === effectiveCocoderActiveFileKey;
+      const extracted = !isOrdinaryFile
+        ? { ok: false, userMessage: "CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持无损跨窗迁移，已阻止拖出。" }
+        : isActiveTab
+          ? extractCocoderDomHandoff(cocoderPaneShellRef.current, {
+              safeMode: cocoderSafeMode,
+              offline: isOffline,
+              file,
+            })
+          : { ok: true, dirty: false, handoff: { kind: "cocoder", safeMode: cocoderSafeMode, dirty: false, deviceId: file.deviceId, path: file.path } };
+      const promise = auxApi
+        .dragStart({
+          kind: "cocoder",
+          itemId: fileKey,
+          ownerConversationId: cid,
+          title: file?.name || fileKey,
+          meta: isOrdinaryFile
+            ? {
+                fileKind: "file",
+                deviceId: file.deviceId,
+                path: file.path,
+                name: file.name,
+                safeMode: cocoderSafeMode,
+                deviceName: cocoderDeviceLabels[file.deviceId] || "",
+                workspaceRoot: cocoderDeviceWorkspaceRoots[file.deviceId] || "",
+              }
+            : { fileKind: file?.kind || "special" },
+          handoffState: extracted.ok ? extracted.handoff : null,
+          canLosslessTransfer: extracted.ok,
+          blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
+        })
+        .then((r) => {
+          if (r?.ok && r.dragSession?.dragId) auxHtml5DragRef.current.dragId = r.dragSession.dragId;
+          return r;
+        })
+        .catch(() => null);
+      auxHtml5DragRef.current = { dragId: "", promise, kind: "cocoder", itemId: fileKey };
+    },
+    [
+      coreApi,
+      panelId,
+      cocoderOpenFiles,
+      cocoderOfflineDeviceIds,
+      effectiveCocoderActiveFileKey,
+      cocoderSafeMode,
+      cocoderDeviceLabels,
+      cocoderDeviceWorkspaceRoots,
+    ],
+  );
+
+  const handleCocoderWrapperDragEnd = useCallback(
+    (e) => {
+      const auxApi = coreApi?.auxWorkspace;
+      const cur = auxHtml5DragRef.current;
+      if (cur.kind !== "cocoder") return;
+      auxHtml5DragRef.current = { dragId: "", promise: null, kind: "", itemId: "" };
+      if (!auxApi || !cur.promise) return;
+      const dropEffect = String(e?.dataTransfer?.dropEffect || "none").toLowerCase();
+      const screenPoint =
+        e && Number.isFinite(e.screenX) && Number.isFinite(e.screenY) && (e.screenX !== 0 || e.screenY !== 0)
+          ? { x: Math.round(e.screenX), y: Math.round(e.screenY) }
+          : null;
+      void Promise.resolve(cur.promise).then((res) => {
+        const dragId = res?.dragSession?.dragId || cur.dragId || "";
+        if (!dragId) return;
+        if (dropEffect !== "none") {
+          void auxApi.dragCancel?.(dragId, { reason: "accepted-drop" });
+          return;
+        }
+        void auxApi
+          .dragComplete?.({ dragId, screenPoint, settledInSource: false, cancelled: false })
+          .then((done) => {
+            if (done?.blocked && done.userMessage) showAuxCollabNotice(done.userMessage);
+          });
+      });
+    },
+    [coreApi, showAuxCollabNotice],
+  );
+
   const runWelcomeAgentTabWiggle = useCallback(() => {
     const el = welcomeAgentShakeWrapRef.current;
     if (!el) return;
@@ -14135,6 +14660,7 @@ function ChatConversationPanel({
       ) : null}
       {cowriterVisible || retainedWorkspace === "cowriter" ? (
         <div
+          ref={cowriterPaneShellRef}
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
           }`}
@@ -14144,8 +14670,8 @@ function ChatConversationPanel({
           style={{ display: cowriterVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CowriterDocPane
-            openDocIds={cowriterOpenDocIds}
-            activeDocId={cowriterActiveDocId}
+            openDocIds={visibleCowriterOpenDocIds}
+            activeDocId={effectiveCowriterActiveDocId}
             conversationId={panelId}
             conversationTitleById={conversationTitleById}
             agentDisplayName={agentComposerDisplayLabel}
@@ -14203,7 +14729,16 @@ function ChatConversationPanel({
             }
             onDocWideChange={setCowriterDocWide}
             paneActive={isActive && cowriterVisible}
+            auxWindows={auxWindowList}
+            onAuxDetachDoc={coreApi?.auxWorkspace ? detachCowriterDocToAux : null}
+            onAuxDragStartDoc={coreApi?.auxWorkspace ? handleCowriterAuxDragStart : null}
+            onAuxDragEndDoc={coreApi?.auxWorkspace ? handleCowriterAuxDragEnd : null}
           />
+          {auxCollabNotice ? (
+            <div className="coplanner-focus-toast" role="status">
+              {auxCollabNotice}
+            </div>
+          ) : null}
           <div
             className="cowriter-doc-pane-resize-handle"
             onMouseDown={onCowriterPaneResizeStart}
@@ -14218,6 +14753,7 @@ function ChatConversationPanel({
           跨 mode 切换是整列卸载（三个块条件互斥），非隐藏，切回由各自 state 恢复。 */}
       {coplannerVisible || retainedWorkspace === "coplanner" ? (
         <div
+          ref={coplannerPaneShellRef}
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
           }`}
@@ -14235,8 +14771,8 @@ function ChatConversationPanel({
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onMinimizePane={minimizeWorkspace}
-            openProjectIds={coplannerOpenProjectIds}
-            activeProjectId={coplannerActiveProjectId}
+            openProjectIds={visibleCoplannerOpenProjectIds}
+            activeProjectId={effectiveCoplannerActiveProjectId}
             userId={session?.user_id ? String(session.user_id) : ""}
             onSelectProject={(pid) => openCoplannerProject(pid)}
             onCloseProject={(pid) => closeCoplannerProject(pid)}
@@ -14250,10 +14786,15 @@ function ChatConversationPanel({
             focusTaskRequest={coplannerFocusTask}
             onFocusResult={handleCoplannerFocusResult}
             onInsertTaskRef={insertFlowtaskTaskRef}
+            conversationId={panelId}
+            auxWorkspace={coreApi?.auxWorkspace || null}
+            auxWindows={auxWindowList}
+            onAuxDetachProject={coreApi?.auxWorkspace ? detachCoplannerProjectToAux : null}
+            onAuxNotice={showAuxCollabNotice}
           />
-          {coplannerFocusToast ? (
+          {coplannerFocusToast || auxCollabNotice ? (
             <div className="coplanner-focus-toast" role="status">
-              {coplannerFocusToast}
+              {coplannerFocusToast || auxCollabNotice}
             </div>
           ) : null}
           <div
@@ -14273,6 +14814,7 @@ function ChatConversationPanel({
       />
       {cocoderVisible || retainedWorkspace === "cocoder" ? (
         <div
+          ref={cocoderPaneShellRef}
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
           }`}
@@ -14282,6 +14824,8 @@ function ChatConversationPanel({
           // [data-cowriter-doc-kind="flowbase"] max-width:none）。文件 tab 走窄版，保留默认 preset 上限。
           data-cowriter-doc-kind={leftPaneWidthKind === "flowbase" ? "flowbase" : undefined}
           style={{ display: cocoderVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
+          onDragStartCapture={coreApi?.auxWorkspace ? handleCocoderWrapperDragStart : undefined}
+          onDragEndCapture={coreApi?.auxWorkspace ? handleCocoderWrapperDragEnd : undefined}
         >
           <MemoCocoderPane
             paneActive={isActive && cocoderVisible}
@@ -14303,9 +14847,9 @@ function ChatConversationPanel({
             onRetryDevice={refreshCocoderDevices}
             deviceWorkspaceRoots={cocoderDeviceWorkspaceRoots}
             onResolveWorkspaceRoot={registerCocoderWorkspaceRoot}
-            activeFile={cocoderActiveFile}
-            openFiles={cocoderOpenFiles}
-            activeFileKey={cocoderActiveFileKey}
+            activeFile={effectiveCocoderActiveFile}
+            openFiles={visibleCocoderOpenFiles}
+            activeFileKey={effectiveCocoderActiveFileKey}
             previewFileKey={cocoderPreviewFileKey}
             onPromoteFile={promoteCocoderPreview}
             onOpenFile={openCocoderFile}
@@ -14320,6 +14864,17 @@ function ChatConversationPanel({
             isPerformanceWidgetPinned={topBarWidgets?.isPerformanceWidgetEnabled}
             endControls={(
               <div className="cowriter-doc-close-slot">
+                {coreApi?.auxWorkspace && effectiveCocoderActiveFile && effectiveCocoderActiveFileKey ? (
+                  <button
+                    type="button"
+                    className="cowriter-doc-pane-close"
+                    title="将当前代码文件移出到独立辅助窗口"
+                    aria-label="移出到独立辅助窗口"
+                    onClick={() => void detachCocoderFileToAux(effectiveCocoderActiveFileKey)}
+                  >
+                    <ArrowUpRight size={15} strokeWidth={2} aria-hidden />
+                  </button>
+                ) : null}
                 {cocoderPortIndicator}
                 <MinimizeWorkspaceButton onClick={minimizeWorkspace} />
               </div>
@@ -14365,6 +14920,11 @@ function ChatConversationPanel({
             onExpandedChange={handleCocoderExpandedChange}
             paneActive={isActive && cocoderVisible}
           />
+          {auxCollabNotice ? (
+            <div className="coplanner-focus-toast" role="status">
+              {auxCollabNotice}
+            </div>
+          ) : null}
           <div
             className="cowriter-doc-pane-resize-handle"
             onMouseDown={onCowriterPaneResizeStart}

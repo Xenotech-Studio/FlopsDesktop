@@ -36,7 +36,9 @@
  */
 
 const MAIN_HOST_ID = "main";
+const STANDALONE_FLOWTASK_CONV_ID = "__flowtask__";
 const VALID_KINDS = new Set(["cobrowser", "cowriter", "cocoder", "coplanner"]);
+const CONV_SCOPED_KINDS = new Set(["cowriter", "cocoder", "coplanner"]);
 
 const TEMPORARY_DEFAULTS = Object.freeze({
   emptyConversationBehavior: "retain-current-when-absent",
@@ -48,10 +50,17 @@ function cleanId(raw) {
   return String(raw == null ? "" : raw).trim();
 }
 
-function makeItemKey(kind, itemId) {
+function makeItemKey(kind, itemId, ownerConversationId = "") {
   const k = cleanId(kind).toLowerCase();
   const id = cleanId(itemId);
   if (!VALID_KINDS.has(k) || !id) return "";
+  if (CONV_SCOPED_KINDS.has(k)) {
+    const owner = cleanId(ownerConversationId);
+    if (owner) {
+      const prefix = `${owner}::`;
+      return id.startsWith(prefix) ? `${k}:${id}` : `${k}:${prefix}${id}`;
+    }
+  }
   return `${k}:${id}`;
 }
 
@@ -97,7 +106,10 @@ function createAuxWorkspaceState() {
   function conversationTitleOf(convId) {
     const cid = cleanId(convId);
     if (!cid) return "";
-    return conversationTitles.get(cid) || (cid === "__global__" ? "独立浏览" : cid);
+    if (conversationTitles.has(cid)) return conversationTitles.get(cid);
+    if (cid === "__global__") return "独立浏览";
+    if (cid === STANDALONE_FLOWTASK_CONV_ID) return "FlowTask 项目";
+    return cid;
   }
 
   function sortAuxConvOrderInPlace(aux) {
@@ -301,6 +313,7 @@ function createAuxWorkspaceState() {
   function placeItemInAux({
     kind,
     itemId,
+    itemKey: explicitItemKey = "",
     ownerConversationId,
     targetAuxWindowId = "",
     title = "",
@@ -311,8 +324,8 @@ function createAuxWorkspaceState() {
     insertIndex = -1,
     activateInAux = true,
   } = {}) {
-    const itemKey = makeItemKey(kind, itemId);
     const ownerConv = cleanId(ownerConversationId);
+    const itemKey = cleanId(explicitItemKey) || makeItemKey(kind, itemId, ownerConv);
     if (!itemKey) {
       return {
         ok: false,
@@ -465,22 +478,33 @@ function createAuxWorkspaceState() {
    * Reclaim a single item back to main window under its original `ownerConversationId`.
    * Does NOT destroy the item or mutate logical ownership.
    */
-  function reclaimItemToMain({ kind, itemId, itemKey: rawKey } = {}) {
-    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId);
-    const rec = items.get(itemKey);
+  function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey: rawKey } = {}) {
+    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId, ownerConversationId);
+    let rec = items.get(itemKey);
+    if (!rec && !rawKey && !ownerConversationId && CONV_SCOPED_KINDS.has(cleanId(kind).toLowerCase())) {
+      const k = cleanId(kind).toLowerCase();
+      const id = cleanId(itemId);
+      for (const candidate of items.values()) {
+        if (candidate.kind === k && candidate.itemId === id) {
+          rec = candidate;
+          break;
+        }
+      }
+    }
     if (!rec) {
       return { ok: false, reason: "item_not_in_aux" };
     }
+    const resolvedKey = rec.itemKey;
     const prevHostId = rec.hostWindowId;
     const prevAux = auxWindows.get(prevHostId);
     if (prevAux) {
-      removeItemFromAuxRecord(prevAux, itemKey, rec.ownerConversationId);
+      removeItemFromAuxRecord(prevAux, resolvedKey, rec.ownerConversationId);
     }
-    items.delete(itemKey);
+    items.delete(resolvedKey);
     const emptiedAuxWindowIds = pruneEmptyAuxWindows();
     return {
       ok: true,
-      itemKey,
+      itemKey: resolvedKey,
       kind: rec.kind,
       itemId: rec.itemId,
       ownerConversationId: rec.ownerConversationId,
@@ -600,20 +624,31 @@ function createAuxWorkspaceState() {
    * Remove placement when the underlying resource was genuinely closed/destroyed
    * externally (e.g. webpage called `window.close()` or explicit tab close).
    */
-  function removeDestroyedItem({ kind, itemId, itemKey: rawKey } = {}) {
-    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId);
-    const rec = items.get(itemKey);
+  function removeDestroyedItem({ kind, itemId, ownerConversationId = "", itemKey: rawKey } = {}) {
+    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId, ownerConversationId);
+    let rec = items.get(itemKey);
+    if (!rec && !rawKey && !ownerConversationId && CONV_SCOPED_KINDS.has(cleanId(kind).toLowerCase())) {
+      const k = cleanId(kind).toLowerCase();
+      const id = cleanId(itemId);
+      for (const candidate of items.values()) {
+        if (candidate.kind === k && candidate.itemId === id) {
+          rec = candidate;
+          break;
+        }
+      }
+    }
     if (!rec) return { ok: false, emptiedAuxWindowIds: [] };
+    const resolvedKey = rec.itemKey;
     const prevHostId = rec.hostWindowId;
     const prevAux = auxWindows.get(prevHostId);
     if (prevAux) {
-      removeItemFromAuxRecord(prevAux, itemKey, rec.ownerConversationId);
+      removeItemFromAuxRecord(prevAux, resolvedKey, rec.ownerConversationId);
     }
-    items.delete(itemKey);
+    items.delete(resolvedKey);
     const emptiedAuxWindowIds = pruneEmptyAuxWindows();
     return {
       ok: true,
-      itemKey,
+      itemKey: resolvedKey,
       ownerConversationId: rec.ownerConversationId,
       previousHostId: prevHostId,
       emptiedAuxWindowIds,
@@ -654,8 +689,8 @@ function createAuxWorkspaceState() {
     return { ok: true, order: rest.slice() };
   }
 
-  function updateItemMetadata({ kind, itemId, itemKey: rawKey, patch } = {}) {
-    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId);
+  function updateItemMetadata({ kind, itemId, ownerConversationId = "", itemKey: rawKey, patch } = {}) {
+    const itemKey = cleanId(rawKey) || makeItemKey(kind, itemId, ownerConversationId);
     const rec = items.get(itemKey);
     if (!rec || !patch || typeof patch !== "object") return false;
     let changed = false;
@@ -677,8 +712,24 @@ function createAuxWorkspaceState() {
     return changed;
   }
 
-  function getItemPlacement(kind, itemId) {
-    const rec = items.get(makeItemKey(kind, itemId));
+  function getItemPlacement(kind, itemId, ownerConversationId = "") {
+    const directKey = makeItemKey(kind, itemId, ownerConversationId);
+    let rec = items.get(directKey);
+    if (!rec && !ownerConversationId && CONV_SCOPED_KINDS.has(cleanId(kind).toLowerCase())) {
+      const k = cleanId(kind).toLowerCase();
+      const id = cleanId(itemId);
+      for (const candidate of items.values()) {
+        if (candidate.kind === k && candidate.itemId === id) {
+          rec = candidate;
+          break;
+        }
+      }
+    }
+    return rec ? { ...rec, meta: { ...rec.meta } } : null;
+  }
+
+  function getItemByKey(itemKey) {
+    const rec = items.get(cleanId(itemKey));
     return rec ? { ...rec, meta: { ...rec.meta } } : null;
   }
 
@@ -732,6 +783,12 @@ function createAuxWorkspaceState() {
 
     // Single conversation MUST NOT force an extra empty Layer-1 conversation bar.
     const showConversationBar = aux.convOrder.length > 1;
+    const allHostedItemKeys = [];
+    for (const cid of aux.convOrder) {
+      for (const k of aux.itemsByConv.get(cid) || []) {
+        allHostedItemKeys.push(k);
+      }
+    }
 
     return {
       auxWindowId: aux.id,
@@ -745,6 +802,7 @@ function createAuxWorkspaceState() {
       showConversationBar,
       conversations,
       items: visibleItems,
+      allHostedItemKeys,
       activeItemKey,
       presentedItemKey: displayMode === "active" ? activeItemKey : "",
       temporaryDefaults: TEMPORARY_DEFAULTS,
@@ -827,8 +885,8 @@ function createAuxWorkspaceState() {
     blockedReason = "",
     meta = null,
   } = {}) {
-    const itemKey = makeItemKey(kind, itemId);
     const ownerConv = cleanId(ownerConversationId);
+    const itemKey = makeItemKey(kind, itemId, ownerConv);
     if (!itemKey || !ownerConv) {
       return { ok: false, reason: "invalid_drag_item" };
     }
@@ -862,6 +920,7 @@ function createAuxWorkspaceState() {
 
   return {
     MAIN_HOST_ID,
+    STANDALONE_FLOWTASK_CONV_ID,
     TEMPORARY_DEFAULTS,
     makeItemKey,
     setConversationTitles,
@@ -879,6 +938,7 @@ function createAuxWorkspaceState() {
     reorderInnerTabInAux,
     updateItemMetadata,
     getItemPlacement,
+    getItemByKey,
     getAuxWindowSnapshot,
     getAuxWindowFullLayout,
     getGlobalSnapshot,
@@ -892,6 +952,7 @@ function createAuxWorkspaceState() {
 
 module.exports = {
   MAIN_HOST_ID,
+  STANDALONE_FLOWTASK_CONV_ID,
   TEMPORARY_DEFAULTS,
   makeItemKey,
   createAuxWorkspaceState,

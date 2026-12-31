@@ -566,8 +566,8 @@ test("auxWorkspaceManager: per-host ephemeral zoom inheritance/isolation/migrati
   assert.ok(mgr.getGlobalSnapshot().placements["cobrowser:w-b1"], "other conversation conv-B in aux-1 untouched");
   assert.ok(mgr.getGlobalSnapshot().placements["cobrowser:w2"], "same conversation conv-A tab in aux-3 untouched!");
 
-  // 6. Non-webpage unsupported kind fails closed on closeItemInAux (never destroys or pretends to close!)
-  mgr.__state.placeItemInAux({
+  // 6. Unverified / unsaved collaborative editor fails closed on closeItemInAux (never destroys or pretends to close!)
+  const placedDoc = mgr.__state.placeItemInAux({
     kind: "cowriter",
     itemId: "doc-unsaved",
     ownerConversationId: "conv-B",
@@ -576,11 +576,10 @@ test("auxWorkspaceManager: per-host ephemeral zoom inheritance/isolation/migrati
     url: "",
     canLosslessTransfer: true,
   });
-  const unsupportedClose = await ipcHandlers.get("aux:close-item")(aux1Ev, { itemKey: "cowriter:doc-unsaved" });
-  assert.equal(unsupportedClose.ok, false);
-  assert.equal(unsupportedClose.blocked, true);
-  assert.equal(unsupportedClose.reason, "unsupported_close_kind");
-  assert.ok(mgr.getGlobalSnapshot().placements["cowriter:doc-unsaved"], "unsupported kind stays preserved");
+  const unverifiedClose = await ipcHandlers.get("aux:close-item")(aux1Ev, { itemKey: placedDoc.itemKey });
+  assert.equal(unverifiedClose.ok, false);
+  assert.equal(unverifiedClose.blocked, true);
+  assert.ok(mgr.getGlobalSnapshot().placements[placedDoc.itemKey], "unverified/unsaved collaborative doc stays preserved");
 
   // 7. Port-forward IPC security & behavior: aux-only, read-only status, open focuses main & sends core:ports:open
   const mainEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };

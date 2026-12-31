@@ -6,6 +6,7 @@ import { hasVisibleAriaModal, useEscClaim } from '../lib/escClaimRegistry.js';
 import { isMac, isMacCatalogDrawerShortcut } from '../shortcuts/core.mjs';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
 import {
+  ArrowUpRight,
   Check,
   ChevronRight,
   Crosshair,
@@ -1671,6 +1672,13 @@ export default function CowriterDocPane({
   treeHeaderActions = null,
   /** 可选：为加密对话生成 X-Flops-K-Conv-Wire 供草稿区跨对话授权树查询 */
   getKConvWire = null,
+  /** 独立辅助窗口复用时隐藏自带顶栏（由辅助窗口统一承载多类型/多对话标签栏） */
+  hideFloatingBar = false,
+  /** 辅助窗口移出/拖拽回调（可选，仅主窗口对话左栏传入） */
+  auxWindows = [],
+  onAuxDetachDoc = null,
+  onAuxDragStartDoc = null,
+  onAuxDragEndDoc = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const hasDocTabs = ids.length > 1 || (ids.length === 1 && Boolean(onMinimizePane));
@@ -2526,10 +2534,16 @@ export default function CowriterDocPane({
         },
       });
       tabDragSessionIdRef.current = sessionId;
+      onAuxDragStartDoc?.(id, {
+        title: refTitle,
+        docKind: docMetaById[id]?.type === 'document' ? 'rich' : (docMetaById[id]?.type || ''),
+        isDraft: isCowriterCreateDraftDocId(id),
+      });
     },
-    [stopTabAutoScroll],
+    [stopTabAutoScroll, onAuxDragStartDoc, docMetaById],
   );
-  const clearTabDrag = useCallback(() => {
+  const clearTabDrag = useCallback((e) => {
+    const draggedId = dragTabDocIdRef.current;
     const sessionId = tabDragSessionIdRef.current;
     if (sessionId != null) {
       tabDragSession.endSession(sessionId);
@@ -2539,7 +2553,10 @@ export default function CowriterDocPane({
       setDropIndicatorLeft(null);
       stopTabAutoScroll();
     }
-  }, [stopTabAutoScroll]);
+    if (draggedId) {
+      onAuxDragEndDoc?.(draggedId, e);
+    }
+  }, [stopTabAutoScroll, onAuxDragEndDoc]);
 
   // 仅认本组件 dragstart 发起的拖拽；外部文件拖入 / 文档树的行拖拽不带本 sessionId，原样冒泡。
   const onTabsDragOver = useCallback(
@@ -2657,7 +2674,7 @@ export default function CowriterDocPane({
   return (
     <aside
       ref={paneRef}
-      className={`cowriter-doc-pane${
+      className={`cowriter-doc-pane${hideFloatingBar ? ' cowriter-doc-pane--aux-hosted' : ''}${
         !hideInlineTreeUI && treeSidebarOpen ? ' cowriter-doc-pane--flowdoc-tree-open' : ''
       }${tabsCollapsed ? ' cowriter-doc-pane--scroll-collapsed' : ''}${
         tabsCollapsed && paperHeaderLeftPx != null
@@ -2691,6 +2708,7 @@ export default function CowriterDocPane({
           agentDisplayName={agentDisplayName}
         />
       ) : null}
+      {!hideFloatingBar ? (
       <div className="cowriter-doc-floating-bar">
         <div
           className={`cowriter-doc-paper-header-center${
@@ -2738,6 +2756,7 @@ export default function CowriterDocPane({
           )}
         </div>
       </div>
+      ) : null}
       <div className="cowriter-doc-pane-stack" ref={docStackRef} onContextMenu={handleDocStackContextMenu}>
         {ids.map((docId) => {
           // 还没进池的文档先占位不挂载（不拉 snapshot/不开 websocket）：预取只对当前打开的对话做，
@@ -2864,6 +2883,44 @@ export default function CowriterDocPane({
                 <XCircle className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>关闭其他</span>
               </button>
+              {typeof onAuxDetachDoc === 'function' && !isCowriterCreateDraftDocId(tabCtxMenu.docId) ? (
+                <>
+                  <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={() => {
+                      const did = tabCtxMenu.docId;
+                      const lbl = tabCtxMenu.label;
+                      const kindStr = ctxDocInfo?.type === 'document' ? 'rich' : (ctxDocInfo?.type || '');
+                      setTabCtxMenu(null);
+                      if (did) onAuxDetachDoc(did, { title: lbl, docKind: kindStr });
+                    }}
+                  >
+                    <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    <span>移出到独立辅助窗口</span>
+                  </button>
+                  {Array.isArray(auxWindows) && auxWindows.map((aw, awIdx) => (
+                    <button
+                      key={aw.auxWindowId}
+                      type="button"
+                      role="menuitem"
+                      className="webpage-header-subtab-dropdown__item"
+                      onClick={() => {
+                        const did = tabCtxMenu.docId;
+                        const lbl = tabCtxMenu.label;
+                        const kindStr = ctxDocInfo?.type === 'document' ? 'rich' : (ctxDocInfo?.type || '');
+                        setTabCtxMenu(null);
+                        if (did) onAuxDetachDoc(did, { title: lbl, docKind: kindStr, targetAuxWindowId: aw.auxWindowId });
+                      }}
+                    >
+                      <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                      <span>移入辅助窗口 {awIdx + 1}</span>
+                    </button>
+                  ))}
+                </>
+              ) : null}
               <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
               <button
                 type="button"

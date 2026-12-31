@@ -1,8 +1,47 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, Plus, X } from "lucide-react";
+import { ArrowDownToLine, BookOpen, FileCode2, FileText, FolderKanban, Globe, Mic, Plus, Table2, X } from "lucide-react";
 import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
 import { CobrowserAddressTrailingControls, CobrowserBookmarkStarButton } from "./CobrowserAddressBarControls.jsx";
 import CobrowserDialog from "./CobrowserDialog.jsx";
+
+function AuxNonBrowserTabIcon({ item }) {
+  if (!item) return null;
+  const kind = String(item.kind || "").toLowerCase();
+  if (kind === "cocoder") {
+    return (
+      <span className="aux-tab-kind-icon aux-tab-kind-icon--cocoder" aria-hidden="true">
+        <FileCode2 size={14} strokeWidth={2} />
+        {item.meta?.dirty ? <span className="aux-tab-dirty-dot" title="有未保存改动" /> : null}
+      </span>
+    );
+  }
+  if (kind === "cowriter") {
+    const docKind = String(item.meta?.docKind || "").toLowerCase();
+    const Icon =
+      docKind === "paper"
+        ? BookOpen
+        : docKind === "flowbase"
+          ? Table2
+          : docKind === "transcription"
+            ? Mic
+            : docKind === "webpage"
+              ? Globe
+              : FileText;
+    return (
+      <span className="aux-tab-kind-icon aux-tab-kind-icon--cowriter" aria-hidden="true">
+        <Icon size={14} strokeWidth={2} />
+      </span>
+    );
+  }
+  if (kind === "coplanner") {
+    return (
+      <span className="aux-tab-kind-icon aux-tab-kind-icon--coplanner" aria-hidden="true">
+        <FolderKanban size={14} strokeWidth={2} />
+      </span>
+    );
+  }
+  return null;
+}
 import ExternalReferenceCard from "./ExternalReferenceCard.jsx";
 import ExternalWaitCard from "./ExternalWaitCard.jsx";
 import { formatComposerDraftErrorNotice } from "../lib/cobrowserShowDocBridge.js";
@@ -51,7 +90,7 @@ function formatAddressUrl(raw) {
  * components and stylesheets (`src/app.css`, `src/cowriter-desktop.css`, `src/theme-desktop.css`)
  * with main window's `CobrowserPane` so visual styling stays 100% single-source.
  */
-export default function AuxWorkspaceWindowRoot() {
+export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {}) {
   const aux = typeof window !== "undefined" ? window.flopsAuxWindow : null;
   const initMeta = useMemo(() => getInitialQueryParams(), []);
   const platform = initMeta.platform;
@@ -59,7 +98,24 @@ export default function AuxWorkspaceWindowRoot() {
   const isWin32 = platform === "win32";
 
   const [auxState, setAuxState] = useState(null);
+  const [sessionContext, setSessionContext] = useState(null);
+  const [mountedCollabItems, setMountedCollabItems] = useState({});
+  const [multiKindModule, setMultiKindModule] = useState(null);
+  const multiKindLoadStartedRef = useRef(false);
+  const [incomingHtml5Drag, setIncomingHtml5Drag] = useState(null);
   const [incomingTabStripDrop, setIncomingTabStripDrop] = useState(false);
+  const hostHandlersRef = useRef(new Map()); // itemKey -> { beforeClose, exportHandoff }
+
+  const registerHostHandlers = useCallback((itemKey, handlers) => {
+    const key = String(itemKey || "").trim();
+    if (!key || !handlers) return () => {};
+    hostHandlersRef.current.set(key, handlers);
+    return () => {
+      if (hostHandlersRef.current.get(key) === handlers) {
+        hostHandlersRef.current.delete(key);
+      }
+    };
+  }, []);
   const [reorderDropLeft, setReorderDropLeft] = useState(null);
   const [maximized, setMaximized] = useState(false);
   const [navNotice, setNavNotice] = useState("");
@@ -309,6 +365,61 @@ export default function AuxWorkspaceWindowRoot() {
       if (!alive) return;
       pointerDragRef.current?.cancelFromMain?.(payload?.dragId || "", payload?.reason || "main-cancelled");
     });
+    const offSession = aux.onSessionContext?.((nextSession) => {
+      if (!alive) return;
+      setSessionContext(nextSession && typeof nextSession === "object" ? nextSession : null);
+    });
+    const offDragState = aux.onDragState?.((payload) => {
+      if (!alive) return;
+      const curAuxId = auxStateRef.current?.auxWindowId || "";
+      if (payload?.active && payload.drag && payload.drag.sourceWindowId !== curAuxId) {
+        setIncomingHtml5Drag(payload.drag);
+      } else {
+        setIncomingHtml5Drag(null);
+      }
+    });
+    const offBeforeClose = aux.onBeforeCloseItem?.(async (payload) => {
+      const reqId = String(payload?.reqId || "").trim();
+      const itemKey = String(payload?.itemKey || "").trim();
+      if (!reqId) return;
+      const handler = hostHandlersRef.current.get(itemKey)?.beforeClose;
+      if (typeof handler !== "function") {
+        aux.replyBeforeCloseItem?.(reqId, {
+          ok: false,
+          blocked: true,
+          reason: "host_not_mounted",
+          userMessage: "页面尚未完成挂载，暂不能安全关闭，已保留标签页。",
+        });
+        return;
+      }
+      try {
+        const res = await handler();
+        aux.replyBeforeCloseItem?.(reqId, res && typeof res === "object" ? res : { ok: false, blocked: true });
+      } catch (_e) {
+        aux.replyBeforeCloseItem?.(reqId, {
+          ok: false,
+          blocked: true,
+          reason: "before_close_error",
+          userMessage: "校验未保存状态时出现异常，已安全保留标签页。",
+        });
+      }
+    });
+    const offExportHandoff = aux.onExportItemHandoff?.(async (payload) => {
+      const reqId = String(payload?.reqId || "").trim();
+      const itemKey = String(payload?.itemKey || "").trim();
+      if (!reqId) return;
+      const handler = hostHandlersRef.current.get(itemKey)?.exportHandoff;
+      if (typeof handler !== "function") {
+        aux.replyExportItemHandoff?.(reqId, { ok: true, handoff: null });
+        return;
+      }
+      try {
+        const res = await handler();
+        aux.replyExportItemHandoff?.(reqId, res && typeof res === "object" ? res : { ok: true, handoff: null });
+      } catch (_e) {
+        aux.replyExportItemHandoff?.(reqId, { ok: true, handoff: null });
+      }
+    });
     const offHandoffPlay = aux.onHandoffPlay?.((payload) => {
       if (!alive || !payload || typeof payload !== "object") return;
       const h = handoffSlideRef.current;
@@ -343,15 +454,27 @@ export default function AuxWorkspaceWindowRoot() {
       h.timer = setTimeout(() => finish(null), durationMs + 70);
     });
     void Promise.resolve()
-      .then(() => aux.ready?.({ supportsViewportStill: true }))
+      .then(() => aux.ready?.({ supportsViewportStill: true, supportsMultiKindHosts: true }))
       .then((res) => {
-        if (alive && res?.ok && res.state) {
+        if (!alive) return;
+        if (res?.ok && res.state) {
           setAuxState(res.state);
+        }
+        if (res?.ok && res.session && typeof res.session === "object") {
+          setSessionContext(res.session);
         }
       })
       .catch((err) => {
         if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] ready error:", err);
       });
+    void Promise.resolve()
+      .then(() => aux.getSessionContext?.())
+      .then((res) => {
+        if (alive && res?.ok && res.session && typeof res.session === "object") {
+          setSessionContext(res.session);
+        }
+      })
+      .catch(() => {});
     void Promise.resolve()
       .then(() => aux.listBookmarks?.())
       .then((res) => {
@@ -389,6 +512,10 @@ export default function AuxWorkspaceWindowRoot() {
       offChromeVis?.();
       offPtrFeedback?.();
       offPtrCancelled?.();
+      offSession?.();
+      offDragState?.();
+      offBeforeClose?.();
+      offExportHandoff?.();
       offHandoffPlay?.();
     };
   }, [aux, clearHandoffTabSlide]);
@@ -451,7 +578,62 @@ export default function AuxWorkspaceWindowRoot() {
   }, []);
 
   const activeItem = useMemo(() => getActiveItem(auxState), [auxState]);
-  const activeNavError = activeItem?.meta?.navigationError || null;
+
+  // Keep mounted React collaborative editor hosts (CoCoder / FlowDoc / FlowTask) alive across
+  // tab & conversation switches inside THIS aux window; only unmount when removed from this window.
+  useEffect(() => {
+    if (!auxState) return;
+    const hostedKeys = Array.isArray(auxState.allHostedItemKeys)
+      ? new Set(auxState.allHostedItemKeys)
+      : new Set((auxState.items || []).map((i) => i.itemKey));
+    const visibleItems = Array.isArray(auxState.items) ? auxState.items : [];
+    setMountedCollabItems((prev) => {
+      let changed = false;
+      const next = {};
+      for (const [k, existing] of Object.entries(prev)) {
+        if (hostedKeys.has(k)) {
+          next[k] = existing;
+        } else {
+          changed = true;
+        }
+      }
+      for (const it of visibleItems) {
+        if (!it || it.kind === "cobrowser" || !it.itemKey) continue;
+        const prevItem = next[it.itemKey];
+        if (
+          !prevItem ||
+          prevItem.title !== it.title ||
+          prevItem.meta?.docKind !== it.meta?.docKind ||
+          prevItem.meta?.dirty !== it.meta?.dirty
+        ) {
+          next[it.itemKey] = it;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [auxState]);
+
+  const hasMountedCollabItems = Object.keys(mountedCollabItems).length > 0;
+  useEffect(() => {
+    if (!hasMountedCollabItems || multiKindModule || multiKindLoadStartedRef.current) return undefined;
+    if (typeof loadMultiKindHosts !== "function") return undefined;
+    multiKindLoadStartedRef.current = true;
+    let alive = true;
+    void Promise.resolve(loadMultiKindHosts())
+      .then((mod) => {
+        if (alive && mod) setMultiKindModule(mod);
+      })
+      .catch((err) => {
+        multiKindLoadStartedRef.current = false;
+        console.error("[aux] failed to load multi-kind hosts:", err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hasMountedCollabItems, multiKindModule, loadMultiKindHosts]);
+
+  const activeNavError = activeItem?.kind === "cobrowser" ? (activeItem?.meta?.navigationError || null) : null;
   const activeDialog = activeItem?.meta?.pendingDialog || null;
   const activeShowDoc = activeItem?.meta?.pendingShowDocument || null;
   const showDocAskVisible = Boolean(showDocCard && showDocCard.phase === "ask");
@@ -687,7 +869,15 @@ export default function AuxWorkspaceWindowRoot() {
     if (!auxState) return;
     const convLabel = auxState.displayedConversationTitle || auxState.displayedConversationId || "当前对话";
     if (activeItem) {
-      document.title = `${activeItem.title || activeItem.url || "CoBrowser"} · Flops 辅助窗口`;
+      const kindFallback =
+        activeItem.kind === "cocoder"
+          ? "CoCoder"
+          : activeItem.kind === "cowriter"
+            ? "FlowDoc"
+            : activeItem.kind === "coplanner"
+              ? "FlowTask"
+              : "CoBrowser";
+      document.title = `${activeItem.title || activeItem.url || kindFallback} · Flops 辅助窗口`;
     } else {
       document.title = `Flops 辅助窗口 · ${convLabel}`;
     }
@@ -1172,7 +1362,10 @@ export default function AuxWorkspaceWindowRoot() {
   const conversations = Array.isArray(auxState?.conversations) ? auxState.conversations : [];
   const items = Array.isArray(auxState?.items) ? auxState.items : [];
   const isEmptyAux = auxState?.displayMode === "empty" && items.length === 0;
-  const showToolbar = Boolean(!addressBarHidden && !isEmptyAux && activeItem && activeItem.kind === "cobrowser");
+  const isActiveCobrowser = Boolean(activeItem && activeItem.kind === "cobrowser");
+  const hasCobrowserInConv = items.some((i) => i && i.kind === "cobrowser");
+  const showToolbar = Boolean(!addressBarHidden && !isEmptyAux && isActiveCobrowser);
+  const showNewBrowserTabBtn = Boolean(auxState?.displayedConversationId && (isActiveCobrowser || hasCobrowserInConv));
   const activeUrl = String(activeItem?.url || "");
   const canBookmarkActive = Boolean(activeUrl && activeUrl !== "flops://newtab" && activeUrl !== "about:blank");
   const bookmarked = Boolean(canBookmarkActive && bookmarks.some((item) => item.url === activeUrl));
@@ -1376,12 +1569,36 @@ export default function AuxWorkspaceWindowRoot() {
         </div>
       ) : null}
 
-      {/* Main CoBrowser workspace shell — reuses EXACT FlopsDesktop classes & shared components! */}
+      {/* Main collaborative workspace shell — reuses EXACT FlopsDesktop classes & shared components! */}
       <aside
         ref={paneContainerRef}
-        className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser aux-workspace-pane"
+        className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser aux-workspace-pane${
+          activeItem && activeItem.kind !== "cobrowser" ? ` aux-workspace-pane--${activeItem.kind}` : ""
+        }`}
         data-addressbar-hidden={addressBarHidden ? "true" : "false"}
-        aria-label="辅助浏览器工作区"
+        data-active-kind={activeItem?.kind || "empty"}
+        aria-label="辅助工作区"
+        onDragOver={(e) => {
+          if (!incomingHtml5Drag) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        }}
+        onDrop={(e) => {
+          if (!incomingHtml5Drag) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const dragId = incomingHtml5Drag.dragId;
+          setIncomingHtml5Drag(null);
+          void Promise.resolve()
+            .then(() => aux?.acceptExternalDrop?.(dragId))
+            .then((res) => {
+              if (res?.blocked) {
+                showNavNotice(res.userMessage || "无法将该页面移入此辅助窗口");
+              }
+            })
+            .catch(() => {});
+        }}
       >
         {/* Layer 2: REAL shared .cowriter-doc-floating-bar.cobrowser-bar + <CobrowserTabItem> */}
         <div
@@ -1389,7 +1606,7 @@ export default function AuxWorkspaceWindowRoot() {
           className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar"
           data-handoff-settling={handoffSettling ? "true" : undefined}
         >
-          <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
+          <div className="cowriter-doc-tabs" role="tablist" aria-label="协同工作区标签页">
             <div className="cobrowser-tab-rail">
               {singleConvLabel && singleConv ? (
                 <div className="cobrowser-lead-controls">
@@ -1423,6 +1640,15 @@ export default function AuxWorkspaceWindowRoot() {
                   {items.map((item, idx) => {
                     const isActive = Boolean(activeItem && item.itemKey === activeItem.itemKey);
                     const isDragging = draggingItemKey === item.itemKey;
+                    const isBrowser = item.kind === "cobrowser";
+                    const kindLabel =
+                      item.kind === "cocoder"
+                        ? "代码文件"
+                        : item.kind === "cowriter"
+                          ? "FlowDoc 文档"
+                          : item.kind === "coplanner"
+                            ? "FlowTask 项目"
+                            : "网页";
                     return (
                       <CobrowserTabItem
                         key={item.itemKey}
@@ -1431,25 +1657,33 @@ export default function AuxWorkspaceWindowRoot() {
                         active={isActive}
                         dragging={isDragging}
                         draggable={!usePointerTabDrag}
-                        title={`${item.title || item.url || ""}\n所属对话：${item.ownerConversationId}`}
-                        dataAttributes={{ "data-item-key": item.itemKey }}
-                        iconProps={{
-                          local: true,
-                          newtab: item.url === "flops://newtab",
-                          loading: Boolean(item.meta?.loading),
-                          urls: Array.isArray(item.meta?.faviconUrls) ? item.meta.faviconUrls : [],
-                          pageUrl: item.url || "",
-                          scopeEpoch: item.meta?.iconScopeEpoch ?? null,
-                          windowId: item.itemId || "",
-                          docSeq: item.meta?.iconDocSeq ?? null,
+                        title={`${item.title || item.url || ""}\n类型：${kindLabel}\n所属对话：${item.ownerConversationId}`}
+                        dataAttributes={{
+                          "data-item-key": item.itemKey,
+                          "data-item-kind": item.kind,
                         }}
+                        icon={!isBrowser ? <AuxNonBrowserTabIcon item={item} /> : null}
+                        iconProps={
+                          isBrowser
+                            ? {
+                                local: true,
+                                newtab: item.url === "flops://newtab",
+                                loading: Boolean(item.meta?.loading),
+                                urls: Array.isArray(item.meta?.faviconUrls) ? item.meta.faviconUrls : [],
+                                pageUrl: item.url || "",
+                                scopeEpoch: item.meta?.iconScopeEpoch ?? null,
+                                windowId: item.itemId || "",
+                                docSeq: item.meta?.iconDocSeq ?? null,
+                              }
+                            : null
+                        }
                         closeTitle="关闭标签页"
                         closeAriaLabel="关闭标签页"
-                        canToggleActiveClick={item.kind === "cobrowser"}
+                        canToggleActiveClick={isBrowser}
                         onClick={() => void Promise.resolve().then(() => aux?.selectInnerTab?.(item.itemKey)).catch((err) => {
                           reportAuxIpcError("selectInnerTab", err, { fallbackMessage: "切换标签页失败", oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可切换标签页" });
                         })}
-                        onActiveClick={toggleAddressBar}
+                        onActiveClick={isBrowser ? toggleAddressBar : undefined}
                         onClose={() => void handleCloseInnerItem(item.itemKey)}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -1492,7 +1726,10 @@ export default function AuxWorkspaceWindowRoot() {
                                     ownerConversationId: item.ownerConversationId,
                                     title: item.title,
                                     url: item.url,
-                                    canLosslessTransfer: item.url !== "flops://newtab",
+                                    meta: item.meta || {},
+                                    canLosslessTransfer: isBrowser
+                                      ? item.url !== "flops://newtab"
+                                      : !item.meta?.editing,
                                   }),
                                   computeReorderSlot: (clientX) => {
                                     const track = innerTabsTrackRef.current;
@@ -1637,7 +1874,7 @@ export default function AuxWorkspaceWindowRoot() {
                   ) : null}
                 </div>
               </div>
-              {auxState?.displayedConversationId ? (
+              {showNewBrowserTabBtn ? (
                 <button
                   type="button"
                   className="browser-tab-new"
@@ -1771,8 +2008,60 @@ export default function AuxWorkspaceWindowRoot() {
           </div>
         ) : null}
 
-        {/* Native WebContentsView viewport host + overlays */}
+        {/* Native WebContentsView viewport host + React collaborative editor hosts + overlays */}
         <div id="viewport" className="cobrowser-viewport-wrap aux-viewport" ref={viewportRef}>
+          {hasMountedCollabItems && multiKindModule
+            ? Object.values(mountedCollabItems).map((hostedItem) => {
+                const isItemActive = Boolean(
+                  !isEmptyAux &&
+                  activeItem &&
+                  activeItem.itemKey === hostedItem.itemKey,
+                );
+                if (hostedItem.kind === "cocoder" && multiKindModule.AuxCocoderItemHost) {
+                  const Host = multiKindModule.AuxCocoderItemHost;
+                  return (
+                    <Host
+                      key={hostedItem.itemKey}
+                      item={hostedItem}
+                      active={isItemActive}
+                      session={sessionContext}
+                      aux={aux}
+                      registerHandlers={registerHostHandlers}
+                      onNotify={showNavNotice}
+                    />
+                  );
+                }
+                if (hostedItem.kind === "cowriter" && multiKindModule.AuxFlowDocItemHost) {
+                  const Host = multiKindModule.AuxFlowDocItemHost;
+                  return (
+                    <Host
+                      key={hostedItem.itemKey}
+                      item={hostedItem}
+                      active={isItemActive}
+                      session={sessionContext}
+                      aux={aux}
+                      registerHandlers={registerHostHandlers}
+                      onNotify={showNavNotice}
+                    />
+                  );
+                }
+                if (hostedItem.kind === "coplanner" && multiKindModule.AuxFlowTaskItemHost) {
+                  const Host = multiKindModule.AuxFlowTaskItemHost;
+                  return (
+                    <Host
+                      key={hostedItem.itemKey}
+                      item={hostedItem}
+                      active={isItemActive}
+                      session={sessionContext}
+                      aux={aux}
+                      registerHandlers={registerHostHandlers}
+                      onNotify={showNavNotice}
+                    />
+                  );
+                }
+                return null;
+              })
+            : null}
           {stillReason && viewportStill ? (
             <img className="cobrowser-viewport-still" src={viewportStill} alt="" draggable={false} />
           ) : null}
@@ -1795,7 +2084,7 @@ export default function AuxWorkspaceWindowRoot() {
                 此辅助窗口暂无页面
               </div>
               <p id="empty-desc" className="aux-empty-desc">
-                可将主窗口的浏览器标签页拖入此处，或关闭此窗口。
+                可将主窗口的网页、代码文件、FlowDoc 文档或 FlowTask 项目拖入此处，或关闭此窗口。
               </p>
             </div>
           </section>

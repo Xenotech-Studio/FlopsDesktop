@@ -1,6 +1,7 @@
 "use strict";
 
 const {
+  STANDALONE_FLOWTASK_CONV_ID,
   STORAGE_KINDS,
   buildAuxScopeKey,
   itemAllMatchKeys,
@@ -115,13 +116,44 @@ async function fetchConversationAuthority({
     }
   }
 
+  // Standalone FlowTask project scope: verify directly via read-only /api/flowtask/projects
+  if (cid === STANDALONE_FLOWTASK_CONV_ID) {
+    const projRes = await safeJsonGet("/api/flowtask/projects");
+    if (projRes.ok && projRes.resOk && projRes.httpStatus === 200 && projRes.body != null) {
+      const rows = Array.isArray(projRes.body)
+        ? projRes.body
+        : (Array.isArray(projRes.body?.projects) ? projRes.body.projects : null);
+      if (rows) {
+        return {
+          meta: { status: "alive" },
+          flowtaskProjects: { status: "ok", rows },
+          sharedTabs: { status: "unknown", reason: "not_requested", authoritative: false },
+          windows: { status: "unknown", reason: "not_requested", authoritative: false },
+        };
+      }
+    }
+    return {
+      meta: { status: "alive" },
+      flowtaskProjects: {
+        status: "unknown",
+        reason: !projRes.ok ? (projRes.error || "flowtask_network_error") : `flowtask_http_${projRes.httpStatus || "error"}`,
+      },
+      sharedTabs: { status: "unknown", reason: "not_requested", authoritative: false },
+      windows: { status: "unknown", reason: "not_requested", authoritative: false },
+    };
+  }
+
   // 1. Conversation meta check (pure read-only, zero side effects)
   const metaRes = await safeJsonGet(`/api/conversations/${encodeURIComponent(cid)}/meta`);
   let meta;
   if (!metaRes.ok) {
     meta = { status: "unknown", reason: metaRes.error || "meta_network_error" };
   } else if (metaRes.resOk && metaRes.httpStatus === 200 && metaRes.body && typeof metaRes.body === "object") {
-    meta = { status: "alive" };
+    const cwLayout =
+      metaRes.body.cowriter_layout && typeof metaRes.body.cowriter_layout === "object"
+        ? metaRes.body.cowriter_layout
+        : null;
+    meta = { status: "alive", ...(cwLayout ? { cowriterLayout: cwLayout } : {}) };
   } else if (
     metaRes.httpStatus === 404 &&
     metaRes.body &&
@@ -495,7 +527,7 @@ function createAuxWorkspaceSessionController({
         const activeMatch = kept.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || kept[0];
         nextConversations[cid] = {
           activeItemRef: {
-            kind: "cobrowser",
+            kind: activeMatch.kind || "cobrowser",
             storageKind: activeMatch.storageKind,
             ...(activeMatch.sharedTabId ? { sharedTabId: activeMatch.sharedTabId } : {}),
             ...(activeMatch.itemId ? { itemId: activeMatch.itemId } : {}),

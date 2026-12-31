@@ -38,7 +38,8 @@ html[data-theme="dark"] .aux-conv-bar {
 }
 
 .aux-workspace-shell--darwin .aux-conv-bar {
-  padding-left: 78px;
+  min-height: 44px;
+  padding: 0 10px 0 80px;
 }
 
 .aux-conv-bar.is-hidden {
@@ -142,8 +143,12 @@ html[data-theme="dark"] .aux-conv-reclaim-btn:hover {
   gap: 8px;
 }
 
+.aux-workspace-shell--darwin.aux-workspace-shell--single-conv .aux-workspace-pane {
+  --cowriter-doc-bar-inset: 7px;
+}
+
 .aux-workspace-shell--darwin.aux-workspace-shell--single-conv .aux-workspace-pane .aux-floating-bar {
-  left: 78px;
+  left: 80px;
 }
 
 .aux-workspace-pane .browser-tab,
@@ -369,4 +374,172 @@ html[data-theme="dark"] .aux-nav-notice {
 .aux-empty-link-btn:hover {
   border-color: #3b82f6;
   color: #1d4ed8;
+}
+
+/* ── Multi-kind collaborative editor hosts inside aux window (CoCoder / FlowDoc / FlowTask) ── */
+.aux-tab-kind-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-muted, #666666);
+}
+
+.cobrowser-bar .browser-tab.is-active .aux-tab-kind-icon {
+  color: var(--color-text, #111111);
+}
+
+.aux-tab-dirty-dot {
+  position: absolute;
+  top: -1px;
+  right: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-accent, #3b82f6);
+  box-shadow: 0 0 0 1.5px var(--color-bg, #ffffff);
+}
+
+.aux-kind-slot {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg, #ffffff);
+}
+
+.aux-kind-slot--placeholder {
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.aux-kind-slot--cocoder > .cocoder-file-view {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.aux-kind-slot--cowriter > .cowriter-doc-pane.cowriter-doc-pane--aux-hosted {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  box-shadow: none;
+  padding-top: 0;
+}
+
+.aux-kind-slot--cowriter .cowriter-doc-pane--aux-hosted .cowriter-doc-pane-stack {
+  padding-top: 0;
+}
+
+.aux-kind-slot--cowriter .cowriter-doc-pane--aux-hosted .cowriter-rich-editor-wrap {
+  padding-top: 16px;
+}
+
+/* FlowTask project host toolbar + canvas + bottom detail card */
+.aux-flowtask-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #ffffff);
+}
+
+.aux-flowtask-toolbar__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--color-text, #111111);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.aux-flowtask-toolbar__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aux-flowtask-toolbar__badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--color-text-muted, #666666);
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.aux-flowtask-toolbar__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.aux-flowtask-toolbar__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted, #666666);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.aux-flowtask-toolbar__btn:hover {
+  color: var(--color-text, #111111);
+  background: color-mix(in srgb, var(--color-text, #111111) 6%, transparent);
+}
+
+.aux-flowtask-body {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.aux-flowtask-graph-host {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.aux-flowtask-detail-slot {
+  flex: 0 0 auto;
+}
+
+.aux-workspace-pane--cocoder,
+.aux-workspace-pane--cowriter,
+.aux-workspace-pane--coplanner {
+  border-top: none;
+}
+
+.aux-workspace-pane--cocoder .aux-viewport,
+.aux-workspace-pane--cowriter .aux-viewport,
+.aux-workspace-pane--coplanner .aux-viewport {
+  border-top: 1px solid var(--color-border, #e5e5e5);
 }

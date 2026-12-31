@@ -42,13 +42,45 @@ const MIN_AUX_WIDTH = 460;
 const MIN_AUX_HEIGHT = 360;
 
 const HOME_URL = "flops://newtab";
+const STANDALONE_FLOWTASK_CONV_ID = "__flowtask__";
+const VALID_ITEM_KINDS = new Set(["cobrowser", "cocoder", "cowriter", "coplanner"]);
 const STORAGE_KINDS = Object.freeze({
   SHARED_V2: "shared_v2",
   LEGACY_V1: "legacy_v1",
   LOCAL_NEWTAB: "local_newtab",
   UNSYNCED_LOCAL_PAGE: "unsynced_local_page",
+  COCODER_FILE: "cocoder_file",
+  COWRITER_DOC: "cowriter_doc",
+  COPLANNER_PROJECT: "coplanner_project",
 });
 const VALID_STORAGE_KINDS = new Set(Object.values(STORAGE_KINDS));
+
+function isNonFileCocoderKey(raw) {
+  const s = cleanStr(raw, MAX_URL_LENGTH);
+  if (!s) return true;
+  if (/^(git|lens|lensp|performance|term|pref):/i.test(s)) return true;
+  if (/^term[-_]/i.test(s)) return true;
+  // Real CoCoder file keys always carry `<deviceId>:<absPath>` (colon separator + non-empty path).
+  const colonIdx = s.indexOf(":");
+  if (colonIdx <= 0 || colonIdx >= s.length - 1) return true;
+  return false;
+}
+
+function isCowriterDraftId(raw) {
+  const s = cleanStr(raw, MAX_URL_LENGTH);
+  return /^__?cowriter[_-]?draft/i.test(s) || /^draft:/i.test(s) || s.startsWith("cowriter-create-draft:");
+}
+
+function buildActiveItemRef(item) {
+  if (!item || typeof item !== "object") return null;
+  const kind = cleanStr(item.kind).toLowerCase() || "cobrowser";
+  return {
+    kind,
+    storageKind: item.storageKind,
+    ...(item.sharedTabId ? { sharedTabId: item.sharedTabId } : {}),
+    ...(item.itemId ? { itemId: item.itemId } : {}),
+  };
+}
 
 const ITEM_VERDICT = Object.freeze({
   CONFIRMED_ALIVE: "confirmed_alive",
@@ -254,27 +286,50 @@ function createWrappedStoreDataKey(safeStorage, platform = process.platform) {
 function normalizeItemRef(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const kind = cleanStr(raw.kind).toLowerCase();
-  if (kind !== "cobrowser") return null;
+  if (!VALID_ITEM_KINDS.has(kind)) return null;
   const storageKind = cleanStr(raw.storageKind);
   if (!VALID_STORAGE_KINDS.has(storageKind)) return null;
-  const sharedTabId = cleanStr(raw.sharedTabId);
-  const itemId = normalizeObjectId(raw.itemId);
-  if (storageKind === STORAGE_KINDS.SHARED_V2 && !sharedTabId) return null;
-  if (storageKind === STORAGE_KINDS.LEGACY_V1 && (!itemId || isLegacySequentialWindowId(itemId))) return null;
-  if (storageKind === STORAGE_KINDS.LOCAL_NEWTAB && !itemId) return null;
-  if (storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && (!itemId || isLegacySequentialWindowId(itemId))) return null;
-  return {
-    kind: "cobrowser",
-    storageKind,
-    ...(sharedTabId ? { sharedTabId } : {}),
-    ...(itemId ? { itemId } : {}),
-  };
+  if (kind === "cobrowser") {
+    const sharedTabId = cleanStr(raw.sharedTabId);
+    const itemId = normalizeObjectId(raw.itemId);
+    if (storageKind === STORAGE_KINDS.SHARED_V2 && !sharedTabId) return null;
+    if (storageKind === STORAGE_KINDS.LEGACY_V1 && (!itemId || isLegacySequentialWindowId(itemId))) return null;
+    if (storageKind === STORAGE_KINDS.LOCAL_NEWTAB && !itemId) return null;
+    if (storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && (!itemId || isLegacySequentialWindowId(itemId))) return null;
+    return {
+      kind: "cobrowser",
+      storageKind,
+      ...(sharedTabId ? { sharedTabId } : {}),
+      ...(itemId ? { itemId } : {}),
+    };
+  }
+  const itemId = cleanStr(raw.itemId, MAX_URL_LENGTH);
+  if (!itemId) return null;
+  if (kind === "cocoder" && storageKind !== STORAGE_KINDS.COCODER_FILE) return null;
+  if (kind === "cowriter" && storageKind !== STORAGE_KINDS.COWRITER_DOC) return null;
+  if (kind === "coplanner" && storageKind !== STORAGE_KINDS.COPLANNER_PROJECT) return null;
+  return { kind, storageKind, itemId };
 }
 
 function itemIdentityKey(item) {
   if (!item || typeof item !== "object") return "";
   if (item.storageKind === STORAGE_KINDS.SHARED_V2 && item.sharedTabId) {
     return `shared_v2:${item.sharedTabId}`;
+  }
+  if (item.storageKind === STORAGE_KINDS.COCODER_FILE) {
+    const owner = cleanStr(item.ownerConversationId);
+    const id = cleanStr(item.itemId, MAX_URL_LENGTH);
+    return owner && id ? `cocoder_file:${owner}::${id}` : "";
+  }
+  if (item.storageKind === STORAGE_KINDS.COWRITER_DOC) {
+    const owner = cleanStr(item.ownerConversationId);
+    const id = cleanStr(item.itemId, MAX_URL_LENGTH);
+    return owner && id ? `cowriter_doc:${owner}::${id}` : "";
+  }
+  if (item.storageKind === STORAGE_KINDS.COPLANNER_PROJECT) {
+    const owner = cleanStr(item.ownerConversationId);
+    const id = cleanStr(item.itemId, MAX_URL_LENGTH);
+    return owner && id ? `coplanner_project:${owner}::${id}` : "";
   }
   const id = normalizeObjectId(item.itemId);
   if (item.storageKind === STORAGE_KINDS.LEGACY_V1 && id) {
@@ -297,6 +352,13 @@ function itemAllMatchKeys(item, deviceId = "") {
   const keys = new Set();
   const primary = itemIdentityKey(item);
   if (primary) keys.add(primary);
+  if (
+    item?.storageKind === STORAGE_KINDS.COCODER_FILE ||
+    item?.storageKind === STORAGE_KINDS.COWRITER_DOC ||
+    item?.storageKind === STORAGE_KINDS.COPLANNER_PROJECT
+  ) {
+    return keys;
+  }
   const sharedId = cleanStr(item?.sharedTabId);
   if (sharedId) keys.add(`shared_v2:${sharedId}`);
   const id = normalizeObjectId(item?.itemId);
@@ -314,10 +376,14 @@ function itemAllMatchKeys(item, deviceId = "") {
 
 function itemMatchesRef(item, ref) {
   if (!item || !ref) return false;
+  if (ref.kind && item.kind && ref.kind !== item.kind) return false;
   if (ref.sharedTabId && item.sharedTabId) {
     return ref.sharedTabId === item.sharedTabId;
   }
   if (ref.itemId && item.itemId) {
+    if (item.kind && item.kind !== "cobrowser") {
+      return cleanStr(ref.itemId, MAX_URL_LENGTH) === cleanStr(item.itemId, MAX_URL_LENGTH);
+    }
     return normalizeObjectId(ref.itemId) === normalizeObjectId(item.itemId);
   }
   return false;
@@ -336,14 +402,64 @@ function itemMatchesRef(item, ref) {
 function sanitizePersistedItem(raw, expectedOwnerConvId = "") {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const kind = cleanStr(raw.kind).toLowerCase();
-  if (kind !== "cobrowser") return null;
+  if (!VALID_ITEM_KINDS.has(kind)) return null;
 
   const ownerConversationId = cleanStr(raw.ownerConversationId || expectedOwnerConvId);
   if (!ownerConversationId || ownerConversationId === "__global__") return null;
+  if (ownerConversationId === STANDALONE_FLOWTASK_CONV_ID && kind !== "coplanner") return null;
   if (expectedOwnerConvId && ownerConversationId !== expectedOwnerConvId) return null;
 
   const storageKind = cleanStr(raw.storageKind);
   if (!VALID_STORAGE_KINDS.has(storageKind)) return null;
+
+  if (kind === "cocoder") {
+    if (storageKind !== STORAGE_KINDS.COCODER_FILE) return null;
+    const fileKey = cleanStr(raw.itemId, MAX_URL_LENGTH);
+    if (!fileKey || isNonFileCocoderKey(fileKey)) return null;
+    const deviceId = cleanStr(raw.deviceId);
+    const filePath = cleanStr(raw.filePath, MAX_URL_LENGTH);
+    const title = cleanStr(raw.title);
+    return {
+      kind: "cocoder",
+      storageKind: STORAGE_KINDS.COCODER_FILE,
+      ownerConversationId,
+      itemId: fileKey,
+      ...(deviceId ? { deviceId } : {}),
+      ...(filePath ? { filePath } : {}),
+      ...(title ? { title } : {}),
+    };
+  }
+
+  if (kind === "cowriter") {
+    if (storageKind !== STORAGE_KINDS.COWRITER_DOC) return null;
+    const docId = cleanStr(raw.itemId);
+    if (!docId || isCowriterDraftId(docId)) return null;
+    const docKind = cleanStr(raw.docKind).toLowerCase();
+    if (docKind === "webpage") return null;
+    const title = cleanStr(raw.title);
+    return {
+      kind: "cowriter",
+      storageKind: STORAGE_KINDS.COWRITER_DOC,
+      ownerConversationId,
+      itemId: docId,
+      ...(docKind ? { docKind } : {}),
+      ...(title ? { title } : {}),
+    };
+  }
+
+  if (kind === "coplanner") {
+    if (storageKind !== STORAGE_KINDS.COPLANNER_PROJECT) return null;
+    const projectId = cleanStr(raw.itemId);
+    if (!projectId) return null;
+    const title = cleanStr(raw.title);
+    return {
+      kind: "coplanner",
+      storageKind: STORAGE_KINDS.COPLANNER_PROJECT,
+      ownerConversationId,
+      itemId: projectId,
+      ...(title ? { title } : {}),
+    };
+  }
 
   const itemId = normalizeObjectId(raw.itemId);
   const sharedTabId = cleanStr(raw.sharedTabId);
@@ -461,12 +577,7 @@ function sanitizePersistedWindow(raw, fallbackIdx = 0, crossWindowSeenKeys = nul
     const matchedActive = parsedActiveRef && items.find((it) => itemMatchesRef(it, parsedActiveRef));
     const activeItem = matchedActive || items[0];
     conversations[cid] = {
-      activeItemRef: {
-        kind: "cobrowser",
-        storageKind: activeItem.storageKind,
-        ...(activeItem.sharedTabId ? { sharedTabId: activeItem.sharedTabId } : {}),
-        ...(activeItem.itemId ? { itemId: activeItem.itemId } : {}),
-      },
+      activeItemRef: buildActiveItemRef(activeItem),
       items,
     };
   }
@@ -666,12 +777,7 @@ function decryptScopeWindows(windows, scopeKey, wrappedDataKey, { safeStorage = 
         const activeMatch =
           nextItems.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || nextItems[0];
         nextConversations[cid] = {
-          activeItemRef: {
-            kind: "cobrowser",
-            storageKind: activeMatch.storageKind,
-            ...(activeMatch.sharedTabId ? { sharedTabId: activeMatch.sharedTabId } : {}),
-            ...(activeMatch.itemId ? { itemId: activeMatch.itemId } : {}),
-          },
+          activeItemRef: buildActiveItemRef(activeMatch),
           items: nextItems,
         };
       }
@@ -1042,12 +1148,7 @@ function writeAuxScopeWindows(
             const activeMatch =
               diskItems.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || diskItems[0];
             nextConversations[cid] = {
-              activeItemRef: {
-                kind: "cobrowser",
-                storageKind: activeMatch.storageKind,
-                ...(activeMatch.sharedTabId ? { sharedTabId: activeMatch.sharedTabId } : {}),
-                ...(activeMatch.itemId ? { itemId: activeMatch.itemId } : {}),
-              },
+              activeItemRef: buildActiveItemRef(activeMatch),
               items: diskItems,
             };
           }
@@ -1219,10 +1320,52 @@ function writeAuxScopeWindows(
 function classifyRuntimeItemForPersistence(item, liveSummary) {
   if (!item || typeof item !== "object") return null;
   const kind = cleanStr(item.kind).toLowerCase();
-  if (kind !== "cobrowser") return null;
+  if (!VALID_ITEM_KINDS.has(kind)) return null;
 
   const ownerConversationId = cleanStr(liveSummary?.ownerConversationId || item.ownerConversationId);
   if (!ownerConversationId || ownerConversationId === "__global__") return null;
+
+  if (kind === "cocoder") {
+    const fileKey = cleanStr(item.itemId, MAX_URL_LENGTH);
+    if (!fileKey || isNonFileCocoderKey(fileKey)) return null;
+    if (item.meta?.fileKind && item.meta.fileKind !== "file") return null;
+    return sanitizePersistedItem({
+      kind: "cocoder",
+      storageKind: STORAGE_KINDS.COCODER_FILE,
+      ownerConversationId,
+      itemId: fileKey,
+      deviceId: cleanStr(item.meta?.deviceId),
+      filePath: cleanStr(item.meta?.path || item.meta?.filePath, MAX_URL_LENGTH),
+      title: cleanStr(item.title),
+    }, ownerConversationId);
+  }
+
+  if (kind === "cowriter") {
+    const docId = cleanStr(item.itemId);
+    if (!docId || isCowriterDraftId(docId)) return null;
+    const docKind = cleanStr(item.meta?.docKind).toLowerCase();
+    if (docKind === "webpage") return null;
+    return sanitizePersistedItem({
+      kind: "cowriter",
+      storageKind: STORAGE_KINDS.COWRITER_DOC,
+      ownerConversationId,
+      itemId: docId,
+      docKind,
+      title: cleanStr(item.title),
+    }, ownerConversationId);
+  }
+
+  if (kind === "coplanner") {
+    const projectId = cleanStr(item.itemId);
+    if (!projectId) return null;
+    return sanitizePersistedItem({
+      kind: "coplanner",
+      storageKind: STORAGE_KINDS.COPLANNER_PROJECT,
+      ownerConversationId,
+      itemId: projectId,
+      title: cleanStr(item.title),
+    }, ownerConversationId);
+  }
 
   if (liveSummary?.private === true || liveSummary?.isPrivate === true || liveSummary?.iconScopeRevoked === true) {
     return null;
@@ -1371,12 +1514,7 @@ function buildScopeSnapshotFromRuntime({
         }
       }
       conversations[cid] = {
-        activeItemRef: {
-          kind: "cobrowser",
-          storageKind: activePersisted.storageKind,
-          ...(activePersisted.sharedTabId ? { sharedTabId: activePersisted.sharedTabId } : {}),
-          ...(activePersisted.itemId ? { itemId: activePersisted.itemId } : {}),
-        },
+        activeItemRef: buildActiveItemRef(activePersisted),
         items: persistedItems,
       };
     }
@@ -1414,12 +1552,7 @@ function buildScopeSnapshotFromRuntime({
       filteredConvOrder.push(cid);
       const activeMatch = remaining.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || remaining[0];
       filteredConvs[cid] = {
-        activeItemRef: {
-          kind: "cobrowser",
-          storageKind: activeMatch.storageKind,
-          ...(activeMatch.sharedTabId ? { sharedTabId: activeMatch.sharedTabId } : {}),
-          ...(activeMatch.itemId ? { itemId: activeMatch.itemId } : {}),
-        },
+        activeItemRef: buildActiveItemRef(activeMatch),
         items: remaining,
       };
     }
@@ -1494,11 +1627,31 @@ function evaluatePersistedItemAuthority(
   } = {},
 ) {
   const did = cleanStr(deviceId);
-  if (!item || item.kind !== "cobrowser" || !did) {
+  if (!item || !VALID_ITEM_KINDS.has(item.kind) || !did) {
     return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "missing_context" };
   }
   if (!convCheck || typeof convCheck !== "object") {
     return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "conv_check_missing" };
+  }
+
+  // Standalone FlowTask project window (`ownerConversationId === "__flowtask__"`)
+  if (item.kind === "coplanner" && item.ownerConversationId === STANDALONE_FLOWTASK_CONV_ID) {
+    const projCheck = convCheck.flowtaskProjects;
+    if (!projCheck || projCheck.status !== "ok" || !Array.isArray(projCheck.rows)) {
+      return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: projCheck?.reason || "flowtask_projects_unknown" };
+    }
+    const found = projCheck.rows.find((p) => p && cleanStr(p.id) === cleanStr(item.itemId));
+    if (!found) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "flowtask_project_deleted" };
+    }
+    return {
+      verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+      reason: "flowtask_project_alive",
+      resolvedItem: {
+        ...item,
+        title: cleanStr(found.name) || item.title || item.itemId,
+      },
+    };
   }
 
   // Step 1: Authoritative conversation check first.
@@ -1508,6 +1661,52 @@ function evaluatePersistedItemAuthority(
   }
   if (metaStatus !== "alive") {
     return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: convCheck.meta?.reason || "meta_unknown" };
+  }
+
+  // Non-CoBrowser collaborative editor tabs verified against live conversation + optional cowriter_layout
+  if (item.storageKind === STORAGE_KINDS.COCODER_FILE) {
+    const layout = convCheck.meta?.cowriterLayout;
+    const openFiles = layout && typeof layout === "object" && Array.isArray(layout.cocoder?.open_files)
+      ? layout.cocoder.open_files
+      : null;
+    if (openFiles && !openFiles.includes(item.itemId)) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_file_closed_in_layout" };
+    }
+    return {
+      verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+      reason: "cocoder_file_alive",
+      resolvedItem: { ...item },
+    };
+  }
+
+  if (item.storageKind === STORAGE_KINDS.COWRITER_DOC) {
+    const layout = convCheck.meta?.cowriterLayout;
+    const docIds = layout && typeof layout === "object" && Array.isArray(layout.cowriter?.doc_ids)
+      ? layout.cowriter.doc_ids
+      : null;
+    if (docIds && !docIds.includes(item.itemId)) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cowriter_doc_closed_in_layout" };
+    }
+    return {
+      verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+      reason: "cowriter_doc_alive",
+      resolvedItem: { ...item },
+    };
+  }
+
+  if (item.storageKind === STORAGE_KINDS.COPLANNER_PROJECT) {
+    const layout = convCheck.meta?.cowriterLayout;
+    const projectIds = layout && typeof layout === "object" && Array.isArray(layout.coplanner?.project_ids)
+      ? layout.coplanner.project_ids.map((x) => cleanStr(x))
+      : null;
+    if (projectIds && !projectIds.includes(cleanStr(item.itemId))) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "coplanner_project_closed_in_layout" };
+    }
+    return {
+      verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+      reason: "coplanner_project_alive",
+      resolvedItem: { ...item },
+    };
   }
 
   const gid = item.itemId ? formatGlobalWindowId(item.itemId, did) : "";
@@ -1914,12 +2113,7 @@ function reconcilePersistedAuxWindows({
               chosenDeferred = leftNeighbor || deferredItems[0].item;
             }
           }
-          const activeRef = {
-            kind: "cobrowser",
-            storageKind: chosenDeferred.storageKind,
-            ...(chosenDeferred.sharedTabId ? { sharedTabId: chosenDeferred.sharedTabId } : {}),
-            ...(chosenDeferred.itemId ? { itemId: chosenDeferred.itemId } : {}),
-          };
+          const activeRef = buildActiveItemRef(chosenDeferred);
           const itemsArr = deferredItems.map((e) => e.item);
           pendingConvOrder.push(cid);
           pendingConvs[cid] = { activeItemRef: activeRef, items: itemsArr };
@@ -1961,12 +2155,7 @@ function reconcilePersistedAuxWindows({
             chosenAlive = leftNeighbor || aliveIndexed[0].item;
           }
         }
-        const activeRef = {
-          kind: "cobrowser",
-          storageKind: chosenAlive.storageKind,
-          ...(chosenAlive.sharedTabId ? { sharedTabId: chosenAlive.sharedTabId } : {}),
-          ...(chosenAlive.itemId ? { itemId: chosenAlive.itemId } : {}),
-        };
+        const activeRef = buildActiveItemRef(chosenAlive);
         restoreConvs[cid] = {
           activeItemRef: activeRef,
           items: aliveIndexed.map((e) => e.item),
@@ -2337,6 +2526,7 @@ module.exports = {
   MIN_AUX_WIDTH,
   MIN_AUX_HEIGHT,
   HOME_URL,
+  STANDALONE_FLOWTASK_CONV_ID,
   STORAGE_KINDS,
   ITEM_VERDICT,
   isNewtabUrl,

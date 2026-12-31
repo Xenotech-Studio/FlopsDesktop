@@ -125,7 +125,31 @@ test("classifyRuntimeItemForPersistence: B4 unsynced_local_page, N2 unknown gene
     null,
   );
   assert.equal(classifyRuntimeItemForPersistence({ kind: "cocoder", itemId: "term-1", ownerConversationId: "conv-1" }, null), null);
-  assert.equal(classifyRuntimeItemForPersistence({ kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-1" }, null), null);
+  assert.equal(classifyRuntimeItemForPersistence({ kind: "cocoder", itemId: "git:dev-1:/repo", ownerConversationId: "conv-1" }, null), null);
+  assert.equal(classifyRuntimeItemForPersistence({ kind: "cowriter", itemId: "draft:doc-1", ownerConversationId: "conv-1" }, null), null);
+  assert.equal(
+    classifyRuntimeItemForPersistence(
+      { kind: "cowriter", itemId: "doc-web-1", ownerConversationId: "conv-1", meta: { docKind: "webpage" } },
+      null,
+    ),
+    null,
+  );
+  // Valid collaborative editor items persist structurally without content/drafts
+  const validCode = classifyRuntimeItemForPersistence(
+    { kind: "cocoder", itemId: "dev-1:/repo/app.js", ownerConversationId: "conv-1", title: "app.js" },
+    null,
+  );
+  assert.equal(validCode?.storageKind, STORAGE_KINDS.COCODER_FILE);
+  const validDoc = classifyRuntimeItemForPersistence(
+    { kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-1", title: "Spec", meta: { docKind: "rich" } },
+    null,
+  );
+  assert.equal(validDoc?.storageKind, STORAGE_KINDS.COWRITER_DOC);
+  const validProj = classifyRuntimeItemForPersistence(
+    { kind: "coplanner", itemId: "proj-1", ownerConversationId: "conv-1", title: "Roadmap" },
+    null,
+  );
+  assert.equal(validProj?.storageKind, STORAGE_KINDS.COPLANNER_PROJECT);
   assert.equal(
     classifyRuntimeItemForPersistence(
       { kind: "cobrowser", itemId: "win-abcdef0123456789", ownerConversationId: "__global__" },

@@ -73,7 +73,8 @@ html, body {
 }
 
 html[data-platform="darwin"] .aux-conv-bar {
-  padding-left: 78px;
+  height: 44px;
+  padding-left: 80px;
 }
 
 .aux-conv-tabs {
@@ -143,7 +144,8 @@ html[data-platform="darwin"] .aux-conv-bar {
 }
 
 html[data-platform="darwin"] .aux-inner-bar.is-top-row {
-  padding-left: 78px;
+  height: 44px;
+  padding-left: 80px;
 }
 
 .aux-single-conv-badge {

@@ -14,7 +14,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { startDesktopNetwork } from "./lib/desktopNetwork.mjs";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, FileText, Folder, Globe, MessagesSquare } from "lucide-react";
+import { Check, ChevronDown, ExternalLink, FileText, Folder, Globe, MessagesSquare } from "lucide-react";
+import { clearMainReclaimHandoffs, stashMainReclaimHandoff } from "./lib/auxWorkspaceHandoff.js";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -2468,6 +2469,9 @@ function App() {
         setStandaloneBrowserOpen(true);
         return;
       }
+      if (nextId === "__flowtask__") {
+        return;
+      }
       const sameConv = nextId === String(conversationIdRef.current || "").trim();
       if (sameConv && !wasStandalone) return;
       const unfocused = typeof document === "undefined" || !document.hasFocus();
@@ -2528,6 +2532,11 @@ function App() {
       if (Object.prototype.hasOwnProperty.call(snap, "persistenceWarning")) {
         setAuxPersistenceWarning(snap.persistenceWarning || null);
       }
+      if (snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object") {
+        for (const [k, handoff] of Object.entries(snap.reclaimHandoffByKey)) {
+          stashMainReclaimHandoff(k, handoff);
+        }
+      }
     });
     return () => {
       alive = false;
@@ -2548,10 +2557,18 @@ function App() {
     const retryDelays = [800, 2000, 4000];
     let retryIdx = 0;
 
-    const map = { __global__: "独立浏览器" };
+    const map = { __global__: "独立浏览器", __flowtask__: "FlowTask 项目" };
     for (const item of [...(historyList || []), ...(conversationList || [])]) {
       if (item && item.id && item.title) map[item.id] = item.title;
     }
+    const sessionMeta = {
+      server_base_url: String(session.server_base_url || "").trim(),
+      access_token: String(session.access_token || "").trim(),
+      user_id: String(session.user_id || session.userId || "").trim(),
+      device_id: String(session.device_id || "").trim(),
+      nickname: String(session.nickname || session.display_name || "").trim(),
+      time_zone: String(session.time_zone || "").trim(),
+    };
     const serverNorm = String(session.server_base_url || "").trim().replace(/\/+$/, "").toLowerCase();
     const uidNorm = String(session.user_id || session.userId || "").trim();
     const canonicalAccountKey = serverNorm && uidNorm ? `${serverNorm}::${uidNorm}` : sessionAccountKey;
@@ -2572,9 +2589,10 @@ function App() {
     const seq = ++auxOrderSendSeqRef.current;
     const dispatch = () => {
       if (cancelled || seq !== auxOrderSendSeqRef.current) return;
+      const basePayload = { ...map, __sessionMeta__: sessionMeta };
       const payload = needsOrderSync
-        ? { ...map, __mainConvOrder__: orderIds, __mainConvOrderAccountKey__: canonicalAccountKey }
-        : map;
+        ? { ...basePayload, __mainConvOrder__: orderIds, __mainConvOrderAccountKey__: canonicalAccountKey }
+        : basePayload;
       void Promise.resolve(auxApi.setConversationTitles(payload))
         .then((res) => {
           if (cancelled || seq !== auxOrderSendSeqRef.current) return;
@@ -3376,6 +3394,7 @@ function App() {
         throw new Error("Core bridge is not available");
       }
       try {
+        clearMainReclaimHandoffs();
         await coreApi.auxWorkspace?.resetForAccountChange?.("logout");
       } catch {}
       await coreApi.logout();
@@ -4356,6 +4375,29 @@ function App() {
                 >
                   <MessagesSquare size={15} strokeWidth={2} aria-hidden />
                 </button>
+                {coreApi?.auxWorkspace?.detachItem ? (
+                  <button
+                    type="button"
+                    className="project-nav-chat-toggle"
+                    onClick={() => {
+                      const pid = String(selectedProject?.id || "").trim();
+                      if (!pid) return;
+                      void coreApi.auxWorkspace
+                        .detachItem({
+                          kind: "coplanner",
+                          itemId: pid,
+                          ownerConversationId: "__flowtask__",
+                          title: selectedProject?.name || pid,
+                          meta: { projectId: pid },
+                        })
+                        .catch(() => {});
+                    }}
+                    title="在独立辅助窗口打开项目"
+                    aria-label="在独立辅助窗口打开项目"
+                  >
+                    <ExternalLink size={15} strokeWidth={2} aria-hidden />
+                  </button>
+                ) : null}
               </div>
             ) : docsOpen && activeTab === "chat" ? (
               // Docs 工作区：全局顶栏替换为「Docs 名胶囊 + 关闭叉」（与项目胶囊同构，无子 tab）
@@ -4760,8 +4802,12 @@ if (floatBallRoute === "ball") {
   root.render(<CobrowserChromeRoot />);
 } else if (floatBallRoute === "aux-workspace") {
   // 独立辅助窗口（VS Code 式）：与主窗共用同一套 app.css / cowriter-desktop.css / CobrowserChromeShared
-  // 组件，使用最小权限 auxWorkspacePreload，不挂载 <App/> 或主窗业务网络。
-  root.render(<AuxWorkspaceWindowRoot />);
+  // 组件，使用最小权限 auxWorkspacePreload，按需懒加载 CoCoder / FlowDoc / FlowTask 协同宿主。
+  root.render(
+    <AuxWorkspaceWindowRoot
+      loadMultiKindHosts={() => import("./components/AuxMultiKindHosts.jsx")}
+    />,
+  );
 } else {
   // Desktop 安全网：把残余的 `<a download>` 下载改走主进程（原生保存 + 关窗不中断）。
   installDownloadInterceptor();

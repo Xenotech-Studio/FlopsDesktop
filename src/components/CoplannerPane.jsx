@@ -1,7 +1,12 @@
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X, XCircle, Settings, Folder, ExternalLink, Quote } from "lucide-react";
+import { X, XCircle, Settings, Folder, ExternalLink, Quote, ArrowUpRight } from "lucide-react";
+import {
+  createCobrowserPointerTabDragController,
+  serializeClientRect,
+} from "../lib/cobrowserPointerTabDrag.mjs";
+import { extractFlowtaskHandoff } from "../lib/auxWorkspaceHandoff.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { ProjectGraphPanel } from "./ProjectGraphPanel.jsx";
@@ -54,7 +59,7 @@ function useUserProjects() {
 }
 
 /** 与 CowriterDocTabSegment 同款：灰色轨道 + 选中项白色浮片；多项目时可关单页；右键菜单同款交互。 */
-function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowClose, onContextMenu }) {
+function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowClose, onContextMenu, onPointerDown = null, dragging = false }) {
   const label = name || pid || "—";
 
   const handleContextMenu = useCallback(
@@ -70,10 +75,11 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
 
   return (
     <div
-      className={`cowriter-doc-tab-segment${isActive ? " cowriter-doc-tab-segment--active" : ""}`}
+      className={`cowriter-doc-tab-segment${isActive ? " cowriter-doc-tab-segment--active" : ""}${dragging ? " browser-tab--dragging" : ""}`}
       role="none"
       data-coplanner-tab={pid}
       onContextMenu={handleContextMenu}
+      onPointerDown={onPointerDown || undefined}
     >
       <button
         type="button"
@@ -145,7 +151,29 @@ export default function CoplannerPane({
   /** 内联目录抽屉宽度（px）与拖拽回调：与宽屏外置侧栏同源 */
   treeWidth = undefined,
   onTreeResizeStart = null,
+  /** 独立辅助窗口移出/拖拽支持（仅主窗口对话左栏传入） */
+  conversationId = "",
+  auxWorkspace = null,
+  auxWindows = [],
+  onAuxDetachProject = null,
+  onAuxNotice = null,
 }) {
+  const paneRef = useRef(null);
+  const tabBarRef = useRef(null);
+  const [draggingPid, setDraggingPid] = useState("");
+  const auxWorkspaceRef = useRef(auxWorkspace);
+  auxWorkspaceRef.current = auxWorkspace;
+  const pointerDragRef = useRef(null);
+  if (!pointerDragRef.current) {
+    pointerDragRef.current = createCobrowserPointerTabDragController({
+      getAuxApi: () => auxWorkspaceRef.current,
+      onBlocked: (msg) => onAuxNotice?.(msg),
+    });
+  }
+  useEffect(() => () => pointerDragRef.current?.cancel?.("unmount"), []);
+  const usePointerAuxDrag = Boolean(
+    conversationId && auxWorkspace && typeof auxWorkspace.ptrDragStart === "function",
+  );
   const ids = useMemo(
     () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
     [openProjectIds],
@@ -266,6 +294,7 @@ export default function CoplannerPane({
   return (
     <>
     <aside
+      ref={paneRef}
       className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner${
         showInlineTree && treeOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""
       }`}
@@ -284,7 +313,7 @@ export default function CoplannerPane({
           onResizeStart={onTreeResizeStart}
         />
       ) : null}
-      <div className="cowriter-doc-floating-bar">
+      <div className="cowriter-doc-floating-bar" ref={tabBarRef}>
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的项目">
           <div className="cowriter-doc-tabs-scroll">
             <div className="cowriter-doc-tabs-track">
@@ -308,10 +337,52 @@ export default function CoplannerPane({
                       pid={pid}
                       name={nameById[pid]}
                       isActive={pid === activeId}
+                      dragging={draggingPid === pid}
                       onSelect={handleSelectTab}
                       onCloseTab={handleCloseTab}
                       allowClose
                       onContextMenu={handleTabContextMenu}
+                      onPointerDown={
+                        usePointerAuxDrag
+                          ? (e) => {
+                              pointerDragRef.current?.begin(e, {
+                                getSourceTabStripRect: () => serializeClientRect(tabBarRef.current),
+                                getSourceContainerRect: () => serializeClientRect(paneRef.current),
+                                getPreviewSize: () => {
+                                  const r = serializeClientRect(paneRef.current);
+                                  return r ? { width: r.width, height: r.height } : { width: 920, height: 660 };
+                                },
+                                buildStartPayload: () => {
+                                  const isEditingModal = Boolean(editingProject);
+                                  const extracted = isEditingModal
+                                    ? {
+                                        ok: false,
+                                        blocked: true,
+                                        userMessage: "请先关闭项目设置弹窗后再跨窗迁移。",
+                                      }
+                                    : extractFlowtaskHandoff(paneRef.current, {
+                                        projectId: pid,
+                                        title: nameById[pid] || pid,
+                                      });
+                                  return {
+                                    kind: "coplanner",
+                                    itemId: pid,
+                                    ownerConversationId: conversationId,
+                                    title: nameById[pid] || pid,
+                                    url: "",
+                                    meta: { projectId: pid, editing: !extracted.ok },
+                                    handoffState: extracted.ok ? extracted.handoff : null,
+                                    canLosslessTransfer: extracted.ok,
+                                    blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
+                                  };
+                                },
+                                onDragActiveChange: (isActiveDrag) => {
+                                  setDraggingPid(isActiveDrag ? pid : "");
+                                },
+                              });
+                            }
+                          : null
+                      }
                     />
                   ))
                 : null}
@@ -376,6 +447,42 @@ export default function CoplannerPane({
                 <XCircle className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>关闭其他</span>
               </button>
+              {typeof onAuxDetachProject === "function" ? (
+                <>
+                  <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={() => {
+                      const pid = tabCtxMenu.pid;
+                      const lbl = tabCtxMenu.label;
+                      setTabCtxMenu(null);
+                      if (pid) onAuxDetachProject(pid, { title: lbl });
+                    }}
+                  >
+                    <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    <span>移出到独立辅助窗口</span>
+                  </button>
+                  {Array.isArray(auxWindows) && auxWindows.map((aw, awIdx) => (
+                    <button
+                      key={aw.auxWindowId}
+                      type="button"
+                      role="menuitem"
+                      className="webpage-header-subtab-dropdown__item"
+                      onClick={() => {
+                        const pid = tabCtxMenu.pid;
+                        const lbl = tabCtxMenu.label;
+                        setTabCtxMenu(null);
+                        if (pid) onAuxDetachProject(pid, { title: lbl, targetAuxWindowId: aw.auxWindowId });
+                      }}
+                    >
+                      <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                      <span>移入辅助窗口 {awIdx + 1}</span>
+                    </button>
+                  ))}
+                </>
+              ) : null}
               <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
               <button
                 type="button"

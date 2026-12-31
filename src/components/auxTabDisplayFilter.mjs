@@ -15,21 +15,40 @@
  *      without creating any "已移出" placeholder or mutating server layout.
  */
 
-export function isItemHostedInAux(placements, kind, itemId) {
-  const k = String(kind || "").trim();
+export function isItemHostedInAux(placements, kind, itemId, ownerConversationId = "") {
+  const k = String(kind || "").trim().toLowerCase();
   const id = String(itemId || "").trim();
+  const owner = String(ownerConversationId || "").trim();
   if (!k || !id || !placements || typeof placements !== "object") return false;
+  if (owner && k !== "cobrowser") {
+    const scoped = placements[`${k}:${owner}::${id}`];
+    if (scoped && scoped.hostWindowId && scoped.hostWindowId !== "main") {
+      return true;
+    }
+  }
   const entry = placements[`${k}:${id}`];
-  return Boolean(entry && entry.hostWindowId && entry.hostWindowId !== "main");
+  if (entry && entry.hostWindowId && entry.hostWindowId !== "main") {
+    if (owner && entry.ownerConversationId && String(entry.ownerConversationId) !== owner) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
-export function filterMainVisibleItemsByKind({ items = [], kind = "", getItemId, placements = null } = {}) {
+export function filterMainVisibleItemsByKind({
+  items = [],
+  kind = "",
+  getItemId,
+  placements = null,
+  ownerConversationId = "",
+} = {}) {
   const list = Array.isArray(items) ? items : [];
   const visible = [];
   const hiddenIds = new Set();
   for (const item of list) {
     const id = typeof getItemId === "function" ? String(getItemId(item) || "").trim() : String(item?.id || "").trim();
-    if (id && isItemHostedInAux(placements, kind, id)) {
+    if (id && isItemHostedInAux(placements, kind, id, ownerConversationId)) {
       hiddenIds.add(id);
       continue;
     }

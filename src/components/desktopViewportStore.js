@@ -7,12 +7,20 @@
 // load 异步(IPC Promise)；save fire-and-forget，失败静默。
 // flopsCore 不可用时（理论上不该发生）退化为 no-op，避免抛错打断画布。
 
-const core = () =>
-  typeof window !== "undefined" && window.flopsCore ? window.flopsCore : null;
+const viewportBridge = () => {
+  if (typeof window === "undefined") return null;
+  if (window.flopsCore && typeof window.flopsCore.getViewportState === "function") {
+    return window.flopsCore;
+  }
+  if (window.flopsAuxWindow && typeof window.flopsAuxWindow.getViewportState === "function") {
+    return window.flopsAuxWindow;
+  }
+  return null;
+};
 
 export const desktopViewportStore = {
   load(projectId, kind = "canvas") {
-    const c = core();
+    const c = viewportBridge();
     if (!c || typeof c.getViewportState !== "function") {
       return Promise.resolve(null);
     }
@@ -23,7 +31,7 @@ export const desktopViewportStore = {
       .catch(() => null);
   },
   save(projectId, viewport, kind = "canvas") {
-    const c = core();
+    const c = viewportBridge();
     if (!c || typeof c.setViewportState !== "function") return;
     try {
       c.setViewportState(projectId, kind, viewport);

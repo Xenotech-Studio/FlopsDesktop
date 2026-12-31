@@ -133,4 +133,110 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.on("app:window-maximized-state", handler);
     return () => ipcRenderer.removeListener("app:window-maximized-state", handler);
   },
+  // Multi-kind collaborative editor support (CoCoder / FlowDoc / FlowTask)
+  getSessionContext: () => ipcRenderer.invoke("aux:get-session-context"),
+  onSessionContext: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:session-context", handler);
+    return () => ipcRenderer.removeListener("aux:session-context", handler);
+  },
+  consumeItemHandoff: (itemKey) => ipcRenderer.invoke("aux:consume-item-handoff", { itemKey }),
+  reportItemLiveState: (itemKey, patch) =>
+    ipcRenderer.invoke("aux:report-item-live-state", { itemKey, ...(patch && typeof patch === "object" ? patch : {}) }),
+  onBeforeCloseItem: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:before-close-item", handler);
+    return () => ipcRenderer.removeListener("aux:before-close-item", handler);
+  },
+  replyBeforeCloseItem: (reqId, result) =>
+    ipcRenderer.send("aux:before-close-item-result", { reqId, result }),
+  onExportItemHandoff: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:export-item-handoff", handler);
+    return () => ipcRenderer.removeListener("aux:export-item-handoff", handler);
+  },
+  replyExportItemHandoff: (reqId, result) =>
+    ipcRenderer.send("aux:export-item-handoff-result", { reqId, result }),
+  openExternal: (url) => ipcRenderer.invoke("aux:open-external", { url }),
+  deliverWorkspaceRef: (payload) => ipcRenderer.invoke("aux:deliver-workspace-ref", payload || {}),
+  getViewportState: (projectId) => ipcRenderer.invoke("core:viewportState:get", projectId),
+  setViewportState: (projectId, kind, vp) =>
+    ipcRenderer.invoke("core:viewportState:set", { projectId, kind, vp }),
 });
+
+// Expose unified localSettings facade inside aux windows so CoCoder / FlowDoc / FlowTask
+// read and write the exact same client preferences as the main window.
+(function exposeAuxLocalSettings() {
+  let cache = {};
+  let hydrated = false;
+  const listeners = new Set();
+  const hydrate = () => {
+    if (hydrated) return;
+    hydrated = true;
+    try {
+      const snap = ipcRenderer.sendSync("localSettings:hydrate");
+      if (snap && typeof snap === "object") cache = { ...snap };
+    } catch (_e) {
+      cache = {};
+    }
+  };
+  ipcRenderer.on("localSettings:changed", (_e, patch) => {
+    if (!patch || typeof patch !== "object") return;
+    if (patch.__cleared) {
+      hydrated = false;
+      hydrate();
+    } else {
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null || v === undefined) delete cache[k];
+        else cache[k] = v;
+      }
+    }
+    for (const fn of listeners) {
+      try { fn(patch); } catch (_e) {}
+    }
+  });
+  let pendingPatch = {};
+  let flushTimer = null;
+  const scheduleFlush = () => {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      const batch = pendingPatch;
+      pendingPatch = {};
+      if (Object.keys(batch).length > 0) {
+        try { ipcRenderer.send("localSettings:set", batch); } catch (_e) {}
+      }
+    }, 80);
+  };
+  contextBridge.exposeInMainWorld("localSettings", {
+    get: (key, fallback = undefined) => {
+      hydrate();
+      return Object.prototype.hasOwnProperty.call(cache, key) ? cache[key] : fallback;
+    },
+    set: (key, value) => {
+      hydrate();
+      if (value === undefined || value === null) {
+        delete cache[key];
+        pendingPatch[key] = null;
+      } else {
+        cache[key] = value;
+        pendingPatch[key] = value;
+      }
+      scheduleFlush();
+    },
+    remove: (key) => {
+      hydrate();
+      delete cache[key];
+      pendingPatch[key] = null;
+      scheduleFlush();
+    },
+    onChanged: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+  });
+})();
