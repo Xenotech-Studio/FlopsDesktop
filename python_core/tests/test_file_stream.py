@@ -1,12 +1,14 @@
 import base64
 import hashlib
+import os
 from pathlib import Path
 import queue
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from python_core.executor.file_stream import CHUNK, FileError, FileStreams, select_range
+from python_core.executor.file_stream import CHUNK, FileError, FileStreams, fstat_path, select_range
 
 
 class FileStreamTests(unittest.TestCase):
@@ -20,11 +22,11 @@ class FileStreamTests(unittest.TestCase):
         self.manager.close()
         self.tmp.cleanup()
 
-    def start(self, **kwargs):
-        self.manager.handle({'type': 'file_open', 'request_id': 'r', 'path': 'file', **kwargs})
+    def start(self, request_id='r', **kwargs):
+        self.manager.handle({'type': 'file_open', 'request_id': request_id, 'path': 'file', **kwargs})
         return self.frames.get(timeout=2)
 
-    def drain(self):
+    def drain(self, request_id='r'):
         data = bytearray()
         while True:
             f = self.frames.get(timeout=2)
@@ -32,7 +34,7 @@ class FileStreamTests(unittest.TestCase):
                 return bytes(data), f
             self.assertEqual(f['absolute_offset'], self.offset + len(data))
             data.extend(base64.b64decode(f['data']))
-            self.manager.handle({'type': 'file_credit', 'request_id': 'r', 'sequence': f['sequence']})
+            self.manager.handle({'type': 'file_credit', 'request_id': request_id, 'sequence': f['sequence']})
 
     def test_ranges(self):
         for value, expected in [(None,(0,10,200)),('bytes=2-4',(2,5,206)),('bytes=8-',(8,10,206)),('bytes=-3',(7,10,206)),('bytes=-30',(0,10,206)),('bytes=0-99',(0,10,206))]:
@@ -146,3 +148,84 @@ class FileStreamTests(unittest.TestCase):
         def deny(path): raise Denied('outside workspace')
         self.manager.resolve = deny
         self.assertEqual(self.start()['status'], 403)
+
+    def test_windows_stat_fstat_ctime_divergence_read_and_save(self):
+        """Regression: Windows Python 3.12+ os.fstat() reports NTFS ChangeTime in st_ctime_ns
+        while Path.stat() reports legacy CreationTime for files modified after creation.
+        Reads, ranges, and consecutive saves must stay consistent via fstat_path."""
+        original = b'hello\r\nwindows\r\n'
+        self.path.write_bytes(original)
+        real_fstat = os.fstat
+
+        class _DivergentStat:
+            def __init__(self, inner, ctime_delta_ns):
+                self._inner = inner
+                self.st_ctime_ns = inner.st_ctime_ns + ctime_delta_ns
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        # Simulate Windows CPython 3.12+: os.fstat() sees ChangeTime != Path.stat() CreationTime.
+        def win_fstat(fd):
+            return _DivergentStat(real_fstat(fd), 86_400_000_000_000)
+
+        with mock.patch('python_core.executor.file_stream.os.fstat', side_effect=win_fstat):
+            # 1. HEAD -> GET with X-File-Version must succeed (not abort with mid-stream 412).
+            stat_meta = self.start(request_id='r-stat', op='stat')
+            self.assertEqual(stat_meta['type'], 'file_meta')
+            stat_end = self.frames.get(timeout=2)
+            self.assertTrue(stat_end['complete'])
+
+            self.offset = 0
+            read_meta = self.start(request_id='r-read', version=stat_meta['version'])
+            self.assertEqual(read_meta['type'], 'file_meta')
+            data, read_end = self.drain(request_id='r-read')
+            self.assertEqual(data, original)
+            self.assertTrue(read_end['complete'])
+            self.assertEqual(read_end['sha256'], hashlib.sha256(original).hexdigest())
+
+            # 2. Range read must also complete cleanly.
+            self.offset = 0
+            range_meta = self.start(request_id='r-range', range='bytes=0-4', version=stat_meta['version'])
+            self.assertEqual(range_meta['status'], 206)
+            rdata, range_end = self.drain(request_id='r-range')
+            self.assertEqual(rdata, b'hello')
+            self.assertTrue(range_end['complete'])
+
+            # 3. PUT save and consecutive second PUT using file_end['version'] must succeed.
+            updated_1 = b'updated\r\nonce\r\n'
+            wmeta1 = self.start(request_id='r-w1', op='write', version=read_end['version'], sha256=read_end['sha256'])
+            self.assertEqual(wmeta1['type'], 'file_meta')
+            self.manager.handle({'type': 'file_write_chunk', 'request_id': 'r-w1', 'sequence': 0,
+                                 'data': base64.b64encode(updated_1).decode()})
+            self.assertEqual(self.frames.get(timeout=2)['type'], 'file_ack')
+            self.manager.handle({'type': 'file_write_end', 'request_id': 'r-w1', 'bytes_sent': len(updated_1)})
+            wend1 = self.frames.get(timeout=2)
+            self.assertEqual(wend1['type'], 'file_end')
+            self.assertTrue(wend1['complete'])
+            self.assertEqual(self.path.read_bytes(), updated_1)
+
+            updated_2 = b'updated\r\ntwice\r\n'
+            wmeta2 = self.start(request_id='r-w2', op='write', version=wend1['version'], sha256=wend1['sha256'])
+            self.assertEqual(wmeta2['type'], 'file_meta')
+            self.manager.handle({'type': 'file_write_chunk', 'request_id': 'r-w2', 'sequence': 0,
+                                 'data': base64.b64encode(updated_2).decode()})
+            self.assertEqual(self.frames.get(timeout=2)['type'], 'file_ack')
+            self.manager.handle({'type': 'file_write_end', 'request_id': 'r-w2', 'bytes_sent': len(updated_2)})
+            wend2 = self.frames.get(timeout=2)
+            self.assertEqual(wend2['type'], 'file_end')
+            self.assertTrue(wend2['complete'])
+            self.assertEqual(self.path.read_bytes(), updated_2)
+
+            # Verify fstat_path matches os.fstat directly.
+            with self.path.open('rb') as handle:
+                self.assertEqual(fstat_path(self.path).st_ctime_ns, win_fstat(handle.fileno()).st_ctime_ns)
+
+    def test_deletion_during_read_invalidates_with_412(self):
+        self.path.write_bytes(b'a' * (CHUNK * 5))
+        self.offset = 0
+        self.start()
+        self.path.unlink()
+        _, end = self.drain()
+        self.assertEqual(end['type'], 'file_error')
+        self.assertEqual(end['status'], 412)
