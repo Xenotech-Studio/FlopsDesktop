@@ -167,6 +167,9 @@ export default function ChatTab({
    */
   selectedProject = null,
   setSelectedProject,
+  auxHostedProjectWindowId = "",
+  onFocusAuxProjectWindow = null,
+  onReclaimAuxProject = null,
   projectSubTab = "chat",
   setProjectSubTab,
   /** 项目工作区右侧「对话卡」开关（ProjectChatDock）；由 App 持有以便顶栏按钮直接切换 */
@@ -2447,24 +2450,56 @@ export default function ChatTab({
         <div className="chat-project-workspace">
           <div className="project-workspace-split">
             <div className="project-workspace-split__main">
-              <ProjectWorkspaceBody
-                key={selectedProjectId}
-                project={selectedProject}
-                projectId={selectedProjectId}
-                userId={session?.user_id ? String(session.user_id) : ""}
-                session={session}
-                activeTab={projectSubTab}
-                onOpenConversation={handleOpenConversationFromProject}
-                archivedIds={archivedIds}
-                nodeContextMenuExtras={projectGraphNodeMenuExtras}
-                focusTaskRequest={projectGraphFocusRequest}
-                onFocusResult={handleProjectGraphFocusResult}
-              />
-              {projectGraphFocusToast ? (
-                <div className="coplanner-focus-toast" role="status">
-                  {projectGraphFocusToast}
+              {auxHostedProjectWindowId ? (
+                <div
+                  className="aux-empty-card"
+                  style={{ margin: "auto", maxWidth: 420, padding: "24px 28px", textAlign: "center" }}
+                >
+                  <div className="aux-empty-title" style={{ fontSize: 15, fontWeight: 600, marginBottom: 8 }}>
+                    项目「{selectedProject.name || selectedProjectId}」已在独立辅助窗口中打开
+                  </div>
+                  <p className="aux-empty-desc" style={{ fontSize: 13, opacity: 0.78, marginBottom: 16 }}>
+                    为避免双窗同时编辑冲突，当前主窗口已暂停重复挂载。可切换至辅助窗口继续编辑，或将项目收回主窗口。
+                  </p>
+                  <div style={{ display: "inline-flex", gap: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onFocusAuxProjectWindow?.(auxHostedProjectWindowId)}
+                    >
+                      聚焦辅助窗口
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => onReclaimAuxProject?.(selectedProjectId)}
+                    >
+                      收回主窗口
+                    </button>
+                  </div>
                 </div>
-              ) : null}
+              ) : (
+                <>
+                  <ProjectWorkspaceBody
+                    key={selectedProjectId}
+                    project={selectedProject}
+                    projectId={selectedProjectId}
+                    userId={session?.user_id ? String(session.user_id) : ""}
+                    session={session}
+                    activeTab={projectSubTab}
+                    onOpenConversation={handleOpenConversationFromProject}
+                    archivedIds={archivedIds}
+                    nodeContextMenuExtras={projectGraphNodeMenuExtras}
+                    focusTaskRequest={projectGraphFocusRequest}
+                    onFocusResult={handleProjectGraphFocusResult}
+                  />
+                  {projectGraphFocusToast ? (
+                    <div className="coplanner-focus-toast" role="status">
+                      {projectGraphFocusToast}
+                    </div>
+                  ) : null}
+                </>
+              )}
             </div>
             {projectChatOpen ? (
               <ProjectChatDock

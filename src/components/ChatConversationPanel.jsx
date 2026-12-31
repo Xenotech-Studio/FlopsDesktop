@@ -28,6 +28,7 @@ import {
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
   makeAuxItemKey,
+  snapshotCleanCocoderBaselinesInContainer,
   stashMainReclaimHandoff,
 } from "../lib/auxWorkspaceHandoff.js";
 import { flushSync } from "react-dom";
@@ -3005,6 +3006,16 @@ function ChatConversationPanel({
   const cobrowserLocallyCollapsedRef = useRef(cobrowserLocallyCollapsed);
   cobrowserLocallyCollapsedRef.current = cobrowserLocallyCollapsed;
   const cobrowserLocalCollapseReturnRef = useRef(null);
+  /** Purely local display-layer collapse when ALL items of a collaborative editor mode
+   *  (cowriter / coplanner / cocoder) in this conversation are hosted in auxiliary windows
+   *  (matches CoBrowser's local collapse: NEVER mutates server cowriter_layout). */
+  const [auxCollabLocallyCollapsed, setAuxCollabLocallyCollapsed] = useState({
+    cowriter: false,
+    coplanner: false,
+    cocoder: false,
+  });
+  const auxCollabLocallyCollapsedRef = useRef(auxCollabLocallyCollapsed);
+  auxCollabLocallyCollapsedRef.current = auxCollabLocallyCollapsed;
   /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，进入 coplanner 时自动选中。
    *  仅当尚未打开任何项目时才回填，避免覆盖用户手动打开/切换的多项目状态。
    *  注：这是「单项目」回退恢复（服务端 flowtask_project_id 仅存 active）。刷新后完整的多项目打开列表
@@ -3864,9 +3875,10 @@ function ChatConversationPanel({
    *  cowriter > coplanner > cocoder 依次看哪个还有打开项，全空才回 default。
    *  excludeMode = 正在退出的 mode（其打开项即将清空/已空，直接跳过不参与竞选）。 */
   const pickFallbackLayoutMode = useCallback((excludeMode) => {
-    if (excludeMode !== "cowriter" && cowriterOpenDocIdsRef.current.length > 0) return "cowriter";
-    if (excludeMode !== "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) return "coplanner";
-    if (excludeMode !== "cocoder" && cocoderOpenProjectIdsRef.current.length > 0) return "cocoder";
+    const collapsed = auxCollabLocallyCollapsedRef.current;
+    if (excludeMode !== "cowriter" && cowriterOpenDocIdsRef.current.length > 0 && !collapsed.cowriter) return "cowriter";
+    if (excludeMode !== "coplanner" && coplannerOpenProjectIdsRef.current.length > 0 && !collapsed.coplanner) return "coplanner";
+    if (excludeMode !== "cocoder" && cocoderOpenProjectIdsRef.current.length > 0 && !collapsed.cocoder) return "cocoder";
     if (excludeMode !== "cobrowser" && cobrowserOpenRef.current && !cobrowserLocallyCollapsedRef.current) return "cobrowser";
     return "default";
   }, []);
@@ -3874,12 +3886,21 @@ function ChatConversationPanel({
    *  从未打开过的 mode（如占位的 cocoder）也不出现。空数组时切换器整块不渲染。 */
   const activeLeftPaneModes = useMemo(() => {
     const modes = [];
-    if (cowriterOpenDocIds.length > 0) modes.push("cowriter");
-    if (coplannerOpenProjectIds.length > 0) modes.push("coplanner");
-    if (cocoderOpenProjectIds.length > 0) modes.push("cocoder");
+    if (cowriterOpenDocIds.length > 0 && !auxCollabLocallyCollapsed.cowriter) modes.push("cowriter");
+    if (coplannerOpenProjectIds.length > 0 && !auxCollabLocallyCollapsed.coplanner) modes.push("coplanner");
+    if (cocoderOpenProjectIds.length > 0 && !auxCollabLocallyCollapsed.cocoder) modes.push("cocoder");
     if (cobrowserOpen && !cobrowserLocallyCollapsed) modes.push("cobrowser");
     return modes;
-  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length, cobrowserOpen, cobrowserLocallyCollapsed]);
+  }, [
+    cowriterOpenDocIds.length,
+    coplannerOpenProjectIds.length,
+    cocoderOpenProjectIds.length,
+    cobrowserOpen,
+    cobrowserLocallyCollapsed,
+    auxCollabLocallyCollapsed.cowriter,
+    auxCollabLocallyCollapsed.coplanner,
+    auxCollabLocallyCollapsed.cocoder,
+  ]);
   /** ⌘⇧←→ 的扁平列表只收「当前有打开项」的 mode，与切换器胶囊显示的那几格严格一致：
    *  眼睛看不到的模式就不该按得进去。当集合用，顺序以 WORKSPACE_FLAT_MODES 为准。 */
   const activeLeftPaneModesRef = useRef(activeLeftPaneModes);
@@ -11708,17 +11729,17 @@ function ChatConversationPanel({
     String(session?.server_base_url || "").trim().length > 0;
 
   const cowriterVisible =
-    !workspaceMinimized && chatLayoutMode === "cowriter" &&
+    !workspaceMinimized && !auxCollabLocallyCollapsed.cowriter && chatLayoutMode === "cowriter" &&
     cowriterOpenDocIds.length > 0 &&
     !conversationDeleted &&
     hasPaneSession;
 
   // Coplanner/Cocoder 目前为占位：mode 命中即可见（不像 cowriter 需要打开文档才铺开）
   const coplannerVisible =
-    !workspaceMinimized && chatLayoutMode === "coplanner" && !conversationDeleted && hasPaneSession;
+    !workspaceMinimized && !auxCollabLocallyCollapsed.coplanner && chatLayoutMode === "coplanner" && !conversationDeleted && hasPaneSession;
   // cocoder 不再空占位：必须有真实根目录才可见（进入时先弹添加弹窗，加了根才显示分栏）。
   const cocoderVisible =
-    !workspaceMinimized && chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
+    !workspaceMinimized && !auxCollabLocallyCollapsed.cocoder && chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
   // cobrowser：mode 命中且已完成顶层 bootLoading 才挂载（boot 骨架期不提前露出原生 WebContentsView）。
   const cobrowserVisible =
     !bootLoading && !workspaceMinimized && !cobrowserLocallyCollapsed && chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
@@ -12352,6 +12373,8 @@ function ChatConversationPanel({
   const [auxPlacements, setAuxPlacements] = useState({});
   const [auxWindowList, setAuxWindowList] = useState([]);
   const [auxCollabNotice, setAuxCollabNotice] = useState("");
+  const [cocoderReclaimRecovery, setCocoderReclaimRecovery] = useState(null);
+  const [cocoderTabAuxMenu, setCocoderTabAuxMenu] = useState(null);
   const auxCollabNoticeTimerRef = useRef(null);
   const [cocoderHandoffNonce, setCocoderHandoffNonce] = useState(0);
   const cocoderPaneShellRef = useRef(null);
@@ -12411,22 +12434,54 @@ function ChatConversationPanel({
         const mine = snap.reclaimedItems.filter((it) => it && String(it.ownerConversationId) === cid);
         for (const it of mine) {
           if (it.kind === "cocoder") {
+            auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, cocoder: false };
+            setAuxCollabLocallyCollapsed((prev) => (prev.cocoder ? { ...prev, cocoder: false } : prev));
             setCocoderHandoffNonce((n) => n + 1);
             if (snap.activateInMain !== false) {
               setChatLayoutMode("cocoder");
               selectCocoderFileRef.current?.(it.itemId);
             }
           } else if (it.kind === "cowriter") {
+            auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, cowriter: false };
+            setAuxCollabLocallyCollapsed((prev) => (prev.cowriter ? { ...prev, cowriter: false } : prev));
             if (snap.activateInMain !== false) {
               setChatLayoutMode("cowriter");
               onSelectCowriterDocTabRef.current?.(it.itemId);
             }
           } else if (it.kind === "coplanner") {
+            auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, coplanner: false };
+            setAuxCollabLocallyCollapsed((prev) => (prev.coplanner ? { ...prev, coplanner: false } : prev));
+            const h = consumeMainReclaimHandoff(it.itemKey);
             if (snap.activateInMain !== false) {
               setChatLayoutMode("coplanner");
               openCoplannerProjectRef.current?.(it.itemId);
+              if (h?.selectedTaskId) {
+                coplannerFocusTaskSeqRef.current += 1;
+                setCoplannerFocusTask({
+                  requestId: coplannerFocusTaskSeqRef.current,
+                  taskId: String(h.selectedTaskId),
+                  projectId: String(it.itemId),
+                });
+              }
             }
           }
+        }
+      }
+      if (cid && Array.isArray(snap.openedSubdocs) && snap.openedSubdocs.length > 0) {
+        const subMine = snap.openedSubdocs.filter((sd) => sd && String(sd.ownerConversationId) === cid && sd.docId);
+        if (subMine.length > 0) {
+          setCowriterOpenDocIds((prev) => {
+            const next = [...prev];
+            let changed = false;
+            for (const sd of subMine) {
+              const id = String(sd.docId);
+              if (!next.includes(id)) {
+                next.push(id);
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
       }
       if (cid && Array.isArray(snap.closedAuxItems) && snap.closedAuxItems.length > 0) {
@@ -12511,14 +12566,99 @@ function ChatConversationPanel({
     return f && f.kind === "file" ? { deviceId: f.deviceId, path: f.path } : null;
   }, [effectiveCocoderActiveFileKey, visibleCocoderOpenFiles]);
 
+  // Local display-layer collapse when the last main-visible tab of Cowriter / CoPlanner / CoCoder
+  // moves into an auxiliary window (matches CoBrowser's local collapse: NEVER writes server layout).
+  const cowriterAllHostedInAux = cowriterOpenDocIds.length > 0 && visibleCowriterOpenDocIds.length === 0;
+  const coplannerAllHostedInAux = coplannerOpenProjectIds.length > 0 && visibleCoplannerOpenProjectIds.length === 0;
+  const cocoderAllHostedInAux =
+    cocoderOpenFiles.length > 0 &&
+    visibleCocoderOpenFiles.length === 0 &&
+    cocoderTerminals.length === 0;
+
+  useEffect(() => {
+    const prev = auxCollabLocallyCollapsedRef.current;
+    const next = {
+      cowriter: cowriterAllHostedInAux,
+      coplanner: coplannerAllHostedInAux,
+      cocoder: cocoderAllHostedInAux,
+    };
+    if (prev.cowriter === next.cowriter && prev.coplanner === next.coplanner && prev.cocoder === next.cocoder) {
+      return;
+    }
+    auxCollabLocallyCollapsedRef.current = next;
+    setAuxCollabLocallyCollapsed(next);
+    const curMode = chatLayoutModeRef.current;
+    if (
+      (curMode === "cowriter" && next.cowriter) ||
+      (curMode === "coplanner" && next.coplanner) ||
+      (curMode === "cocoder" && next.cocoder)
+    ) {
+      setChatLayoutMode(pickFallbackLayoutMode(curMode));
+    }
+  }, [cowriterAllHostedInAux, coplannerAllHostedInAux, cocoderAllHostedInAux, pickFallbackLayoutMode]);
+
+  // Sync executor offline device IDs to main process so auxiliary CoCoder windows receive
+  // exact live offline state (read-only lock & offline-dirty close/migration protection).
+  const lastOfflineSyncSigRef = useRef("");
+  useEffect(() => {
+    if (!isActive || !coreApi?.auxWorkspace?.setConversationTitles) return;
+    const ids = Array.from(cocoderOfflineDeviceIds || []).map((x) => String(x || "").trim()).filter(Boolean).sort();
+    const sig = ids.join("\0");
+    if (sig === lastOfflineSyncSigRef.current) return;
+    lastOfflineSyncSigRef.current = sig;
+    void coreApi.auxWorkspace
+      .setConversationTitles({ __sessionMeta__: { offlineDeviceIds: ids } })
+      .catch(() => {});
+  }, [isActive, coreApi, cocoderOfflineDeviceIds]);
+
+  // Eagerly record clean CoCoder baselines for all mounted file views (active + background keep-alive)
+  // so cross-window handoff can reliably detect concurrent remote modifications!
+  useEffect(() => {
+    const el = cocoderPaneShellRef.current;
+    if (!el || !cocoderVisible) return undefined;
+    const capture = () => {
+      snapshotCleanCocoderBaselinesInContainer(el, visibleCocoderOpenFiles, cocoderDeviceLabels);
+    };
+    capture();
+    const t = setTimeout(capture, 350);
+    el.addEventListener("beforeinput", capture, true);
+    el.addEventListener("keydown", capture, true);
+    return () => {
+      clearTimeout(t);
+      el.removeEventListener("beforeinput", capture, true);
+      el.removeEventListener("keydown", capture, true);
+    };
+  }, [cocoderVisible, visibleCocoderOpenFiles, cocoderDeviceLabels]);
+
   // Apply stashed unsaved CoCoder handoff (buffer/cursor/scroll) when a reclaimed file becomes active in main.
   useEffect(() => {
     if (!cocoderVisible || !effectiveCocoderActiveFileKey || !panelId) return undefined;
     const itemKey = makeAuxItemKey("cocoder", effectiveCocoderActiveFileKey, panelId);
     const handoff = consumeMainReclaimHandoff(itemKey);
     if (!handoff || !cocoderPaneShellRef.current) return undefined;
-    return applyCocoderDomHandoff(cocoderPaneShellRef.current, handoff);
-  }, [cocoderVisible, effectiveCocoderActiveFileKey, panelId, cocoderHandoffNonce]);
+    return applyCocoderDomHandoff(cocoderPaneShellRef.current, handoff, {
+      maxWaitMs: 12000,
+      onApplied: () => {
+        setCocoderReclaimRecovery(null);
+      },
+      onConflict: ({ reason, draftText, handoff: h }) => {
+        setCocoderSafeMode(true);
+        setCocoderReclaimRecovery({ type: "conflict", reason, draftText, handoff: h, fileKey: effectiveCocoderActiveFileKey });
+        showAuxCollabNotice("收回代码文件时检测到远端并发修改，已开启保护模式并保留草稿，未覆盖远端。");
+      },
+      onTimeoutOrError: ({ reason, handoff: h }) => {
+        setCocoderSafeMode(true);
+        setCocoderReclaimRecovery({
+          type: "load_failed",
+          reason,
+          draftText: typeof h?.content === "string" ? h.content : "",
+          handoff: h,
+          fileKey: effectiveCocoderActiveFileKey,
+        });
+        showAuxCollabNotice("收回代码文件加载超时或失败，未保存草稿已保留在内存保护中。");
+      },
+    });
+  }, [cocoderVisible, effectiveCocoderActiveFileKey, panelId, cocoderHandoffNonce, showAuxCollabNotice]);
 
   // Publish active non-cobrowser left-pane tab strip bounds so dragging back from aux windows docks cleanly!
   useEffect(() => {
@@ -12675,18 +12815,17 @@ function ChatConversationPanel({
       if (!auxApi?.detachItem || !cid || !fileKey) return;
       const file = cocoderOpenFiles.find((f) => f.key === fileKey);
       if (!file || file.kind !== "file") {
-        showAuxCollabNotice("CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持无损跨窗迁移，已阻止拖出。");
+        showAuxCollabNotice("CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持跨窗迁移，已阻止拖出。");
         return;
       }
       const isOffline = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
-      const isActiveTab = file.key === effectiveCocoderActiveFileKey;
-      const extracted = isActiveTab
-        ? extractCocoderDomHandoff(cocoderPaneShellRef.current, {
-            safeMode: cocoderSafeMode,
-            offline: isOffline,
-            file,
-          })
-        : { ok: true, dirty: false, extChanged: false, offlineDirty: false, handoff: { kind: "cocoder", safeMode: cocoderSafeMode, dirty: false, deviceId: file.deviceId, path: file.path } };
+      // Inspect the REAL mounted keep-alive `.cocoder-view` for BOTH active AND background tabs!
+      const extracted = extractCocoderDomHandoff(cocoderPaneShellRef.current, {
+        safeMode: cocoderSafeMode,
+        offline: isOffline,
+        file,
+        deviceName: cocoderDeviceLabels[file.deviceId] || "",
+      });
       if (!extracted.ok) {
         showAuxCollabNotice(extracted.userMessage || "当前代码文件状态暂不支持跨窗迁移");
         return;
@@ -12720,13 +12859,44 @@ function ChatConversationPanel({
       panelId,
       cocoderOpenFiles,
       cocoderOfflineDeviceIds,
-      effectiveCocoderActiveFileKey,
       cocoderSafeMode,
       cocoderDeviceLabels,
       cocoderDeviceWorkspaceRoots,
       showAuxCollabNotice,
     ],
   );
+
+  const handleCocoderWrapperContextMenu = useCallback(
+    (e) => {
+      if (!coreApi?.auxWorkspace?.detachItem) return;
+      const tabEl = e.target?.closest?.("[data-cocoder-tab]");
+      if (!tabEl) return;
+      const fileKey = String(tabEl.getAttribute("data-cocoder-tab") || "").trim();
+      if (!fileKey) return;
+      const file = cocoderOpenFiles.find((f) => f.key === fileKey);
+      e.preventDefault();
+      e.stopPropagation();
+      setCocoderTabAuxMenu({
+        x: Math.max(8, Math.min(e.clientX, (typeof window !== "undefined" ? window.innerWidth : 1200) - 220)),
+        y: Math.max(8, Math.min(e.clientY, (typeof window !== "undefined" ? window.innerHeight : 800) - 180)),
+        fileKey,
+        file: file || null,
+      });
+    },
+    [coreApi, cocoderOpenFiles],
+  );
+
+  useEffect(() => {
+    if (!cocoderTabAuxMenu) return undefined;
+    const close = () => setCocoderTabAuxMenu(null);
+    const onKey = (ev) => { if (ev.key === "Escape") close(); };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [cocoderTabAuxMenu]);
 
   const handleCocoderWrapperDragStart = useCallback(
     (e) => {
@@ -12740,16 +12910,15 @@ function ChatConversationPanel({
       const file = cocoderOpenFiles.find((f) => f.key === fileKey);
       const isOrdinaryFile = Boolean(file && file.kind === "file");
       const isOffline = Boolean(isOrdinaryFile && cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
-      const isActiveTab = isOrdinaryFile && file.key === effectiveCocoderActiveFileKey;
+      // Inspect the REAL mounted keep-alive `.cocoder-view` for BOTH active AND background tabs!
       const extracted = !isOrdinaryFile
-        ? { ok: false, userMessage: "CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持无损跨窗迁移，已阻止拖出。" }
-        : isActiveTab
-          ? extractCocoderDomHandoff(cocoderPaneShellRef.current, {
-              safeMode: cocoderSafeMode,
-              offline: isOffline,
-              file,
-            })
-          : { ok: true, dirty: false, handoff: { kind: "cocoder", safeMode: cocoderSafeMode, dirty: false, deviceId: file.deviceId, path: file.path } };
+        ? { ok: false, userMessage: "CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持跨窗迁移，已阻止拖出。" }
+        : extractCocoderDomHandoff(cocoderPaneShellRef.current, {
+            safeMode: cocoderSafeMode,
+            offline: isOffline,
+            file,
+            deviceName: cocoderDeviceLabels[file.deviceId] || "",
+          });
       const promise = auxApi
         .dragStart({
           kind: "cocoder",
@@ -12765,6 +12934,9 @@ function ChatConversationPanel({
                 safeMode: cocoderSafeMode,
                 deviceName: cocoderDeviceLabels[file.deviceId] || "",
                 workspaceRoot: cocoderDeviceWorkspaceRoots[file.deviceId] || "",
+                dirty: Boolean(extracted.dirty),
+                offlineDirty: Boolean(extracted.offlineDirty),
+                extChanged: Boolean(extracted.extChanged),
               }
             : { fileKind: file?.kind || "special" },
           handoffState: extracted.ok ? extracted.handoff : null,
@@ -12783,7 +12955,6 @@ function ChatConversationPanel({
       panelId,
       cocoderOpenFiles,
       cocoderOfflineDeviceIds,
-      effectiveCocoderActiveFileKey,
       cocoderSafeMode,
       cocoderDeviceLabels,
       cocoderDeviceWorkspaceRoots,
@@ -14826,7 +14997,38 @@ function ChatConversationPanel({
           style={{ display: cocoderVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
           onDragStartCapture={coreApi?.auxWorkspace ? handleCocoderWrapperDragStart : undefined}
           onDragEndCapture={coreApi?.auxWorkspace ? handleCocoderWrapperDragEnd : undefined}
+          onContextMenuCapture={coreApi?.auxWorkspace ? handleCocoderWrapperContextMenu : undefined}
         >
+          {cocoderReclaimRecovery ? (
+            <div className="aux-draft-recovery-banner" role="alert">
+              <div className="aux-draft-recovery-banner__msg">
+                <span>
+                  {cocoderReclaimRecovery.type === "conflict"
+                    ? "收回文件时检测到远端并发修改（或基线未知），已开启保护模式并保留草稿，未覆盖远端。"
+                    : "收回文件加载失败或超时，跨窗未保存草稿已保留在内存中。"}
+                </span>
+              </div>
+              <div className="aux-draft-recovery-banner__actions">
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
+                  onClick={() => {
+                    try { void navigator.clipboard?.writeText?.(cocoderReclaimRecovery.draftText || ""); } catch (_e) {}
+                    showAuxCollabNotice("已复制未保存草稿到剪贴板");
+                  }}
+                >
+                  复制草稿
+                </button>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                  onClick={() => setCocoderReclaimRecovery(null)}
+                >
+                  关闭提示
+                </button>
+              </div>
+            </div>
+          ) : null}
           <MemoCocoderPane
             paneActive={isActive && cocoderVisible}
             layoutMode={chatLayoutMode}
@@ -14923,6 +15125,42 @@ function ChatConversationPanel({
           {auxCollabNotice ? (
             <div className="coplanner-focus-toast" role="status">
               {auxCollabNotice}
+            </div>
+          ) : null}
+          {cocoderTabAuxMenu ? (
+            <div
+              className="cowriter-doc-tab-menu"
+              role="menu"
+              style={{ position: "fixed", left: `${cocoderTabAuxMenu.x}px`, top: `${cocoderTabAuxMenu.y}px`, zIndex: 9999 }}
+              onPointerDown={(ev) => ev.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="cowriter-doc-tab-menu-item"
+                onClick={() => {
+                  const fk = cocoderTabAuxMenu.fileKey;
+                  setCocoderTabAuxMenu(null);
+                  void detachCocoderFileToAux(fk);
+                }}
+              >
+                移到新辅助窗口
+              </button>
+              {(auxWindowList || []).map((win, idx) => (
+                <button
+                  key={win.auxWindowId}
+                  type="button"
+                  role="menuitem"
+                  className="cowriter-doc-tab-menu-item"
+                  onClick={() => {
+                    const fk = cocoderTabAuxMenu.fileKey;
+                    setCocoderTabAuxMenu(null);
+                    void detachCocoderFileToAux(fk, { targetAuxWindowId: win.auxWindowId });
+                  }}
+                >
+                  移到辅助窗口 #{idx + 1}
+                </button>
+              ))}
             </div>
           ) : null}
           <div

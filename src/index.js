@@ -15,7 +15,13 @@ import { startDesktopNetwork } from "./lib/desktopNetwork.mjs";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ExternalLink, FileText, Folder, Globe, MessagesSquare } from "lucide-react";
-import { clearMainReclaimHandoffs, stashMainReclaimHandoff } from "./lib/auxWorkspaceHandoff.js";
+import {
+  clearMainReclaimHandoffs,
+  consumeMainReclaimHandoff,
+  extractFlowtaskHandoff,
+  makeAuxItemKey,
+  stashMainReclaimHandoff,
+} from "./lib/auxWorkspaceHandoff.js";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -2472,6 +2478,22 @@ function App() {
       if (nextId === "__flowtask__") {
         return;
       }
+      if (ev?.openFromProjectWorkspace === true) {
+        setStandaloneBrowserOpen(false);
+        setSelectedProject(null);
+        setDocsOpen(false);
+        setActiveTab("chat");
+        incomingAuxConvSyncRef.current = nextId;
+        const isPinned = (conversationListRef.current || []).some((c) => c && c.id === nextId);
+        if (isPinned) {
+          setConversationId(nextId);
+        } else if (typeof openOrSelectConversationRef.current === "function") {
+          openOrSelectConversationRef.current(nextId);
+        } else {
+          setConversationId(nextId);
+        }
+        return;
+      }
       const sameConv = nextId === String(conversationIdRef.current || "").trim();
       if (sameConv && !wasStandalone) return;
       const unfocused = typeof document === "undefined" || !document.hasFocus();
@@ -2511,17 +2533,34 @@ function App() {
   const lastAuxOrderSigRef = useRef({ accountKey: "", sig: "" });
   const auxOrderSendSeqRef = useRef(0);
   const [auxPersistenceWarning, setAuxPersistenceWarning] = useState(null);
+  const [auxHostedFlowtaskByProjectId, setAuxHostedFlowtaskByProjectId] = useState({});
+  const detachedFlowtaskProjectsRef = useRef({});
+  const selectedProjectRef = useRef(selectedProject);
+  selectedProjectRef.current = selectedProject;
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi) return undefined;
     let alive = true;
+    const syncAuxFlowtaskPlacements = (placements) => {
+      if (!placements || typeof placements !== "object") return;
+      const next = {};
+      for (const p of Object.values(placements)) {
+        if (p && p.kind === "coplanner" && p.ownerConversationId === "__flowtask__" && p.itemId && p.hostWindowId && p.hostWindowId !== "main") {
+          next[String(p.itemId)] = String(p.hostWindowId);
+        }
+      }
+      setAuxHostedFlowtaskByProjectId(next);
+    };
     if (typeof auxApi.getState === "function") {
       void Promise.resolve(auxApi.getState())
         .then((res) => {
           if (!alive) return;
-          if (res?.ok && res.state && Object.prototype.hasOwnProperty.call(res.state, "persistenceWarning")) {
-            setAuxPersistenceWarning(res.state.persistenceWarning || null);
+          if (res?.ok && res.state) {
+            if (Object.prototype.hasOwnProperty.call(res.state, "persistenceWarning")) {
+              setAuxPersistenceWarning(res.state.persistenceWarning || null);
+            }
+            syncAuxFlowtaskPlacements(res.state.placements);
           }
         })
         .catch(() => {});
@@ -2532,9 +2571,68 @@ function App() {
       if (Object.prototype.hasOwnProperty.call(snap, "persistenceWarning")) {
         setAuxPersistenceWarning(snap.persistenceWarning || null);
       }
+      if (snap.placements && typeof snap.placements === "object") {
+        syncAuxFlowtaskPlacements(snap.placements);
+      }
       if (snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object") {
         for (const [k, handoff] of Object.entries(snap.reclaimHandoffByKey)) {
           stashMainReclaimHandoff(k, handoff);
+        }
+      }
+      if (Array.isArray(snap.reclaimedItems) && snap.reclaimedItems.length > 0) {
+        const ftReclaimed = snap.reclaimedItems.filter(
+          (it) => it && it.kind === "coplanner" && it.ownerConversationId === "__flowtask__",
+        );
+        for (const it of ftReclaimed) {
+          const pid = String(it.itemId || "").trim();
+          if (!pid) continue;
+          const handoff = consumeMainReclaimHandoff(it.itemKey);
+          if (handoff?.activeSubTab === "chat" || handoff?.activeSubTab === "graph" || handoff?.activeSubTab === "info") {
+            setProjectSubTab(handoff.activeSubTab);
+            lsSet(LS_KEYS.projectSubtab, handoff.activeSubTab);
+          }
+          if (snap.activateInMain !== false) {
+            const cached = detachedFlowtaskProjectsRef.current[pid];
+            if (cached) {
+              setStandaloneBrowserOpen(false);
+              setDocsOpen(false);
+              setActiveTab("chat");
+              setSelectedProject(cached);
+            }
+          }
+        }
+      }
+      if (Array.isArray(snap.closedAuxItems) && snap.closedAuxItems.length > 0) {
+        const ftClosed = snap.closedAuxItems.filter(
+          (it) => it && it.kind === "coplanner" && it.ownerConversationId === "__flowtask__",
+        );
+        for (const it of ftClosed) {
+          const pid = String(it.itemId || "").trim();
+          delete detachedFlowtaskProjectsRef.current[pid];
+          if (selectedProjectRef.current && String(selectedProjectRef.current.id) === pid) {
+            setSelectedProject(null);
+          }
+        }
+      }
+      if (Array.isArray(snap.projectMutations) && snap.projectMutations.length > 0) {
+        for (const m of snap.projectMutations) {
+          const pid = String(m?.projectId || "").trim();
+          if (!pid) continue;
+          if (m.action === "deleted") {
+            delete detachedFlowtaskProjectsRef.current[pid];
+            setProjectMenuItems((prev) => (Array.isArray(prev) ? prev.filter((p) => String(p?.id) !== pid) : prev));
+            if (selectedProjectRef.current && String(selectedProjectRef.current.id) === pid) {
+              setSelectedProject(null);
+            }
+          } else if (m.action === "updated" && m.project && typeof m.project === "object") {
+            if (detachedFlowtaskProjectsRef.current[pid]) {
+              detachedFlowtaskProjectsRef.current[pid] = { ...detachedFlowtaskProjectsRef.current[pid], ...m.project };
+            }
+            setProjectMenuItems((prev) =>
+              Array.isArray(prev) ? prev.map((p) => (String(p?.id) === pid ? { ...p, ...m.project } : p)) : prev,
+            );
+            setSelectedProject((prev) => (prev && String(prev.id) === pid ? { ...prev, ...m.project } : prev));
+          }
         }
       }
     });
@@ -4382,13 +4480,30 @@ function App() {
                     onClick={() => {
                       const pid = String(selectedProject?.id || "").trim();
                       if (!pid) return;
+                      const hostEl = typeof document !== "undefined" ? document.querySelector(".chat-project-workspace") : null;
+                      const extracted = extractFlowtaskHandoff(hostEl, {
+                        projectId: pid,
+                        title: selectedProject?.name || pid,
+                        activeSubTab: projectSubTab,
+                      });
+                      if (!extracted.ok) {
+                        setError(extracted.userMessage || "当前项目正在编辑，请先确认或取消后再弹出到辅助窗口。");
+                        return;
+                      }
+                      detachedFlowtaskProjectsRef.current[pid] = { ...selectedProject };
                       void coreApi.auxWorkspace
                         .detachItem({
                           kind: "coplanner",
                           itemId: pid,
                           ownerConversationId: "__flowtask__",
                           title: selectedProject?.name || pid,
-                          meta: { projectId: pid },
+                          meta: { projectId: pid, activeSubTab: projectSubTab },
+                          handoffState: extracted.handoff,
+                        })
+                        .then((res) => {
+                          if (res && !res.ok && res.userMessage) {
+                            setError(res.userMessage);
+                          }
                         })
                         .catch(() => {});
                     }}
@@ -4581,6 +4696,16 @@ function App() {
               onWelcomeConversationCreated={handleWelcomeConversationCreated}
               selectedProject={selectedProject}
               setSelectedProject={setSelectedProject}
+              auxHostedProjectWindowId={
+                selectedProject ? auxHostedFlowtaskByProjectId[String(selectedProject.id)] || "" : ""
+              }
+              onFocusAuxProjectWindow={(auxWinId) => {
+                if (auxWinId) void coreApi?.auxWorkspace?.focusWindow?.(auxWinId).catch(() => {});
+              }}
+              onReclaimAuxProject={(pid) => {
+                const itemKey = makeAuxItemKey("coplanner", String(pid || ""), "__flowtask__");
+                if (itemKey) void coreApi?.auxWorkspace?.reclaimItem?.({ itemKey, activateInMain: true }).catch(() => {});
+              }}
               projectSubTab={projectSubTab}
               setProjectSubTab={setProjectSubTab}
               projectChatOpen={projectChatOpen}
@@ -4801,8 +4926,9 @@ if (floatBallRoute === "ball") {
   // 不加载整个 <App/>。见 components/CobrowserChromeRoot.jsx 与 main/browserView.js 的 chromeView。
   root.render(<CobrowserChromeRoot />);
 } else if (floatBallRoute === "aux-workspace") {
-  // 独立辅助窗口（VS Code 式）：与主窗共用同一套 app.css / cowriter-desktop.css / CobrowserChromeShared
-  // 组件，使用最小权限 auxWorkspacePreload，按需懒加载 CoCoder / FlowDoc / FlowTask 协同宿主。
+  // 独立辅助窗口（VS Code 式）：同样安装下载拦截安全网（与主窗一致走主进程原生下载），
+  // 共用 app.css / cowriter-desktop.css / CobrowserChromeShared，按需懒加载协同宿主。
+  installDownloadInterceptor();
   root.render(
     <AuxWorkspaceWindowRoot
       loadMultiKindHosts={() => import("./components/AuxMultiKindHosts.jsx")}

@@ -56,6 +56,7 @@ async function fetchConversationAuthority({
   accessToken,
   conversationId,
   needsRestoreAuthority = true,
+  needsFlowtaskProjects = false,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   parentSignal = null,
 } = {}) {
@@ -149,11 +150,12 @@ async function fetchConversationAuthority({
   if (!metaRes.ok) {
     meta = { status: "unknown", reason: metaRes.error || "meta_network_error" };
   } else if (metaRes.resOk && metaRes.httpStatus === 200 && metaRes.body && typeof metaRes.body === "object") {
+    const hasCowriterLayout = Object.prototype.hasOwnProperty.call(metaRes.body, "cowriter_layout");
     const cwLayout =
       metaRes.body.cowriter_layout && typeof metaRes.body.cowriter_layout === "object"
         ? metaRes.body.cowriter_layout
         : null;
-    meta = { status: "alive", ...(cwLayout ? { cowriterLayout: cwLayout } : {}) };
+    meta = { status: "alive", hasCowriterLayout, cowriterLayout: cwLayout };
   } else if (
     metaRes.httpStatus === 404 &&
     metaRes.body &&
@@ -176,9 +178,29 @@ async function fetchConversationAuthority({
     };
   }
 
+  let flowtaskProjects = null;
+  if (needsFlowtaskProjects) {
+    const projRes = await safeJsonGet("/api/flowtask/projects");
+    if (projRes.ok && projRes.resOk && projRes.httpStatus === 200 && projRes.body != null) {
+      const rows = Array.isArray(projRes.body)
+        ? projRes.body
+        : (Array.isArray(projRes.body?.projects) ? projRes.body.projects : null);
+      if (rows) {
+        flowtaskProjects = { status: "ok", rows };
+      }
+    }
+    if (!flowtaskProjects) {
+      flowtaskProjects = {
+        status: "unknown",
+        reason: !projRes.ok ? (projRes.error || "flowtask_network_error") : `flowtask_http_${projRes.httpStatus || "error"}`,
+      };
+    }
+  }
+
   if (!needsRestoreAuthority) {
     return {
       meta,
+      ...(flowtaskProjects ? { flowtaskProjects } : {}),
       sharedTabs: { status: "unknown", reason: "not_requested", authoritative: false },
       windows: { status: "unknown", reason: "not_requested", authoritative: false },
     };
@@ -203,6 +225,7 @@ async function fetchConversationAuthority({
     if (body.migrating === true || body.migration_in_progress === true) {
       return {
         meta,
+        ...(flowtaskProjects ? { flowtaskProjects } : {}),
         sharedTabs: { status: "unknown", reason: "restore_authority_migrating", authoritative: false },
         windows: { status: "unknown", reason: "restore_authority_migrating", authoritative: false },
       };
@@ -210,6 +233,7 @@ async function fetchConversationAuthority({
     if (body.partial === true || body.incomplete === true || body.snapshot_incomplete === true) {
       return {
         meta,
+        ...(flowtaskProjects ? { flowtaskProjects } : {}),
         sharedTabs: { status: "unknown", reason: "restore_authority_partial", authoritative: false },
         windows: { status: "unknown", reason: "restore_authority_partial", authoritative: false },
       };
@@ -217,6 +241,7 @@ async function fetchConversationAuthority({
     if (echoedCid && echoedCid !== cid) {
       return {
         meta,
+        ...(flowtaskProjects ? { flowtaskProjects } : {}),
         sharedTabs: { status: "unknown", reason: "restore_authority_conversation_mismatch", authoritative: false },
         windows: { status: "unknown", reason: "restore_authority_conversation_mismatch", authoritative: false },
       };
@@ -238,6 +263,7 @@ async function fetchConversationAuthority({
     if (hasMalformedSharedRow || hasMalformedWindowRow) {
       return {
         meta,
+        ...(flowtaskProjects ? { flowtaskProjects } : {}),
         sharedTabs: { status: "unknown", reason: "restore_authority_malformed_or_foreign_row", authoritative: false },
         windows: { status: "unknown", reason: "restore_authority_malformed_or_foreign_row", authoritative: false },
       };
@@ -250,6 +276,7 @@ async function fetchConversationAuthority({
       : undefined;
     return {
       meta,
+      ...(flowtaskProjects ? { flowtaskProjects } : {}),
       sharedTabs: {
         status: "ok",
         rows: body.shared_tabs,
@@ -275,6 +302,7 @@ async function fetchConversationAuthority({
 
   return {
     meta,
+    ...(flowtaskProjects ? { flowtaskProjects } : {}),
     sharedTabs: { status: "unknown", reason: failReason, authoritative: false },
     windows: { status: "unknown", reason: failReason, authoritative: false },
   };
@@ -781,7 +809,9 @@ function createAuxWorkspaceSessionController({
       for (const win of snapshotPending) {
         for (const cid of win.convOrder || []) {
           const items = win.conversations?.[cid]?.items || [];
-          let needsAuthority = convNeeds.get(cid) || false;
+          const prev = convNeeds.get(cid) || { needsAuthority: false, needsFlowtaskProjects: false };
+          let needsAuthority = prev.needsAuthority;
+          let needsFlowtaskProjects = prev.needsFlowtaskProjects;
           for (const it of items) {
             if (
               it.storageKind === STORAGE_KINDS.SHARED_V2 ||
@@ -790,20 +820,24 @@ function createAuxWorkspaceSessionController({
             ) {
               needsAuthority = true;
             }
+            if (it.storageKind === STORAGE_KINDS.COPLANNER_PROJECT && cid !== STANDALONE_FLOWTASK_CONV_ID) {
+              needsFlowtaskProjects = true;
+            }
           }
-          convNeeds.set(cid, needsAuthority);
+          convNeeds.set(cid, { needsAuthority, needsFlowtaskProjects });
         }
       }
 
       const convChecksById = new Map();
       await Promise.all(
-        Array.from(convNeeds.entries()).map(async ([cid, needsAuthority]) => {
+        Array.from(convNeeds.entries()).map(async ([cid, req]) => {
           const check = await fetchConversationAuthority({
             fetchFn,
             serverBaseUrl: capturedIdentity.serverBaseUrl,
             accessToken: capturedIdentity.accessToken,
             conversationId: cid,
-            needsRestoreAuthority: needsAuthority,
+            needsRestoreAuthority: req.needsAuthority,
+            needsFlowtaskProjects: req.needsFlowtaskProjects,
             timeoutMs: fetchTimeoutMs,
             parentSignal: fetchController?.signal || null,
           });
@@ -813,8 +847,8 @@ function createAuxWorkspaceSessionController({
 
       let anyAuthorityQueried = false;
       let allAuthorityUnsupported404 = true;
-      for (const [cid, needsAuthority] of convNeeds.entries()) {
-        if (!needsAuthority) continue;
+      for (const [cid, req] of convNeeds.entries()) {
+        if (!req.needsAuthority) continue;
         const c = convChecksById.get(cid);
         if (c?.meta?.status === "alive") {
           anyAuthorityQueried = true;

@@ -1,25 +1,31 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   BookOpen,
+  Copy,
   ExternalLink,
   FileText,
   FolderKanban,
   Globe,
   Mic,
   Quote,
+  RefreshCw,
   Settings,
   Table2,
 } from "lucide-react";
+import { EditorView } from "@codemirror/view";
 import { CocoderFileIcon } from "../cocoder-ui-core/lib/cocoderFileIcon.jsx";
 import CocoderFileView from "../cocoder-ui-core/components/CocoderFileView.jsx";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
 import { parseRootId, pathBasename } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import { FlowDocItemMetaProvider } from "../flops-chat-ui";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import { readCowriterDocItemSnapshot } from "../flowdoc/cowriterDocItemSnapshot.js";
 import { readCowriterChromeTextPreset } from "../utils/cowriterEditorChromePreset.js";
 import { ProjectGraphPanel } from "./ProjectGraphPanel.jsx";
+import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import {
   fetchUserProjects,
   requestUserInfo,
@@ -36,11 +42,19 @@ import {
   extractCocoderDomHandoff,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
+  findCocoderViewScopeForFile,
   inspectCocoderDomState,
   inspectFlowtaskEditingState,
+  recordCocoderCleanBaseline,
 } from "../lib/auxWorkspaceHandoff.js";
 
 const FLOWTASK_WEB_ORIGIN = "https://task.xenotech.studio";
+const STANDALONE_FLOWTASK_CONV_ID = "__flowtask__";
+const STANDALONE_PROJECT_SUBTABS = [
+  { key: "chat", label: "Chats" },
+  { key: "graph", label: "Tasks" },
+  { key: "info", label: "Info" },
+];
 
 /**
  * Renders the appropriate tab leading icon for non-CoBrowser items inside
@@ -94,6 +108,15 @@ function buildAuxCoreAdapter(aux) {
       }
       return Promise.resolve({ ok: false });
     },
+    getUserInfo: (uid) =>
+      aux && typeof aux.getUserInfo === "function"
+        ? aux.getUserInfo(uid)
+        : Promise.resolve(null),
+    getConversationKConv: (payload) =>
+      aux && typeof aux.getConversationKConv === "function"
+        ? aux.getConversationKConv(payload)
+        : Promise.resolve(null),
+    fileDownload: aux?.fileDownload || null,
   };
 }
 
@@ -112,6 +135,12 @@ export function AuxCocoderItemHost({
   const safeModeRef = useRef(safeMode);
   safeModeRef.current = safeMode;
   const [handoffState, setHandoffState] = useState(null);
+  const [handoffRetryNonce, setHandoffRetryNonce] = useState(0);
+  // Protects unsaved cross-window draft if remote file changed concurrently or load failed/timed out.
+  // Never silently overwritten or silently dropped!
+  const [draftRecovery, setDraftRecovery] = useState(null);
+  const draftRecoveryRef = useRef(draftRecovery);
+  draftRecoveryRef.current = draftRecovery;
   const handoffConsumedRef = useRef(false);
 
   const file = useMemo(() => {
@@ -119,10 +148,21 @@ export function AuxCocoderItemHost({
     const deviceId = String(item?.meta?.deviceId || parsed.deviceId || "").trim();
     const filePath = String(item?.meta?.path || item?.meta?.filePath || parsed.path || "").trim();
     if (!deviceId || !filePath) return null;
-    return { deviceId, path: filePath };
+    return { key: `${deviceId}:${filePath}`, deviceId, path: filePath };
   }, [item?.itemId, item?.meta?.deviceId, item?.meta?.path, item?.meta?.filePath]);
 
-  // Consume one-shot live handoff snapshot on initial mount (unsaved buffer, cursor, scroll, safeMode).
+  const deviceName = String(item?.meta?.deviceName || "");
+
+  // Real executor offline state synced from main window -> currentSessionContext.offlineDeviceIds
+  const isOffline = useMemo(() => {
+    if (!file?.deviceId) return false;
+    const list = Array.isArray(session?.offlineDeviceIds) ? session.offlineDeviceIds : [];
+    return list.includes(file.deviceId);
+  }, [file?.deviceId, session?.offlineDeviceIds]);
+  const isOfflineRef = useRef(isOffline);
+  isOfflineRef.current = isOffline;
+
+  // Consume one-shot snapshot handoff on initial mount (unsaved buffer, cursor, scroll, safeMode).
   useEffect(() => {
     if (!aux || !item?.itemKey || handoffConsumedRef.current) return undefined;
     handoffConsumedRef.current = true;
@@ -147,41 +187,93 @@ export function AuxCocoderItemHost({
   useEffect(() => {
     if (!handoffState || !containerRef.current) return undefined;
     return applyCocoderDomHandoff(containerRef.current, handoffState, {
+      maxWaitMs: 12000,
       onApplied: () => {
         setHandoffState(null);
+        setDraftRecovery(null);
+      },
+      onConflict: ({ reason, remoteText, draftText, handoff }) => {
+        // Force safeMode so user must explicitly review & save — never auto-overwrite concurrent remote edits!
+        setSafeMode(true);
+        safeModeRef.current = true;
+        setHandoffState(null);
+        setDraftRecovery({
+          type: "conflict",
+          reason,
+          remoteText,
+          draftText,
+          handoff,
+        });
+        onNotify?.("检测到远端文件并发修改，已保留您的跨窗草稿并开启保护模式，未覆盖远端内容。");
+      },
+      onTimeoutOrError: ({ reason, handoff }) => {
+        setSafeMode(true);
+        safeModeRef.current = true;
+        setHandoffState(null);
+        setDraftRecovery({
+          type: "load_failed",
+          reason,
+          draftText: typeof handoff?.content === "string" ? handoff.content : "",
+          handoff,
+        });
+        onNotify?.("文件加载失败或超时，跨窗未保存草稿已保留在内存中，未丢弃。");
       },
     });
-  }, [handoffState]);
+  }, [handoffState, handoffRetryNonce, onNotify]);
 
   const pushLiveState = useCallback(() => {
     if (!aux?.reportItemLiveState || !item?.itemKey || !containerRef.current) return;
+    if (draftRecoveryRef.current) {
+      void aux.reportItemLiveState(item.itemKey, {
+        dirty: true,
+        extChanged: draftRecoveryRef.current.type === "conflict",
+        offline: isOfflineRef.current,
+        offlineDirty: isOfflineRef.current,
+        blockedReason: "unapplied_draft_conflict",
+        blockedMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理。",
+        handoffSnapshot: draftRecoveryRef.current.handoff || null,
+      }).catch(() => {});
+      return;
+    }
     const extracted = extractCocoderDomHandoff(containerRef.current, {
       safeMode: safeModeRef.current,
-      offline: false,
+      offline: isOfflineRef.current,
       file,
+      deviceName,
     });
     if (extracted.ok) {
       void aux.reportItemLiveState(item.itemKey, {
         dirty: Boolean(extracted.dirty),
         extChanged: Boolean(extracted.extChanged),
-        offline: false,
+        offline: isOfflineRef.current,
+        offlineDirty: Boolean(extracted.offlineDirty),
         blockedReason: "",
         blockedMessage: "",
         handoffSnapshot: extracted.handoff,
       }).catch(() => {});
     } else {
-      const dom = inspectCocoderDomState(containerRef.current, { safeMode: safeModeRef.current });
+      const dom = inspectCocoderDomState(containerRef.current, {
+        safeMode: safeModeRef.current,
+        offline: isOfflineRef.current,
+        file,
+        deviceName,
+      });
       void aux.reportItemLiveState(item.itemKey, {
         dirty: Boolean(dom.dirty),
         extChanged: Boolean(dom.extChanged),
+        offline: dom.offline,
+        offlineDirty: dom.offlineDirty,
         blockedReason: extracted.reason || "blocked",
         blockedMessage: extracted.userMessage || "",
       }).catch(() => {});
     }
-  }, [aux, item?.itemKey, file]);
+  }, [aux, item?.itemKey, file, deviceName]);
 
-  // Periodically sync dirty/unsaved buffer snapshot while editing so synchronous aux window close
-  // always has the freshest unsaved text in main-process memory.
+  // Sync live state whenever offline flag or draftRecovery changes immediately.
+  useEffect(() => {
+    pushLiveState();
+  }, [isOffline, draftRecovery, pushLiveState]);
+
   const pushTimerRef = useRef(null);
   const scheduleLivePush = useCallback(() => {
     if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
@@ -195,41 +287,122 @@ export function AuxCocoderItemHost({
     if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
   }, []);
 
+  // Capture clean baseline digest BEFORE user edits mutate CodeMirror, and keep live status fresh.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return undefined;
+    const captureCleanBaseline = () => {
+      if (!file?.key) return;
+      const dom = inspectCocoderDomState(el, {
+        safeMode: safeModeRef.current,
+        offline: isOfflineRef.current,
+        file,
+        deviceName,
+      });
+      if (!dom.dirty && dom.view) {
+        try {
+          recordCocoderCleanBaseline(file.key, dom.view.state.doc.toString());
+        } catch (_e) {}
+      }
+    };
     const onInputOrKey = () => scheduleLivePush();
+    el.addEventListener("beforeinput", captureCleanBaseline, true);
+    el.addEventListener("keydown", captureCleanBaseline, true);
     el.addEventListener("input", onInputOrKey, true);
     el.addEventListener("keyup", onInputOrKey, true);
     const mo = typeof MutationObserver !== "undefined"
-      ? new MutationObserver(() => scheduleLivePush())
+      ? new MutationObserver(() => {
+          captureCleanBaseline();
+          scheduleLivePush();
+        })
       : null;
     mo?.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
     return () => {
+      el.removeEventListener("beforeinput", captureCleanBaseline, true);
+      el.removeEventListener("keydown", captureCleanBaseline, true);
       el.removeEventListener("input", onInputOrKey, true);
       el.removeEventListener("keyup", onInputOrKey, true);
       mo?.disconnect();
     };
-  }, [scheduleLivePush]);
+  }, [scheduleLivePush, file, deviceName]);
 
-  // Register beforeClose and exportHandoff handlers for this itemKey.
+  // Register real-time beforeClose and exportHandoff handlers for this itemKey.
   useEffect(() => {
     if (!registerHandlers || !item?.itemKey) return undefined;
     return registerHandlers(item.itemKey, {
       beforeClose: async () => {
+        if (draftRecoveryRef.current) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "unapplied_draft_conflict",
+            userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先在横幅中处理后再关闭。",
+          };
+        }
         if (!containerRef.current) return { ok: true };
-        return checkCocoderCloseSafety(containerRef.current, { safeMode: safeModeRef.current, offline: false });
+        return checkCocoderCloseSafety(containerRef.current, {
+          safeMode: safeModeRef.current,
+          offline: isOfflineRef.current,
+          file,
+          deviceName,
+          hasUnappliedDraft: Boolean(draftRecoveryRef.current),
+        });
       },
       exportHandoff: async () => {
+        if (draftRecoveryRef.current) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "unapplied_draft_conflict",
+            userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理后再迁移或关闭窗口。",
+          };
+        }
         if (!containerRef.current) return { ok: true, handoff: null };
         return extractCocoderDomHandoff(containerRef.current, {
           safeMode: safeModeRef.current,
-          offline: false,
+          offline: isOfflineRef.current,
           file,
+          deviceName,
         });
       },
     });
-  }, [registerHandlers, item?.itemKey, file]);
+  }, [registerHandlers, item?.itemKey, file, deviceName]);
+
+  const handleApplyDraftExplicitly = useCallback(() => {
+    const rec = draftRecoveryRef.current;
+    if (!rec || !containerRef.current) return;
+    const scope = findCocoderViewScopeForFile(containerRef.current, file, { deviceName });
+    const editorEl = scope?.querySelector?.(".cm-editor");
+    const view = editorEl ? EditorView.findFromDOM(editorEl) : null;
+    if (!view) {
+      onNotify?.("编辑器尚未加载完成，无法写入草稿，请先重试加载。");
+      return;
+    }
+    setSafeMode(true);
+    safeModeRef.current = true;
+    const curLen = view.state.doc.length;
+    view.dispatch({ changes: { from: 0, to: curLen, insert: rec.draftText } });
+    setDraftRecovery(null);
+    scheduleLivePush();
+    onNotify?.("已将草稿载入编辑器（保护模式已开启，确认无误后按 ⌘S / Ctrl+S 保存）。");
+  }, [file, deviceName, onNotify, scheduleLivePush]);
+
+  const handleCopyDraft = useCallback(() => {
+    const text = draftRecoveryRef.current?.draftText || "";
+    if (!text) return;
+    try {
+      void navigator.clipboard?.writeText?.(text);
+      onNotify?.("已复制未保存草稿到剪贴板");
+    } catch (_e) {}
+  }, [onNotify]);
+
+  const handleRetryApplyDraft = useCallback(() => {
+    const rec = draftRecoveryRef.current;
+    if (!rec?.handoff) return;
+    setDraftRecovery(null);
+    setHandoffState(rec.handoff);
+    setHandoffRetryNonce((n) => n + 1);
+  }, []);
 
   const handleInsertSelectionRef = useCallback(
     (payload) => {
@@ -275,10 +448,46 @@ export function AuxCocoderItemHost({
       data-aux-item-key={item.itemKey}
       style={{ display: active ? "flex" : "none" }}
     >
+      {draftRecovery ? (
+        <div className="aux-draft-recovery-banner" role="alert">
+          <div className="aux-draft-recovery-banner__msg">
+            <AlertTriangle size={14} strokeWidth={2} aria-hidden />
+            <span>
+              {draftRecovery.type === "conflict"
+                ? "远端文件已发生并发修改（或基线未知），已保护您的跨窗未保存草稿，未自动覆盖远端。"
+                : "文件加载失败或超时，跨窗未保存草稿仍在内存保护中，未丢弃。"}
+            </span>
+          </div>
+          <div className="aux-draft-recovery-banner__actions">
+            {draftRecovery.type === "conflict" ? (
+              <button type="button" className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary" onClick={handleApplyDraftExplicitly}>
+                载入草稿（保护模式）
+              </button>
+            ) : (
+              <button type="button" className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary" onClick={handleRetryApplyDraft}>
+                <RefreshCw size={12} aria-hidden /> 重试应用草稿
+              </button>
+            )}
+            <button type="button" className="aux-draft-recovery-banner__btn" onClick={handleCopyDraft}>
+              <Copy size={12} aria-hidden /> 复制草稿
+            </button>
+            <button
+              type="button"
+              className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+              onClick={() => {
+                setDraftRecovery(null);
+                scheduleLivePush();
+              }}
+            >
+              丢弃草稿保留远端
+            </button>
+          </div>
+        </div>
+      ) : null}
       <CocoderFileView
         session={session}
         file={file}
-        deviceName={String(item.meta?.deviceName || "")}
+        deviceName={deviceName}
         workspaceRoot={String(item.meta?.workspaceRoot || "")}
         safeMode={safeMode}
         onToggleSafeMode={() => {
@@ -293,6 +502,7 @@ export function AuxCocoderItemHost({
         onInsertSelectionRef={handleInsertSelectionRef}
         active={active}
         hidden={!active}
+        offline={isOffline}
       />
     </div>
   );
@@ -316,6 +526,15 @@ export function AuxFlowDocItemHost({
   const convId = String(item?.ownerConversationId || "").trim();
 
   const serverBaseUrl = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+  // Crucial: set remote base synchronously + in effect so uploadFileToURL (images/attachments/PDF)
+  // always targets the real Flops gateway instead of broken relative `/api/file_to_url`!
+  if (serverBaseUrl) {
+    setFlowdocRemoteBase(serverBaseUrl);
+  }
+  useEffect(() => {
+    if (serverBaseUrl) setFlowdocRemoteBase(serverBaseUrl);
+  }, [serverBaseUrl]);
+
   const token = String(session?.access_token || "").trim();
   const getAuthHeaders = useCallback(() => {
     const h = {};
@@ -324,6 +543,18 @@ export function AuxFlowDocItemHost({
     if (dev) h["X-Flops-Device-Id"] = dev;
     return h;
   }, [token, session?.device_id]);
+
+  // Match main window's real getConversationKConv wiring for encrypted conversation transcription/audio decryption.
+  const getKConvWire = useCallback(async () => {
+    const fn = aux?.getConversationKConv || (typeof window !== "undefined" ? window.flopsCore?.getConversationKConv : null);
+    if (!convId || typeof fn !== "function") return null;
+    try {
+      const res = await fn({ conversationId: convId });
+      return res?.k_conv_b64 || res?.kConvB64 || res || null;
+    } catch (_e) {
+      return null;
+    }
+  }, [aux, convId]);
 
   const txBase = useMemo(
     () => (serverBaseUrl ? `${serverBaseUrl}/api/flowdoc/tx` : "/api/flowdoc/tx"),
@@ -343,7 +574,8 @@ export function AuxFlowDocItemHost({
     [session?.user_id, session?.nickname],
   );
 
-  // Consume Yjs CRDT handoff BEFORE mounting CowriterDocPane so frame 0 already has all edits.
+  // Consume Yjs CRDT + outgoing queue handoff BEFORE mounting CowriterDocPane so frame 0 has edits
+  // AND offline/unsent updates are queued into the new FastapiWSProvider to flush on connect!
   useEffect(() => {
     let alive = true;
     setHandoffReady(false);
@@ -404,7 +636,41 @@ export function AuxFlowDocItemHost({
     return n != null && String(n).trim() ? String(n).trim() : null;
   }, []);
 
-  // Push fresh Yjs handoff periodically while active so even synchronous window close preserves edits.
+  // Open / select a subdocument or linked doc card inside the same aux window (same conversation group).
+  const handleOpenOrSelectSubdoc = useCallback(
+    async (targetDocId, opts = {}) => {
+      const nextId = String(targetDocId || "").trim();
+      if (!nextId || !convId || !aux?.openSubdocInAux) return;
+      if (nextId === docId) return;
+      let resolvedTitle = String(opts?.title || "").trim();
+      let resolvedKind = String(opts?.docKind || "").trim().toLowerCase();
+      if (!resolvedTitle || !resolvedKind) {
+        try {
+          const meta = await treeManager.getItem(nextId);
+          if (meta?.name && !resolvedTitle) resolvedTitle = String(meta.name).trim();
+          if (meta?.type && !resolvedKind) {
+            resolvedKind = meta.type === "document" ? "rich" : String(meta.type).trim().toLowerCase();
+          }
+        } catch (_e) {}
+      }
+      if (resolvedKind === "webpage") {
+        onNotify?.("内嵌网页类型子文档暂不支持在辅助窗口打开，请在主窗口查看。");
+        return;
+      }
+      const res = await aux.openSubdocInAux({
+        docId: nextId,
+        ownerConversationId: convId,
+        title: resolvedTitle || nextId,
+        docKind: resolvedKind,
+      });
+      if (res && !res.ok && res.userMessage) {
+        onNotify?.(res.userMessage);
+      }
+    },
+    [aux, convId, docId, treeManager, onNotify],
+  );
+
+  // Sync dirty indicator periodically (actual close/reclaim/move uses real-time exportHandoff RPC).
   useEffect(() => {
     if (!active || !handoffReady || !aux?.reportItemLiveState || !item?.itemKey) return undefined;
     const syncHandoff = () => {
@@ -492,10 +758,11 @@ export function AuxFlowDocItemHost({
             conversationId={convId}
             serverBaseUrl={serverBaseUrl}
             getAuthHeaders={getAuthHeaders}
+            getKConvWire={getKConvWire}
             token={token}
             collabUser={collabUser}
-            onSelectDoc={() => {}}
-            onOpenDoc={() => {}}
+            onSelectDoc={(id) => void handleOpenOrSelectSubdoc(id)}
+            onOpenDoc={(id, opts) => void handleOpenOrSelectSubdoc(id, opts)}
             onCloseDoc={() => void aux?.closeItem?.(item.itemKey)}
             chromeTextPreset={chromeTextPreset}
             onChromeTextPresetChange={setChromeTextPreset}
@@ -525,8 +792,33 @@ export function AuxFlowTaskItemHost({
   const [detailCardSlot, setDetailCardSlot] = useState(null);
   const [projectMeta, setProjectMeta] = useState(null);
   const [editingProject, setEditingProject] = useState(null);
+  const isStandaloneProject = String(item?.ownerConversationId || "") === STANDALONE_FLOWTASK_CONV_ID;
+  const [standaloneSubTab, setStandaloneSubTab] = useState(() => {
+    const initial = String(item?.meta?.activeSubTab || "").trim();
+    return initial === "chat" || initial === "graph" || initial === "info" ? initial : "graph";
+  });
+  const standaloneSubTabRef = useRef(standaloneSubTab);
+  standaloneSubTabRef.current = standaloneSubTab;
+  const userChangedSubTabRef = useRef(false);
+  const [focusTaskRequest, setFocusTaskRequest] = useState(null);
+  // Keep ProjectGraphPanel mounted once activated instead of destroying it on tab switches.
+  const [hasActivatedOnce, setHasActivatedOnce] = useState(Boolean(active));
+  const deletedProjectRef = useRef(false);
+  const handoffConsumedRef = useRef(false);
   const projectId = String(item?.itemId || "").trim();
   const userId = session?.user_id ? String(session.user_id) : "";
+
+  useEffect(() => {
+    if (active) {
+      setHasActivatedOnce(true);
+      // Prompt ReactFlow to re-measure container geometry when switching back to a kept-alive tab.
+      const raf = requestAnimationFrame(() => {
+        try { window.dispatchEvent(new Event("resize")); } catch (_e) {}
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [active]);
 
   // Keep flowtask-core singleton session & timezone synchronized inside this aux renderer.
   useEffect(() => {
@@ -535,7 +827,36 @@ export function AuxFlowTaskItemHost({
     if (session.time_zone) setFlowtaskTimeZone(session.time_zone);
   }, [session]);
 
-  // Fetch authoritative project metadata (read-only) to sync exact project title.
+  // Consume snapshot handoff on mount (restores standalone sub-tab and selected task focus).
+  useEffect(() => {
+    if (!aux || !item?.itemKey || handoffConsumedRef.current) return undefined;
+    handoffConsumedRef.current = true;
+    let alive = true;
+    void Promise.resolve()
+      .then(() => aux.consumeItemHandoff?.(item.itemKey))
+      .then((res) => {
+        if (!alive || !res?.ok || !res.handoff) return;
+        const sub = String(res.handoff.activeSubTab || "").trim();
+        if (isStandaloneProject && !userChangedSubTabRef.current && (sub === "chat" || sub === "graph" || sub === "info")) {
+          setStandaloneSubTab(sub);
+          standaloneSubTabRef.current = sub;
+        }
+        const tid = String(res.handoff.selectedTaskId || "").trim();
+        if (tid) {
+          setFocusTaskRequest({
+            requestId: `aux-handoff-${Date.now()}`,
+            taskId: tid,
+            projectId,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [aux, item?.itemKey, isStandaloneProject, projectId]);
+
+  // Fetch authoritative project metadata (read-only) to sync exact project title and info panel.
   useEffect(() => {
     if (!session || !projectId) return undefined;
     let alive = true;
@@ -555,12 +876,12 @@ export function AuxFlowTaskItemHost({
     };
   }, [session, projectId, aux, item?.itemKey]);
 
-  // Track active inline editing / modal state so main process can protect against losing edits.
+  // Track real inline editing / modal state so live status mirrors active editor state.
   useEffect(() => {
     if (!active || !aux?.reportItemLiveState || !item?.itemKey) return undefined;
     const syncEditing = () => {
       const st = inspectFlowtaskEditingState(containerRef.current);
-      const isEditingNow = Boolean(st.editing || editingProject);
+      const isEditingNow = Boolean((st.editing || editingProject) && !deletedProjectRef.current);
       void aux.reportItemLiveState(item.itemKey, {
         editing: isEditingNow,
         blockedReason: isEditingNow ? "coplanner_editing_in_progress" : "",
@@ -577,6 +898,7 @@ export function AuxFlowTaskItemHost({
     if (!registerHandlers || !item?.itemKey) return undefined;
     return registerHandlers(item.itemKey, {
       beforeClose: async () => {
+        if (deletedProjectRef.current) return { ok: true };
         if (editingProject) {
           return {
             ok: false,
@@ -597,6 +919,9 @@ export function AuxFlowTaskItemHost({
         return { ok: true };
       },
       exportHandoff: async () => {
+        if (deletedProjectRef.current) {
+          return { ok: true, handoff: { kind: "coplanner", projectId, deleted: true } };
+        }
         if (editingProject) {
           return {
             ok: false,
@@ -608,14 +933,24 @@ export function AuxFlowTaskItemHost({
         return extractFlowtaskHandoff(containerRef.current, {
           projectId,
           title: projectMeta?.name || item.title || projectId,
+          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
         });
       },
     });
-  }, [registerHandlers, item?.itemKey, item?.title, projectId, projectMeta?.name, editingProject]);
+  }, [registerHandlers, item?.itemKey, item?.title, projectId, projectMeta?.name, editingProject, isStandaloneProject]);
+
+  const handleOpenConversationFromProject = useCallback(
+    (cid) => {
+      const target = String(cid || "").trim();
+      if (!target || !aux?.focusMainConversation) return;
+      void aux.focusMainConversation(target).catch(() => {});
+    },
+    [aux],
+  );
 
   const nodeContextMenuExtras = useMemo(() => {
     const convId = String(item?.ownerConversationId || "").trim();
-    if (!aux?.deliverWorkspaceRef || !projectId || !convId || convId === "__flowtask__" || convId === "__global__") {
+    if (!aux?.deliverWorkspaceRef || !projectId || !convId || convId === STANDALONE_FLOWTASK_CONV_ID || convId === "__global__") {
       return [];
     }
     return [
@@ -685,6 +1020,7 @@ export function AuxFlowTaskItemHost({
       className="aux-kind-slot aux-kind-slot--coplanner"
       data-aux-kind="coplanner"
       data-aux-item-key={item.itemKey}
+      data-aux-flowtask-scope={isStandaloneProject ? "standalone" : "conversation"}
       style={{ display: active ? "flex" : "none" }}
     >
       <div className="aux-flowtask-toolbar">
@@ -695,6 +1031,25 @@ export function AuxFlowTaskItemHost({
             <span className="aux-flowtask-toolbar__badge">已归档</span>
           ) : null}
         </div>
+        {isStandaloneProject ? (
+          <div className="aux-flowtask-subtabs" role="tablist" aria-label="项目视图">
+            {STANDALONE_PROJECT_SUBTABS.map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                role="tab"
+                aria-selected={standaloneSubTab === t.key}
+                className={`aux-flowtask-subtab${standaloneSubTab === t.key ? " is-active" : ""}`}
+                onClick={() => {
+                  userChangedSubTabRef.current = true;
+                  setStandaloneSubTab(t.key);
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <div className="aux-flowtask-toolbar__actions">
           {projectMeta ? (
             <button
@@ -722,23 +1077,40 @@ export function AuxFlowTaskItemHost({
         </div>
       </div>
       <div className="aux-flowtask-body">
-        <div className="coplanner-graph-host aux-flowtask-graph-host">
-          {active ? (
-            <ProjectGraphPanel
-              key={projectId}
+        {isStandaloneProject ? (
+          hasActivatedOnce ? (
+            <ProjectWorkspaceBody
+              project={projectMeta || { id: projectId, name: item.title || projectId }}
               projectId={projectId}
               userId={userId}
-              unorganizedTopOffset={12}
-              unorganizedLeftOffset={16}
-              sidebarId={`aux-coplanner-inspector-${projectId}`}
-              uiSize="small"
-              layout="bottom"
-              bottomPanelSlot={detailCardSlot}
-              nodeContextMenuExtras={nodeContextMenuExtras}
+              session={session}
+              activeTab={standaloneSubTab}
+              onOpenConversation={handleOpenConversationFromProject}
+              focusTaskRequest={focusTaskRequest}
             />
-          ) : null}
-        </div>
-        <div className="coplanner-detail-slot aux-flowtask-detail-slot" ref={setDetailCardSlot} />
+          ) : null
+        ) : (
+          <>
+            <div className="coplanner-graph-host aux-flowtask-graph-host">
+              {hasActivatedOnce ? (
+                <ProjectGraphPanel
+                  key={projectId}
+                  projectId={projectId}
+                  userId={userId}
+                  unorganizedTopOffset={12}
+                  unorganizedLeftOffset={16}
+                  sidebarId={`aux-coplanner-inspector-${projectId}`}
+                  uiSize="small"
+                  layout="bottom"
+                  bottomPanelSlot={detailCardSlot}
+                  focusTaskRequest={focusTaskRequest}
+                  nodeContextMenuExtras={nodeContextMenuExtras}
+                />
+              ) : null}
+            </div>
+            <div className="coplanner-detail-slot aux-flowtask-detail-slot" ref={setDetailCardSlot} />
+          </>
+        )}
       </div>
       {editingProject ? (
         <div className="ftc-root">
@@ -748,14 +1120,28 @@ export function AuxFlowTaskItemHost({
             onClose={() => setEditingProject(null)}
             onSuccess={(updated) => {
               setEditingProject(null);
-              if (updated?.name) {
+              if (updated) {
                 setProjectMeta((prev) => ({ ...(prev || {}), ...updated }));
-                void aux?.reportItemLiveState?.(item.itemKey, { title: String(updated.name) }).catch(() => {});
+                if (updated.name) {
+                  void aux?.reportItemLiveState?.(item.itemKey, { title: String(updated.name) }).catch(() => {});
+                }
+                void aux?.notifyProjectMutated?.({
+                  projectId,
+                  action: "updated",
+                  project: updated,
+                }).catch(() => {});
               }
             }}
             onDeleted={() => {
+              deletedProjectRef.current = true;
               setEditingProject(null);
-              void aux?.closeItem?.(item.itemKey);
+              void aux?.notifyProjectMutated?.({
+                projectId,
+                action: "deleted",
+              }).catch(() => {});
+              setTimeout(() => {
+                void aux?.closeItem?.(item.itemKey, { forceDeleted: true }).catch(() => {});
+              }, 0);
             }}
             requestUserInfo={requestUserInfo}
             onEscRegister={acquireEscClaim}

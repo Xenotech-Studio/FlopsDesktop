@@ -24,8 +24,8 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.invoke("aux:reclaim-item", { itemKey, activateInMain }),
   reclaimConversation: (conversationId, activateInMain = true) =>
     ipcRenderer.invoke("aux:reclaim-conversation", { conversationId, activateInMain }),
-  closeItem: (itemKey) =>
-    ipcRenderer.invoke("aux:close-item", { itemKey }),
+  closeItem: (itemKey, opts = {}) =>
+    ipcRenderer.invoke("aux:close-item", { itemKey, ...(opts && typeof opts === "object" ? opts : {}) }),
   closeConversation: (conversationId) =>
     ipcRenderer.invoke("aux:close-conversation", { conversationId }),
   iconAsset: (payload) => ipcRenderer.invoke("browser:iconAsset", payload),
@@ -162,9 +162,56 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.send("aux:export-item-handoff-result", { reqId, result }),
   openExternal: (url) => ipcRenderer.invoke("aux:open-external", { url }),
   deliverWorkspaceRef: (payload) => ipcRenderer.invoke("aux:deliver-workspace-ref", payload || {}),
+  openSubdocInAux: (payload) => ipcRenderer.invoke("aux:open-subdoc-in-aux", payload || {}),
+  focusMainConversation: (conversationId) =>
+    ipcRenderer.invoke("aux:focus-main-conversation", { conversationId }),
+  notifyProjectMutated: (payload) =>
+    ipcRenderer.invoke("aux:notify-project-mutated", payload || {}),
+  onNotify: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:notify", handler);
+    return () => ipcRenderer.removeListener("aux:notify", handler);
+  },
+  getUserInfo: (userId) => ipcRenderer.invoke("core:user:get", userId),
+  getConversationKConv: (payload) => ipcRenderer.invoke("core:chat:getConversationKConv", payload),
+  fileDownload: {
+    start: (payload) => ipcRenderer.invoke("file-download:start", payload),
+    getState: (payload) => ipcRenderer.invoke("file-download:get-state", payload),
+    showInFolder: (payload) => ipcRenderer.invoke("file-download:show-in-folder", payload),
+    cancel: (payload) => ipcRenderer.invoke("file-download:cancel", payload),
+    onProgress: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("file-download:progress", handler);
+      return () => ipcRenderer.removeListener("file-download:progress", handler);
+    },
+  },
   getViewportState: (projectId) => ipcRenderer.invoke("core:viewportState:get", projectId),
   setViewportState: (projectId, kind, vp) =>
     ipcRenderer.invoke("core:viewportState:set", { projectId, kind, vp }),
+});
+
+// Narrow, minimal flopsCore facade for shared FlowDoc / download components inside aux windows
+// (Editor.jsx collaborator lookup, installDownloadInterceptor.js native download safety net,
+// and encrypted conversation K_conv lookup). Does NOT expose privileged global window controls.
+contextBridge.exposeInMainWorld("flopsCore", {
+  platform: process.platform,
+  openExternal: (url) => ipcRenderer.invoke("aux:open-external", { url }),
+  getUserInfo: (userId) => ipcRenderer.invoke("core:user:get", userId),
+  getConversationKConv: (payload) => ipcRenderer.invoke("core:chat:getConversationKConv", payload),
+  fileDownload: {
+    start: (payload) => ipcRenderer.invoke("file-download:start", payload),
+    getState: (payload) => ipcRenderer.invoke("file-download:get-state", payload),
+    showInFolder: (payload) => ipcRenderer.invoke("file-download:show-in-folder", payload),
+    cancel: (payload) => ipcRenderer.invoke("file-download:cancel", payload),
+    onProgress: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("file-download:progress", handler);
+      return () => ipcRenderer.removeListener("file-download:progress", handler);
+    },
+  },
 });
 
 // Expose unified localSettings facade inside aux windows so CoCoder / FlowDoc / FlowTask

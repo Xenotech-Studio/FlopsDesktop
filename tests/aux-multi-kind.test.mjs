@@ -580,3 +580,336 @@ test("Persistence & restart restore across CoCoder + FlowDoc + FlowTask + standa
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("P0-1: FlowDoc offline queue transfers across windows, merges concurrent remote edits, and blocks close on flush failure/timeout", async () => {
+  __resetDocSessionPool();
+  // Create a mock FastapiWSProvider-compatible object to verify real queue transfer & close gating
+  const sentFrames = [];
+  const makeFakeProvider = (ydoc, { wsOpen = false, flushResult = true, flushDelayMs = 0 } = {}) => {
+    const p = {
+      ydoc,
+      ws: { readyState: wsOpen ? 1 : 3, bufferedAmount: 0 },
+      _queue: [],
+      _updateCount: 0,
+      _isApplyingRemote: false,
+      _readOnly: false,
+      synced: wsOpen,
+      _flushQueue() {
+        while (this._queue.length && this.ws.readyState === 1) {
+          sentFrames.push(new Uint8Array(this._queue.shift()));
+        }
+      },
+      async flushSnapshot() {
+        if (flushDelayMs > 0) await new Promise((r) => setTimeout(r, flushDelayMs));
+        return flushResult;
+      },
+      destroy() {},
+    };
+    ydoc.on("update", (u) => {
+      if (p._isApplyingRemote) return;
+      p._updateCount += 1;
+      const ab = u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
+      if (p.ws.readyState === 1) sentFrames.push(new Uint8Array(ab));
+      else p._queue.push(ab);
+    });
+    return p;
+  };
+
+  // Window A: offline edit queued in provider._queue
+  const sA = acquireDocSession("doc-offline\0conv-A", "pk-1", (ydoc) => makeFakeProvider(ydoc, { wsOpen: false }));
+  sA.ydoc.getText("content").insert(0, "LOCAL_OFFLINE_EDIT ");
+  assert.equal(sA.provider._queue.length, 1);
+  const exported = exportDocSessionUpdate("doc-offline", "conv-A");
+  assert.equal(exported.pendingQueueCount, 1);
+  assert.equal(exported.pendingQueueBase64.length, 1);
+
+  // Separate Remote Client B concurrently edited the SAME doc on server!
+  const remoteServerDoc = new (await import("yjs")).Doc();
+  remoteServerDoc.getText("content").insert(0, "REMOTE_PEER_EDIT");
+
+  // Window B (fresh renderer pool): seed handoff BEFORE provider mounts, then connect WS
+  __resetDocSessionPool();
+  const seeded = seedDocSessionUpdate("doc-offline", "conv-A", exported.updateBase64, exported.pendingQueueBase64);
+  assert.equal(seeded, true);
+  let pB = null;
+  const sB = acquireDocSession("doc-offline\0conv-A", "pk-2", (ydoc) => {
+    pB = makeFakeProvider(ydoc, { wsOpen: false, flushResult: false });
+    return pB;
+  });
+  // Before WS reconnects, pending queue MUST be preserved in pB._queue!
+  assert.equal(pB._queue.length, 1);
+  assert.equal(inspectDocSessionSyncState("doc-offline", "conv-A").pendingQueueCount, 1);
+
+  // Simulate WS reconnect in Window B -> queued local edit flushes to server and CRDT merges with remote edit!
+  pB.ws.readyState = 1;
+  pB._flushQueue();
+  assert.equal(pB._queue.length, 0);
+  assert.equal(sentFrames.length, 1);
+  const Y = await import("yjs");
+  Y.applyUpdate(remoteServerDoc, sentFrames[0]);
+  const mergedOnServer = remoteServerDoc.getText("content").toString();
+  assert.ok(mergedOnServer.includes("LOCAL_OFFLINE_EDIT"), `server must receive offline edit, got: ${mergedOnServer}`);
+  assert.ok(mergedOnServer.includes("REMOTE_PEER_EDIT"), `server must preserve peer concurrent edit, got: ${mergedOnServer}`);
+
+  // Close safety MUST block when flushSnapshot returns false (HTTP 500 / network error)!
+  const { checkCowriterCloseSafety } = await import("../src/lib/auxWorkspaceHandoff.js");
+  const blockedFail = await checkCowriterCloseSafety("doc-offline", "conv-A", null);
+  assert.equal(blockedFail.ok, false);
+  assert.equal(blockedFail.blocked, true);
+  assert.equal(blockedFail.reason, "flowdoc_flush_failed");
+
+  // When flushSnapshot succeeds (returns snapshot_id), close is allowed!
+  pB.flushSnapshot = async () => "snap-ok-1";
+  pB.synced = true;
+  const allowed = await checkCowriterCloseSafety("doc-offline", "conv-A", null);
+  assert.equal(allowed.ok, true);
+  __resetDocSessionPool();
+});
+
+test("P0-4: System bw.close(), HTML5 drag-back, and cross-aux transfer run real-time export & block when editing", async () => {
+  const { mgr, auxWins, mainWin, mainSent, ipcHandlers, ipcOnHandlers } = makeMockHarness();
+  const { makeAuxItemKey } = await import("../src/lib/auxWorkspaceHandoff.js");
+  try {
+    const d1 = mgr.detachOrMoveItem({
+      kind: "coplanner",
+      itemId: "proj-live",
+      ownerConversationId: "conv-A",
+      title: "Project Live",
+    });
+    assert.equal(d1.ok, true);
+    const auxId1 = d1.auxWindowId;
+    const bw1 = auxWins[0];
+    const itemKey = makeAuxItemKey("coplanner", "proj-live", "conv-A");
+
+    // Also open a second aux window to test cross-aux HTML5 drop gating!
+    const d2 = mgr.detachOrMoveItem({
+      kind: "coplanner",
+      itemId: "proj-other",
+      ownerConversationId: "conv-B",
+      title: "Project Other",
+    });
+    assert.equal(d2.ok, true);
+    const auxId2 = d2.auxWindowId;
+    const bw2 = auxWins[1];
+    assert.notEqual(auxId1, auxId2);
+
+    const auxEv1 = { sender: bw1.webContents, senderFrame: bw1.webContents.mainFrame };
+    const auxEv2 = { sender: bw2.webContents, senderFrame: bw2.webContents.mainFrame };
+    const mainEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
+
+    // Mark aux1 & aux2 as real multi-kind host shells
+    ipcHandlers.get("aux:ready")(auxEv1, { supportsMultiKindHosts: true });
+    ipcHandlers.get("aux:ready")(auxEv2, { supportsMultiKindHosts: true });
+
+    let exportMode = "block";
+    const notifyMessages = [];
+    bw1._onSend = (ch, payload) => {
+      if (ch === "aux:notify") notifyMessages.push(payload?.message || "");
+      if (ch === "aux:export-item-handoff") {
+        const replyHandler = ipcOnHandlers.get("aux:export-item-handoff-result");
+        setImmediate(() => {
+          if (exportMode === "block") {
+            replyHandler(auxEv1, {
+              reqId: payload.reqId,
+              result: { ok: false, blocked: true, reason: "coplanner_editing_in_progress", userMessage: "正在编辑节点" },
+            });
+          } else {
+            replyHandler(auxEv1, {
+              reqId: payload.reqId,
+              result: { ok: true, handoff: { kind: "coplanner", projectId: "proj-live", selectedTaskId: "task-99" } },
+            });
+          }
+        });
+      }
+    };
+
+    // 1. Real system red-X bw.emit("close", event) while editing -> MUST preventDefault & NOT destroy!
+    let prevented = false;
+    bw1.emit("close", { preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true, "bw.on('close') must preventDefault for multi-kind aux window");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(bw1.isDestroyed(), false, "blocked close must keep aux window alive");
+    assert.equal(mgr.getGlobalSnapshot().placements[itemKey]?.hostWindowId, auxId1, "item must remain in aux1");
+    assert.ok(notifyMessages.some((m) => m.includes("正在编辑节点")), "aux window must receive block notice");
+
+    // 2. HTML5 reclaim drop on main while editing -> MUST be blocked asynchronously!
+    const dragRes1 = ipcHandlers.get("aux:drag-start")(auxEv1, {
+      kind: "coplanner",
+      itemId: "proj-live",
+      ownerConversationId: "conv-A",
+      itemKey,
+    });
+    assert.equal(dragRes1.ok, true);
+    const blockedReclaim = await ipcHandlers.get("aux:accept-reclaim-drop")(mainEv, {
+      dragId: dragRes1.dragSession.dragId,
+    });
+    assert.equal(blockedReclaim.ok, false);
+    assert.equal(blockedReclaim.blocked, true);
+    assert.equal(mgr.getGlobalSnapshot().placements[itemKey]?.hostWindowId, auxId1, "blocked HTML5 reclaim must keep item in aux1");
+
+    // 3. Cross-aux HTML5 drop (aux1 -> aux2) while editing -> MUST be blocked asynchronously!
+    const dragRes2 = ipcHandlers.get("aux:drag-start")(auxEv1, {
+      kind: "coplanner",
+      itemId: "proj-live",
+      ownerConversationId: "conv-A",
+      itemKey,
+    });
+    assert.equal(dragRes2.ok, true);
+    const blockedCrossAux = await ipcHandlers.get("aux:accept-external-drop")(auxEv2, {
+      dragId: dragRes2.dragSession.dragId,
+    });
+    assert.equal(blockedCrossAux.ok, false);
+    assert.equal(blockedCrossAux.blocked, true);
+    assert.equal(mgr.getGlobalSnapshot().placements[itemKey]?.hostWindowId, auxId1, "blocked cross-aux drop must keep item in aux1");
+
+    // 4. Editing finishes -> system red-X close now exports fresh real-time handoff & reclaims to main!
+    exportMode = "allow";
+    let prevented2 = false;
+    bw1.emit("close", { preventDefault: () => { prevented2 = true; } });
+    assert.equal(prevented2, true);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(bw1.isDestroyed(), true, "unblocked close must destroy aux window after fresh export");
+    assert.equal(mgr.getGlobalSnapshot().placements[itemKey], undefined, "item must be reclaimed to main");
+    const lastMainState = [...mainSent].reverse().find((m) => m.ch === "aux:global-state" && m.data?.reclaimHandoffByKey?.[itemKey]);
+    assert.ok(lastMainState, "main window must receive fresh real-time reclaimHandoffByKey");
+    assert.equal(lastMainState.data.reclaimHandoffByKey[itemKey].selectedTaskId, "task-99");
+  } finally {
+    mgr.destroyAll();
+  }
+});
+
+test("P1-5: Restore authority distinguishes server closed-all (empty/popped sub-bucket) vs unknown/missing layout vs deleted FlowTask project", () => {
+  // 1. Server explicitly returned cowriter_layout: {} (or active_mode: "default" with sub-buckets popped) -> CONFIRMED_CLOSED!
+  const ccClosedAll = evaluatePersistedItemAuthority(
+    { kind: "cocoder", storageKind: STORAGE_KINDS.COCODER_FILE, ownerConversationId: "conv-A", itemId: "dev-1:/a.js" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { active_mode: "default" } } } },
+  );
+  assert.equal(ccClosedAll.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+
+  const cwClosedAll = evaluatePersistedItemAuthority(
+    { kind: "cowriter", storageKind: STORAGE_KINDS.COWRITER_DOC, ownerConversationId: "conv-A", itemId: "doc-1" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: {} } } },
+  );
+  assert.equal(cwClosedAll.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+
+  const ccRootsRemoved = evaluatePersistedItemAuthority(
+    { kind: "cocoder", storageKind: STORAGE_KINDS.COCODER_FILE, ownerConversationId: "conv-A", itemId: "dev-1:/a.js" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { cocoder: { project_ids: [], open_files: ["dev-1:/a.js"] } } } } },
+  );
+  assert.equal(ccRootsRemoved.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+
+  // 2. Legacy /meta response missing `cowriter_layout` key completely -> UNKNOWN_RETRYABLE (never prune!)
+  const missingKey = evaluatePersistedItemAuthority(
+    { kind: "cowriter", storageKind: STORAGE_KINDS.COWRITER_DOC, ownerConversationId: "conv-A", itemId: "doc-1" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: false, cowriterLayout: null } } },
+  );
+  assert.equal(missingKey.verdict, ITEM_VERDICT.UNKNOWN_RETRYABLE);
+
+  // 3. Conversation-scoped FlowTask project still in layout, but deleted from /api/flowtask/projects -> CONFIRMED_CLOSED!
+  const deletedProj = evaluatePersistedItemAuthority(
+    { kind: "coplanner", storageKind: STORAGE_KINDS.COPLANNER_PROJECT, ownerConversationId: "conv-A", itemId: "proj-gone" },
+    {
+      deviceId: "dev-1",
+      convCheck: {
+        meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { coplanner: { project_ids: ["proj-gone"] } } },
+        flowtaskProjects: { status: "ok", rows: [{ id: "proj-other", name: "Other" }] },
+      },
+    },
+  );
+  assert.equal(deletedProj.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+  assert.equal(deletedProj.reason, "flowtask_project_deleted");
+});
+
+test("P1-6: inspectFlowtaskEditingState matches real EditableText (textarea.et-edit), EditableNode (.editable-node textarea), and modals", async () => {
+  const { inspectFlowtaskEditingState } = await import("../src/lib/auxWorkspaceHandoff.js");
+  const makeFakeEl = (matchedSelectors = []) => ({
+    querySelector: (sel) => {
+      for (const s of matchedSelectors) {
+        if (sel.includes(s)) return { tagName: "TEXTAREA" };
+      }
+      return null;
+    },
+    contains: () => false,
+  });
+
+  assert.equal(inspectFlowtaskEditingState(makeFakeEl([])).editing, false);
+  assert.equal(inspectFlowtaskEditingState(makeFakeEl(["textarea.et-edit"])).editing, true);
+  assert.equal(inspectFlowtaskEditingState(makeFakeEl([".editable-node textarea"])).editing, true);
+  assert.equal(inspectFlowtaskEditingState(makeFakeEl([".ftc-modal"])).editing, true);
+  assert.equal(inspectFlowtaskEditingState(makeFakeEl(['[role="dialog"]'])).editing, true);
+});
+
+test("P0-3: CoCoder background keep-alive dirty tab isolation, baseline digest conflict guard, and load-error draft preservation", async () => {
+  const { JSDOM } = require("jsdom");
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <div id="pane">
+      <div class="cocoder-view cocoder-view--hidden">
+        <div class="cocoder-view-header">
+          <div class="cocoder-view-breadcrumb" title="/repo/bg.js">
+            <span class="cocoder-view-crumb cocoder-view-crumb--device" title="执行端：MacBook">MacBook</span>
+          </div>
+          <span class="cocoder-save-indi cocoder-save-indi--dirty">已修改</span>
+        </div>
+      </div>
+      <div class="cocoder-view">
+        <div class="cocoder-view-header">
+          <div class="cocoder-view-breadcrumb" title="/repo/active.js">
+            <span class="cocoder-view-crumb cocoder-view-crumb--device" title="执行端：MacBook">MacBook</span>
+          </div>
+        </div>
+      </div>
+      <div class="cocoder-view cocoder-view--hidden">
+        <div class="cocoder-view-header">
+          <div class="cocoder-view-breadcrumb" title="/repo/err.js"></div>
+        </div>
+        <div class="cocoder-view-error">Load failed</div>
+      </div>
+    </div>
+  </body></html>`);
+  const pane = dom.window.document.getElementById("pane");
+  const {
+    findCocoderViewScopeForFile,
+    inspectCocoderDomState,
+    extractCocoderDomHandoff,
+    applyCocoderDomHandoff,
+    computeTextDigest,
+  } = await import("../src/lib/auxWorkspaceHandoff.js");
+
+  // 1. Background hidden file `/repo/bg.js` is accurately located and seen as dirty (NOT confused with active clean file!)
+  const bgScope = findCocoderViewScopeForFile(pane, { deviceId: "dev-1", path: "/repo/bg.js" }, { deviceName: "MacBook" });
+  assert.ok(bgScope && bgScope.classList.contains("cocoder-view--hidden"));
+  const bgState = inspectCocoderDomState(pane, { safeMode: true, offline: false, file: { deviceId: "dev-1", path: "/repo/bg.js" }, deviceName: "MacBook" });
+  assert.equal(bgState.dirty, true);
+  // Active clean file `/repo/active.js` is clean!
+  const actState = inspectCocoderDomState(pane, { safeMode: true, offline: false, file: { deviceId: "dev-1", path: "/repo/active.js" }, deviceName: "MacBook" });
+  assert.equal(actState.dirty, false);
+
+  // 2. Background dirty tab without CM6 view ready MUST fail-closed (never silently hand off dirty: false!)
+  const blockedBg = extractCocoderDomHandoff(pane, { safeMode: true, offline: false, file: { deviceId: "dev-1", path: "/repo/bg.js" }, deviceName: "MacBook" });
+  assert.equal(blockedBg.ok, false);
+  assert.equal(blockedBg.blocked, true);
+  assert.equal(blockedBg.reason, "cocoder_dirty_editor_unavailable");
+
+  // 3. Load error on target view invokes onTimeoutOrError instead of silently dropping unsaved draft!
+  const errResult = await new Promise((resolve) => {
+    applyCocoderDomHandoff(
+      pane,
+      {
+        kind: "cocoder",
+        deviceId: "dev-1",
+        path: "/repo/err.js",
+        dirty: true,
+        baseContentKnown: true,
+        baseContentHash: computeTextDigest("orig"),
+        content: "unsaved important draft",
+      },
+      {
+        maxWaitMs: 300,
+        onTimeoutOrError: (info) => resolve(info),
+        onApplied: (info) => resolve({ wrong: info }),
+      },
+    );
+  });
+  assert.equal(errResult.reason, "load_error");
+  assert.equal(errResult.handoff.content, "unsaved important draft");
+});

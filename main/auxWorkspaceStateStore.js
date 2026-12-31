@@ -1663,13 +1663,33 @@ function evaluatePersistedItemAuthority(
     return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: convCheck.meta?.reason || "meta_unknown" };
   }
 
-  // Non-CoBrowser collaborative editor tabs verified against live conversation + optional cowriter_layout
+  // Non-CoBrowser collaborative editor tabs verified against live conversation + authoritative cowriter_layout.
+  // Strictly distinguishes:
+  //   1. Missing `cowriter_layout` key on /meta (unknown / legacy server) -> UNKNOWN_RETRYABLE (never prune!)
+  //   2. Authoritative `cowriter_layout` present (including `{}` / `null` / popped sub-bucket when all tabs
+  //      were closed or mode switched to default) -> CONFIRMED_CLOSED if item/bucket is absent (never resurrect!)
+  //   3. Explicitly present in layout (+ FlowTask project existence check for coplanner) -> CONFIRMED_ALIVE.
+  const hasAuthoritativeLayout =
+    convCheck.meta?.hasCowriterLayout === true ||
+    (convCheck.meta?.cowriterLayout != null && typeof convCheck.meta.cowriterLayout === "object");
+
   if (item.storageKind === STORAGE_KINDS.COCODER_FILE) {
+    if (!hasAuthoritativeLayout) {
+      return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "cowriter_layout_missing_from_meta" };
+    }
     const layout = convCheck.meta?.cowriterLayout;
-    const openFiles = layout && typeof layout === "object" && Array.isArray(layout.cocoder?.open_files)
-      ? layout.cocoder.open_files
-      : null;
-    if (openFiles && !openFiles.includes(item.itemId)) {
+    if (!layout || typeof layout !== "object") {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_layout_cleared" };
+    }
+    const cc = layout.cocoder && typeof layout.cocoder === "object" ? layout.cocoder : null;
+    if (!cc) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_bucket_closed_in_layout" };
+    }
+    if (Array.isArray(cc.project_ids) && cc.project_ids.length === 0) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_roots_removed_in_layout" };
+    }
+    const openFiles = Array.isArray(cc.open_files) ? cc.open_files : [];
+    if (!openFiles.includes(item.itemId)) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_file_closed_in_layout" };
     }
     return {
@@ -1680,11 +1700,14 @@ function evaluatePersistedItemAuthority(
   }
 
   if (item.storageKind === STORAGE_KINDS.COWRITER_DOC) {
+    if (!hasAuthoritativeLayout) {
+      return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "cowriter_layout_missing_from_meta" };
+    }
     const layout = convCheck.meta?.cowriterLayout;
     const docIds = layout && typeof layout === "object" && Array.isArray(layout.cowriter?.doc_ids)
       ? layout.cowriter.doc_ids
-      : null;
-    if (docIds && !docIds.includes(item.itemId)) {
+      : [];
+    if (!docIds.includes(item.itemId)) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cowriter_doc_closed_in_layout" };
     }
     return {
@@ -1695,12 +1718,33 @@ function evaluatePersistedItemAuthority(
   }
 
   if (item.storageKind === STORAGE_KINDS.COPLANNER_PROJECT) {
+    if (!hasAuthoritativeLayout) {
+      return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "cowriter_layout_missing_from_meta" };
+    }
     const layout = convCheck.meta?.cowriterLayout;
     const projectIds = layout && typeof layout === "object" && Array.isArray(layout.coplanner?.project_ids)
       ? layout.coplanner.project_ids.map((x) => cleanStr(x))
-      : null;
-    if (projectIds && !projectIds.includes(cleanStr(item.itemId))) {
+      : [];
+    if (!projectIds.includes(cleanStr(item.itemId))) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "coplanner_project_closed_in_layout" };
+    }
+    const ftCheck = convCheck.flowtaskProjects;
+    if (ftCheck) {
+      if (ftCheck.status !== "ok" || !Array.isArray(ftCheck.rows)) {
+        return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: ftCheck.reason || "flowtask_projects_unknown" };
+      }
+      const found = ftCheck.rows.find((p) => p && cleanStr(p.id) === cleanStr(item.itemId));
+      if (!found) {
+        return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "flowtask_project_deleted" };
+      }
+      return {
+        verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+        reason: "coplanner_project_alive",
+        resolvedItem: {
+          ...item,
+          title: cleanStr(found.name) || item.title || item.itemId,
+        },
+      };
     }
     return {
       verdict: ITEM_VERDICT.CONFIRMED_ALIVE,

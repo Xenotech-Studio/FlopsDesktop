@@ -1,9 +1,12 @@
 /**
- * Live-state handoff & unsaved/editing protection helpers for cross-window
- * migration of CoCoder code files, FlowDoc documents, and FlowTask projects.
+ * Cross-window state handoff & unsaved/editing protection helpers for
+ * CoCoder code files, FlowDoc documents, and FlowTask projects.
  *
- * All transferred state is strictly IN-MEMORY across BrowserWindows (never
- * written to disk) and cleared immediately upon consumption or logout.
+ * Architecture note:
+ * Unlike CoBrowser (native WebContentsView live reparenting), CoCoder / FlowDoc /
+ * FlowTask live inside each BrowserWindow's React renderer and perform guarded
+ * IN-MEMORY snapshot handoff + target-window reconstruction (never persisted to
+ * disk, cleared immediately upon consumption or logout).
  */
 
 import { EditorView } from "@codemirror/view";
@@ -16,6 +19,44 @@ import {
 const MAIN_HANDOFF_TTL_MS = 60000;
 const pendingMainReclaimHandoffs = new Map(); // itemKey -> { handoff, storedAt }
 const mainReclaimListeners = new Set();
+
+// Pure in-memory clean content digest & sticky dirty tracking per CoCoder fileKey.
+// Never written to disk; cleared on logout.
+const cocoderCleanBaselineDigests = new Map(); // fileKey -> digest string
+const cocoderStickyDirtyKeys = new Set(); // fileKey -> true when observed dirty (survives offline SaveIndicator masking)
+
+export function computeTextDigest(text) {
+  const s = typeof text === "string" ? text : String(text ?? "");
+  // Dual independent 32-bit FNV-1a hashes + length -> deterministic synchronous collision-resistant digest.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${s.length}:${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+export function recordCocoderCleanBaseline(fileKey, text) {
+  const k = String(fileKey || "").trim();
+  if (!k || typeof text !== "string") return "";
+  const digest = computeTextDigest(text);
+  cocoderCleanBaselineDigests.set(k, digest);
+  return digest;
+}
+
+export function getCocoderCleanBaselineDigest(fileKey) {
+  const k = String(fileKey || "").trim();
+  return k ? cocoderCleanBaselineDigests.get(k) || "" : "";
+}
+
+export function clearCocoderCleanBaselines() {
+  cocoderCleanBaselineDigests.clear();
+  cocoderStickyDirtyKeys.clear();
+}
 
 export function makeAuxItemKey(kind, itemId, ownerConversationId = "") {
   const k = String(kind || "").trim().toLowerCase();
@@ -65,58 +106,201 @@ export function subscribeMainReclaimHandoff(cb) {
 
 export function clearMainReclaimHandoffs() {
   pendingMainReclaimHandoffs.clear();
+  cocoderCleanBaselineDigests.clear();
+  cocoderStickyDirtyKeys.clear();
 }
 
-/* ───────────────────────── CoCoder Live DOM / CM6 Handoff ───────────────────────── */
+/* ───────────────────────── CoCoder DOM / CM6 Handoff ───────────────────────── */
 
-function findVisibleCocoderEditorView(containerEl) {
+function cocoderFileKeyOf(file) {
+  if (!file || typeof file !== "object") return "";
+  if (file.key) return String(file.key).trim();
+  const dev = String(file.deviceId || "").trim();
+  const fp = String(file.path || "").trim();
+  return dev && fp ? `${dev}:${fp}` : fp;
+}
+
+/**
+ * Locate the exact mounted `.cocoder-view` DOM subtree for a specific file
+ * (including background keep-alive `.cocoder-view--hidden` siblings in CocoderPane!).
+ */
+export function findCocoderViewScopeForFile(containerEl, file = null, { deviceName = "" } = {}) {
   if (!containerEl || typeof containerEl.querySelectorAll !== "function") return null;
-  const editors = Array.from(containerEl.querySelectorAll(".cm-editor"));
-  if (editors.length === 0) return null;
-  // Prefer the non-hidden editor when keep-alive siblings exist
-  const preferred =
-    editors.find((el) => {
-      const slot = el.closest(".cocoder-file-slot, .aux-kind-slot");
-      if (!slot) return true;
-      return !slot.hidden && slot.style.display !== "none";
-    }) || editors[0];
+  const views = Array.from(containerEl.querySelectorAll(".cocoder-view:not(.cocoder-view--empty)"));
+  if (views.length === 0) return null;
+
+  const targetPath = String(file?.path || "").trim();
+  const targetDeviceId = String(file?.deviceId || "").trim();
+  const targetDeviceName = String(deviceName || "").trim();
+
+  if (targetPath) {
+    const pathMatches = views.filter((v) => {
+      const bc = v.querySelector(".cocoder-view-breadcrumb");
+      return bc && String(bc.getAttribute("title") || "").trim() === targetPath;
+    });
+    if (pathMatches.length === 1) return pathMatches[0];
+    if (pathMatches.length > 1) {
+      const devMatch = pathMatches.find((v) => {
+        const dc = v.querySelector(".cocoder-view-crumb--device");
+        if (!dc) return false;
+        const t = String(dc.getAttribute("title") || "");
+        const txt = String(dc.textContent || "").trim();
+        return (
+          (targetDeviceName && (txt === targetDeviceName || t === `执行端：${targetDeviceName}`)) ||
+          (targetDeviceId && (txt === targetDeviceId || t === `执行端：${targetDeviceId}`))
+        );
+      });
+      return devMatch || pathMatches[0];
+    }
+    return null;
+  }
+
+  // No specific file passed (e.g. AuxCocoderItemHost has a single .cocoder-view)
+  const visible = views.find((v) => !v.classList.contains("cocoder-view--hidden") && v.style.display !== "none");
+  return visible || views[0];
+}
+
+function findCocoderEditorViewInScope(scopeEl) {
+  if (!scopeEl || typeof scopeEl.querySelector !== "function") return null;
+  const editorEl = scopeEl.querySelector(".cm-editor");
+  if (!editorEl) return null;
   try {
-    const view = EditorView.findFromDOM(preferred);
-    return view ? { view, editorEl: preferred } : null;
+    const view = EditorView.findFromDOM(editorEl);
+    return view ? { view, editorEl } : null;
   } catch (_e) {
     return null;
   }
 }
 
-export function inspectCocoderDomState(containerEl, { safeMode = false, offline = false } = {}) {
-  const found = findVisibleCocoderEditorView(containerEl);
-  const scope = found?.editorEl?.closest?.(".cocoder-file-view") || containerEl;
-  const dirtyIndi = Boolean(scope?.querySelector?.(".cocoder-save-indi--dirty"));
-  const savingIndi = Boolean(scope?.querySelector?.(".cocoder-save-indi--saving"));
-  const errorIndi = Boolean(scope?.querySelector?.(".cocoder-save-indi--error"));
-  const extChanged = Boolean(scope?.querySelector?.(".cocoder-ext-banner"));
-  const dirty = dirtyIndi || savingIndi || errorIndi;
+/**
+ * Snapshot clean baselines for all mounted clean `.cocoder-view` instances inside a container.
+ * Call periodically or on beforeinput/keydown capture so we always know the pre-edit baseline digest.
+ */
+export function snapshotCleanCocoderBaselinesInContainer(containerEl, files = [], deviceLabels = {}) {
+  if (!containerEl || !Array.isArray(files)) return;
+  for (const f of files) {
+    if (!f || (f.kind && f.kind !== "file")) continue;
+    const fk = cocoderFileKeyOf(f);
+    if (!fk) continue;
+    const scope = findCocoderViewScopeForFile(containerEl, f, { deviceName: deviceLabels?.[f.deviceId] || "" });
+    if (!scope) continue;
+    const dirtyIndi = Boolean(
+      scope.querySelector(".cocoder-save-indi--dirty, .cocoder-save-indi--saving, .cocoder-save-indi--error"),
+    );
+    if (dirtyIndi) continue;
+    const found = findCocoderEditorViewInScope(scope);
+    if (found?.view) {
+      try {
+        recordCocoderCleanBaseline(fk, found.view.state.doc.toString());
+      } catch (_e) {}
+    }
+  }
+}
+
+export function inspectCocoderDomState(
+  containerEl,
+  { safeMode = false, offline = false, file = null, deviceName = "" } = {},
+) {
+  const scope = findCocoderViewScopeForFile(containerEl, file, { deviceName });
+  if (!scope) {
+    return {
+      hasScope: false,
+      hasEditor: false,
+      view: null,
+      dirty: false,
+      saving: false,
+      saveError: false,
+      saveStatus: "idle",
+      extChanged: false,
+      loadError: false,
+      safeMode: Boolean(safeMode),
+      offline: Boolean(offline),
+      offlineDirty: false,
+    };
+  }
+  const found = findCocoderEditorViewInScope(scope);
+  const dirtyIndi = Boolean(scope.querySelector(".cocoder-save-indi--dirty"));
+  const savingIndi = Boolean(scope.querySelector(".cocoder-save-indi--saving"));
+  const errorIndi = Boolean(scope.querySelector(".cocoder-save-indi--error"));
+  const extChanged = Boolean(scope.querySelector(".cocoder-ext-banner"));
+  const loadError = Boolean(scope.querySelector(".cocoder-view-error"));
+  const domOffline = Boolean(offline || scope.classList.contains("cocoder-view--offline"));
+  const fk = cocoderFileKeyOf(file);
+  let dirty = dirtyIndi || savingIndi || errorIndi;
+  if (dirty && fk) {
+    cocoderStickyDirtyKeys.add(fk);
+  } else if (!domOffline && !dirty && fk) {
+    cocoderStickyDirtyKeys.delete(fk);
+  }
+  // Crucial: when executor goes offline, CocoderFileView's SaveIndicator renders
+  // `.cocoder-save-indi--offline` INSTEAD OF `.cocoder-save-indi--dirty`!
+  // Recover true dirty state from clean baseline digest comparison & sticky dirty tracking.
+  if (domOffline && !dirty) {
+    if (found?.view && fk) {
+      const baseDigest = cocoderCleanBaselineDigests.get(fk);
+      if (baseDigest) {
+        try {
+          if (computeTextDigest(found.view.state.doc.toString()) !== baseDigest) {
+            dirty = true;
+          }
+        } catch (_e) {}
+      }
+    }
+    if (!dirty && fk && cocoderStickyDirtyKeys.has(fk)) {
+      dirty = true;
+    }
+  }
   const saveStatus = errorIndi
     ? "error"
     : savingIndi
       ? "saving"
-      : dirtyIndi
+      : dirty
         ? "dirty"
         : "idle";
+  if (!dirty && !domOffline && found?.view && fk) {
+    try {
+      recordCocoderCleanBaseline(fk, found.view.state.doc.toString());
+    } catch (_e) {}
+  }
   return {
+    hasScope: true,
     hasEditor: Boolean(found?.view),
     view: found?.view || null,
     dirty,
+    saving: savingIndi,
+    saveError: errorIndi,
     saveStatus,
     extChanged,
+    loadError,
     safeMode: Boolean(safeMode),
-    offline: Boolean(offline),
-    offlineDirty: Boolean(offline && dirty),
+    offline: domOffline,
+    offlineDirty: Boolean(domOffline && dirty),
   };
 }
 
-export function extractCocoderDomHandoff(containerEl, { safeMode = false, offline = false, file = null } = {}) {
-  const st = inspectCocoderDomState(containerEl, { safeMode, offline });
+export function extractCocoderDomHandoff(
+  containerEl,
+  { safeMode = false, offline = false, file = null, deviceName = "", requireMounted = false } = {},
+) {
+  const st = inspectCocoderDomState(containerEl, { safeMode, offline, file, deviceName });
+  if (!st.hasScope) {
+    if (requireMounted) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cocoder_view_not_mounted",
+        userMessage: "该代码文件编辑器尚未就绪，已阻止跨窗迁移以防状态不一致。",
+      };
+    }
+    if (offline) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cocoder_offline_unmounted_blocked",
+        userMessage: "该执行端当前离线且文件尚未完成加载，已阻止跨窗迁移。",
+      };
+    }
+  }
   if (st.offlineDirty) {
     return {
       ok: false,
@@ -133,13 +317,40 @@ export function extractCocoderDomHandoff(containerEl, { safeMode = false, offlin
       userMessage: "该文件存在未解决的外部修改冲突，请先处理冲突后再跨窗迁移。",
     };
   }
+  if (st.saving) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "cocoder_saving_in_progress",
+      userMessage: "该文件正在保存中，请等待保存完成后再跨窗迁移。",
+    };
+  }
+  if (st.saveError) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "cocoder_save_error_blocked",
+      userMessage: "该文件上次保存失败且有未落盘改动，请先重试保存后再跨窗迁移。",
+    };
+  }
+  if (st.dirty && !st.hasEditor) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "cocoder_dirty_editor_unavailable",
+      userMessage: "无法读取未保存文件的编辑器缓冲，已阻止跨窗迁移以防丢失内容。",
+    };
+  }
   const view = st.view;
+  const fk = cocoderFileKeyOf(file);
+  const baseContentHash = fk ? getCocoderCleanBaselineDigest(fk) : "";
   const handoff = {
     kind: "cocoder",
     safeMode: Boolean(safeMode),
     dirty: st.dirty,
     saveStatus: st.saveStatus,
-    ...(file ? { deviceId: file.deviceId || "", path: file.path || "" } : {}),
+    ...(baseContentHash ? { baseContentHash, baseContentKnown: true } : { baseContentKnown: false }),
+    ...(file ? { deviceId: file.deviceId || "", path: file.path || "", key: fk } : {}),
   };
   if (view) {
     try {
@@ -150,7 +361,16 @@ export function extractCocoderDomHandoff(containerEl, { safeMode = false, offlin
       if (st.dirty) {
         handoff.content = view.state.doc.toString();
       }
-    } catch (_e) {}
+    } catch (_e) {
+      if (st.dirty) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "cocoder_extract_failed",
+          userMessage: "提取未保存代码缓冲失败，已阻止跨窗迁移以防丢失内容。",
+        };
+      }
+    }
   }
   return {
     ok: true,
@@ -162,36 +382,88 @@ export function extractCocoderDomHandoff(containerEl, { safeMode = false, offlin
 }
 
 /**
- * Apply a transferred CoCoder live handoff (unsaved buffer, selection, scroll)
+ * Apply a transferred CoCoder snapshot (unsaved buffer, selection, scroll)
  * onto a mounted CocoderFileView once its CodeMirror EditorView finishes loading.
- * Returns a cancel function.
+ *
+ * Safety invariants:
+ * - NEVER silently overwrite concurrent remote edits: compares loaded remote text
+ *   against `handoff.baseContentHash` (recorded when clean before editing). If the
+ *   remote file changed concurrently (or baseline is unknown), invokes `onConflict`
+ *   instead of overwriting & auto-saving!
+ * - NEVER silently drop an unsaved draft on slow load / load error: invokes
+ *   `onTimeoutOrError` so the host keeps the draft in memory and blocks closing.
  */
-export function applyCocoderDomHandoff(containerEl, handoff, { maxWaitMs = 6000, onApplied = null } = {}) {
+export function applyCocoderDomHandoff(
+  containerEl,
+  handoff,
+  { maxWaitMs = 12000, onApplied = null, onConflict = null, onTimeoutOrError = null } = {},
+) {
   if (!containerEl || !handoff || typeof handoff !== "object") return () => {};
   let cancelled = false;
   const startedAt = Date.now();
   let timer = null;
+  const targetFile = handoff.path ? { deviceId: handoff.deviceId || "", path: handoff.path } : null;
 
   const tryApply = () => {
     if (cancelled) return;
-    const found = findVisibleCocoderEditorView(containerEl);
+    const scope = findCocoderViewScopeForFile(containerEl, targetFile);
+    if (scope && scope.querySelector(".cocoder-view-error")) {
+      if (handoff.dirty && typeof handoff.content === "string") {
+        onTimeoutOrError?.({ reason: "load_error", handoff });
+      } else {
+        onApplied?.({ ok: false, status: "load_error" });
+      }
+      return;
+    }
+    const found = scope ? findCocoderEditorViewInScope(scope) : null;
     if (!found?.view) {
       if (Date.now() - startedAt < maxWaitMs) {
         timer = setTimeout(tryApply, 60);
+      } else if (handoff.dirty && typeof handoff.content === "string") {
+        onTimeoutOrError?.({ reason: "load_timeout", handoff });
+      } else {
+        onApplied?.({ ok: false, status: "timeout" });
       }
       return;
     }
     const { view } = found;
     try {
-      const spec = {};
+      const curText = view.state.doc.toString();
+      const fk = handoff.key || cocoderFileKeyOf(targetFile);
       let targetLen = view.state.doc.length;
+      const spec = {};
+
       if (handoff.dirty && typeof handoff.content === "string") {
-        const curText = view.state.doc.toString();
-        if (curText !== handoff.content) {
+        if (curText === handoff.content) {
+          // Source already persisted identical content; just restore selection/scroll.
+          if (fk) recordCocoderCleanBaseline(fk, curText);
+        } else {
+          const curDigest = computeTextDigest(curText);
+          const baselineMatches = Boolean(handoff.baseContentKnown && handoff.baseContentHash && curDigest === handoff.baseContentHash);
+          if (!baselineMatches) {
+            // Concurrent remote edit detected (or clean baseline unavailable):
+            // NEVER silently overwrite remote file! Surface conflict recovery instead.
+            if (typeof onConflict === "function") {
+              onConflict({
+                reason: handoff.baseContentKnown ? "remote_concurrent_edit" : "unknown_baseline",
+                remoteText: curText,
+                draftText: handoff.content,
+                handoff,
+              });
+              return;
+            }
+            // No conflict handler provided: fail-safe by refusing to overwrite!
+            onApplied?.({ ok: false, status: "conflict_blocked" });
+            return;
+          }
+          if (fk) recordCocoderCleanBaseline(fk, curText);
           spec.changes = { from: 0, to: curText.length, insert: handoff.content };
           targetLen = handoff.content.length;
         }
+      } else if (fk) {
+        recordCocoderCleanBaseline(fk, curText);
       }
+
       if (handoff.selection && Number.isFinite(handoff.selection.anchor) && Number.isFinite(handoff.selection.head)) {
         spec.selection = {
           anchor: Math.max(0, Math.min(handoff.selection.anchor, targetLen)),
@@ -205,9 +477,13 @@ export function applyCocoderDomHandoff(containerEl, handoff, { maxWaitMs = 6000,
         if (Number.isFinite(handoff.scrollTop)) view.scrollDOM.scrollTop = handoff.scrollTop;
         if (Number.isFinite(handoff.scrollLeft)) view.scrollDOM.scrollLeft = handoff.scrollLeft;
       }
-      if (typeof onApplied === "function") onApplied(true);
+      onApplied?.({ ok: true, status: spec.changes ? "applied" : "restored" });
     } catch (_e) {
-      if (typeof onApplied === "function") onApplied(false);
+      if (handoff.dirty && typeof handoff.content === "string") {
+        onTimeoutOrError?.({ reason: "apply_exception", handoff });
+      } else {
+        onApplied?.({ ok: false, status: "error" });
+      }
     }
   };
 
@@ -218,8 +494,19 @@ export function applyCocoderDomHandoff(containerEl, handoff, { maxWaitMs = 6000,
   };
 }
 
-export async function checkCocoderCloseSafety(containerEl, { safeMode = false, offline = false } = {}) {
-  const st = inspectCocoderDomState(containerEl, { safeMode, offline });
+export async function checkCocoderCloseSafety(
+  containerEl,
+  { safeMode = false, offline = false, file = null, deviceName = "", hasUnappliedDraft = false } = {},
+) {
+  if (hasUnappliedDraft) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "unapplied_draft_conflict",
+      userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先在冲突横幅中处理后再关闭。",
+    };
+  }
+  const st = inspectCocoderDomState(containerEl, { safeMode, offline, file, deviceName });
   if (!st.dirty) return { ok: true };
   if (st.safeMode) {
     return {
@@ -245,7 +532,6 @@ export async function checkCocoderCloseSafety(containerEl, { safeMode = false, o
       userMessage: "文件存在未解决的外部修改冲突，请先处理冲突后再关闭。",
     };
   }
-  // Online + non-safeMode: trigger manual save (Mod-s) and wait briefly for flush confirmation!
   if (st.view) {
     try {
       const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || "");
@@ -261,10 +547,10 @@ export async function checkCocoderCloseSafety(containerEl, { safeMode = false, o
       );
     } catch (_e) {}
   }
-  const deadline = Date.now() + 2200;
+  const deadline = Date.now() + 2500;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 120));
-    const now = inspectCocoderDomState(containerEl, { safeMode, offline });
+    const now = inspectCocoderDomState(containerEl, { safeMode, offline, file, deviceName });
     if (!now.dirty) return { ok: true };
     if (now.saveStatus === "error" || now.extChanged) break;
   }
@@ -276,7 +562,9 @@ export async function checkCocoderCloseSafety(containerEl, { safeMode = false, o
   };
 }
 
-/* ───────────────────────── FlowDoc Live Yjs / DOM Handoff ───────────────────────── */
+/* ───────────────────────── FlowDoc Yjs / Queue Handoff ───────────────────────── */
+
+const FLUSH_TIMEOUT_SENTINEL = Symbol("flowdoc_flush_timeout");
 
 export function extractCowriterDocHandoff(docId, conversationId, containerEl, { docKind = "", title = "" } = {}) {
   const cleanKind = String(docKind || "").trim().toLowerCase();
@@ -285,10 +573,10 @@ export function extractCowriterDocHandoff(docId, conversationId, containerEl, { 
       ok: false,
       blocked: true,
       reason: "cowriter_webpage_iframe_not_supported",
-      userMessage: "内嵌网页类型 FlowDoc 文档暂不支持无损跨窗迁移（无法保留 iframe 实时状态），已阻止拖出。",
+      userMessage: "内嵌网页类型 FlowDoc 文档暂不支持跨窗迁移（无法保留 iframe 实时状态），已阻止拖出。",
     };
   }
-  if (containerEl?.querySelector?.('[aria-modal="true"]:not([aria-hidden="true"])')) {
+  if (containerEl?.querySelector?.('[aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]')) {
     return {
       ok: false,
       blocked: true,
@@ -297,6 +585,14 @@ export function extractCowriterDocHandoff(docId, conversationId, containerEl, { 
     };
   }
   const yjsExport = exportDocSessionUpdate(docId, conversationId);
+  if (yjsExport && yjsExport.wsBufferedAmount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "cowriter_ws_buffer_draining",
+      userMessage: "文档仍有正在传输的协同同步数据，请稍候片刻后再跨窗迁移。",
+    };
+  }
   const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-scroll");
   const scrollTop = scroller ? Math.round(scroller.scrollTop || 0) : 0;
   return {
@@ -308,18 +604,24 @@ export function extractCowriterDocHandoff(docId, conversationId, containerEl, { 
       title: String(title || ""),
       scrollTop,
       ...(yjsExport?.updateBase64 ? { yjsUpdateBase64: yjsExport.updateBase64 } : {}),
+      pendingQueueBase64: Array.isArray(yjsExport?.pendingQueueBase64) ? yjsExport.pendingQueueBase64 : [],
       pendingQueueCount: Number(yjsExport?.pendingQueueCount || 0),
+      updateCount: Number(yjsExport?.updateCount || 0),
+      wsOpen: Boolean(yjsExport?.wsOpen),
     },
   };
 }
 
 export function applyCowriterDocHandoffBeforeMount(docId, conversationId, handoff) {
-  if (!handoff || typeof handoff !== "object" || !handoff.yjsUpdateBase64) return false;
-  return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64);
+  if (!handoff || typeof handoff !== "object") return false;
+  const hasUpdate = Boolean(handoff.yjsUpdateBase64);
+  const hasQueue = Array.isArray(handoff.pendingQueueBase64) && handoff.pendingQueueBase64.length > 0;
+  if (!hasUpdate && !hasQueue) return false;
+  return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64 || "", handoff.pendingQueueBase64 || []);
 }
 
 export async function checkCowriterCloseSafety(docId, conversationId, containerEl) {
-  if (containerEl?.querySelector?.('[aria-modal="true"]:not([aria-hidden="true"])')) {
+  if (containerEl?.querySelector?.('[aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]')) {
     return {
       ok: false,
       blocked: true,
@@ -328,60 +630,131 @@ export async function checkCowriterCloseSafety(docId, conversationId, containerE
     };
   }
   const st = inspectDocSessionSyncState(docId, conversationId);
-  if (!st.hasSession) return { ok: true };
-  if (st.pendingQueueCount > 0) {
-    // Allow brief window for reconnect/flush if WS just reconnected
-    const deadline = Date.now() + 900;
+  if (!st.hasSession || st.readOnly) return { ok: true };
+
+  // Unattached handoff queue still waiting for WS provider -> never allow closing!
+  if (st.pendingHandoffQueueCount > 0 && !st.hasProvider) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "unsynced_handoff_queue",
+      userMessage: "文档仍有跨窗交接的待上行本地改动尚未同步到服务器，已阻止关闭标签页。",
+    };
+  }
+
+  // Drain pending outgoing queue / socket send buffer first
+  if (st.pendingQueueCount > 0 || st.wsBufferedAmount > 0) {
+    if (st.wsOpen && typeof st.flushQueue === "function") {
+      try { st.flushQueue(); } catch (_e) {}
+    }
+    const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 150));
       const cur = inspectDocSessionSyncState(docId, conversationId);
-      if (cur.pendingQueueCount === 0) break;
+      if (cur.wsOpen && cur.pendingQueueCount > 0 && typeof cur.flushQueue === "function") {
+        try { cur.flushQueue(); } catch (_e) {}
+      }
+      if (cur.pendingQueueCount === 0 && cur.wsBufferedAmount === 0) break;
     }
-    const finalSt = inspectDocSessionSyncState(docId, conversationId);
-    if (finalSt.pendingQueueCount > 0) {
+    const afterDrain = inspectDocSessionSyncState(docId, conversationId);
+    if (afterDrain.pendingQueueCount > 0 || afterDrain.wsBufferedAmount > 0) {
       return {
         ok: false,
         blocked: true,
         reason: "unsynced_doc_changes",
-        userMessage: "文档有尚未同步到服务器的本地改动，已阻止关闭标签页以防丢失内容。",
+        userMessage: "文档有尚未同步到服务器的本地改动（当前离线或网络不稳定），已阻止关闭标签页以防丢失内容。",
       };
     }
   }
-  try {
-    if (typeof st.flushSnapshot === "function") {
-      await Promise.race([st.flushSnapshot(), new Promise((r) => setTimeout(r, 800))]);
+
+  // Fail-closed snapshot flush check whenever local edits occurred or connection/sync is uncertain.
+  const latest = inspectDocSessionSyncState(docId, conversationId);
+  const needsConfirmedFlush = latest.updateCount > 0 || !latest.synced || !latest.wsOpen;
+  if (typeof latest.flushSnapshot === "function") {
+    let flushTimer = null;
+    try {
+      const result = await Promise.race([
+        latest.flushSnapshot({ wsDrainTimeoutMs: 1500 }),
+        new Promise((resolve) => {
+          flushTimer = setTimeout(() => resolve(FLUSH_TIMEOUT_SENTINEL), 4000);
+        }),
+      ]);
+      if (flushTimer) clearTimeout(flushTimer);
+      if (result === FLUSH_TIMEOUT_SENTINEL || !result) {
+        if (needsConfirmedFlush) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: result === FLUSH_TIMEOUT_SENTINEL ? "flowdoc_flush_timeout" : "flowdoc_flush_failed",
+            userMessage:
+              result === FLUSH_TIMEOUT_SENTINEL
+                ? "文档同步快照超时，无法确认本地改动已落库，已阻止关闭标签页。"
+                : "文档同步快照失败，无法确认本地改动已落库，已阻止关闭标签页。",
+          };
+        }
+      }
+    } catch (_e) {
+      if (flushTimer) clearTimeout(flushTimer);
+      if (needsConfirmedFlush) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "flowdoc_flush_error",
+          userMessage: "文档同步快照异常，已阻止关闭标签页以防丢失内容。",
+        };
+      }
     }
-  } catch (_e) {}
+  } else if (latest.updateCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowdoc_flush_unavailable",
+      userMessage: "文档同步通道未就绪，已阻止关闭标签页以防丢失本地改动。",
+    };
+  }
   return { ok: true };
 }
 
-/* ───────────────────────── FlowTask Live Editing Guard ───────────────────────── */
+/* ───────────────────────── FlowTask Real Editing Guard ───────────────────────── */
 
 export function inspectFlowtaskEditingState(containerEl) {
   if (!containerEl || typeof containerEl.querySelector !== "function") {
-    return { editing: false, hasModal: false };
+    return { editing: false, hasModal: false, inlineEditingDom: false, focusedEditableInside: false };
   }
-  const activeModal = Boolean(containerEl.querySelector('[aria-modal="true"]:not([aria-hidden="true"])'));
+  const activeModal = Boolean(
+    containerEl.querySelector(
+      '[aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"], .ftc-modal, .ftc-dialog',
+    ),
+  );
+  // Real FlowTask inline editing components:
+  // - EditableText.jsx renders `<textarea class="et-edit ...">`
+  // - EditableNode.jsx renders `.editable-node textarea` (with class `nowheel`)
+  const inlineEditingDom = Boolean(
+    containerEl.querySelector("textarea.et-edit, .editable-node textarea"),
+  );
   const activeEl = typeof document !== "undefined" ? document.activeElement : null;
   const focusedEditableInside = Boolean(
     activeEl &&
     containerEl.contains(activeEl) &&
+    !activeEl.readOnly &&
+    !activeEl.disabled &&
     (activeEl.tagName === "INPUT" ||
       activeEl.tagName === "TEXTAREA" ||
       activeEl.isContentEditable) &&
     activeEl.getAttribute("type") !== "search",
   );
-  const inlineEditingDom = Boolean(
-    containerEl.querySelector(".editable-text-input, .editable-text textarea, .ft-node-title-input, [data-flowtask-editing='true']"),
-  );
   return {
-    editing: activeModal || focusedEditableInside || inlineEditingDom,
+    editing: activeModal || inlineEditingDom || focusedEditableInside,
     hasModal: activeModal,
+    inlineEditingDom,
     focusedEditableInside,
   };
 }
 
-export function extractFlowtaskHandoff(containerEl, { projectId = "", title = "" } = {}) {
+export function extractFlowtaskHandoff(
+  containerEl,
+  { projectId = "", title = "", activeSubTab = "", selectedTaskId = "" } = {},
+) {
   const st = inspectFlowtaskEditingState(containerEl);
   if (st.editing) {
     return {
@@ -391,12 +764,21 @@ export function extractFlowtaskHandoff(containerEl, { projectId = "", title = ""
       userMessage: "当前 FlowTask 项目有正在编辑的任务内容或未关闭的弹窗，请先确认或取消后再跨窗迁移。",
     };
   }
+  let resolvedTaskId = String(selectedTaskId || "").trim();
+  if (!resolvedTaskId && containerEl && typeof containerEl.querySelector === "function") {
+    const selectedNode = containerEl.querySelector(".react-flow__node.selected[data-id]");
+    if (selectedNode) {
+      resolvedTaskId = String(selectedNode.getAttribute("data-id") || "").trim();
+    }
+  }
   return {
     ok: true,
     handoff: {
       kind: "coplanner",
       projectId: String(projectId || ""),
       title: String(title || ""),
+      ...(activeSubTab ? { activeSubTab: String(activeSubTab) } : {}),
+      ...(resolvedTaskId ? { selectedTaskId: resolvedTaskId } : {}),
     },
   };
 }

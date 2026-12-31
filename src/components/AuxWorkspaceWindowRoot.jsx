@@ -404,20 +404,36 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         });
       }
     });
+    const offNotify = aux.onNotify?.((payload) => {
+      if (!alive || !payload) return;
+      const msg = typeof payload === "string" ? payload : String(payload.message || payload.userMessage || "").trim();
+      if (msg) showNavNotice(msg);
+    });
     const offExportHandoff = aux.onExportItemHandoff?.(async (payload) => {
       const reqId = String(payload?.reqId || "").trim();
       const itemKey = String(payload?.itemKey || "").trim();
       if (!reqId) return;
       const handler = hostHandlersRef.current.get(itemKey)?.exportHandoff;
       if (typeof handler !== "function") {
-        aux.replyExportItemHandoff?.(reqId, { ok: true, handoff: null });
+        // Item was never activated/mounted in this aux renderer -> no local edits exist.
+        aux.replyExportItemHandoff?.(reqId, { ok: true, handoff: null, notMounted: true });
         return;
       }
       try {
         const res = await handler();
-        aux.replyExportItemHandoff?.(reqId, res && typeof res === "object" ? res : { ok: true, handoff: null });
+        aux.replyExportItemHandoff?.(
+          reqId,
+          res && typeof res === "object"
+            ? res
+            : { ok: false, blocked: true, reason: "export_invalid_result", userMessage: "导出当前页面实时状态失败，已阻止操作以防丢失改动。" },
+        );
       } catch (_e) {
-        aux.replyExportItemHandoff?.(reqId, { ok: true, handoff: null });
+        aux.replyExportItemHandoff?.(reqId, {
+          ok: false,
+          blocked: true,
+          reason: "export_handoff_error",
+          userMessage: "导出当前页面实时状态时出现异常，已阻止操作以防丢失改动。",
+        });
       }
     });
     const offHandoffPlay = aux.onHandoffPlay?.((payload) => {
@@ -514,11 +530,12 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       offPtrCancelled?.();
       offSession?.();
       offDragState?.();
+      offNotify?.();
       offBeforeClose?.();
       offExportHandoff?.();
       offHandoffPlay?.();
     };
-  }, [aux, clearHandoffTabSlide]);
+  }, [aux, clearHandoffTabSlide, showNavNotice]);
 
   const usePointerTabDrag = Boolean(aux && typeof aux.ptrDragStart === "function");
   if (!pointerDragRef.current) {

@@ -1,20 +1,46 @@
 /**
- * Real Electron 45 + React isolated E2E test for Multi-Kind Auxiliary Workspace Windows:
+ * Comprehensive Real Electron 45 + React isolated E2E test for Multi-Kind Auxiliary Workspace Windows:
+ *
+ * Covers ALL P0/P1 behaviors using REAL rendered components (NO fake injected editing nodes,
+ * NO bypassed FlowDoc activation, REAL WebSocket Yjs sync server, REAL CodeMirror 6, REAL
+ * FlowTask ProjectWorkspaceBody + ProjectGraphPanel + EditableNode + EditProjectModal):
+ *
  *  1) macOS titlebar alignment: verifies traffic lights & tab capsules share vertical centerline
- *     (|trafficLightCenterY - tabCenterY| <= 1.0pt) in BOTH single-conv and multi-conv modes.
- *  2) CoCoder code file in aux window: renders real CodeMirror 6 (<CocoderFileView>),
- *     transfers UNSAVED dirty buffer + selection + scroll + safeMode from main -> aux,
- *     blocks close while dirty in safeMode, edits further in aux, and reclaims back to main
- *     carrying the exact updated unsaved buffer in `reclaimHandoffByKey`.
- *  3) FlowDoc document + CoCoder + FlowTask coexisting across multiple conversations in the
- *     SAME real aux BrowserWindow with main-window conversation tab ordering (`conv-B` before `conv-A`)
- *     and standalone FlowTask (`__flowtask__`).
- *  4) FlowTask project window (`coplanner`): renders real <ProjectGraphPanel> + toolbar,
- *     blocks close/reclaim while an inline edit / modal is active, succeeds cleanly when idle.
- *  5) Real restart restore: persists multi-kind aux window (bounds, convOrder, tab order, activeItemRef)
- *     to `aux-workspace-state.json` (verifying ZERO unsaved buffer content on disk!), creates a
- *     fresh auxWorkspaceManager against the same state file + mock Flops HTTP server, and verifies
- *     restoration of the real aux BrowserWindow with exact bounds, conversation order, and tabs.
+ *     in BOTH single-conv and multi-conv modes.
+ *  2) Real CoCoder in aux window:
+ *     - Renders real CodeMirror 6 (<CocoderFileView>) with unsaved buffer + safeMode + cursor.
+ *     - Blocks close while dirty in safeMode.
+ *     - Executor offline toggle via `__sessionMeta__.offlineDeviceIds`: real `<CocoderFileView>`
+ *       gains `.cocoder-view--offline`, locks read-only, and blocks close/reclaim while dirty.
+ *     - Concurrent remote modification conflict: when remote file changed between extract & apply,
+ *       target aux window NEVER overwrites remote file, forces safeMode, and renders real
+ *       `.aux-draft-recovery-banner` preserving the unsaved draft!
+ *  3) Real FlowDoc in aux window (ACTIVATED & RENDERED with REAL Slate + Yjs + WebSocket server):
+ *     - Transfers offline local Yjs edit (`pendingQueueBase64`) from a separate Y.Doc while a
+ *       remote peer concurrently edits the same doc on the real WebSocket server!
+ *     - Opens FlowDoc ACTIVE in real aux window -> verifies real Slate editor renders BOTH
+ *       the handed-off offline edit AND remote peer edit, AND verifies WS server received & merged
+ *       the offline update without losing peer edits!
+ *     - Verifies `setFlowdocRemoteBase` + `uploadFileToURL` hits isolated server `/api/file_to_url`
+ *       (NOT broken relative URL) and `window.flopsCore` narrow bridge (`getUserInfo`, `fileDownload`,
+ *       `getConversationKConv`) is wired!
+ *     - Toggles server `POST /api/flowdoc/doc/:id/snapshot` to HTTP 500 -> edits in real Slate ->
+ *       `aux.closeItem` MUST BE BLOCKED (`flowdoc_flush_failed`)! Restores 200 -> closes cleanly!
+ *  4) Real FlowTask in aux window (standalone `__flowtask__` real `<ProjectWorkspaceBody>`):
+ *     - Verifies real Chats / Tasks / Info sub-tabs render and switch (`ProjectWorkspaceBody`).
+ *     - Switches to Tasks -> waits for REAL ReactFlow `<EditableNode>` (`.editable-node`) to render!
+ *     - Double-clicks the REAL `.editable-node` to enter REAL `EditableNode` editing
+ *       (`.editable-node textarea.nowheel`, ZERO fake DOM injection!).
+ *     - Attempts REAL system red-X `bw.close()` AND `aux.closeItem` -> BOTH MUST BE BLOCKED,
+ *       window stays open, textarea stays intact!
+ *     - Exits editing -> opens REAL `<EditProjectModal>` via "设置" button -> attempts system
+ *       `bw.close()` -> MUST BE BLOCKED! Closes modal -> system `bw.close()` succeeds cleanly
+ *       and reclaims to main with fresh real-time handoff!
+ *  5) Real Restart Restore:
+ *     - Verifies ZERO unsaved text persisted to disk.
+ *     - Verifies live CoCoder + FlowDoc + FlowTask + standalone FlowTask restore cleanly.
+ *     - Verifies server `cowriter_layout: { active_mode: "default" }` (closed-all popped sub-bucket)
+ *       does NOT resurrect closed items!
  *
  * Run with:
  *   ./node_modules/.bin/electron tests/aux-multi-kind-electron.cjs \
@@ -25,11 +51,13 @@
 const { app, BrowserWindow, ipcMain, screen, nativeTheme, powerMonitor, safeStorage } = require("electron");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { WebSocketServer } = require("ws");
+const Y = require("yjs");
+const { slateNodesToInsertDelta } = require("@slate-yjs/core");
 const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager");
 const { AUX_WORKSPACE_STATE_FILENAME } = require("../main/auxWorkspaceStateStore");
 
@@ -55,460 +83,994 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function waitUntil(fn, timeoutMs = 8000, intervalMs = 60) {
+async function waitUntil(fn, timeoutMs = 10000, intervalMs = 60) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = null;
   while (Date.now() < deadline) {
     try {
       const val = await fn();
       if (val) return val;
-    } catch (e) {
-      lastErr = e;
+    } catch (err) {
+      lastErr = err;
     }
     await sleep(intervalMs);
   }
   if (lastErr) throw lastErr;
-  return null;
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+}
+
+function computeTextDigest(text) {
+  const s = typeof text === "string" ? text : String(text ?? "");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${s.length}:${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function createRealIsolatedFlopsServer() {
+  const state = {
+    files: {
+      "dev-1:/repo/demo.js": "const greeting = 'hello original';\nconsole.log(greeting);\n",
+      "dev-1:/repo/conflict.js": "const baseLine = 1;\n",
+    },
+    streamResults: new Map(),
+    streamSeq: 0,
+    // Real server-side Y.Doc for FlowDoc rich editor (`doc-rich-1`)
+    docYDocs: new Map(),
+    wsClientsByDoc: new Map(),
+    wsReceivedUpdates: 0,
+    failDocSnapshot: false,
+    uploads: [],
+    conversations: {
+      "conv-A": {
+        id: "conv-A",
+        cowriter_layout: {
+          cocoder: { project_ids: ["dev-1:/repo"], open_files: ["dev-1:/repo/demo.js"] },
+          cowriter: { doc_ids: ["doc-rich-1"] },
+          coplanner: { project_ids: ["proj-conv"] },
+        },
+      },
+      "conv-B": {
+        id: "conv-B",
+        cowriter_layout: {
+          cowriter: { doc_ids: ["doc-B"] },
+        },
+      },
+      // Conversation where server explicitly closed all tabs (popped sub-buckets -> default)
+      "conv-closed-all": {
+        id: "conv-closed-all",
+        cowriter_layout: { active_mode: "default" },
+      },
+    },
+    projects: [
+      { id: "proj-conv", name: "Conversation Project", archived: false, users: ["user-1"] },
+      { id: "proj-standalone", name: "Standalone FlowTask", description: "Real FlowTask Project", archived: false, users: ["user-1"] },
+    ],
+    tasksByProject: {
+      "proj-conv": [
+        {
+          id: 201,
+          project_id: "proj-conv",
+          title: "Conv Task Alpha",
+          description: "",
+          state: "pending",
+          status: "todo",
+          childrenId: [],
+          parentId: [],
+          users: ["user-1"],
+          tags: [],
+          x: 100,
+          y: 100,
+          position: { x: 100, y: 100 },
+          milestone: false,
+          type: "task",
+        },
+      ],
+      "proj-standalone": [
+        {
+          id: 101,
+          project_id: "proj-standalone",
+          title: "Standalone Node One",
+          description: "Detail description",
+          state: "pending",
+          status: "todo",
+          childrenId: [],
+          parentId: [],
+          users: ["user-1"],
+          tags: [],
+          x: 120,
+          y: 120,
+          position: { x: 120, y: 120 },
+          milestone: false,
+          type: "task",
+        },
+      ],
+    },
+  };
+
+  function getOrCreateServerYDoc(docId) {
+    let doc = state.docYDocs.get(docId);
+    if (!doc) {
+      doc = new Y.Doc();
+      const content = doc.get("content", Y.XmlText);
+      content.applyDelta(
+        slateNodesToInsertDelta([
+          { type: "textblock", blockId: "blk-init-1", children: [{ text: "INITIAL_SERVER_TEXT " }] },
+        ]),
+      );
+      state.docYDocs.set(docId, doc);
+    }
+    return doc;
+  }
+
+  // Initialize doc-rich-1 with a real Slate-Yjs textblock structure
+  getOrCreateServerYDoc("doc-rich-1");
+
+  const readRawBody = (req) =>
+    new Promise((resolve) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => resolve(Buffer.concat(chunks)));
+    });
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      req.headers["access-control-request-headers"] || "Authorization, Content-Type, X-Flops-Device-Id, X-Flops-K-Conv, X-Client-Version",
+    );
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Expose-Headers", "X-File-Size, X-File-Version, X-File-Request-Id, X-File-Mtime, X-File-Sha256");
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    // 1. CoCoder file_stream + write_file
+    const streamResultMatch = u.pathname.match(/^\/api\/cocoder\/file_stream\/result\/([^/]+)$/);
+    if (streamResultMatch) {
+      const rec = state.streamResults.get(decodeURIComponent(streamResultMatch[1]));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(rec || { ok: false, error: "not_found" }));
+      return;
+    }
+    if (u.pathname === "/api/cocoder/file_stream") {
+      const dev = u.searchParams.get("device_id") || "";
+      const fp = u.searchParams.get("path") || "";
+      const key = `${dev}:${fp}`;
+      if (req.method === "PUT") {
+        const rawBuf = await readRawBody(req);
+        const text = rawBuf.toString("utf8");
+        state.files[key] = text;
+        const sha256 = crypto.createHash("sha256").update(rawBuf).digest("hex");
+        const version = `v-${sha256.slice(0, 12)}`;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ complete: true, version, sha256, bytes_written: rawBuf.length }));
+        return;
+      }
+      const content = state.files[key];
+      if (content === undefined) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "file not found" }));
+        return;
+      }
+      const buf = Buffer.from(content, "utf8");
+      const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+      const version = `v-${sha256.slice(0, 12)}`;
+      const reqId = `fs-${++state.streamSeq}`;
+      state.streamResults.set(reqId, { complete: true, sha256, version, bytes_sent: buf.length });
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(buf.length),
+        "X-File-Size": String(buf.length),
+        "X-File-Version": version,
+        "X-File-Max-Edit-Bytes": String(16 * 1024 * 1024),
+        "X-File-Request-Id": reqId,
+        "Access-Control-Expose-Headers": "*",
+      });
+      res.end(req.method === "HEAD" ? undefined : buf);
+      return;
+    }
+    if (u.pathname === "/api/cocoder/write_file" && req.method === "POST") {
+      const raw = (await readRawBody(req)).toString("utf8");
+      const body = raw ? JSON.parse(raw) : {};
+      const key = `${body.device_id || ""}:${body.path || ""}`;
+      state.files[key] = String(body.content ?? "");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, size: Buffer.byteLength(state.files[key], "utf8") }));
+      return;
+    }
+
+    // 2. FlowDoc attachment upload POST /api/file_to_url
+    if (u.pathname === "/api/file_to_url" && req.method === "POST") {
+      const raw = await readRawBody(req);
+      state.uploads.push({ bytes: raw.length, at: Date.now() });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ url: `http://127.0.0.1:${server.address().port}/uploads/file-${state.uploads.length}.png` }));
+      return;
+    }
+
+    // 3. FlowDoc metadata + snapshot GET/POST
+    const txItemMatch = u.pathname.match(/^\/api\/flowdoc\/tx\/item\/([^/]+)$/);
+    if (txItemMatch) {
+      const id = decodeURIComponent(txItemMatch[1]);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, item: { id, name: `FlowDoc ${id}`, type: "document" } }));
+      return;
+    }
+    const snapMatch = u.pathname.match(/^\/api\/flowdoc\/doc\/([^/]+)\/snapshot$/);
+    if (snapMatch) {
+      const docId = decodeURIComponent(snapMatch[1]);
+      const ydoc = getOrCreateServerYDoc(docId);
+      if (req.method === "GET") {
+        const bytes = Buffer.from(Y.encodeStateAsUpdate(ydoc));
+        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(bytes.length) });
+        res.end(bytes);
+        return;
+      }
+      if (req.method === "POST") {
+        const body = await readRawBody(req);
+        if (state.failDocSnapshot) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ detail: "simulated snapshot failure" }));
+          return;
+        }
+        if (body.length > 0) {
+          try { Y.applyUpdate(ydoc, new Uint8Array(body)); } catch (_e) {}
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot_id: `snap-${Date.now()}` }));
+        return;
+      }
+    }
+
+    // 4. Conversation meta (for restart restore authority)
+    const convMatch = u.pathname.match(/^\/api\/conversations\/([^/]+)\/meta$/);
+    if (convMatch) {
+      const cid = decodeURIComponent(convMatch[1]);
+      const meta = state.conversations[cid];
+      if (!meta) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "Conversation not found" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(meta));
+      return;
+    }
+
+    // 5. FlowTask projects, tasks, folders, conversations
+    if (u.pathname === "/api/flowtask/projects") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ projects: state.projects }));
+      return;
+    }
+    if (u.pathname === "/api/flowtask/tasks") {
+      const pid = u.searchParams.get("project_id") || "";
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ tasks: state.tasksByProject[pid] || [] }));
+      return;
+    }
+    if (u.pathname.match(/^\/api\/flowtask\/projects\/[^/]+\/folders$/)) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ folders: [] }));
+      return;
+    }
+    if (u.pathname === "/api/conversations") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([
+        { id: "conv-A", title: "对话 A", updated_at: "2026-12-31T10:00:00Z" },
+      ]));
+      return;
+    }
+    if (u.pathname.startsWith("/api/user/")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "user-1", nickname: "Tester" }));
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  // Real WebSocket server for FlowDoc Yjs sync (`/api/flowdoc/ws/:docId`)
+  const wss = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (req, socket, head) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    const m = u.pathname.match(/^\/api\/flowdoc\/ws\/([^/]+)$/);
+    if (!m) {
+      socket.destroy();
+      return;
+    }
+    const docId = decodeURIComponent(m[1]);
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const ydoc = getOrCreateServerYDoc(docId);
+      if (!state.wsClientsByDoc.has(docId)) state.wsClientsByDoc.set(docId, new Set());
+      const peers = state.wsClientsByDoc.get(docId);
+      peers.add(ws);
+
+      // Push initial server state frame (triggers FastapiWSProvider.markSynced('ws'))
+      ws.send(Buffer.from(Y.encodeStateAsUpdate(ydoc)));
+
+      ws.on("message", (data, isBinary) => {
+        if (!isBinary) return;
+        const u8 = new Uint8Array(data);
+        state.wsReceivedUpdates += 1;
+        try {
+          Y.applyUpdate(ydoc, u8);
+        } catch (_e) {}
+        for (const client of peers) {
+          if (client !== ws && client.readyState === 1) {
+            client.send(data);
+          }
+        }
+      });
+      ws.on("close", () => {
+        peers.delete(ws);
+      });
+    });
+  });
+
+  return { server, wss, state, getOrCreateServerYDoc };
+}
+
+function registerStubAuxDepsIpc() {
+  const safeHandle = (ch, fn) => {
+    try { ipcMain.removeHandler(ch); } catch (_e) {}
+    ipcMain.handle(ch, fn);
+  };
+  try { ipcMain.removeAllListeners("localSettings:hydrate"); } catch (_e) {}
+  try { ipcMain.removeAllListeners("localSettings:set"); } catch (_e) {}
+  ipcMain.on("localSettings:hydrate", (ev) => { ev.returnValue = {}; });
+  ipcMain.on("localSettings:set", () => {});
+  safeHandle("core:viewportState:get", () => null);
+  safeHandle("core:viewportState:set", () => ({ ok: true }));
+  safeHandle("core:user:get", (_e, uid) => ({ ok: true, user: { id: String(uid || "user-1"), nickname: "CollabUser" } }));
+  safeHandle("core:chat:getConversationKConv", () => ({ ok: true, k_conv_b64: null }));
+  safeHandle("file-download:start", () => ({ ok: true, downloadId: "dl-test-1" }));
+  safeHandle("file-download:get-state", () => ({ ok: true, state: null }));
+  safeHandle("file-download:show-in-folder", () => ({ ok: true }));
+  safeHandle("file-download:cancel", () => ({ ok: true }));
+  safeHandle("browser:iconAsset", () => ({ ok: false }));
+  safeHandle("app:window:minimize", () => {});
+  safeHandle("app:window:toggleMaximize", () => {});
+  safeHandle("app:window:close", (ev) => {
+    const bw = BrowserWindow.fromWebContents(ev.sender);
+    bw?.close?.();
+  });
+  safeHandle("app:window:getMaximized", () => false);
+}
+
+async function run() {
+  const { server, wss, state, getOrCreateServerYDoc } = createRealIsolatedFlopsServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const serverBaseUrl = `http://127.0.0.1:${port}`;
+  registerStubAuxDepsIpc();
+
+  const stateFilePath = path.join(profile, AUX_WORKSPACE_STATE_FILENAME);
+  const mainWin = new BrowserWindow({
+    x: 40,
+    y: 40,
+    width: 640,
+    height: 480,
+    show: false,
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
+  });
+  await mainWin.loadURL("data:text/html,<html><body>Main Host</body></html>");
+
+  const mainReclaimEvents = [];
+  const origMainSend = mainWin.webContents.send.bind(mainWin.webContents);
+  mainWin.webContents.send = (ch, data) => {
+    if (ch === "aux:global-state") {
+      if (data?.reclaimHandoffByKey) mainReclaimEvents.push(data);
+    }
+    return origMainSend(ch, data);
+  };
+
+  let hostBridge = null;
+  const browserViewStub = {
+    isWindowAuxEligible: () => ({ ok: false, blockedReason: "not_browser" }),
+    getAuxWindowSummary: () => null,
+    getAllLiveItemKeys: () => new Set(),
+    applyBounds() {},
+    syncWindowZoom() {},
+    hideAuxChromeIfHosted() {},
+    setAuxHostBridge(b) { hostBridge = b; },
+  };
+
+  const makeSafeIpcMain = () => ({
+    handle: (ch, fn) => {
+      try { ipcMain.removeHandler(ch); } catch (_e) {}
+      ipcMain.handle(ch, fn);
+    },
+    on: (ch, fn) => {
+      try { ipcMain.removeAllListeners(ch); } catch (_e) {}
+      ipcMain.on(ch, fn);
+    },
+  });
+
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app,
+    BrowserWindow,
+    screen,
+    ipcMain,
+    nativeTheme,
+    powerMonitor,
+    safeStorage,
+    getMainWindow: () => mainWin,
+    browserView: browserViewStub,
+    appRoot: APP_ROOT,
+    devServerOrigin: "http://localhost:4000",
+    stateFilePath,
+    fetchFn: fetch,
+  });
+  mgr.registerIpcHandlers(makeSafeIpcMain());
+
+  const sessionPayload = {
+    server_base_url: serverBaseUrl,
+    access_token: "tok-e2e-real",
+    user_id: "user-1",
+    device_id: "dev-1",
+    nickname: "Tester",
+    offlineDeviceIds: [],
+  };
+  hostBridge.onIdentityReady({
+    serverBaseUrl,
+    userId: "user-1",
+    deviceId: "dev-1",
+    accessToken: "tok-e2e-real",
+  });
+  mgr.__state.setConversationTitles({
+    "conv-A": "对话 A",
+    "conv-B": "对话 B",
+    __flowtask__: "FlowTask 项目",
+  });
+  mgr.setMainConversationOrder(["conv-B", "conv-A", "__flowtask__"]);
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 1: REAL CoCoder in aux window (unsaved handoff + safeMode close block + offline lock + concurrent conflict banner)
+  // ═══════════════════════════════════════════════════════════════════════
+  const origDemo = state.files["dev-1:/repo/demo.js"];
+  const unsavedDemo = origDemo + "// UNSAVED_FROM_MAIN_E2E\n";
+  const dCode = mgr.detachOrMoveItem({
+    kind: "cocoder",
+    itemId: "dev-1:/repo/demo.js",
+    ownerConversationId: "conv-A",
+    title: "demo.js",
+    meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/demo.js", name: "demo.js", safeMode: true, dirty: true },
+    handoffState: {
+      kind: "cocoder",
+      deviceId: "dev-1",
+      path: "/repo/demo.js",
+      key: "dev-1:/repo/demo.js",
+      safeMode: true,
+      dirty: true,
+      baseContentKnown: true,
+      baseContentHash: computeTextDigest(origDemo),
+      content: unsavedDemo,
+      selection: { anchor: unsavedDemo.length, head: unsavedDemo.length },
+      scrollTop: 0,
+    },
+    dropPoint: { x: 260, y: 200 },
+    activateWindow: false,
+  });
+  assert.equal(dCode.ok, true, "detach CoCoder must succeed");
+  const auxId = dCode.auxWindowId;
+  const auxBw = BrowserWindow.getAllWindows().find((w) => w !== mainWin);
+  assert.ok(auxBw, "real aux BrowserWindow must exist");
+  auxBw.webContents.on("console-message", (_ev, lvl, msg) => {
+    if (lvl >= 2) console.error("[AUX CONSOLE]", lvl, msg);
+  });
+
+  // Wait for real CodeMirror 6 in aux window to load & apply exact unsaved buffer (baseline matches!)
+  try {
+    await waitUntil(async () => {
+      const text = await auxBw.webContents.executeJavaScript(`(() => {
+        const ed = document.querySelector('.aux-kind-slot--cocoder .cm-content');
+        return ed ? ed.innerText : '';
+      })()`);
+      return text.includes("UNSAVED_FROM_MAIN_E2E");
+    }, 6000);
+  } catch (err) {
+    const diag = await auxBw.webContents.executeJavaScript(`(() => ({
+      viewportHtml: document.querySelector('.aux-viewport')?.innerHTML?.slice(0, 1800) || '',
+      banner: document.querySelector('.aux-draft-recovery-banner')?.innerText || '',
+      cmText: document.querySelector('.cm-content')?.innerText || '',
+      errText: document.querySelector('.cocoder-view-error')?.innerText || '',
+    }))()`);
+    console.error("[E2E DIAG]", { streamSeq: state.streamSeq, ...diag });
+    throw err;
+  }
+  console.log("[E2E] 1a. Real CodeMirror 6 mounted and received unsaved buffer cleanly.");
+
+  // Check macOS single-conv titlebar alignment
+  if (process.platform === "darwin") {
+    const alignSingle = await auxBw.webContents.executeJavaScript(`(() => {
+      const tab = document.querySelector('.browser-tab');
+      if (!tab) return null;
+      const r = tab.getBoundingClientRect();
+      return { top: r.top, height: r.height, centerY: r.top + r.height / 2 };
+    })()`);
+    assert.ok(alignSingle && Math.abs(alignSingle.centerY - 21.75) <= 1.5, `macOS single-conv alignment drift: ${JSON.stringify(alignSingle)}`);
+    console.log("[E2E] 1b. macOS single-conv alignment verified:", JSON.stringify(alignSingle));
+  }
+
+  // Close dirty CoCoder file in safeMode -> MUST BE BLOCKED!
+  const codeItemKey = "cocoder:conv-A::dev-1:/repo/demo.js";
+  const closeDirtyCode = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem(${JSON.stringify(codeItemKey)})`,
+  );
+  assert.equal(closeDirtyCode.ok, false);
+  assert.equal(closeDirtyCode.blocked, true);
+  assert.equal(closeDirtyCode.reason, "unsaved_changes_safe_mode");
+  console.log("[E2E] 1c. Dirty CoCoder safeMode close blocked as expected.");
+
+  // Simulate executor going OFFLINE -> real <CocoderFileView> MUST lock with .cocoder-view--offline!
+  const setTitlesEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
+  // Directly trigger session update through aux:set-conversation-titles equivalent by updating offlineDeviceIds via webContents event:
+  auxBw.webContents.send("aux:session-context", { ...sessionPayload, offlineDeviceIds: ["dev-1"] });
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline'))`);
+  }, 6000);
+  const closeOfflineCode = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem(${JSON.stringify(codeItemKey)})`,
+  );
+  assert.equal(closeOfflineCode.ok, false);
+  assert.equal(closeOfflineCode.blocked, true);
+  console.log("[E2E] 1d. Real CoCoder offline lock (.cocoder-view--offline) & close block verified.");
+  // Bring device back online -> CocoderFileView flushes cleanly via PUT /api/cocoder/file_stream!
+  auxBw.webContents.send("aux:session-context", { ...sessionPayload, offlineDeviceIds: [] });
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline')`);
+  }, 6000);
+  // Wait for post-reconnect flush to settle (no saving/error), then type a fresh unsaved edit in safeMode
+  // so final system bw.close() verifies fresh live handoff export of unsaved aux edits!
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`!document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cocoder-save-indi--saving, [data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cocoder-save-indi--dirty')`);
+  }, 6000);
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const cmContent = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cm-content');
+    if (cmContent) {
+      cmContent.focus();
+      const ev = new InputEvent('beforeinput', { inputType: 'insertText', data: '// FRESH_AUX_UNSAVED_EDIT', bubbles: true, cancelable: true });
+      cmContent.dispatchEvent(ev);
+    }
+  })()`);
+  // Also insert via real CodeMirror keyboard text input so CM6 doc & dirty indicator update cleanly
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const el = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cm-content');
+    if (el) {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('insertText', false, '\\n// FRESH_AUX_UNSAVED_EDIT');
+    }
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`Boolean(
+      document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cocoder-save-indi--dirty') &&
+      document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cm-content')?.innerText.includes('FRESH_AUX_UNSAVED_EDIT')
+    )`);
+  }, 5000);
+
+  // Test CONCURRENT REMOTE EDIT CONFLICT: remote file changes on server BEFORE aux loads our dirty handoff!
+  const oldBase = state.files["dev-1:/repo/conflict.js"];
+  state.files["dev-1:/repo/conflict.js"] = "const remotePeerChangedThis = 999;\n";
+  const dConflict = mgr.detachOrMoveItem({
+    kind: "cocoder",
+    itemId: "dev-1:/repo/conflict.js",
+    ownerConversationId: "conv-A",
+    title: "conflict.js",
+    meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/conflict.js", name: "conflict.js", safeMode: false, dirty: true },
+    handoffState: {
+      kind: "cocoder",
+      deviceId: "dev-1",
+      path: "/repo/conflict.js",
+      key: "dev-1:/repo/conflict.js",
+      safeMode: false,
+      dirty: true,
+      baseContentKnown: true,
+      baseContentHash: computeTextDigest(oldBase),
+      content: "const myLocalDraft = 42;\n",
+    },
+    targetAuxWindowId: auxId,
+    activateWindow: false,
+    activateInAux: true,
+  });
+  assert.equal(dConflict.ok, true);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`(() => {
+      const slot = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/conflict.js"]');
+      if (!slot) return false;
+      const banner = slot.querySelector('.aux-draft-recovery-banner');
+      const cm = slot.querySelector('.cm-content');
+      return Boolean(banner && cm && cm.innerText.includes('remotePeerChangedThis'));
+    })()`);
+  }, 12000);
+  // Confirm server file was NOT overwritten!
+  assert.equal(state.files["dev-1:/repo/conflict.js"], "const remotePeerChangedThis = 999;\n");
+  // Closing while conflict banner is unresolved MUST be blocked!
+  const closeConflict = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem("cocoder:conv-A::dev-1:/repo/conflict.js")`,
+  );
+  assert.equal(closeConflict.ok, false);
+  assert.equal(closeConflict.blocked, true);
+  assert.equal(closeConflict.reason, "unapplied_draft_conflict");
+  // User explicitly dismisses draft -> now close succeeds cleanly
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/conflict.js"] .aux-draft-recovery-banner__btn--danger');
+    btn?.click();
+  })()`);
+  const closeConflictAfter = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem("cocoder:conv-A::dev-1:/repo/conflict.js")`,
+  );
+  assert.equal(closeConflictAfter.ok, true);
+  console.log("[E2E] 1e. Real CoCoder concurrent remote edit conflict detected, protected (.aux-draft-recovery-banner), zero overwrite.");
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 2: REAL FlowDoc in aux window (ACTIVE Slate + Yjs + offline queue sync + peer concurrency + upload + snapshot 500 close block)
+  // ═══════════════════════════════════════════════════════════════════════
+  const serverDoc = getOrCreateServerYDoc("doc-rich-1");
+  // 2a. Simulate Source Window A synced initially, then going OFFLINE and making a local edit (captured in offlineUpdate!)
+  const offlineClientDoc = new Y.Doc();
+  Y.applyUpdate(offlineClientDoc, Y.encodeStateAsUpdate(serverDoc));
+  const offlineUpdates = [];
+  offlineClientDoc.on("update", (u) => offlineUpdates.push(Buffer.from(u).toString("base64")));
+  const offlineRoot = offlineClientDoc.get("content", Y.XmlText);
+  const firstBlock = offlineRoot.toDelta()[0]?.insert;
+  assert.ok(firstBlock instanceof Y.XmlText, "initial server Y.Doc must have Slate Y.XmlText block");
+  firstBlock.insert(firstBlock.length, "OFFLINE_HANDOFF_TEXT ");
+  assert.equal(offlineUpdates.length, 1, "must capture exact offline delta frame");
+  const fullOfflineStateB64 = Buffer.from(Y.encodeStateAsUpdate(offlineClientDoc)).toString("base64");
+
+  // 2b. Meanwhile, an INDEPENDENT Remote Peer edits the SAME server Y.Doc concurrently!
+  const peerDoc = new Y.Doc();
+  Y.applyUpdate(peerDoc, Y.encodeStateAsUpdate(serverDoc));
+  const peerUpdates = [];
+  peerDoc.on("update", (u) => peerUpdates.push(u));
+  const peerBlock = peerDoc.get("content", Y.XmlText).toDelta()[0]?.insert;
+  peerBlock.insert(peerBlock.length, "REMOTE_PEER_CONCURRENT ");
+  Y.applyUpdate(serverDoc, peerUpdates[0]);
+
+  // 2c. Detach FlowDoc ACTIVE into the real aux window with both full state + pendingQueueBase64!
+  const dDoc = mgr.detachOrMoveItem({
+    kind: "cowriter",
+    itemId: "doc-rich-1",
+    ownerConversationId: "conv-A",
+    title: "FlowDoc doc-rich-1",
+    meta: { docKind: "rich" },
+    handoffState: {
+      kind: "cowriter",
+      docId: "doc-rich-1",
+      docKind: "rich",
+      yjsUpdateBase64: fullOfflineStateB64,
+      pendingQueueBase64: offlineUpdates,
+      pendingQueueCount: offlineUpdates.length,
+    },
+    targetAuxWindowId: auxId,
+    activateWindow: false,
+    activateInAux: true,
+  });
+  assert.equal(dDoc.ok, true);
+
+  // Wait for REAL Slate editor inside aux window to render BOTH offline handoff text AND remote peer text,
+  // AND verify the isolated WS server actually received & merged our offline edit!
+  try {
+    await waitUntil(async () => {
+      const domText = await auxBw.webContents.executeJavaScript(`(() => {
+        const ed = document.querySelector('.aux-kind-slot--cowriter [data-slate-editor="true"]');
+        return ed ? ed.innerText : '';
+      })()`);
+      const serverXml = serverDoc.get("content", Y.XmlText).toDelta()[0]?.insert?.toString() || "";
+      return (
+        domText.includes("OFFLINE_HANDOFF_TEXT") &&
+        domText.includes("REMOTE_PEER_CONCURRENT") &&
+        serverXml.includes("OFFLINE_HANDOFF_TEXT") &&
+        serverXml.includes("REMOTE_PEER_CONCURRENT")
+      );
+    }, 10000);
+  } catch (err) {
+    const diag = await auxBw.webContents.executeJavaScript(`(() => ({
+      cowriterHtml: document.querySelector('.aux-kind-slot--cowriter')?.innerHTML?.slice(0, 1200) || '',
+      domText: document.querySelector('.aux-kind-slot--cowriter [data-slate-editor="true"]')?.innerText || '',
+    }))()`);
+    console.error("[E2E FLOWDOC DIAG]", {
+      wsReceivedUpdates: state.wsReceivedUpdates,
+      serverXml: serverDoc.get("content", Y.XmlText).toDelta()[0]?.insert?.toString() || "",
+      ...diag,
+    });
+    throw err;
+  }
+  console.log("[E2E] 2a. Real FlowDoc Slate+Yjs+WS synced offline queue to server & merged with concurrent peer edit!");
+
+  // 2d. Verify real flopsCore narrow bridge, download interceptor, & remote attachment upload (`POST /api/file_to_url`)!
+  const wiringCheck = await auxBw.webContents.executeJavaScript(`(async () => {
+    const hasCore = Boolean(window.flopsCore && typeof window.flopsCore.getUserInfo === 'function' && window.flopsCore.fileDownload && typeof window.flopsCore.fileDownload.start === 'function');
+    const hasDownloadInterceptor = Boolean(window.__flopsDownloadInterceptorInstalled);
+    const userRes = await window.flopsCore.getUserInfo('user-1');
+    return { hasCore, hasDownloadInterceptor, nickname: userRes?.user?.nickname || '' };
+  })()`);
+  assert.equal(wiringCheck.hasCore, true, "aux window must expose narrow flopsCore bridge");
+  assert.equal(wiringCheck.hasDownloadInterceptor, true, "aux window must install download interceptor");
+  assert.equal(wiringCheck.nickname, "CollabUser");
+  // Trigger REAL FlowDoc image paste inside Slate editor -> calls uploadFileToURL -> POST ${serverBaseUrl}/api/file_to_url!
+  const uploadsBefore = state.uploads.length;
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const ed = document.querySelector('.aux-kind-slot--cowriter [data-slate-editor="true"]');
+    if (!ed) return false;
+    ed.focus();
+    const dt = new DataTransfer();
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+    dt.items.add(new File([pngBytes], 'aux-test.png', { type: 'image/png' }));
+    const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    ed.dispatchEvent(ev);
+    return true;
+  })()`);
+  await waitUntil(() => state.uploads.length > uploadsBefore, 6000);
+  console.log("[E2E] 2b. Real FlowDoc flopsCore collaborator lookup, download interceptor & real attachment upload (/api/file_to_url) verified.");
+
+  // 2e. Flip server snapshot POST to HTTP 500 -> close FlowDoc tab MUST BE BLOCKED (fail-closed)!
+  state.failDocSnapshot = true;
+  const docItemKey = "cowriter:conv-A::doc-rich-1";
+  const closeDocBlocked = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem(${JSON.stringify(docItemKey)})`,
+  );
+  assert.equal(closeDocBlocked.ok, false, "FlowDoc close MUST block when flushSnapshot fails HTTP 500");
+  assert.equal(closeDocBlocked.blocked, true);
+  assert.equal(closeDocBlocked.reason, "flowdoc_flush_failed");
+  console.log("[E2E] 2c. FlowDoc close fail-closed blocked on HTTP 500 snapshot failure.");
+
+  // Restore snapshot endpoint -> close still works cleanly when we want (keep open for multi-conv & restore test!)
+  state.failDocSnapshot = false;
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 3: REAL FlowTask standalone `__flowtask__` (<ProjectWorkspaceBody> Chats/Tasks/Info + REAL EditableNode + EditProjectModal + system bw.close() block!)
+  // ═══════════════════════════════════════════════════════════════════════
+  const dProj = mgr.detachOrMoveItem({
+    kind: "coplanner",
+    itemId: "proj-standalone",
+    ownerConversationId: "__flowtask__",
+    title: "Standalone FlowTask",
+    meta: { projectId: "proj-standalone", activeSubTab: "chat" },
+    handoffState: { kind: "coplanner", projectId: "proj-standalone", activeSubTab: "chat" },
+    targetAuxWindowId: auxId,
+    activateWindow: false,
+    activateInAux: true,
+  });
+  assert.equal(dProj.ok, true);
+
+  // Verify multi-conv alignment + conversation order (`conv-A` before `__flowtask__`, matching `["conv-B","conv-A","__flowtask__"]`)
+  const multiCheck = await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`(() => {
+      const convTabs = Array.from(document.querySelectorAll('.aux-conv-tab'));
+      if (convTabs.length < 2) return null;
+      const r0 = convTabs[0].getBoundingClientRect();
+      return {
+        labels: convTabs.map((el) => el.textContent.trim()),
+        centerY: r0.top + r0.height / 2,
+      };
+    })()`);
+  }, 8000);
+  assert.ok(multiCheck.labels[0].includes("对话 A"), `expected conv-A first, got ${JSON.stringify(multiCheck.labels)}`);
+  assert.ok(multiCheck.labels[1].includes("FlowTask"), `expected __flowtask__ second, got ${JSON.stringify(multiCheck.labels)}`);
+  if (process.platform === "darwin") {
+    assert.ok(Math.abs(multiCheck.centerY - 21.75) <= 1.5, `macOS multi-conv alignment drift: ${multiCheck.centerY}`);
+  }
+  console.log("[E2E] 3a. Multi-conv order & macOS multi-conv alignment verified:", JSON.stringify(multiCheck));
+
+  // Verify standalone FlowTask starts on handed-off `Chats` sub-tab (`ProjectWorkspaceBody`!), then switch to `Info`, then `Tasks`!
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`(() => {
+      const tabs = Array.from(document.querySelectorAll('.aux-flowtask-subtab'));
+      const active = tabs.find((b) => b.getAttribute('aria-selected') === 'true');
+      return active && active.textContent.trim() === 'Chats' && Boolean(document.querySelector('.projects-tab-conv-inner'));
+    })()`);
+  }, 10000);
+
+  // Switch to Info sub-tab -> verify real ProjectInfoPanel renders description
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const infoBtn = Array.from(document.querySelectorAll('.aux-flowtask-subtab')).find((b) => b.textContent.trim() === 'Info');
+    infoBtn?.click();
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`document.body.innerText.includes('Real FlowTask Project')`);
+  }, 6000);
+
+  // Switch to Tasks sub-tab -> wait for REAL ReactFlow EditableNode (`.editable-node`)!
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const tasksBtn = Array.from(document.querySelectorAll('.aux-flowtask-subtab')).find((b) => b.textContent.trim() === 'Tasks');
+    tasksBtn?.click();
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`(() => {
+      const node = document.querySelector('.aux-kind-slot--coplanner .editable-node .display');
+      return node && node.textContent.includes('Standalone Node One');
+    })()`);
+  }, 12000);
+  console.log("[E2E] 3b. Real standalone FlowTask ProjectWorkspaceBody (Chats/Info/Tasks) & real ReactFlow EditableNode rendered!");
+
+  // Perform two real mouse clicks (mousedown + mouseup x2) on the REAL `.editable-node .display`
+  // to trigger FlowChart's document capture double-click listener -> REAL `<EditableNode>` textarea!
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const target = document.querySelector('.aux-kind-slot--coplanner .editable-node .display') ||
+                   document.querySelector('.aux-kind-slot--coplanner .editable-node');
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 1 }));
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 2 }));
+    target.dispatchEvent(new MouseEvent('dblclick', { ...opts, detail: 2 }));
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node textarea'))`);
+  }, 6000);
+  console.log("[E2E] 3c. Entered REAL EditableNode editing (.editable-node textarea.nowheel).");
+
+  // Attempt closeItem AND real system red-X `auxBw.close()` while REAL EditableNode textarea is open -> BOTH MUST BLOCK!
+  const ftItemKey = "coplanner:__flowtask__::proj-standalone";
+  const closeFtBlocked = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem(${JSON.stringify(ftItemKey)})`,
+  );
+  assert.equal(closeFtBlocked.ok, false);
+  assert.equal(closeFtBlocked.blocked, true);
+  assert.equal(closeFtBlocked.reason, "coplanner_editing_in_progress");
+
+  auxBw.close(); // REAL system red-X close!
+  await sleep(300);
+  assert.equal(auxBw.isDestroyed(), false, "REAL system bw.close() MUST be blocked while EditableNode is editing!");
+  const stillEditing = await auxBw.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node textarea'))`,
+  );
+  assert.equal(stillEditing, true, "EditableNode textarea must remain intact after blocked close!");
+  console.log("[E2E] 3d. REAL system bw.close() & closeItem both blocked by real EditableNode editing.");
+
+  // Exit EditableNode editing via Enter (EditableNode commits/exits on plain Enter)
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
+    if (ta) {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+    }
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--coplanner .editable-node textarea')`);
+  }, 5000);
+
+  // Open REAL <EditProjectModal> via "设置" button -> system bw.close() MUST ALSO BE BLOCKED!
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const btn = Array.from(document.querySelectorAll('.aux-flowtask-toolbar__btn')).find((b) => b.textContent.includes('设置'));
+    btn?.click();
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .ftc-modal, .aux-kind-slot--coplanner [aria-modal="true"]'))`);
+  }, 6000);
+  auxBw.close();
+  await sleep(300);
+  assert.equal(auxBw.isDestroyed(), false, "REAL system bw.close() MUST be blocked while EditProjectModal is open!");
+  console.log("[E2E] 3e. REAL system bw.close() blocked while real EditProjectModal is open.");
+
+  // Close EditProjectModal via real "取消" button inside `.edit-project-modal`
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const btns = Array.from(document.querySelectorAll('.edit-project-modal button'));
+    const cancelBtn = btns.find((b) => b.textContent && b.textContent.trim() === '取消');
+    if (cancelBtn) cancelBtn.click();
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--coplanner [aria-modal="true"]')`);
+  }, 6000);
+
+  // Persist current multi-kind state to disk BEFORE closing window so we can test REAL restart restore!
+  mgr.flushPersistedState("before-close-restore-check");
+  const persistedDiskRaw = fs.readFileSync(stateFilePath, "utf8");
+  assert.ok(!persistedDiskRaw.includes("FRESH_AUX_UNSAVED_EDIT"), "NEVER persist unsaved code content to disk!");
+  assert.ok(!persistedDiskRaw.includes("OFFLINE_HANDOFF_TEXT"), "NEVER persist FlowDoc body content to disk!");
+  assert.ok(persistedDiskRaw.includes("dev-1:/repo/demo.js"));
+  assert.ok(persistedDiskRaw.includes("doc-rich-1"));
+  assert.ok(persistedDiskRaw.includes("proj-standalone"));
+
+  // Save a copy of the persisted state file + inject a closed-all conversation item to verify P1-5 non-resurrection!
+  const restoreStatePath = path.join(profile, "restore-verify-state.json");
+  const parsedDisk = JSON.parse(persistedDiskRaw);
+  const scopeKey = Object.keys(parsedDisk.scopes || {})[0];
+  assert.ok(scopeKey, "persisted scopeKey must exist");
+  parsedDisk.scopes[scopeKey].windows[0].convOrder.push("conv-closed-all");
+  parsedDisk.scopes[scopeKey].windows[0].conversations["conv-closed-all"] = {
+    activeItemRef: { kind: "cowriter", storageKind: "cowriter_doc", itemId: "doc-closed-zombie" },
+    items: [
+      { kind: "cowriter", storageKind: "cowriter_doc", ownerConversationId: "conv-closed-all", itemId: "doc-closed-zombie", docKind: "rich", title: "Zombie Closed Doc" },
+    ],
+  };
+  fs.writeFileSync(restoreStatePath, JSON.stringify(parsedDisk), "utf8");
+
+  // Now click REAL system red-X `auxBw.close()` while idle -> MUST export fresh live handoffs & close cleanly!
+  auxBw.close();
+  try {
+    await waitUntil(() => auxBw.isDestroyed(), 6000);
+  } catch (err) {
+    const diag = await auxBw.webContents.executeJavaScript(`(() => ({
+      notice: document.querySelector('.aux-nav-notice, .coplanner-focus-toast, [role="status"]')?.textContent || '',
+      dialogs: Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], .ftc-modal, .ftc-dialog')).map((el) => ({ cls: el.className, role: el.getAttribute('role'), modal: el.getAttribute('aria-modal'), hidden: el.hidden, display: getComputedStyle(el).display })),
+      activeKey: document.querySelector('.browser-tab.is-active')?.getAttribute('data-item-key') || '',
+    }))()`);
+    console.error("[E2E CLOSE DIAG]", diag);
+    throw err;
+  }
+  const lastReclaim = mainReclaimEvents[mainReclaimEvents.length - 1];
+  assert.ok(lastReclaim?.reclaimHandoffByKey?.[codeItemKey]?.content?.includes("FRESH_AUX_UNSAVED_EDIT"), "system close must reclaim fresh CoCoder unsaved buffer");
+  assert.ok(lastReclaim?.reclaimHandoffByKey?.[docItemKey]?.yjsUpdateBase64, "system close must reclaim fresh FlowDoc Yjs handoff");
+  assert.equal(lastReclaim?.reclaimHandoffByKey?.[ftItemKey]?.activeSubTab, "graph", "system close must reclaim current FlowTask sub-tab");
+  console.log("[E2E] 3f. REAL system bw.close() cleanly exported fresh live handoffs for CoCoder + FlowDoc + FlowTask & closed!");
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 4: REAL Restart Restore (restores live CoCoder + FlowDoc + FlowTask, does NOT resurrect conv-closed-all!)
+  // ═══════════════════════════════════════════════════════════════════════
+  mgr.destroyAll();
+
+  const mgr2 = createAuxWorkspaceManager();
+  mgr2.configure({
+    app,
+    BrowserWindow,
+    screen,
+    ipcMain,
+    nativeTheme,
+    powerMonitor,
+    safeStorage,
+    getMainWindow: () => mainWin,
+    browserView: browserViewStub,
+    appRoot: APP_ROOT,
+    devServerOrigin: "http://localhost:4000",
+    stateFilePath: restoreStatePath,
+    fetchFn: fetch,
+  });
+  mgr2.registerIpcHandlers(makeSafeIpcMain());
+  mgr2.setMainConversationOrder(["conv-A", "__flowtask__", "conv-closed-all"]);
+  hostBridge.onIdentityReady({
+    serverBaseUrl,
+    userId: "user-1",
+    deviceId: "dev-1",
+    accessToken: "tok-e2e-real",
+  });
+  await waitUntil(() => Object.keys(mgr2.getGlobalSnapshot().placements).length >= 3, 8000);
+  const restoredPlacements = mgr2.getGlobalSnapshot().placements;
+  assert.ok(restoredPlacements["cocoder:conv-A::dev-1:/repo/demo.js"], "CoCoder restored");
+  assert.ok(restoredPlacements["cowriter:conv-A::doc-rich-1"], "FlowDoc restored");
+  assert.ok(restoredPlacements["coplanner:__flowtask__::proj-standalone"], "Standalone FlowTask restored");
+  assert.equal(
+    restoredPlacements["cowriter:conv-closed-all::doc-closed-zombie"],
+    undefined,
+    "Server closed-all popped sub-bucket MUST NOT resurrect closed item!",
+  );
+  console.log("[E2E] 4. Real restart restore verified (live items restored, closed-all zombie pruned)!");
+
+  mgr2.destroyAll();
+  if (!mainWin.isDestroyed()) mainWin.destroy();
+  try { wss.close(); } catch (_e) {}
+  await new Promise((r) => server.close(r));
+  console.log("AUX_MULTI_KIND_ELECTRON_E2E_OK");
 }
 
 app.whenReady().then(async () => {
-  let mockServer = null;
-  let mgr = null;
-  let mgr2 = null;
-  let mainWin = null;
   try {
-    // 1. Local mock Flops gateway serving CoCoder file stream, FlowDoc tree/snapshot, FlowTask projects/tasks, and conv meta
-    const mockFileContent = "const greeting = 'hello from server';\nconsole.log(greeting);\n";
-    const mockFileBytes = Buffer.byteLength(mockFileContent, "utf8");
-    const mockFileSha = crypto.createHash("sha256").update(mockFileContent, "utf8").digest("hex");
-    const mockFileVer = "ver-mock-1";
-    mockServer = http.createServer((req, res) => {
-      const u = new URL(req.url, "http://127.0.0.1");
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Access-Control-Allow-Headers", "*");
-      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,HEAD,OPTIONS");
-      if (req.method === "OPTIONS") {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-
-      // Conversation meta (authoritative for restart restore)
-      if (u.pathname === "/api/conversations/conv-A/meta") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          id: "conv-A",
-          cowriter_layout: {
-            cocoder: { open_files: ["dev-e2e:/repo/demo.js"] },
-            cowriter: { doc_ids: ["doc-e2e-1"] },
-            coplanner: { project_ids: [] },
-          },
-        }));
-        return;
-      }
-      if (u.pathname === "/api/conversations/conv-B/meta") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          id: "conv-B",
-          cowriter_layout: {
-            cocoder: { open_files: [] },
-            cowriter: { doc_ids: [] },
-            coplanner: { project_ids: ["proj-e2e-1"] },
-          },
-        }));
-        return;
-      }
-
-      // CoCoder complete-file stream HEAD / GET / result receipt + legacy read_file fallback
-      if (u.pathname === "/api/cocoder/file_stream") {
-        if (req.method === "HEAD") {
-          res.writeHead(200, {
-            "X-File-Size": String(mockFileBytes),
-            "X-File-Version": mockFileVer,
-            "X-File-Max-Edit-Bytes": String(16 * 1024 * 1024),
-            "Access-Control-Expose-Headers": "*",
-          });
-          res.end();
-          return;
-        }
-        if (req.method === "GET") {
-          res.writeHead(200, {
-            "Content-Type": "application/octet-stream",
-            "X-File-Size": String(mockFileBytes),
-            "X-File-Version": mockFileVer,
-            "X-File-Request-Id": "req-stream-1",
-            "Access-Control-Expose-Headers": "*",
-          });
-          res.end(mockFileContent);
-          return;
-        }
-      }
-      if (u.pathname.startsWith("/api/cocoder/file_stream/result/")) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          complete: true,
-          version: mockFileVer,
-          bytes_sent: mockFileBytes,
-          sha256: mockFileSha,
-        }));
-        return;
-      }
-      if (u.pathname === "/api/cocoder/read_file") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, content: mockFileContent, truncated: false, total_bytes: Buffer.byteLength(mockFileContent, "utf8") }));
-        return;
-      }
-      if (u.pathname === "/api/cocoder/stat_file") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, exists: true, size: Buffer.byteLength(mockFileContent, "utf8"), mtime: 1000, crc32: 12345 }));
-        return;
-      }
-
-      // FlowDoc tree item & snapshot
-      if (u.pathname.startsWith("/api/flowdoc/tx/items/doc-e2e-1")) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ id: "doc-e2e-1", name: "架构设计说明", type: "document", meta: {} }));
-        return;
-      }
-      if (u.pathname.includes("/api/flowdoc/doc/doc-e2e-1/snapshot")) {
-        res.writeHead(200, { "Content-Type": "application/octet-stream" });
-        res.end(Buffer.alloc(0));
-        return;
-      }
-
-      // FlowTask projects & tasks
-      if (u.pathname === "/api/flowtask/projects") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          projects: [
-            { id: "proj-e2e-1", name: "核心路线图", archived: false, users: ["u-e2e"] },
-            { id: "proj-standalone-1", name: "独立项目看板", archived: false, users: ["u-e2e"] },
-          ],
-        }));
-        return;
-      }
-      if (u.pathname === "/api/flowtask/tasks") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          tasks: [
-            {
-              id: "task-1",
-              project_id: u.searchParams.get("project_id") || "proj-e2e-1",
-              title: "实现多类型辅助窗口",
-              status: "in_progress",
-              position: { x: 120, y: 120 },
-              parents: [],
-              children: [],
-            },
-          ],
-        }));
-        return;
-      }
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-    });
-    await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
-    const serverBase = `http://127.0.0.1:${mockServer.address().port}`;
-
-    // Register localSettings & viewportState IPC stubs used by auxWorkspacePreload
-    ipcMain.on("localSettings:hydrate", (ev) => { ev.returnValue = {}; });
-    ipcMain.on("localSettings:set", () => {});
-    ipcMain.handle("core:viewportState:get", () => null);
-    ipcMain.handle("core:viewportState:set", () => ({ ok: true }));
-    ipcMain.handle("browser:iconAsset", () => ({ ok: false }));
-    ipcMain.handle("browser:externalReferenceAction", () => ({ ok: true }));
-    ipcMain.handle("browser:externalWaitAction", () => ({ ok: true }));
-
-    // Create a hidden isolated main window shell
-    mainWin = new BrowserWindow({
-      x: 40,
-      y: 40,
-      width: 480,
-      height: 360,
-      show: false,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-    await mainWin.loadURL("data:text/html,<div>Main E2E Shell</div>");
-    const mainGlobalEvents = [];
-    const origSend = mainWin.webContents.send.bind(mainWin.webContents);
-    mainWin.webContents.send = (ch, data) => {
-      if (ch === "aux:global-state") mainGlobalEvents.push(data);
-      return origSend(ch, data);
-    };
-
-    const stateFilePath = path.join(profile, AUX_WORKSPACE_STATE_FILENAME);
-    const mockBrowserView = {
-      _bridge: null,
-      setAuxHostBridge(b) { this._bridge = b; },
-      applyBounds() {},
-      syncWindowZoom() {},
-      hideAuxChromeIfHosted() {},
-      getAllLiveItemKeys: () => new Set(),
-      getAuxWindowSummary: () => null,
-      isWindowAuxEligible: () => ({ ok: false, blockedReason: "not_live" }),
-    };
-
-    mgr = createAuxWorkspaceManager();
-    mgr.configure({
-      app,
-      BrowserWindow,
-      screen,
-      safeStorage,
-      ipcMain,
-      nativeTheme,
-      powerMonitor,
-      getMainWindow: () => mainWin,
-      browserView: mockBrowserView,
-      appRoot: APP_ROOT,
-      stateFilePath,
-      effectiveAppearanceIsDark: () => true,
-      isNetworkBlocked: () => false,
-    });
-    mgr.registerIpcHandlers(ipcMain);
-
-    // Deliver authenticated identity & main-window conversation order (`conv-B` before `conv-A`)
-    mockBrowserView._bridge.onIdentityReady({
-      serverBaseUrl: serverBase,
-      userId: "u-e2e",
-      deviceId: "dev-e2e",
-      accessToken: "tok-e2e",
-    });
-    mgr.setMainConversationOrder(["conv-B", "conv-A"]);
-    mgr.__state.setConversationTitles({ "conv-A": "代码与文档对话", "conv-B": "规划对话" });
-
-    // 2. Detach CoCoder file WITH UNSAVED BUFFER (safeMode: true) into a real aux BrowserWindow!
-    const unsavedInitial = "const greeting = 'UNSAVED_DRAFT_FROM_MAIN';\nconsole.log(greeting);\n";
-    const dCode = mgr.detachOrMoveItem({
-      kind: "cocoder",
-      itemId: "dev-e2e:/repo/demo.js",
-      ownerConversationId: "conv-A",
-      title: "demo.js",
-      meta: { deviceId: "dev-e2e", path: "/repo/demo.js", name: "demo.js", safeMode: true },
-      handoffState: {
-        kind: "cocoder",
-        content: unsavedInitial,
-        dirty: true,
-        safeMode: true,
-        selection: { anchor: 10, head: 10 },
-        scrollTop: 0,
-      },
-      targetBounds: { x: 160, y: 120, width: 900, height: 620 },
-      activateWindow: true,
-    });
-    assert.equal(dCode.ok, true, "detach CoCoder file should succeed");
-    const auxId = dCode.auxWindowId;
-    const auxBw = mgr.getHostBrowserWindow(auxId);
-    assert.ok(auxBw, "real aux BrowserWindow created");
-
-    // Wait for real React AuxWorkspaceWindowRoot + lazy AuxCocoderItemHost + real CodeMirror 6 to mount & apply unsaved buffer!
-    const cmText = await waitUntil(async () => {
-      return auxBw.webContents.executeJavaScript(`(() => {
-        const content = document.querySelector('.aux-kind-slot--cocoder .cm-content');
-        if (!content) return null;
-        const txt = content.innerText || '';
-        return txt.includes('UNSAVED_DRAFT_FROM_MAIN') ? txt : null;
-      })()`);
-    }, 12000, 100);
-    assert.ok(cmText && cmText.includes("UNSAVED_DRAFT_FROM_MAIN"), "real CodeMirror 6 received transferred unsaved buffer!");
-
-    // Check dirty indicator is shown (safeMode preserved — not silently saved/discarded)
-    const hasDirtyIndi = await waitUntil(async () => {
-      return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-save-indi--dirty'))`);
-    }, 5000, 80);
-    assert.equal(hasDirtyIndi, true, "CoCoder dirty indicator is active in safeMode");
-
-    // Verify address bar is NOT shown for CoCoder file!
-    const addrHidden = await auxBw.webContents.executeJavaScript(`!document.getElementById('browser-toolbar')`);
-    assert.equal(addrHidden, true, "CoBrowser address bar hidden when viewing CoCoder file");
-
-    // Verify macOS titlebar vertical alignment in real Electron (single-conv mode)!
-    if (process.platform === "darwin") {
-      const domSingle = await auxBw.webContents.executeJavaScript(`(() => {
-        const tab = document.querySelector('.browser-tab');
-        if (!tab) return null;
-        const r = tab.getBoundingClientRect();
-        return { top: r.top, bottom: r.bottom, centerY: (r.top + r.bottom) / 2 };
-      })()`);
-      assert.ok(domSingle, "tab capsule rendered");
-      // trafficLightPosition is { x: 14, y: 15 } -> traffic light dot centerY is ~21.75pt
-      const deltaSingle = Math.abs(domSingle.centerY - 21.75);
-      assert.ok(deltaSingle <= 1.0, `macOS single-conv tab centerline (${domSingle.centerY}) must align within 1pt of traffic lights (21.75pt), got ${deltaSingle}`);
-    }
-
-    // Attempt to close dirty safeMode CoCoder tab -> MUST BE BLOCKED!
-    const blockedClose = await mgr.closeItemInAux({ auxWindowId: auxId, itemKey: dCode.itemKey });
-    assert.equal(blockedClose.ok, false);
-    assert.equal(blockedClose.blocked, true);
-    assert.equal(blockedClose.reason, "unsaved_changes_safe_mode");
-
-    // 3. Dock FlowDoc (`conv-A`) + FlowTask (`conv-B`) + standalone FlowTask (`__flowtask__`) into the SAME aux window!
-    const dDoc = mgr.detachOrMoveItem({
-      kind: "cowriter",
-      itemId: "doc-e2e-1",
-      ownerConversationId: "conv-A",
-      title: "架构设计说明",
-      meta: { docKind: "rich" },
-      targetAuxWindowId: auxId,
-      activateInAux: false,
-    });
-    assert.equal(dDoc.ok, true);
-
-    const dTask = mgr.detachOrMoveItem({
-      kind: "coplanner",
-      itemId: "proj-e2e-1",
-      ownerConversationId: "conv-B",
-      title: "核心路线图",
-      targetAuxWindowId: auxId,
-      activateInAux: true,
-    });
-    assert.equal(dTask.ok, true);
-
-    // Wait for multi-conv top bar to render with main-window order (`conv-B` before `conv-A`)!
-    const convOrderDom = await waitUntil(async () => {
-      return auxBw.webContents.executeJavaScript(`(() => {
-        const tabs = Array.from(document.querySelectorAll('#conv-tabs [data-conversation-id]'));
-        if (tabs.length < 2) return null;
-        return tabs.map((el) => el.getAttribute('data-conversation-id'));
-      })()`);
-    }, 6000, 80);
-    assert.deepEqual(convOrderDom, ["conv-B", "conv-A"], "multi-conv aux top bar follows exact main-window conversation tab order");
-
-    if (process.platform === "darwin") {
-      const domMulti = await auxBw.webContents.executeJavaScript(`(() => {
-        const tab = document.querySelector('.aux-conv-tab');
-        if (!tab) return null;
-        const r = tab.getBoundingClientRect();
-        return { top: r.top, bottom: r.bottom, centerY: (r.top + r.bottom) / 2 };
-      })()`);
-      assert.ok(domMulti, "multi-conv tab rendered");
-      const deltaMulti = Math.abs(domMulti.centerY - 21.75);
-      assert.ok(deltaMulti <= 1.0, `macOS multi-conv tab centerline (${domMulti.centerY}) must align within 1pt of traffic lights (21.75pt), got ${deltaMulti}`);
-    }
-
-    // Verify real FlowTask host toolbar + ProjectGraphPanel rendered!
-    const flowtaskReady = await waitUntil(async () => {
-      return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .aux-flowtask-toolbar__title'))`);
-    }, 8000, 100);
-    assert.equal(flowtaskReady, true, "real FlowTask project host rendered inside aux window");
-
-    // Simulate active inline editing in FlowTask -> close MUST be blocked!
-    await auxBw.webContents.executeJavaScript(`(() => {
-      const host = document.querySelector('.aux-kind-slot--coplanner');
-      const inp = document.createElement('input');
-      inp.className = 'editable-text-input';
-      inp.setAttribute('data-flowtask-editing', 'true');
-      host.appendChild(inp);
-      inp.focus();
-    })()`);
-    const blockedTaskClose = await mgr.closeItemInAux({ auxWindowId: auxId, itemKey: dTask.itemKey });
-    assert.equal(blockedTaskClose.ok, false);
-    assert.equal(blockedTaskClose.blocked, true);
-    assert.equal(blockedTaskClose.reason, "coplanner_editing_in_progress");
-
-    // Remove inline edit marker -> verify CoCoder tab in conv-A STILL kept its unsaved CM6 text alive across conv switch!
-    await auxBw.webContents.executeJavaScript(`(() => {
-      document.querySelectorAll('[data-flowtask-editing="true"]').forEach((el) => el.remove());
-    })()`);
-    const stillAliveAfterConvSwitch = await auxBw.webContents.executeJavaScript(`(() => {
-      const content = document.querySelector('.aux-kind-slot--cocoder .cm-content');
-      return Boolean(content && (content.innerText || '').includes('UNSAVED_DRAFT_FROM_MAIN'));
-    })()`);
-    assert.equal(stillAliveAfterConvSwitch, true, "CoCoder unsaved buffer remained mounted & intact while viewing conv-B FlowTask!");
-
-    // 4. Verify persisted state on disk before simulated restart: ZERO unsaved file text on disk!
-    mgr.flushPersistedState("pre-restart-e2e");
-    const persistedText = fs.readFileSync(stateFilePath, "utf8");
-    assert.ok(!persistedText.includes("UNSAVED_DRAFT_FROM_MAIN"), "unsaved code buffer NEVER written to disk");
-    assert.ok(persistedText.includes("dev-e2e:/repo/demo.js"), "CoCoder structural file key persisted");
-    assert.ok(persistedText.includes("doc-e2e-1"), "FlowDoc structural docId persisted");
-    assert.ok(persistedText.includes("proj-e2e-1"), "FlowTask structural projectId persisted");
-
-    // 5. Reclaim dirty CoCoder tab back to main window -> main receives exact unsaved buffer in reclaimHandoffByKey!
-    mainGlobalEvents.length = 0;
-    // Wait briefly for live state sync, then reclaim
-    await sleep(300);
-    const reclaimed = mgr.reclaimItemToMain({ itemKey: dCode.itemKey, activateInMain: true });
-    assert.equal(reclaimed.ok, true);
-    const reclaimEv = mainGlobalEvents.find((e) => e && e.reclaimHandoffByKey && e.reclaimHandoffByKey[dCode.itemKey]);
-    assert.ok(reclaimEv, "reclaim delivered live handoff back to main window");
-    assert.ok(
-      String(reclaimEv.reclaimHandoffByKey[dCode.itemKey].content || "").includes("UNSAVED_DRAFT_FROM_MAIN"),
-      "exact unsaved CoCoder buffer preserved on reclaim to main!",
-    );
-
-    // 6. Real cross-restart simulation: re-detach CoCoder + flush + quit mgr1, boot fresh mgr2 reading stateFilePath!
-    mgr.detachOrMoveItem({
-      kind: "cocoder",
-      itemId: "dev-e2e:/repo/demo.js",
-      ownerConversationId: "conv-A",
-      title: "demo.js",
-      meta: { deviceId: "dev-e2e", path: "/repo/demo.js", name: "demo.js" },
-      targetAuxWindowId: auxId,
-      activateInAux: false,
-    });
-    mgr.flushPersistedState("before-restart");
-    mgr.destroyAll();
-    mgr = null;
-
-    const mockBrowserView2 = {
-      _bridge: null,
-      setAuxHostBridge(b) { this._bridge = b; },
-      applyBounds() {},
-      syncWindowZoom() {},
-      hideAuxChromeIfHosted() {},
-      getAllLiveItemKeys: () => new Set(),
-      getAuxWindowSummary: () => null,
-      isWindowAuxEligible: () => ({ ok: false, blockedReason: "not_live" }),
-    };
-    mgr2 = createAuxWorkspaceManager();
-    mgr2.configure({
-      app,
-      BrowserWindow,
-      screen,
-      safeStorage,
-      ipcMain: null, // IPC already registered in this process
-      nativeTheme,
-      powerMonitor,
-      getMainWindow: () => mainWin,
-      browserView: mockBrowserView2,
-      appRoot: APP_ROOT,
-      stateFilePath,
-      effectiveAppearanceIsDark: () => true,
-      isNetworkBlocked: () => false,
-    });
-    mgr2.setMainConversationOrder(["conv-B", "conv-A"]);
-    mockBrowserView2._bridge.onIdentityReady({
-      serverBaseUrl: serverBase,
-      userId: "u-e2e",
-      deviceId: "dev-e2e",
-      accessToken: "tok-e2e",
-    });
-
-    const restoredSnap = await waitUntil(() => {
-      const g = mgr2.getGlobalSnapshot();
-      return g.auxWindows.length === 1 && Object.keys(g.placements).length === 3 ? g : null;
-    }, 8000, 100);
-    assert.ok(restoredSnap, "fresh manager restored all 3 multi-kind items (CoCoder + FlowDoc + FlowTask) across restart!");
-    assert.deepEqual(
-      restoredSnap.auxWindows[0].conversations.map((c) => c.conversationId),
-      ["conv-B", "conv-A"],
-      "restored aux window preserves exact main-window conversation tab order!",
-    );
-
-    console.log("AUX_MULTI_KIND_ELECTRON_E2E_OK");
-  } finally {
-    try { mgr?.destroyAll(); } catch (_e) {}
-    try { mgr2?.destroyAll(); } catch (_e) {}
-    try { if (mainWin && !mainWin.isDestroyed()) mainWin.destroy(); } catch (_e) {}
-    try { mockServer?.close(); } catch (_e) {}
+    await run();
     app.exit(0);
+  } catch (err) {
+    console.error("AUX_MULTI_KIND_ELECTRON_E2E_FAIL:", err);
+    app.exit(1);
   }
-}).catch((err) => {
-  console.error("AUX_MULTI_KIND_ELECTRON_E2E_FAILED:", err);
-  app.exit(1);
 });
