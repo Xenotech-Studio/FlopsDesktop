@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const REQUIRED_MACOS_NATIVE_ABI_VERSION = 2;
+const REQUIRED_MACOS_NATIVE_ABI_VERSION = 3;
 
 function resolveMacosAddonPath({ appRoot = path.resolve(__dirname, ".."), arch = process.arch, fsImpl = fs } = {}) {
   const candidates = [
@@ -105,13 +105,21 @@ function createMacosComputerUseBackend(deps = {}) {
     return Boolean(
       addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
       typeof loaded.addon.startMonitor === "function" &&
-      typeof loaded.addon.setEventCallback === "function",
+      typeof loaded.addon.setEventCallback === "function" &&
+      typeof loaded.addon.getStatusAsync === "function" &&
+      typeof loaded.addon.getProcessIdentity === "function",
     );
   }
 
   function buildPermissionsFromNativeStatus(loaded, nativeStatus, statusError) {
-    let accessibilityGranted = Boolean(nativeStatus?.accessibilityGranted);
-    if (!nativeStatus && typeof systemPreferences?.isTrustedAccessibilityClient === "function") {
+    const statusFailed = Boolean(nativeStatus && nativeStatus.ok === false);
+    const effectiveStatusError = statusError || (statusFailed
+      ? String(nativeStatus.error || nativeStatus.errorCode || "Native macOS status probe returned ok=false.")
+      : null);
+    const validNativeStatus = nativeStatus && !statusFailed ? nativeStatus : null;
+
+    let accessibilityGranted = Boolean(validNativeStatus?.accessibilityGranted);
+    if (!validNativeStatus && !effectiveStatusError && typeof systemPreferences?.isTrustedAccessibilityClient === "function") {
       try {
         accessibilityGranted = Boolean(systemPreferences.isTrustedAccessibilityClient(false));
       } catch (_e) {
@@ -120,10 +128,13 @@ function createMacosComputerUseBackend(deps = {}) {
     }
 
     let screenStatus = "unknown";
-    let screenRecordingGranted = Boolean(nativeStatus?.screenRecordingGranted);
+    let screenRecordingGranted = Boolean(validNativeStatus?.screenRecordingGranted);
     // Avoid a redundant synchronous main-thread TCC XPC call via systemPreferences.getMediaAccessStatus("screen")
     // when the native addon already queried CGPreflightScreenCaptureAccess() (same kTCCServiceScreenCapture gate).
-    if (nativeStatus && typeof nativeStatus.screenRecordingGranted === "boolean") {
+    if (effectiveStatusError) {
+      screenRecordingGranted = false;
+      screenStatus = "error";
+    } else if (validNativeStatus && typeof validNativeStatus.screenRecordingGranted === "boolean") {
       screenStatus = screenRecordingGranted ? "granted" : "denied";
     } else if (typeof systemPreferences?.getMediaAccessStatus === "function") {
       try {
@@ -140,44 +151,47 @@ function createMacosComputerUseBackend(deps = {}) {
       screenStatus = screenRecordingGranted ? "granted" : "not-granted";
     }
 
-    // Strict fail-closed ABI check: reject outdated synchronous binaries (including v1 / pre-ABI-v2 addons
-    // that have startMonitor but lack async N-API, setEventCallback TSFN, or abiVersion >= 2).
+    // Strict fail-closed ABI check: reject outdated binaries (including v1/v2 addons lacking async
+    // getStatusAsync / getProcessIdentity so old binaries NEVER silently fall back to main-thread sync TCC).
     const addonAbiVersion = loaded.ok
       ? (Number.isFinite(Number(loaded.addon.abiVersion))
           ? Number(loaded.addon.abiVersion)
-          : (Number.isFinite(Number(nativeStatus?.abiVersion)) ? Number(nativeStatus.abiVersion) : 0))
+          : (Number.isFinite(Number(validNativeStatus?.abiVersion)) ? Number(validNativeStatus.abiVersion) : 0))
       : 0;
     const hasRequiredAbi = Boolean(
       loaded.ok &&
       addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
       typeof loaded.addon.startMonitor === "function" &&
-      typeof loaded.addon.setEventCallback === "function",
+      typeof loaded.addon.setEventCallback === "function" &&
+      typeof loaded.addon.getStatusAsync === "function" &&
+      typeof loaded.addon.getProcessIdentity === "function",
     );
     const abiError = loaded.ok && !hasRequiredAbi
-      ? `Loaded macOS computer_use.node ABI version (${addonAbiVersion}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION} with async N-API & TSFN); rebuild with 'node scripts/build-computer-use.cjs'.`
+      ? `Loaded macOS computer_use.node ABI version (${addonAbiVersion}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION} with async getStatusAsync & getProcessIdentity); rebuild with 'node scripts/build-computer-use.cjs'.`
       : null;
     const listenerHealthy = Boolean(
       loaded.ok &&
       hasRequiredAbi &&
-      nativeStatus &&
-      nativeStatus.listenerHealthy === true &&
-      !nativeStatus.faultListenerLost,
+      validNativeStatus &&
+      !effectiveStatusError &&
+      validNativeStatus.listenerHealthy === true &&
+      !validNativeStatus.faultListenerLost,
     );
     const faultListenerLost = Boolean(
       !loaded.ok ||
       !hasRequiredAbi ||
-      !nativeStatus ||
-      statusError ||
-      nativeStatus.faultListenerLost,
+      !validNativeStatus ||
+      effectiveStatusError ||
+      validNativeStatus.faultListenerLost,
     );
-    const secureInputActive = Boolean(nativeStatus?.secureInputActive);
-    const sessionLocked = Boolean(nativeStatus?.sessionLocked);
+    const secureInputActive = Boolean(validNativeStatus?.secureInputActive);
+    const sessionLocked = Boolean(validNativeStatus?.sessionLocked);
 
     return {
       nativeAvailable: loaded.ok,
       nativeAbiVersion: addonAbiVersion,
       abiMismatch: Boolean(loaded.ok && !hasRequiredAbi),
-      nativeError: loaded.ok ? (abiError || statusError) : loaded.error,
+      nativeError: loaded.ok ? (abiError || effectiveStatusError) : loaded.error,
       accessibility: {
         granted: accessibilityGranted,
         status: accessibilityGranted ? "granted" : "not-granted",
@@ -186,32 +200,32 @@ function createMacosComputerUseBackend(deps = {}) {
         granted: screenRecordingGranted,
         status: screenStatus,
       },
-      listenAccessGranted: typeof nativeStatus?.listenAccessGranted === "boolean"
-        ? nativeStatus.listenAccessGranted
+      listenAccessGranted: typeof validNativeStatus?.listenAccessGranted === "boolean"
+        ? validNativeStatus.listenAccessGranted
         : false,
-      monitorRunning: Boolean(nativeStatus?.monitorRunning),
+      monitorRunning: Boolean(validNativeStatus?.monitorRunning),
       listenerHealthy,
       faultListenerLost,
       secureInputActive,
       sessionLocked,
-      controlEpoch: Number.isFinite(Number(nativeStatus?.controlEpoch)) ? Number(nativeStatus.controlEpoch) : 1,
-      cooldownRemainingMs: Number.isFinite(Number(nativeStatus?.cooldownRemainingMs))
-        ? Math.max(0, Number(nativeStatus.cooldownRemainingMs))
+      controlEpoch: Number.isFinite(Number(validNativeStatus?.controlEpoch)) ? Number(validNativeStatus.controlEpoch) : 1,
+      cooldownRemainingMs: Number.isFinite(Number(validNativeStatus?.cooldownRemainingMs))
+        ? Math.max(0, Number(validNativeStatus.cooldownRemainingMs))
         : 0,
-      lastPreemptAtMs: Number.isFinite(Number(nativeStatus?.lastPreemptAtMs))
-        ? Number(nativeStatus.lastPreemptAtMs)
+      lastPreemptAtMs: Number.isFinite(Number(validNativeStatus?.lastPreemptAtMs))
+        ? Number(validNativeStatus.lastPreemptAtMs)
         : 0,
-      lastPreemptKind: typeof nativeStatus?.lastPreemptKind === "string" ? nativeStatus.lastPreemptKind : "none",
-      mouseOwnEchoCount: Number.isFinite(Number(nativeStatus?.mouseOwnEchoCount)) ? Number(nativeStatus.mouseOwnEchoCount) : 0,
-      keyOwnEchoCount: Number.isFinite(Number(nativeStatus?.keyOwnEchoCount)) ? Number(nativeStatus.keyOwnEchoCount) : 0,
-      ownEchoCount: Number.isFinite(Number(nativeStatus?.ownEchoCount)) ? Number(nativeStatus.ownEchoCount) : 0,
-      foregroundWindow: nativeStatus?.foregroundWindow || null,
-      responsibleIdentity: nativeStatus
+      lastPreemptKind: typeof validNativeStatus?.lastPreemptKind === "string" ? validNativeStatus.lastPreemptKind : "none",
+      mouseOwnEchoCount: Number.isFinite(Number(validNativeStatus?.mouseOwnEchoCount)) ? Number(validNativeStatus.mouseOwnEchoCount) : 0,
+      keyOwnEchoCount: Number.isFinite(Number(validNativeStatus?.keyOwnEchoCount)) ? Number(validNativeStatus.keyOwnEchoCount) : 0,
+      ownEchoCount: Number.isFinite(Number(validNativeStatus?.ownEchoCount)) ? Number(validNativeStatus.ownEchoCount) : 0,
+      foregroundWindow: validNativeStatus?.foregroundWindow || null,
+      responsibleIdentity: validNativeStatus
         ? {
-            pid: nativeStatus.pid,
-            processPath: nativeStatus.processPath || "",
-            responsiblePid: nativeStatus.responsiblePid,
-            responsiblePath: nativeStatus.responsiblePath || "",
+            pid: validNativeStatus.pid,
+            processPath: validNativeStatus.processPath || "",
+            responsiblePid: validNativeStatus.responsiblePid,
+            responsiblePath: validNativeStatus.responsiblePath || "",
           }
         : {
             pid: process.pid,
@@ -219,8 +233,8 @@ function createMacosComputerUseBackend(deps = {}) {
             responsiblePid: null,
             responsiblePath: "",
           },
-      cursor: nativeStatus && Number.isFinite(nativeStatus.cursorX) && Number.isFinite(nativeStatus.cursorY)
-        ? { x: nativeStatus.cursorX, y: nativeStatus.cursorY }
+      cursor: validNativeStatus && Number.isFinite(validNativeStatus.cursorX) && Number.isFinite(validNativeStatus.cursorY)
+        ? { x: validNativeStatus.cursorX, y: validNativeStatus.cursorY }
         : null,
     };
   }
@@ -243,17 +257,26 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   // Non-blocking live permission/session/security status probe off CrBrowserMain.
-  // Uses single-flight in-flight coalescing ONLY (never caches settled permission results across calls).
+  // Background callers may coalesce in-flight probes (coalesce: true, zero settled cache).
+  // Action/capture prechecks pass coalesce: false so they ALWAYS start a fresh live OS probe.
   function readPermissionsAsync(options = {}) {
     const loaded = ensureAddon();
     const includeForegroundWindow = Boolean(options?.includeForegroundWindow);
     const includeCursor = options?.includeCursor !== false;
-    if (!loaded.ok || typeof loaded.addon.getStatusAsync !== "function") {
-      return Promise.resolve(readPermissionsReadOnly({ includeForegroundWindow, includeCursor }));
+    const coalesce = options?.coalesce !== false;
+    if (!loaded.ok) {
+      return Promise.resolve(buildPermissionsFromNativeStatus(loaded, null, loaded.error));
+    }
+    if (!hasStaticRequiredAbi(loaded) || typeof loaded.addon.getStatusAsync !== "function") {
+      // Fail closed immediately on outdated ABI (< v3 or missing getStatusAsync) WITHOUT silently
+      // falling back to blocking main-thread sync getStatus().
+      return Promise.resolve(buildPermissionsFromNativeStatus(loaded, null, null));
     }
     const key = `${includeForegroundWindow ? 1 : 0}:${includeCursor ? 1 : 0}`;
-    const existing = inFlightStatusByKey.get(key);
-    if (existing) return existing;
+    if (coalesce) {
+      const existing = inFlightStatusByKey.get(key);
+      if (existing) return existing;
+    }
     const pending = Promise.resolve()
       .then(() => loaded.addon.getStatusAsync({ includeForegroundWindow, includeCursor }))
       .then(
@@ -261,11 +284,13 @@ function createMacosComputerUseBackend(deps = {}) {
         (err) => buildPermissionsFromNativeStatus(loaded, null, err?.message || String(err)),
       )
       .finally(() => {
-        if (inFlightStatusByKey.get(key) === pending) {
+        if (coalesce && inFlightStatusByKey.get(key) === pending) {
           inFlightStatusByKey.delete(key);
         }
       });
-    inFlightStatusByKey.set(key, pending);
+    if (coalesce) {
+      inFlightStatusByKey.set(key, pending);
+    }
     return pending;
   }
 
@@ -290,15 +315,17 @@ function createMacosComputerUseBackend(deps = {}) {
     if (
       loadedAbi < REQUIRED_MACOS_NATIVE_ABI_VERSION ||
       typeof loaded.addon.startMonitor !== "function" ||
-      typeof loaded.addon.setEventCallback !== "function"
+      typeof loaded.addon.setEventCallback !== "function" ||
+      typeof loaded.addon.getStatusAsync !== "function" ||
+      typeof loaded.addon.getProcessIdentity !== "function"
     ) {
-      // Strict fail-closed: outdated synchronous addon cannot protect physical user control or non-blocking cancel
+      // Strict fail-closed: outdated addon cannot guarantee non-blocking status or user-takeover protection
       return Promise.resolve({
         ok: false,
         listenerHealthy: false,
         faultListenerLost: true,
         errorCode: "native_abi_mismatch",
-        error: `Loaded macOS computer_use.node ABI (${loadedAbi}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION}); rebuild native addon (fail-closed).`,
+        error: `Loaded macOS computer_use.node ABI (${loadedAbi}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION} with async getStatusAsync & getProcessIdentity); rebuild native addon (fail-closed).`,
       });
     }
     const explicitReset = Boolean(options && options.explicitReset === true);
@@ -454,7 +481,7 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   async function captureDisplay(display) {
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (!perms.screenRecording.granted) {
       return {
         ok: false,
@@ -553,7 +580,14 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  function requireInputReady() {
+  async function requireInputReadyAsync() {
+    if (destroyed) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+      };
+    }
     if (activeCheckboxToken !== null || activeScopedOps.size > 0) {
       return {
         ok: false,
@@ -563,7 +597,21 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = readPermissionsReadOnly({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
+    if (destroyed) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+      };
+    }
+    if (activeCheckboxToken !== null || activeScopedOps.size > 0) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous macOS AX direct UI operation has not yet settled; refusing concurrent desktop input.",
+      };
+    }
     if (perms.abiMismatch) {
       return {
         ok: false,
@@ -597,14 +645,14 @@ function createMacosComputerUseBackend(deps = {}) {
     return { ok: true, addon: loaded.addon };
   }
 
-  function moveMouse(point) {
-    const ready = requireInputReady();
+  async function moveMouse(point) {
+    const ready = await requireInputReadyAsync();
     if (!ready.ok) return ready;
     return ready.addon.moveMouse(point.globalLogicalX, point.globalLogicalY);
   }
 
-  function clickMouse(point, { buttonIndex, clickCount, modifierMask, restoreCursor = false }) {
-    const ready = requireInputReady();
+  async function clickMouse(point, { buttonIndex, clickCount, modifierMask, restoreCursor = false }) {
+    const ready = await requireInputReadyAsync();
     if (!ready.ok) return ready;
     return ready.addon.clickMouse(
       point.globalLogicalX,
@@ -616,8 +664,8 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask, restoreCursor = false }) {
-    const ready = requireInputReady();
+  async function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask, restoreCursor = false }) {
+    const ready = await requireInputReadyAsync();
     if (!ready.ok) return ready;
     if (typeof ready.addon.dragMouse !== "function") {
       return {
@@ -638,8 +686,8 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  function scrollMouse(point, { deltaX, deltaY, restoreCursor = false }) {
-    const ready = requireInputReady();
+  async function scrollMouse(point, { deltaX, deltaY, restoreCursor = false }) {
+    const ready = await requireInputReadyAsync();
     if (!ready.ok) return ready;
     return ready.addon.scrollMouse(
       point.globalLogicalX,
@@ -650,21 +698,21 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  function typeText(text) {
-    const ready = requireInputReady();
+  async function typeText(text) {
+    const ready = await requireInputReadyAsync();
     if (!ready.ok) return ready;
     return ready.addon.typeText(text);
   }
 
-  function pressKey({ keyCode, modifierMask }) {
-    const ready = requireInputReady();
+  async function pressKey({ keyCode, modifierMask }) {
+    const ready = await requireInputReadyAsync();
     if (!ready.ok) return ready;
     return ready.addon.pressKey(keyCode, modifierMask);
   }
 
-  function setCheckboxState(payload = {}) {
+  async function setCheckboxState(payload = {}) {
     if (destroyed) {
-      return Promise.resolve({
+      return {
         ok: false,
         errorCode: "cancelled",
         error: "macOS Computer Use backend has been destroyed.",
@@ -672,10 +720,10 @@ function createMacosComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
-      });
+      };
     }
     if (typeof payload.shouldAbort === "function" && payload.shouldAbort()) {
-      return Promise.resolve({
+      return {
         ok: false,
         errorCode: "cancelled",
         error: "macOS AX setCheckboxState aborted before dispatch.",
@@ -683,10 +731,10 @@ function createMacosComputerUseBackend(deps = {}) {
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
-      });
+      };
     }
     if (activeCheckboxToken !== null) {
-      return Promise.resolve({
+      return {
         ok: false,
         errorCode: "control_busy",
         error: "Previous macOS AX setCheckboxState native call has not yet settled; refusing overlapping execution.",
@@ -704,7 +752,7 @@ function createMacosComputerUseBackend(deps = {}) {
           controlEpochDelta: null,
           netCursorDisplacement: null,
         },
-      });
+      };
     }
     const makeInvalidObs = (reason) => ({
       version: 1,
@@ -723,19 +771,43 @@ function createMacosComputerUseBackend(deps = {}) {
       if (code === "operation_timeout") return "timeout";
       return "window_incomplete";
     };
-    const ready = requireInputReady();
+    const ready = await requireInputReadyAsync();
+    if (destroyed || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS AX setCheckboxState aborted before dispatch.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("cancelled"),
+      };
+    }
+    if (activeCheckboxToken !== null) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous macOS AX setCheckboxState native call has not yet settled; refusing overlapping execution.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      };
+    }
     if (!ready.ok) {
-      return Promise.resolve({
+      return {
         ...ready,
         dispatched: false,
         sideEffectPossible: false,
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
         pointerObservation: makeInvalidObs(mapReadyReason(ready.errorCode)),
-      });
+      };
     }
     if (typeof ready.addon.setCheckboxState !== "function") {
-      return Promise.resolve({
+      return {
         ok: false,
         errorCode: "unsupported_operation",
         error: "Loaded macOS computer_use.node does not support setCheckboxState; rebuild native addon.",
@@ -744,7 +816,7 @@ function createMacosComputerUseBackend(deps = {}) {
         retrySafe: true,
         outcomeState: "rejected_before_dispatch",
         pointerObservation: makeInvalidObs("legacy_backend_missing_evidence"),
-      });
+      };
     }
     const timeoutMs = Math.max(200, Math.min(5000, Math.round(Number(payload.timeoutMs) || 2500)));
     const nativeArgs = {
@@ -942,7 +1014,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
   }
 
-  function setScopedCheckboxState(payload = {}) {
+  async function setScopedCheckboxState(payload = {}) {
     const makeInvalidObs = (reason) => ({
       version: 1,
       observationValid: false,
@@ -1026,7 +1098,43 @@ function createMacosComputerUseBackend(deps = {}) {
         pointerObservation: makeInvalidObs("legacy_backend_missing_evidence"),
       });
     }
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
+    if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS AX setScopedCheckboxState aborted before dispatch.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("cancelled"),
+      };
+    }
+    if (activeCheckboxToken !== null) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "Exclusive macOS AX direct UI call is active; refusing overlap.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      };
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: "Previous macOS AX scoped operation on this target window has not yet settled.",
+        dispatched: false,
+        sideEffectPossible: false,
+        retrySafe: true,
+        outcomeState: "rejected_before_dispatch",
+        pointerObservation: makeInvalidObs("window_incomplete"),
+      };
+    }
     if (
       perms.abiMismatch ||
       typeof loaded.addon.setScopedCheckboxState !== "function" ||
@@ -1273,7 +1381,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed) {
       return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
     }
@@ -1359,7 +1467,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed) {
       return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
     }
@@ -1432,7 +1540,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed) {
       return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
     }
@@ -1564,7 +1672,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
       return preErr("cancelled", "macOS AX performScopedAxAction aborted before dispatch.", "cancelled");
     }
@@ -1771,7 +1879,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
       return preErr("cancelled", "macOS performScopedWindowCoordAction aborted before dispatch.", "cancelled");
     }
@@ -1992,7 +2100,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
       return preErr("cancelled", "macOS performScopedWindowKeyboardAction aborted before dispatch.", "cancelled");
     }

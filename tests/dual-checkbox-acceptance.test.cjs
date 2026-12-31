@@ -1154,17 +1154,22 @@ test("Audit 36 #1 & #2 source & macOS adapter contracts: DualAppKitTargetMain in
   // 4. macOS JS adapter clock capability gate (Audit 37 #3): missing readMonotonicUptimeRawNs MUST fail supportsConcurrentDirectUi & setScopedCheckboxState!
   const macWithClock = createMacosComputerUseBackend({
     systemPreferences: { isTrustedAccessibilityClient: () => true },
-    loadAddon: () => ({
-      abiVersion: 2,
-      setEventCallback: () => ({ ok: true }),
-      startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-      stopMonitor: async () => ({ ok: true }),
-      getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true }),
-      setScopedCheckboxState: async () => ({ ok: true, dispatched: true }),
-      cancelScopedDirectUi: () => ({ ok: true }),
-      drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, signals: [] }),
-      readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "10000000000000009999" }),
-    }),
+    loadAddon: () => {
+      const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true });
+      return {
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
+        setScopedCheckboxState: async () => ({ ok: true, dispatched: true }),
+        cancelScopedDirectUi: () => ({ ok: true }),
+        drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, signals: [] }),
+        readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "10000000000000009999" }),
+      };
+    },
   });
   try {
     assert.equal(macWithClock.supportsConcurrentDirectUi(), true);
@@ -1178,17 +1183,22 @@ test("Audit 36 #1 & #2 source & macOS adapter contracts: DualAppKitTargetMain in
 
   const macWithoutClock = createMacosComputerUseBackend({
     systemPreferences: { isTrustedAccessibilityClient: () => true },
-    loadAddon: () => ({
-      abiVersion: 2,
-      setEventCallback: () => ({ ok: true }),
-      startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-      stopMonitor: async () => ({ ok: true }),
-      getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true }),
-      setScopedCheckboxState: async () => ({ ok: true, dispatched: true }),
-      cancelScopedDirectUi: () => ({ ok: true }),
-      drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, signals: [] }),
-      // Deliberately missing readMonotonicUptimeRawNs!
-    }),
+    loadAddon: () => {
+      const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true });
+      return {
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
+        setScopedCheckboxState: async () => ({ ok: true, dispatched: true }),
+        cancelScopedDirectUi: () => ({ ok: true }),
+        drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, signals: [] }),
+        // Deliberately missing readMonotonicUptimeRawNs!
+      };
+    },
   });
   try {
     assert.equal(macWithoutClock.supportsConcurrentDirectUi(), false, "macOS addon lacking readMonotonicUptimeRawNs MUST fail concurrent capability gate");

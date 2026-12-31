@@ -777,15 +777,20 @@ test("macOS & Windows JS adapters: real concurrent multi-window dispatch, per-op
   {
     const legacyMac = createMacosComputerUseBackend({
       systemPreferences: { isTrustedAccessibilityClient: () => true },
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false }),
-        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-        stopMonitor: async () => ({ ok: true }),
-        cancelActive: () => ({ ok: true, releasedInputs: [] }),
-        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
-      }),
+      loadAddon: () => {
+        const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+          cancelActive: () => ({ ok: true, releasedInputs: [] }),
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+        };
+      },
     });
     try {
       assert.equal(legacyMac.supportsConcurrentDirectUi(), false);
@@ -807,29 +812,34 @@ test("macOS & Windows JS adapters: real concurrent multi-window dispatch, per-op
     let maxInFlight = 0;
     const mac = createMacosComputerUseBackend({
       systemPreferences: { isTrustedAccessibilityClient: () => true },
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false }),
-        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-        stopMonitor: async () => ({ ok: true }),
-        cancelActive: () => ({ ok: true, releasedInputs: [] }),
-        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
-        readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000" }),
-        setScopedTakeoverWatch: () => ({ ok: true, watchActive: true, monitorGen: 1, latestSeq: 0 }),
-        drainTakeoverSignals: (afterSeq = 0, expectedGen = 0) => ({
-          ok: true, monitorGen: 1, nextSeq: afterSeq, latestSeq: afterSeq,
-          overflowed: false, monitorGenMismatch: expectedGen > 0 && expectedGen !== 1, signals: [],
-        }),
-        cancelScopedDirectUi: (opId) => {
-          cancelledOps.push(opId);
-          return { ok: true, matched: resolvers.has(opId) };
-        },
-        setScopedCheckboxState: (args) => new Promise((resolve) => {
-          resolvers.set(args.operationId, resolve);
-          if (resolvers.size > maxInFlight) maxInFlight = resolvers.size;
-        }),
-      }),
+      loadAddon: () => {
+        const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+          cancelActive: () => ({ ok: true, releasedInputs: [] }),
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+          readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000" }),
+          setScopedTakeoverWatch: () => ({ ok: true, watchActive: true, monitorGen: 1, latestSeq: 0 }),
+          drainTakeoverSignals: (afterSeq = 0, expectedGen = 0) => ({
+            ok: true, monitorGen: 1, nextSeq: afterSeq, latestSeq: afterSeq,
+            overflowed: false, monitorGenMismatch: expectedGen > 0 && expectedGen !== 1, signals: [],
+          }),
+          cancelScopedDirectUi: (opId) => {
+            cancelledOps.push(opId);
+            return { ok: true, matched: resolvers.has(opId) };
+          },
+          setScopedCheckboxState: (args) => new Promise((resolve) => {
+            resolvers.set(args.operationId, resolve);
+            if (resolvers.size > maxInFlight) maxInFlight = resolvers.size;
+          }),
+        };
+      },
     });
     try {
       assert.equal(mac.supportsConcurrentDirectUi(), true);
@@ -1241,20 +1251,25 @@ test("Round-62 Blocker 4 & Audit #1/#3/#4: early cancel before registration, Win
     let nativeCalls = 0;
     const mac = createMacosComputerUseBackend({
       systemPreferences: { isTrustedAccessibilityClient: () => true },
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false }),
-        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-        stopMonitor: async () => ({ ok: true }),
-        cancelActive: () => ({ ok: true, releasedInputs: [] }),
-        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
-        readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000" }),
-        setScopedTakeoverWatch: () => ({ ok: true, watchActive: true, monitorGen: 1, latestSeq: 0 }),
-        drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, overflowed: false, monitorGenMismatch: false, signals: [] }),
-        cancelScopedDirectUi: () => ({ ok: true, matched: false }),
-        setScopedCheckboxState: () => { nativeCalls += 1; return Promise.resolve({ ok: true, dispatched: true, actualChecked: true }); },
-      }),
+      loadAddon: () => {
+        const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+          cancelActive: () => ({ ok: true, releasedInputs: [] }),
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+          readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1000000" }),
+          setScopedTakeoverWatch: () => ({ ok: true, watchActive: true, monitorGen: 1, latestSeq: 0 }),
+          drainTakeoverSignals: () => ({ ok: true, monitorGen: 1, nextSeq: 0, latestSeq: 0, overflowed: false, monitorGenMismatch: false, signals: [] }),
+          cancelScopedDirectUi: () => ({ ok: true, matched: false }),
+          setScopedCheckboxState: () => { nativeCalls += 1; return Promise.resolve({ ok: true, dispatched: true, actualChecked: true }); },
+        };
+      },
     });
     try {
       mac.cancelScopedDirectUi("early-op-mac", "pre_cancel");
@@ -1732,18 +1747,23 @@ test("Audit-33 full-chain behavioral regressions: click/scroll A->move C, key/mo
   {
     const oldMac = createMacosComputerUseBackend({
       systemPreferences: { isTrustedAccessibilityClient: () => true },
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false }),
-        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-        stopMonitor: async () => ({ ok: true }),
-        cancelActive: () => ({ ok: true, releasedInputs: [] }),
-        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
-        setScopedCheckboxState: async () => ({ ok: true, dispatched: true }),
-        cancelScopedDirectUi: () => ({ ok: true }),
-        // Deliberately missing drainTakeoverSignals!
-      }),
+      loadAddon: () => {
+        const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true, faultListenerLost: false });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+          cancelActive: () => ({ ok: true, releasedInputs: [] }),
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+          setScopedCheckboxState: async () => ({ ok: true, dispatched: true }),
+          cancelScopedDirectUi: () => ({ ok: true }),
+          // Deliberately missing drainTakeoverSignals!
+        };
+      },
     });
     try {
       assert.equal(oldMac.supportsConcurrentDirectUi(), false);

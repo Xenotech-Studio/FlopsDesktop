@@ -36,7 +36,7 @@
 
 namespace {
 
-constexpr int32_t kNativeAbiVersion = 2;
+constexpr int32_t kNativeAbiVersion = 3;
 
 constexpr uint32_t kModShift = 1u << 0;
 constexpr uint32_t kModCtrl = 1u << 1;
@@ -612,6 +612,15 @@ SessionState QuerySessionState() {
   }
   CFRelease(dict);
   return state;
+}
+
+// Carbon/HIToolbox CarbonEventsCore.h annotates IsSecureEventInputEnabled() as "Not thread safe".
+// Serialize all in-process calls across main thread and worker threads through a single mutex.
+std::mutex gSecureInputQueryMutex;
+
+bool QuerySecureEventInputEnabled() {
+  std::lock_guard<std::mutex> lk(gSecureInputQueryMutex);
+  return IsSecureEventInputEnabled();
 }
 
 struct ForegroundWindowInfo {
@@ -1627,7 +1636,7 @@ EchoStatus VerifyOwnEcho(bool isKeyboard, uint64_t echoBefore, uint64_t myEpoch)
   if (IsInjectionAborted(myEpoch)) return EchoStatus::Aborted;
   const SessionState sess = QuerySessionState();
   if (!sess.onConsole || sess.screenLocked) return EchoStatus::SessionLocked;
-  if (isKeyboard && IsSecureEventInputEnabled()) return EchoStatus::SecureInputActive;
+  if (isKeyboard && QuerySecureEventInputEnabled()) return EchoStatus::SecureInputActive;
 
   TriggerListenerFault();
   FlushPendingNotifications();
@@ -1790,7 +1799,7 @@ bool PreflightWorker(WorkerResult* outErr, uint64_t expectedCancelSeq, bool skip
     return false;
   }
 
-  if (IsSecureEventInputEnabled()) {
+  if (QuerySecureEventInputEnabled()) {
     *outErr = MakeWorkerError(
         "secure_input_active",
         "macOS Secure Event Input is active (e.g. password field or authentication prompt); input injection blocked.");
@@ -2526,7 +2535,7 @@ StatusSnapshotData CollectStatusSnapshot(
   data.identity = QueryProcessIdentity();
   data.accessibilityGranted = AXIsProcessTrusted();
   data.screenRecordingGranted = CGPreflightScreenCaptureAccess();
-  data.secureInputActive = IsSecureEventInputEnabled();
+  data.secureInputActive = QuerySecureEventInputEnabled();
   const SessionState sess = QuerySessionState();
   data.sessionLocked = sess.screenLocked || !sess.onConsole;
   data.onConsole = sess.onConsole;
@@ -3425,7 +3434,7 @@ napi_value DragMouse(napi_env env, napi_callback_info info) {
               err.releasedInputs = std::move(released);
               return err;
             }
-            if (IsSecureEventInputEnabled()) {
+            if (QuerySecureEventInputEnabled()) {
               if (source) CFRelease(source);
               auto released = EmergencyReleaseLedgerLocked();
               WorkerResult err = MakeWorkerError("secure_input_active", "macOS Secure Event Input became active during drag; halted and released.");
@@ -3692,7 +3701,7 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
             aborted = true;
             return false;
           }
-          if (IsSecureEventInputEnabled()) {
+          if (QuerySecureEventInputEnabled()) {
             secureInputMidType = true;
             aborted = true;
             return false;
@@ -3806,7 +3815,7 @@ napi_value TypeText(napi_env env, napi_callback_info info) {
             err.releasedInputs = std::move(released);
             return err;
           }
-          if (secureInputMidType || IsSecureEventInputEnabled()) {
+          if (secureInputMidType || QuerySecureEventInputEnabled()) {
             WorkerResult err = MakeWorkerError("secure_input_active", "macOS Secure Event Input became active during typing; halted.");
             err.releasedInputs = std::move(released);
             return err;
@@ -4677,7 +4686,7 @@ WorkerResult RunAxCheckboxWorkerCore(const AxCheckboxOpArgs& op, uint64_t expect
           expectedChecked,
           targetChecked);
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       return MakeCheckboxPreDispatchError(
           "secure_input_active",
           "macOS Secure Event Input is active.",
@@ -4822,7 +4831,7 @@ WorkerResult RunAxCheckboxWorkerCore(const AxCheckboxOpArgs& op, uint64_t expect
           targetChecked);
       return true;
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       *outAbort = MakeCheckboxPreDispatchError(
           "secure_input_active",
           "macOS Secure Event Input became active before checkbox dispatch.",
@@ -7353,7 +7362,7 @@ napi_value InspectWindowAxTreeApi(napi_env env, napi_callback_info info) {
           res.error = "macOS GUI session is locked; cannot inspect AX tree.";
           return res;
         }
-        if (IsSecureEventInputEnabled()) {
+        if (QuerySecureEventInputEnabled()) {
           res.errorCode = "secure_input_active";
           res.error = "macOS Secure Event Input is active; AX inspection blocked.";
           return res;
@@ -7886,7 +7895,7 @@ ScopedAxActionResult RunScopedAxActionWorker(const ScopedAxActionArgs& op) {
   if (!preSess.onConsole || preSess.screenLocked) {
     return MakeScopedActionPreError("session_locked", "macOS GUI session is locked.", op.action);
   }
-  if (IsSecureEventInputEnabled()) {
+  if (QuerySecureEventInputEnabled()) {
     return MakeScopedActionPreError("secure_input_active", "macOS Secure Event Input is active.", op.action);
   }
   if (op.pid == static_cast<int32_t>(getpid())) {
@@ -7952,7 +7961,7 @@ ScopedAxActionResult RunScopedAxActionWorker(const ScopedAxActionArgs& op) {
       *outErr = MakeScopedActionPreError("session_locked", "macOS GUI session became locked before dispatch.", op.action);
       return true;
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       *outErr = MakeScopedActionPreError("secure_input_active", "macOS Secure Event Input became active before dispatch.", op.action);
       return true;
     }
@@ -8938,7 +8947,7 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
   if (!preSess.onConsole || preSess.screenLocked) {
     return MakeScopedCoordPreError("session_locked", "macOS GUI session is locked.", op.action);
   }
-  if (IsSecureEventInputEnabled()) {
+  if (QuerySecureEventInputEnabled()) {
     return MakeScopedCoordPreError("secure_input_active", "macOS Secure Event Input is active.", op.action);
   }
   std::string targetBundleId;
@@ -9010,7 +9019,7 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
       *outErr = MakeScopedCoordPreError("session_locked", "macOS GUI session became locked before dispatch.", op.action);
       return true;
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       *outErr = MakeScopedCoordPreError("secure_input_active", "macOS Secure Event Input became active before dispatch.", op.action);
       return true;
     }
@@ -9162,7 +9171,7 @@ ScopedWindowCoordResult RunScopedWindowCoordActionWorker(const ScopedWindowCoord
       midAbortError = "macOS GUI session became locked during coordinate action.";
       return true;
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       midAbortCode = "secure_input_active";
       midAbortError = "macOS Secure Event Input became active during coordinate action.";
       return true;
@@ -9924,7 +9933,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
   if (!preSess.onConsole || preSess.screenLocked) {
     return MakeScopedKeyboardPreError("session_locked", "macOS GUI session is locked.", op.action);
   }
-  if (IsSecureEventInputEnabled()) {
+  if (QuerySecureEventInputEnabled()) {
     return MakeScopedKeyboardPreError("secure_input_active", "macOS Secure Event Input is active.", op.action);
   }
   std::string targetBundleId;
@@ -9996,7 +10005,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
       *outErr = MakeScopedKeyboardPreError("session_locked", "macOS GUI session became locked before dispatch.", op.action);
       return true;
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       *outErr = MakeScopedKeyboardPreError("secure_input_active", "macOS Secure Event Input became active before dispatch.", op.action);
       return true;
     }
@@ -10168,7 +10177,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
       midAbortError = "macOS GUI session became locked during keyboard action.";
       return true;
     }
-    if (IsSecureEventInputEnabled()) {
+    if (QuerySecureEventInputEnabled()) {
       midAbortCode = "secure_input_active";
       midAbortError = "macOS Secure Event Input became active during keyboard action.";
       return true;
@@ -10223,7 +10232,7 @@ ScopedWindowKeyboardResult RunScopedWindowKeyboardActionWorker(const ScopedWindo
     }
     // After optional pre-click settles, verify target did not focus a password/secure field before typing first key!
     if (item.isFirstKeyEvent && op.hasClickPoint) {
-      if (IsSecureEventInputEnabled()) {
+      if (QuerySecureEventInputEnabled()) {
         abortedMidDispatch = true;
         midAbortCode = "secure_input_active";
         midAbortError = "macOS Secure Event Input became active after focus click; aborting before typing.";

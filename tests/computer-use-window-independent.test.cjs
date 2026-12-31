@@ -838,17 +838,24 @@ test("macOS adapter & native macos.mm source contracts: legacy addon fails close
   // Legacy addon lacking listWindows/captureWindow/inspectWindowAxTree/performScopedAxAction fails closed cleanly
   const legacyBackend = createMacosComputerUseBackend({
     addonPath: "/fake/legacy.node",
-    loadAddon: () => ({
-      abiVersion: 2,
-      getStatus: () => ({
+    loadAddon: () => {
+      const readSt = () => ({
+        ok: true,
+        abiVersion: 3,
         accessibilityGranted: true,
         screenRecordingGranted: true,
         listenerHealthy: true,
         faultListenerLost: false,
-      }),
-      startMonitor: async () => ({ ok: true }),
-      setEventCallback: () => {},
-    }),
+      });
+      return {
+        abiVersion: 3,
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
+        startMonitor: async () => ({ ok: true }),
+        setEventCallback: () => {},
+      };
+    },
     systemPreferences: {
       isTrustedAccessibilityClient: () => true,
       getMediaAccessStatus: () => "granted",
@@ -1290,33 +1297,40 @@ test("bind_window avoids 64-window offscreen truncation while preserving sensiti
   const forwardedCalls = [];
   const macBackend = createMacosComputerUseBackend({
     addonPath: "/fake/modern.node",
-    loadAddon: () => ({
-      abiVersion: 2,
-      getStatus: () => ({
+    loadAddon: () => {
+      const readSt = () => ({
+        ok: true,
+        abiVersion: 3,
         accessibilityGranted: true,
         screenRecordingGranted: true,
         sessionLocked: false,
         secureInputActive: false,
         listenerHealthy: true,
         faultListenerLost: false,
-      }),
-      startMonitor: async () => ({ ok: true }),
-      stopMonitor: async () => ({ ok: true }),
-      getForegroundWindow: () => ({ pid: 9999 }),
-      cancelActive: () => ({ ok: true }),
-      emergencyRelease: () => ({ ok: true }),
-      listWindows: async (opts) => {
-        forwardedCalls.push(opts);
-        return { ok: true, axTrusted: true, screenRecordingGranted: true, exactLookup: true, filteredSensitiveCount: 0, windows: [] };
-      },
-      captureWindow: async () => ({ ok: true }),
-      inspectWindowAxTree: async () => ({ ok: true }),
-      performScopedAxAction: async () => ({ ok: true }),
-      cancelScopedDirectUi: () => ({ ok: true }),
-      drainTakeoverSignals: async () => ({ ok: true, signals: [] }),
-      readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1" }),
-      setEventCallback: () => {},
-    }),
+      });
+      return {
+        abiVersion: 3,
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
+        startMonitor: async () => ({ ok: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getForegroundWindow: () => ({ pid: 9999 }),
+        cancelActive: () => ({ ok: true }),
+        emergencyRelease: () => ({ ok: true }),
+        listWindows: async (opts) => {
+          forwardedCalls.push(opts);
+          return { ok: true, axTrusted: true, screenRecordingGranted: true, exactLookup: true, filteredSensitiveCount: 0, windows: [] };
+        },
+        captureWindow: async () => ({ ok: true }),
+        inspectWindowAxTree: async () => ({ ok: true }),
+        performScopedAxAction: async () => ({ ok: true }),
+        cancelScopedDirectUi: () => ({ ok: true }),
+        drainTakeoverSignals: async () => ({ ok: true, signals: [] }),
+        readMonotonicUptimeRawNs: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "1" }),
+        setEventCallback: () => {},
+      };
+    },
     systemPreferences: {
       isTrustedAccessibilityClient: () => true,
       getMediaAccessStatus: () => "granted",
@@ -3111,23 +3125,26 @@ test("P0 js_watchdog_undrained fix: macOS backend queryWindowsVisibility avoids 
 
   let getStatusCalls = 0;
   let capturedNativeTimeoutMs = null;
+  const readFakeStatus = () => {
+    getStatusCalls += 1;
+    return {
+      ok: true,
+      abiVersion: 3,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      listenerHealthy: true,
+      faultListenerLost: false,
+      sessionLocked: false,
+      secureInputActive: false,
+    };
+  };
   const fakeAddon = {
-    abiVersion: 2,
+    abiVersion: 3,
     setEventCallback: () => {},
     startMonitor: async () => ({ ok: true }),
-    getStatus: () => {
-      getStatusCalls += 1;
-      return {
-        ok: true,
-        abiVersion: 2,
-        accessibilityGranted: true,
-        screenRecordingGranted: true,
-        listenerHealthy: true,
-        faultListenerLost: false,
-        sessionLocked: false,
-        secureInputActive: false,
-      };
-    },
+    getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+    getStatus: readFakeStatus,
+    getStatusAsync: async () => readFakeStatus(),
     queryWindowsVisibility: async ({ targets }) => ({
       ok: true,
       windows: targets.map((t) => ({
@@ -3329,20 +3346,23 @@ test("Self-PID Electron SIGSEGV crash guard: macOS backend & controller refuse i
   let nativeCoordActionCalls = 0;
   let nativeCaptureCalls = 0;
 
+  const readSelfStatus = () => ({
+    ok: true,
+    abiVersion: 3,
+    accessibilityGranted: true,
+    screenRecordingGranted: true,
+    listenerHealthy: true,
+    faultListenerLost: false,
+    sessionLocked: false,
+    secureInputActive: false,
+  });
   const fakeAddon = {
-    abiVersion: 2,
+    abiVersion: 3,
     setEventCallback: () => {},
     startMonitor: async () => ({ ok: true }),
-    getStatus: () => ({
-      ok: true,
-      abiVersion: 2,
-      accessibilityGranted: true,
-      screenRecordingGranted: true,
-      listenerHealthy: true,
-      faultListenerLost: false,
-      sessionLocked: false,
-      secureInputActive: false,
-    }),
+    getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+    getStatus: readSelfStatus,
+    getStatusAsync: async () => readSelfStatus(),
     captureWindow: async (args) => {
       nativeCaptureCalls += 1;
       return {
@@ -3715,20 +3735,23 @@ test("P2 generalized independent window-local coordinate click/double_click/righ
 
 test("window_observe bounded end-to-end termination & cancel when native captureWindow / AX never returns (prevents 299s hang & stuck observing phase)", async () => {
   // 1. macOS backend captureWindow & inspectWindowAxTree JS watchdogs when native addon NEVER settles
+  const readNeverStatus = () => ({
+    ok: true,
+    abiVersion: 3,
+    accessibilityGranted: true,
+    screenRecordingGranted: true,
+    listenerHealthy: true,
+    faultListenerLost: false,
+    sessionLocked: false,
+    secureInputActive: false,
+  });
   const neverResolvingAddon = {
-    abiVersion: 2,
+    abiVersion: 3,
     setEventCallback: () => {},
     startMonitor: async () => ({ ok: true }),
-    getStatus: () => ({
-      ok: true,
-      abiVersion: 2,
-      accessibilityGranted: true,
-      screenRecordingGranted: true,
-      listenerHealthy: true,
-      faultListenerLost: false,
-      sessionLocked: false,
-      secureInputActive: false,
-    }),
+    getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+    getStatus: readNeverStatus,
+    getStatusAsync: async () => readNeverStatus(),
     captureWindow: () => new Promise(() => {}),
     inspectWindowAxTree: () => new Promise(() => {}),
   };
@@ -4191,7 +4214,14 @@ test("Independent bound-window keyboard (type/press_key), screenshot-only resize
   // 8. macOS backend self_process_input_denied gate on performScopedWindowKeyboardAction
   const macBackend = createMacosComputerUseBackend({
     addonPath: "/fake/computer_use.node",
-    loadAddon: () => ({ abiVersion: 2, setEventCallback: () => {}, getStatus: () => ({ ok: true, abiVersion: 2 }) }),
+    loadAddon: () => ({
+      abiVersion: 3,
+      setEventCallback: () => {},
+      startMonitor: async () => ({ ok: true }),
+      getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+      getStatus: () => ({ ok: true, abiVersion: 3 }),
+      getStatusAsync: async () => ({ ok: true, abiVersion: 3 }),
+    }),
   });
   try {
     const selfDenied = await macBackend.performScopedWindowKeyboardAction({
@@ -5442,14 +5472,50 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
   const { createMacosComputerUseBackend } = require("../main/computerUseMacos");
   const { createSessionPointerOverlayManager } = require("../main/computerUsePointers");
 
-  // 1. Native macos.mm source contract: static identity + dedicated async worker status probe
+  // 1. Native macos.mm source contract: ABI v3, static identity, mutex-serialized IsSecureEventInputEnabled, and async worker status probe
   const macosSrc = fs.readFileSync(path.join(__dirname, "..", "native", "computer-use", "macos.mm"), "utf8");
+  assert.match(macosSrc, /constexpr int32_t kNativeAbiVersion = 3;/);
   assert.match(macosSrc, /QueryProcessIdentity\(\)/);
+  assert.match(macosSrc, /QuerySecureEventInputEnabled\(\)/);
+  const macosNoLineComments = macosSrc.replace(/\/\/[^\n]*/g, "");
+  assert.equal((macosNoLineComments.match(/IsSecureEventInputEnabled\s*\(/g) || []).length, 1, "All calls must go through mutex-serialized QuerySecureEventInputEnabled()");
   assert.match(macosSrc, /GetProcessIdentityApi/);
   assert.match(macosSrc, /GetStatusAsyncApi/);
   assert.match(macosSrc, /"getProcessIdentity",\s*nullptr,\s*GetProcessIdentityApi/);
   assert.match(macosSrc, /"getStatusAsync",\s*nullptr,\s*GetStatusAsyncApi/);
   assert.match(macosSrc, /"computer_use_get_status_async"/);
+
+  // 1b. Old ABI v2 binary (lacking getStatusAsync/getProcessIdentity or abiVersion: 2) MUST fail closed — ZERO silent sync fallback!
+  let legacySyncCalls = 0;
+  const oldV2Backend = createMacosComputerUseBackend({
+    loadAddon: () => ({
+      abiVersion: 2,
+      setEventCallback: () => ({ ok: true }),
+      startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+      getStatus: () => {
+        legacySyncCalls += 1;
+        return { ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true };
+      },
+      listWindows: async () => ({ ok: true, windows: [] }),
+      captureWindow: async () => ({ ok: true }),
+      inspectWindowAxTree: async () => ({ ok: true }),
+      performScopedAxAction: async () => ({ ok: true }),
+      cancelScopedDirectUi: () => ({ ok: true }),
+      drainTakeoverSignals: () => ({ ok: true, signals: [] }),
+      readMonotonicUptimeRawNs: () => ({ ok: true, nsString: "1" }),
+    }),
+  });
+  assert.equal(oldV2Backend.supportsWindowDirectUi(), false, "ABI v2 binary must not advertise window direct UI");
+  assert.equal(oldV2Backend.supportsConcurrentDirectUi(), false, "ABI v2 binary must not advertise concurrent direct UI");
+  const oldV2Start = await oldV2Backend.startMonitor({ explicitReset: true });
+  assert.equal(oldV2Start.ok, false);
+  assert.equal(oldV2Start.errorCode, "native_abi_mismatch");
+  const oldV2AsyncSt = await oldV2Backend.getStatusAsync({ includeForegroundWindow: false, includeCursor: false });
+  assert.equal(oldV2AsyncSt.abiMismatch, true);
+  assert.equal(oldV2AsyncSt.faultListenerLost, true);
+  assert.equal(oldV2AsyncSt.listenerHealthy, false);
+  assert.equal(legacySyncCalls, 0, "ABI v2 binary must fail closed without silently falling back to sync getStatus()");
+  oldV2Backend.destroy();
 
   // 2. macOS adapter + controller /health & async action prechecks
   let syncGetStatusCalls = 0;
@@ -5459,18 +5525,22 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
   let scrGranted = true;
   let sessionLocked = false;
   let secureInputActive = false;
+  let forceAsyncOkFalse = false;
   let asyncGate = null;
+  let asyncCallSeq = 0;
+  const pendingAsyncBySeq = new Map();
 
   const mockAddon = {
-    abiVersion: 2,
+    abiVersion: 3,
     setEventCallback: () => ({ ok: true }),
+    getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 4242, responsiblePid: 4242 }),
     startMonitor: async () => ({ ok: true, listenerHealthy: true, faultListenerLost: false }),
     stopMonitor: () => ({ ok: true }),
     getStatus: (opts) => {
       syncGetStatusCalls += 1;
       return {
         ok: true,
-        abiVersion: 2,
+        abiVersion: 3,
         pid: 4242,
         processPath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
         responsiblePid: 4242,
@@ -5488,11 +5558,19 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
       };
     },
     getStatusAsync: async (opts) => {
-      asyncGetStatusCalls.push({ ...(opts || {}) });
-      if (asyncGate) await asyncGate;
+      const mySeq = ++asyncCallSeq;
+      asyncGetStatusCalls.push({ ...(opts || {}), seq: mySeq });
+      if (typeof asyncGate === "function") {
+        await asyncGate(mySeq, opts);
+      } else if (asyncGate) {
+        await asyncGate;
+      }
+      if (forceAsyncOkFalse) {
+        return { ok: false, errorCode: "native_async_schedule_failed", error: "Simulated TSFN schedule failure" };
+      }
       return {
         ok: true,
-        abiVersion: 2,
+        abiVersion: 3,
         pid: 4242,
         processPath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
         responsiblePid: 4242,
@@ -5523,6 +5601,12 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
 
   const backend = createMacosComputerUseBackend({
     loadAddon: () => mockAddon,
+    desktopCapturer: {
+      getSources: async () => [{
+        display_id: "1",
+        thumbnail: { isEmpty: () => false, getSize: () => ({ width: 100, height: 100 }), toPNG: () => Buffer.from("png") },
+      }],
+    },
     systemPreferences: {
       isTrustedAccessibilityClient: () => axGranted,
       getMediaAccessStatus: () => {
@@ -5540,11 +5624,16 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
   assert.equal(mediaAccessCalls, 0);
 
   let enabled = false;
+  const stateBroadcasts = [];
   const ctrl = createComputerUseController({
     platform: "darwin",
     windowDirectUiEnabled: true,
     requireExplicitSharedHardwareMode: true,
     backendOverride: backend,
+    getMainWindow: () => ({
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, send: (ch, payload) => { if (ch === "computer-use:state-changed") stateBroadcasts.push(payload); } },
+    }),
     screen: {
       getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 25, width: 1440, height: 875 }, scaleFactor: 2 }],
       getPrimaryDisplay: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 25, width: 1440, height: 875 }, scaleFactor: 2 }),
@@ -5581,28 +5670,34 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
     assert.equal(syncGetStatusCalls, 0, "Enabled /health must NEVER call sync addon.getStatus on main thread");
     assert.equal(mediaAccessCalls, 0, "Must not duplicate CGPreflightScreenCaptureAccess via systemPreferences.getMediaAccessStatus");
     assert.equal(asyncGetStatusCalls.length, 1);
-    assert.deepEqual(asyncGetStatusCalls[0], { includeForegroundWindow: false, includeCursor: false });
+    assert.equal(asyncGetStatusCalls[0].includeForegroundWindow, false);
+    assert.equal(asyncGetStatusCalls[0].includeCursor, false);
 
-    // 2c. Single-flight coalescing ONLY while in-flight, NEVER stale cache across settled calls!
-    let releaseGate;
-    asyncGate = new Promise((r) => { releaseGate = r; });
+    // 2c. Background /health coalesces single-flight, while actions (coalesce: false) ALWAYS run a fresh probe!
+    let releaseHealthGate;
+    asyncGate = (seq) => (seq === 2 ? new Promise((r) => { releaseHealthGate = r; }) : Promise.resolve());
     const p1 = httpJson(`${bridge.url}/health`);
     const p2 = httpJson(`${bridge.url}/health`);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(asyncGetStatusCalls.length, 2, "Concurrent /health probes coalesce single-flight");
-    releaseGate();
+    // While /health (seq 2) is in-flight, flip sessionLocked=true and call captureDisplay -> MUST NOT reuse stale /health!
+    sessionLocked = true;
+    const freshCapDuringHealth = await backend.captureDisplay({ display_id: "1", logical_width: 100, logical_height: 100, is_primary: true });
+    assert.equal(freshCapDuringHealth.ok, false);
+    assert.equal(freshCapDuringHealth.errorCode, "session_locked", "Action precheck must NOT coalesce onto in-flight /health");
+    assert.equal(asyncGetStatusCalls.length, 3, "captureDisplay launched a fresh non-coalesced probe");
+    sessionLocked = false;
+    releaseHealthGate();
     asyncGate = null;
     await Promise.all([p1, p2]);
 
-    // 2d. Live revocation & lock screen take effect IMMEDIATELY on next /health & action (zero stale cache!)
+    // 2d. Live revocation, lock screen, secureInputActive, and resolved { ok: false } ALL fail closed immediately!
     axGranted = false;
     const { body: hRevoked } = await httpJson(`${bridge.url}/health`);
     assert.equal(hRevoked.ready, false);
-    assert.equal(asyncGetStatusCalls.length, 3);
     const axBlocked = await backend.inspectWindowAxTree({ pid: 9001, windowNumber: 9101 });
     assert.equal(axBlocked.ok, false);
     assert.equal(axBlocked.errorCode, "accessibility_denied");
-    assert.equal(syncGetStatusCalls, 0, "inspectWindowAxTree must use async off-thread permission check");
 
     axGranted = true;
     sessionLocked = true;
@@ -5611,17 +5706,92 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
     const listBlocked = await backend.listWindows({});
     assert.equal(listBlocked.ok, false);
     assert.equal(listBlocked.errorCode, "session_locked");
-    assert.equal(syncGetStatusCalls, 0, "listWindows must use async off-thread permission check");
 
     sessionLocked = false;
+    secureInputActive = true;
+    const { body: hSec } = await httpJson(`${bridge.url}/health`);
+    assert.equal(hSec.ready, false, "secureInputActive=true must make /health ready=false");
+    const scopedBase = { operationId: "op_sec", targetKey: "pid:9001|wid_num:9101", pid: 9001, windowNumber: 9101, baselineSignalSeq: 0, baselineMonitorGen: 1 };
+    assert.equal((await backend.inspectWindowAxTree({ pid: 9001, windowNumber: 9101 })).errorCode, "secure_input_active");
+    assert.equal((await backend.performScopedAxAction({ ...scopedBase, operationId: "op_sec_ax", action: "press" })).errorCode, "secure_input_active");
+    assert.equal((await backend.performScopedWindowCoordAction({ ...scopedBase, operationId: "op_sec_coord", action: "click", x: 10, y: 10 })).errorCode, "secure_input_active");
+    assert.equal((await backend.performScopedWindowKeyboardAction({ ...scopedBase, operationId: "op_sec_kbd", action: "type", text: "hi" })).errorCode, "secure_input_active");
+    assert.equal((await backend.setScopedCheckboxState({ ...scopedBase, operationId: "op_sec_cb", window_title: "W", element_identifier: "cb", expectedChecked: false, targetChecked: true })).errorCode, "secure_input_active");
+    secureInputActive = false;
+
     scrGranted = false;
     const capBlocked = await backend.captureWindow({ pid: 9001, windowNumber: 9101 });
     assert.equal(capBlocked.ok, false);
     assert.equal(capBlocked.errorCode, "screen_recording_denied");
-    assert.equal(syncGetStatusCalls, 0, "captureWindow must use async off-thread permission check");
-    assert.equal(mediaAccessCalls, 0);
+    scrGranted = true;
 
-    // 3. Stationary bound-window overlay IPC deduplication (no 5.5Hz identical redraw spam)
+    // 2e. getStatusAsync resolving { ok: false } MUST set faultListenerLost=true, listenerHealthy=false, nativeError non-null!
+    forceAsyncOkFalse = true;
+    const okFalseSt = await backend.getStatusAsync({ includeForegroundWindow: false, includeCursor: false });
+    assert.equal(okFalseSt.faultListenerLost, true);
+    assert.equal(okFalseSt.listenerHealthy, false);
+    assert.equal(okFalseSt.accessibility.granted, false);
+    assert.equal(okFalseSt.screenRecording.granted, false);
+    assert.match(String(okFalseSt.nativeError || ""), /Simulated TSFN schedule failure/);
+    const { body: hOkFalse } = await httpJson(`${bridge.url}/health`);
+    assert.equal(hOkFalse.ready, false);
+    assert.equal(hOkFalse.listener_healthy, false);
+    assert.equal(hOkFalse.control_state, "fault_listener_lost");
+    forceAsyncOkFalse = false;
+
+    // 2f. Post-await cancellation race guard on performScopedAxAction / Coord / Keyboard / setScopedCheckboxState
+    let releaseCancelGate;
+    asyncGate = () => new Promise((r) => { releaseCancelGate = r; });
+    const pCancelCoord = backend.performScopedWindowCoordAction({
+      ...scopedBase,
+      operationId: "op_cancel_await",
+      action: "click",
+      x: 10,
+      y: 10,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    backend.cancelScopedDirectUi("op_cancel_await", "user_cancel_mid_precheck");
+    releaseCancelGate();
+    asyncGate = null;
+    const cancelCoordRes = await pCancelCoord;
+    assert.equal(cancelCoordRes.ok, false);
+    assert.equal(cancelCoordRes.errorCode, "cancelled");
+    assert.equal(cancelCoordRes.dispatched, false);
+
+    // 2g. Async IPC handlers (get-state / set-enabled / emergency-stop) + broadcastState out-of-order suppression -> ZERO sync getStatus!
+    const ipcHandlers = new Map();
+    ctrl.registerIpcHandlers({ handle: (ch, fn) => ipcHandlers.set(ch, fn) }, { trustedAppPage: () => true });
+    const stIpc = await ipcHandlers.get("computer-use:get-state")({});
+    assert.equal(stIpc.ok, true);
+    assert.equal(stIpc.enabled, true);
+
+    // Out-of-order broadcastState: trigger older slow broadcast (setEnabled false) followed immediately by newer fast broadcast (setEnabled true)
+    const gateResolvers = new Map();
+    let seqSeen = 0;
+    asyncGate = () => {
+      const idx = ++seqSeen;
+      return new Promise((r) => gateResolvers.set(idx, r));
+    };
+    const countBeforeBcast = stateBroadcasts.length;
+    const pSetOff = ipcHandlers.get("computer-use:set-enabled")({}, { enabled: false });
+    const pSetOn = ipcHandlers.get("computer-use:set-enabled")({}, { enabled: true });
+    await new Promise((r) => setTimeout(r, 10));
+    // Release newer broadcasts FIRST, then older stale broadcasts!
+    for (const key of [...gateResolvers.keys()].sort((a, b) => b - a)) {
+      gateResolvers.get(key)();
+    }
+    asyncGate = null;
+    await Promise.all([pSetOff, pSetOn]);
+    await new Promise((r) => setTimeout(r, 15));
+    const latestBroadcast = stateBroadcasts[stateBroadcasts.length - 1];
+    assert.ok(stateBroadcasts.length > countBeforeBcast);
+    assert.equal(latestBroadcast.enabled, true, "Stale slower broadcastState(false) must NOT overwrite newer broadcastState(true)");
+    const emgRes = await ipcHandlers.get("computer-use:emergency-stop")({});
+    assert.equal(emgRes.enabled, false);
+    assert.equal(syncGetStatusCalls, 0, "ALL /health, action prechecks, broadcastState, and IPC paths must issue ZERO sync addon.getStatus() calls");
+    assert.equal(mediaAccessCalls, 0, "ZERO redundant systemPreferences.getMediaAccessStatus() calls");
+
+    // 3. Stationary bound-window overlay & paused-bar IPC deduplication (no 5.5Hz identical redraw spam)
     const sentChannels = [];
     class FakeOverlayWin {
       constructor() {
@@ -5663,7 +5833,6 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
     pointers.updateSessionWindowFrame("bind_dedup", frameArgs);
     const sendsAfterFirst = sentChannels.filter((e) => e.ch === "computer-use:pointers:sync").length;
     assert.ok(sendsAfterFirst >= 1);
-    // 5 identical stationary tracker ticks must emit ZERO redundant IPC messages!
     for (let i = 0; i < 5; i += 1) {
       pointers.updateSessionWindowFrame("bind_dedup", frameArgs);
     }
@@ -5672,7 +5841,6 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
       sendsAfterFirst,
       "Stationary window frame ticks must deduplicate identical overlay IPC payloads",
     );
-    // Moving the window immediately emits a new IPC update!
     pointers.updateSessionWindowFrame("bind_dedup", {
       ...frameArgs,
       bounds: { x: 140, y: 120, width: 600, height: 400 },
@@ -5681,6 +5849,26 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
       sentChannels.filter((e) => e.ch === "computer-use:pointers:sync").length,
       sendsAfterFirst + 1,
       "Changed window bounds must emit overlay IPC update immediately",
+    );
+
+    // Paused-bar IPC deduplication on stationary paused window
+    const pausedArgs = { ...frameArgs, phase: "paused" };
+    pointers.updateSessionWindowFrame("bind_dedup", pausedArgs);
+    const barSendsAfterFirst = sentChannels.filter((e) => e.ch === "computer-use:paused-bar:update").length;
+    assert.ok(barSendsAfterFirst >= 1);
+    for (let i = 0; i < 5; i += 1) {
+      pointers.updateSessionWindowFrame("bind_dedup", pausedArgs);
+    }
+    assert.equal(
+      sentChannels.filter((e) => e.ch === "computer-use:paused-bar:update").length,
+      barSendsAfterFirst,
+      "Stationary paused window ticks must deduplicate identical paused-bar IPC updates",
+    );
+    pointers.updatePausedBarStatus("bind_dedup", { busy: true, statusText: "同步中..." });
+    assert.equal(
+      sentChannels.filter((e) => e.ch === "computer-use:paused-bar:update").length,
+      barSendsAfterFirst + 1,
+      "Explicit paused-bar status change must emit IPC immediately",
     );
     pointers.destroy();
   } finally {

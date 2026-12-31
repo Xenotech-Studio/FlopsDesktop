@@ -1508,7 +1508,7 @@ function createDirectUiSessionManager(deps = {}) {
       );
     }
 
-    const st = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false });
+    const st = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (!st || st.faultListenerLost || st.listenerHealthy === false) {
       releaseEarly();
       return makePreReject(
@@ -1960,7 +1960,7 @@ function createDirectUiSessionManager(deps = {}) {
       raw = raceOutcome.res.value;
     }
 
-    const postStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false });
+    const postStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     const postExtraPointerReasons = [];
     if (backendThrew) postExtraPointerReasons.push("exception");
     if (raceOutcome.watchdogTimeout) postExtraPointerReasons.push("timeout");
@@ -3237,8 +3237,8 @@ function createDirectUiSessionManager(deps = {}) {
     };
 
     // 1. Pre-flight backend health & watch activation
-    const preStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false });
-    if (preStatus?.faultListenerLost) {
+    const preStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
+    if (!preStatus || preStatus.faultListenerLost || preStatus.listenerHealthy === false) {
       releaseEarly(false);
       return preReject("input_listener_unavailable", "物理输入监听已故障，已 fail-closed 拒绝独立窗口操作。");
     }

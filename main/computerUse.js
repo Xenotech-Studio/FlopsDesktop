@@ -1485,8 +1485,23 @@ function createComputerUseController(deps = {}) {
     return buildStateSnapshot({ enabled, backendStatus });
   }
 
+  let broadcastSeq = 0;
+
   function broadcastState() {
-    const state = getStateSnapshot();
+    const mySeq = ++broadcastSeq;
+    if (typeof backend?.getStatusAsync === "function") {
+      return getStateSnapshotAsync({ includeForegroundWindow: false, includeCursor: false })
+        .then((state) => {
+          if (destroyed || mySeq !== broadcastSeq) return state;
+          sendToMainWindow("computer-use:state-changed", state);
+          return state;
+        })
+        .catch(() => null);
+    }
+    const state = buildStateSnapshot({
+      enabled: readEnabledSetting(),
+      backendStatus: getBackendStatus({ includeForegroundWindow: false, includeCursor: false }),
+    });
     sendToMainWindow("computer-use:state-changed", state);
     return state;
   }
@@ -1738,7 +1753,7 @@ function createComputerUseController(deps = {}) {
       }
     }
 
-    const st = getBackendStatus();
+    const st = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (st?.faultListenerLost || st?.listenerHealthy !== true) {
       bumpFrameGeneration("listener_fault");
       return {
@@ -2453,7 +2468,27 @@ function createComputerUseController(deps = {}) {
       if (!dispRes.ok) return dispRes;
 
       // Absorb any pre-existing native epoch/topology changes BEFORE snapshotting our screenshot baselines
-      getBackendStatus();
+      const preInitialStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
+      if (destroyed || !readEnabledSetting()) {
+        return {
+          ok: false,
+          errorCode: "computer_use_not_enabled",
+          error: "目标桌面端已关闭「桌面控制（Computer Use）」授权开关，已中止本次截屏。",
+        };
+      }
+      if (
+        activeInputTask ||
+        (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+        Boolean(directUiSessions?.hasActiveOps?.()) ||
+        hud.getMode() === "preempt_grace"
+      ) {
+        return {
+          ok: false,
+          errorCode: "control_busy",
+          error: "截屏前状态检查期间已有新操作或抢占宽限生效，已拒绝并发截屏以免隐藏活动提示。",
+          frame_generation: getFrameGeneration(),
+        };
+      }
       refreshTopologyFence();
 
       const tid = String(taskId || "").trim();
@@ -2593,7 +2628,10 @@ function createComputerUseController(deps = {}) {
 
         // Sample frame_generation & topology BEFORE capturing pixels so mid-capture preemption/topology change
         // never stamps stale pixels with a newer generation!
-        const preCapStatus = getBackendStatus();
+        // Only re-probe native status if we actually yielded for compose delay; otherwise preInitialStatus is same-tick fresh.
+        const preCapStatus = (hadOverlayVisible && screenshotComposeDelayMs > 0)
+          ? await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false })
+          : preInitialStatus;
         const { topologyHash } = refreshTopologyFence();
         const capturedFrameGeneration = getFrameGeneration();
         const capFrameSeq = frameSeq;
@@ -2628,7 +2666,7 @@ function createComputerUseController(deps = {}) {
         try {
           cap = await backend.captureDisplay(dispRes.display);
         } catch (err) {
-          const postErrStatus = getBackendStatus();
+          const postErrStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
           refreshTopologyFence();
           releaseSuppression();
           if (screenshotSuppressionDepth === 0) {
@@ -2639,7 +2677,7 @@ function createComputerUseController(deps = {}) {
 
         // Re-sample status/topology AFTER capture so mid-capture preemption, fault, lock, display change,
         // cancel, revoke, or newer action invalidates stale HUD re-lighting without altering capturedFrameGeneration.
-        const postCapStatus = getBackendStatus();
+        const postCapStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
         refreshTopologyFence();
         const shotValid = isThisShotValid(postCapStatus);
 
@@ -3281,7 +3319,7 @@ function createComputerUseController(deps = {}) {
         };
       }
 
-      const postStatus = getBackendStatus();
+      const postStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
       const postExtraPointerReasons = [];
       if (backendThrew) postExtraPointerReasons.push("exception");
       if (destroyed) postExtraPointerReasons.push("disconnected");
@@ -3557,6 +3595,7 @@ function createComputerUseController(deps = {}) {
         // without blocking Electron CrBrowserMain or querying foreground AX / display topology.
         void getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false })
           .then((backendStatus) => {
+            if (destroyed || res.writableEnded) return;
             const latestEnabled = readEnabledSetting();
             const summary = computeReadinessSummary({ enabled: latestEnabled, backendStatus });
             return send(200, {
@@ -3572,14 +3611,16 @@ function createComputerUseController(deps = {}) {
             });
           })
           .catch(() => {
+            if (destroyed || res.writableEnded) return;
+            const latestEnabled = readEnabledSetting();
             return send(200, {
               ok: true,
               supported,
               native_available: false,
               platform,
-              enabled: readEnabledSetting(),
+              enabled: latestEnabled,
               ready: false,
-              control_state: "fault_listener_lost",
+              control_state: latestEnabled ? "fault_listener_lost" : "disabled",
               listener_healthy: false,
               window_direct_ui_supported: windowDirectUiSupported,
             });

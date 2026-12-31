@@ -133,12 +133,10 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
       },
       getMediaAccessStatus: () => (screenRecordingGranted ? "granted" : "denied"),
     },
-    loadAddon: () => ({
-      abiVersion: 2,
-      setEventCallback: () => ({ ok: true }),
-      getStatus: () => ({
+    loadAddon: () => {
+      const readSt = () => ({
         ok: true,
-        abiVersion: 2,
+        abiVersion: 3,
         pid: 123,
         processPath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
         responsiblePid: 123,
@@ -151,15 +149,22 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
         faultListenerLost: false,
         cursorX: 42,
         cursorY: 84,
-      }),
-      startMonitor: async () => ({ ok: true, listenerHealthy: true, faultListenerLost: false }),
-      stopMonitor: async () => ({ ok: true }),
-      moveMouse: (x, y) => { addonCalls.push(["move", x, y]); return { ok: true, x, y }; },
-      clickMouse: (...a) => { addonCalls.push(["click", ...a]); return { ok: true }; },
-      scrollMouse: (...a) => { addonCalls.push(["scroll", ...a]); return { ok: true }; },
-      typeText: (t) => { addonCalls.push(["type", t]); return { ok: true }; },
-      pressKey: (...a) => { addonCalls.push(["press", ...a]); return { ok: true }; },
-    }),
+      });
+      return {
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 123, responsiblePid: 123 }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true, faultListenerLost: false }),
+        stopMonitor: async () => ({ ok: true }),
+        moveMouse: (x, y) => { addonCalls.push(["move", x, y]); return { ok: true, x, y }; },
+        clickMouse: (...a) => { addonCalls.push(["click", ...a]); return { ok: true }; },
+        scrollMouse: (...a) => { addonCalls.push(["scroll", ...a]); return { ok: true }; },
+        typeText: (t) => { addonCalls.push(["type", t]); return { ok: true }; },
+        pressKey: (...a) => { addonCalls.push(["press", ...a]); return { ok: true }; },
+      };
+    },
   });
 
   const display = proto.collectDisplays(makeFakeScreen()).displays[0];
@@ -168,7 +173,7 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
   assert.equal(deniedCap.errorCode, "screen_recording_denied");
   assert.equal(addonCalls.length, 0, "must not call desktopCapturer when screenRecording is denied");
 
-  const deniedMove = backend.moveMouse({ globalLogicalX: 10, globalLogicalY: 20 });
+  const deniedMove = await backend.moveMouse({ globalLogicalX: 10, globalLogicalY: 20 });
   assert.equal(deniedMove.ok, false);
   assert.equal(deniedMove.errorCode, "accessibility_denied");
   assert.equal(addonCalls.length, 0);
@@ -181,7 +186,7 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
   assert.equal(okCap.logical_width, 1512);
   assert.equal(okCap.base64, Buffer.from("fake-png").toString("base64"));
 
-  assert.equal(backend.moveMouse({ globalLogicalX: 10, globalLogicalY: 20 }).ok, true);
+  assert.equal((await backend.moveMouse({ globalLogicalX: 10, globalLogicalY: 20 })).ok, true);
   assert.deepEqual(addonCalls[1], ["move", 10, 20]);
 });
 
@@ -681,7 +686,7 @@ test("Security regression checks: macOS fail-closed addon, powerMonitor lock/unl
   const outdatedMon = await outdatedMacBackend.startMonitor();
   assert.equal(outdatedMon.ok, false);
   assert.equal(outdatedMon.errorCode, "native_abi_mismatch");
-  const outdatedMove = outdatedMacBackend.moveMouse({ globalLogicalX: 10, globalLogicalY: 10 });
+  const outdatedMove = await outdatedMacBackend.moveMouse({ globalLogicalX: 10, globalLogicalY: 10 });
   assert.equal(outdatedMove.ok, false);
   assert.equal(outdatedMove.errorCode, "native_abi_mismatch");
 
@@ -1090,30 +1095,35 @@ test("Round-3 P1-new1 & P2-new1 race regressions: macOS serialized start/stop or
   let releaseFirstStart = null;
   let holdFirstStart = true;
   const macBackend = createMacosComputerUseBackend({
-    loadAddon: () => ({
-      abiVersion: 2,
-      setEventCallback: () => ({ ok: true }),
-      getStatus: () => ({
+    loadAddon: () => {
+      const readSt = () => ({
         ok: true,
-        abiVersion: 2,
+        abiVersion: 3,
         accessibilityGranted: true,
         screenRecordingGranted: true,
         listenerHealthy: true,
         faultListenerLost: false,
-      }),
-      startMonitor: async (explicitReset) => {
-        nativeOrder.push(`start:${explicitReset ? "reset" : "normal"}`);
-        if (holdFirstStart) {
-          holdFirstStart = false;
-          await new Promise((r) => { releaseFirstStart = r; });
-        }
-        return { ok: true, listenerHealthy: true, faultListenerLost: false };
-      },
-      stopMonitor: async () => {
-        nativeOrder.push("stop");
-        return { ok: true, listenerHealthy: false };
-      },
-    }),
+      });
+      return {
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
+        startMonitor: async (explicitReset) => {
+          nativeOrder.push(`start:${explicitReset ? "reset" : "normal"}`);
+          if (holdFirstStart) {
+            holdFirstStart = false;
+            await new Promise((r) => { releaseFirstStart = r; });
+          }
+          return { ok: true, listenerHealthy: true, faultListenerLost: false };
+        },
+        stopMonitor: async () => {
+          nativeOrder.push("stop");
+          return { ok: true, listenerHealthy: false };
+        },
+      };
+    },
   });
 
   // Trigger initial slow start, let it enter native await, then queue stop followed immediately by re-start
@@ -1199,21 +1209,25 @@ test("macOS startMonitor preserves queued explicitReset across concurrent routin
 
     const backend = createMacosComputerUseBackend({
       onEvent: (ev) => forwardedEvents.push(ev),
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: (cb) => {
-          nativeEventCb = cb;
-          return { ok: true };
-        },
-        getStatus: () => ({
+      loadAddon: () => {
+        const readSt = () => ({
           ok: true,
-          abiVersion: 2,
+          abiVersion: 3,
           accessibilityGranted: true,
           screenRecordingGranted: true,
           monitorRunning,
           listenerHealthy: monitorRunning && !faultLatched,
           faultListenerLost: faultLatched,
-        }),
+        });
+        return {
+          abiVersion: 3,
+          setEventCallback: (cb) => {
+            nativeEventCb = cb;
+            return { ok: true };
+          },
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
         startMonitor: async (explicitReset) => {
           calls.push(`start:${explicitReset ? "reset" : "normal"}`);
           if (startGate === "hold") {
@@ -1265,7 +1279,8 @@ test("macOS startMonitor preserves queued explicitReset across concurrent routin
         },
         cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
         emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
-      }),
+        };
+      },
     });
 
     const flushMicrotasks = async () => {
@@ -2040,19 +2055,23 @@ test("Platform adapters for direct checkbox state: macOS AX preflight/timeout/fe
     let releaseHangingMac = null;
     const nativePayloads = [];
     const macBackend = createMacosComputerUseBackend({
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({
+      loadAddon: () => {
+        const readSt = () => ({
           ok: true,
-          abiVersion: 2,
+          abiVersion: 3,
           accessibilityGranted: axGranted,
           screenRecordingGranted: true,
           listenerHealthy: true,
           faultListenerLost: false,
           secureInputActive: false,
           sessionLocked: false,
-        }),
+        });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
         startMonitor: async () => ({ ok: true, listenerHealthy: true }),
         stopMonitor: async () => ({ ok: true }),
         cancelActive: () => {
@@ -2079,7 +2098,8 @@ test("Platform adapters for direct checkbox state: macOS AX preflight/timeout/fe
             outcomeState: "verified",
           });
         },
-      }),
+        };
+      },
     });
 
     const denied = await macBackend.setCheckboxState({
@@ -2125,13 +2145,18 @@ test("Platform adapters for direct checkbox state: macOS AX preflight/timeout/fe
 
     // Outdated binary lacking setCheckboxState export fails closed with unsupported_operation
     const legacyMacBackend = createMacosComputerUseBackend({
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({ ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true }),
-        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
-        stopMonitor: async () => ({ ok: true }),
-      }),
+      loadAddon: () => {
+        const readSt = () => ({ ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true, listenerHealthy: true });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+        };
+      },
     });
     const unsupported = await legacyMacBackend.setCheckboxState({
       pid: 2222,
@@ -2576,12 +2601,10 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
 
     const macBackend = createMacosComputerUseBackend({
       systemPreferences: { isTrustedAccessibilityClient: () => true, getMediaAccessStatus: () => "granted" },
-      loadAddon: () => ({
-        abiVersion: 2,
-        setEventCallback: () => ({ ok: true }),
-        getStatus: () => ({
+      loadAddon: () => {
+        const readSt = () => ({
           ok: true,
-          abiVersion: 2,
+          abiVersion: 3,
           accessibilityGranted: true,
           screenRecordingGranted: true,
           listenerHealthy: true,
@@ -2591,7 +2614,13 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
           cooldownRemainingMs: 0,
           controlEpoch: 1,
           foregroundWindow: { pid: 4242, app_name: "App", title: "Win" },
-        }),
+        });
+        return {
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: readSt,
+          getStatusAsync: async () => readSt(),
         startMonitor: async () => ({ ok: true, listenerHealthy: true }),
         stopMonitor: async () => ({ ok: true }),
         cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
@@ -2614,7 +2643,8 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
             outcomeState: "verified",
           });
         },
-      }),
+        };
+      },
     });
 
     class MacSpyWin extends SpyWindow {
@@ -2667,9 +2697,9 @@ test("B1/B2 regressions: timeout interlock blocks all mouse/key/HUD/cursor until
       assert.equal(cursorEvents.length, cursorBefore, "blocked input must NOT show AI cursor");
 
       // Direct adapter mouse/key calls ALSO rejected
-      assert.equal(macBackend.moveMouse({ globalLogicalX: 10, globalLogicalY: 10 }).errorCode, "control_busy");
-      assert.equal(macBackend.clickMouse({ globalLogicalX: 10, globalLogicalY: 10 }, { buttonIndex: 0, clickCount: 1, modifierMask: 0 }).errorCode, "control_busy");
-      assert.equal(macBackend.pressKey({ keyCode: 0x24, modifierMask: 0 }).errorCode, "control_busy");
+      assert.equal((await macBackend.moveMouse({ globalLogicalX: 10, globalLogicalY: 10 })).errorCode, "control_busy");
+      assert.equal((await macBackend.clickMouse({ globalLogicalX: 10, globalLogicalY: 10 }, { buttonIndex: 0, clickCount: 1, modifierMask: 0 })).errorCode, "control_busy");
+      assert.equal((await macBackend.pressKey({ keyCode: 0x24, modifierMask: 0 })).errorCode, "control_busy");
       assert.equal(nativeMouseKeyCalls, 0);
       assert.equal(nativeCheckboxCalls, 1);
 
@@ -3179,13 +3209,17 @@ test("Dual-platform native pointerObservation: strict 8-key schema, micro-moveme
   let resolveSlowMac = null;
   const macBackend = createMacosComputerUseBackend({
     systemPreferences: { isTrustedAccessibilityClient: () => true },
-    loadAddon: () => ({
-      abiVersion: 2,
-      setEventCallback: () => ({ ok: true }),
-      getStatus: () => ({
-        ok: true, abiVersion: 2, accessibilityGranted: true, screenRecordingGranted: true,
+    loadAddon: () => {
+      const readSt = () => ({
+        ok: true, abiVersion: 3, accessibilityGranted: true, screenRecordingGranted: true,
         listenerHealthy: true, faultListenerLost: false, controlEpoch: 1, cooldownRemainingMs: 0,
-      }),
+      });
+      return {
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        getStatus: readSt,
+        getStatusAsync: async () => readSt(),
       startMonitor: async () => ({ ok: true, listenerHealthy: true }),
       stopMonitor: async () => ({ ok: true }),
       cancelActive: () => ({ ok: true, releasedInputs: [] }),
@@ -3196,7 +3230,8 @@ test("Dual-platform native pointerObservation: strict 8-key schema, micro-moveme
         }
         return new Promise((resolve) => { resolveSlowMac = resolve; });
       },
-    }),
+      };
+    },
   });
   try {
     const rMacLegacy = await macBackend.setCheckboxState({

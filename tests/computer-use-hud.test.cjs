@@ -2098,6 +2098,9 @@ for (const platform of ["darwin", "win32"]) {
         // Start overlapping screenshots: oldShot (A, disp1) then newShot (B, disp2)
         const oldShot = env.ctrl.execCommand("screenshot", { display_id: "1" }, mkMeta("a"));
         const newShot = env.ctrl.execCommand("screenshot", { display_id: "2" }, mkMeta("b"));
+        for (let i = 0; i < 10 && pendingCaps.length < 2; i += 1) {
+          await Promise.resolve();
+        }
         assert.equal(pendingCaps.length, 2);
         // Both captures in-flight -> HUD strictly suppressed
         assert.equal(readHud().borderVisible, false);
@@ -2213,6 +2216,9 @@ for (const platform of ["darwin", "win32"]) {
       try {
         const s1 = envLegacy.ctrl.execCommand("screenshot", { display_id: "1" });
         const s2 = envLegacy.ctrl.execCommand("screenshot", { display_id: "2" });
+        for (let i = 0; i < 10 && caps.length < 2; i += 1) {
+          await Promise.resolve();
+        }
         assert.equal(caps.length, 2);
         caps[1]();
         await s2;
