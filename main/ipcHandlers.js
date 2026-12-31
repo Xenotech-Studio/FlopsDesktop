@@ -115,9 +115,12 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:coding-agents:login", (event, action, payload) =>
     trustedAppPage(event) ? agyLogin(action, payload) : { ok: false, error: "forbidden" });
 
+  // Core 端口转发操作可能经历直连主域名回退 (5s) + 中继/控制 WS 握手 + Core 内部等待 (10s)；
+  // 20s 既覆盖完整回退与内部等待，也避免对话框 5s 轮询在卡死时占满 Core ControlServer MAX_HANDLERS=8。
+  const PORT_CONTROL_TIMEOUT_MS = 20000;
   ipcMain.handle("core:ports:control", (event, payload) => {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
-    return portForwardControl.request(payload, 5000, runtime.getRuntimeLaunchTarget());
+    return portForwardControl.request(payload, PORT_CONTROL_TIMEOUT_MS, runtime.getRuntimeLaunchTarget());
   });
 
   if (macosComputerUsePermissions?.registerIpcHandlers) {
