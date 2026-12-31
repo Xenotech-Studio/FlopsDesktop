@@ -563,6 +563,7 @@ function createSessionPointerOverlayManager(deps = {}) {
         loaded: false,
         visible: false,
         lastPayload: nextPayload,
+        lastPayloadKey: "",
         displayId: dispId,
         slotNumber,
         bounds,
@@ -580,6 +581,7 @@ function createSessionPointerOverlayManager(deps = {}) {
         if (entry.visible && !win.isDestroyed?.() && win.webContents && !win.webContents.isDestroyed?.()) {
           try {
             win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+            entry.lastPayloadKey = JSON.stringify(entry.lastPayload);
           } catch (_e) {
             /* ignore */
           }
@@ -608,8 +610,12 @@ function createSessionPointerOverlayManager(deps = {}) {
     }
 
     try {
+      const nextPayloadKey = JSON.stringify(entry.lastPayload);
       if (entry.loaded && entry.win.webContents && !entry.win.webContents.isDestroyed?.()) {
-        entry.win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+        if (!entry.visible || entry.lastPayloadKey !== nextPayloadKey) {
+          entry.win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+          entry.lastPayloadKey = nextPayloadKey;
+        }
       }
       if (!entry.visible) {
         if (typeof entry.win.showInactive === "function") {
@@ -639,6 +645,7 @@ function createSessionPointerOverlayManager(deps = {}) {
     if (entry.loaded && entry.win.webContents && !entry.win.webContents.isDestroyed?.()) {
       try {
         entry.win.webContents.send("computer-use:paused-bar:update", entry.lastPayload);
+        entry.lastPayloadKey = JSON.stringify(entry.lastPayload);
       } catch (_e) {
         /* ignore */
       }
@@ -727,6 +734,7 @@ function createSessionPointerOverlayManager(deps = {}) {
     const entry = overlayByDisplayId.get(displayId);
     if (!entry || !entry.visible) return;
     entry.lastPayload = { pointers: [], frames: [], statusChips: [] };
+    entry.lastPayloadKey = "";
     if (!entry.win || entry.win.isDestroyed?.()) {
       overlayByDisplayId.delete(displayId);
       notifyOverlayWindowsChanged();
@@ -854,6 +862,7 @@ function createSessionPointerOverlayManager(deps = {}) {
         visible: false,
         clickThroughOk: true,
         lastPayload: null,
+        lastPayloadKey: "",
       };
       overlayByDisplayId.set(displayId, entry);
 
@@ -870,6 +879,7 @@ function createSessionPointerOverlayManager(deps = {}) {
         if (entry.visible && entry.lastPayload && !win.isDestroyed?.()) {
           try {
             win.webContents.send("computer-use:pointers:sync", entry.lastPayload);
+            entry.lastPayloadKey = JSON.stringify(entry.lastPayload);
           } catch (_e) {
             /* ignore */
           }
@@ -977,10 +987,15 @@ function createSessionPointerOverlayManager(deps = {}) {
       statusChips: statusChipsForDisplay,
       dockOffset: computeStatusDockOffsetForDisplay(effectiveDisplay),
     };
+    const hasRipple = pointersForDisplay.some((p) => p.ripple === true);
+    const payloadKey = JSON.stringify(payload);
     entry.lastPayload = payload;
     try {
       if (entry.win.webContents && !entry.win.webContents.isDestroyed?.()) {
-        entry.win.webContents.send("computer-use:pointers:sync", payload);
+        if (!entry.visible || hasRipple || entry.lastPayloadKey !== payloadKey) {
+          entry.win.webContents.send("computer-use:pointers:sync", payload);
+          entry.lastPayloadKey = hasRipple ? "" : payloadKey;
+        }
       }
       if (!entry.visible) {
         if (typeof entry.win.showInactive === "function") {

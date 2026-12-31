@@ -256,6 +256,7 @@ function createDirectUiSessionManager(deps = {}) {
     isExclusiveDirectUiBusy = () => false,
     getBackend = () => null,
     getBackendStatus = () => null,
+    getBackendStatusAsync = (opts) => Promise.resolve(getBackendStatus(opts)),
     readMonotonicClockInternal = () => ({ ok: false, errorCode: "monotonic_clock_unavailable" }),
     normalizeSetCheckboxArgs,
     normalizeDirectCheckboxBackendResult,
@@ -1507,7 +1508,7 @@ function createDirectUiSessionManager(deps = {}) {
       );
     }
 
-    const st = getBackendStatus();
+    const st = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false });
     if (!st || st.faultListenerLost || st.listenerHealthy === false) {
       releaseEarly();
       return makePreReject(
@@ -1959,7 +1960,7 @@ function createDirectUiSessionManager(deps = {}) {
       raw = raceOutcome.res.value;
     }
 
-    const postStatus = getBackendStatus();
+    const postStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false });
     const postExtraPointerReasons = [];
     if (backendThrew) postExtraPointerReasons.push("exception");
     if (raceOutcome.watchdogTimeout) postExtraPointerReasons.push("timeout");
@@ -3236,7 +3237,7 @@ function createDirectUiSessionManager(deps = {}) {
     };
 
     // 1. Pre-flight backend health & watch activation
-    const preStatus = getBackendStatus();
+    const preStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false });
     if (preStatus?.faultListenerLost) {
       releaseEarly(false);
       return preReject("input_listener_unavailable", "物理输入监听已故障，已 fail-closed 拒绝独立窗口操作。");

@@ -12,6 +12,7 @@ const {
   extractOutermostAppBundleFromCommand,
   inferExternalHostFromAncestors,
   resolveRunningAppBundle,
+  readLiveMacosResponsibleIdentity,
   readPermissionSnapshot,
   createMacosComputerUsePermissionsController,
 } = require("../main/macosComputerUsePermissions");
@@ -771,4 +772,40 @@ test("helper:init exposes schemaVersion, helper:fit-height clamps bounds, and UI
   assert.match(helperPreloadSrc, /isSnapshotVersionMismatch/);
   assert.match(helperCssSrc, /overflow-y:\s*auto/);
   assert.match(settingsCompSrc, /EXPECTED_SNAPSHOT_SCHEMA_VERSION\s*=\s*2/);
+});
+
+test("readLiveMacosResponsibleIdentity prefers zero-IPC getProcessIdentity() over getStatus()", () => {
+  let getStatusCalls = 0;
+  let getIdentCalls = 0;
+  const ident = readLiveMacosResponsibleIdentity({
+    platform: "darwin",
+    appRoot: "/fake/app",
+    arch: "arm64",
+    fsImpl: { existsSync: () => true },
+    loadAddon: () => ({
+      getProcessIdentity: () => {
+        getIdentCalls += 1;
+        return {
+          ok: true,
+          pid: 555,
+          processPath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
+          responsiblePid: 555,
+          responsiblePath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
+          signingInspected: true,
+          isAdHocSigned: false,
+          teamId: "TEAM123",
+          signingIdentifier: "studio.xenotech.flopsdesktop",
+        };
+      },
+      getStatus: () => {
+        getStatusCalls += 1;
+        throw new Error("getStatus must NOT be called when getProcessIdentity is available");
+      },
+    }),
+  });
+  assert.equal(getIdentCalls, 1);
+  assert.equal(getStatusCalls, 0);
+  assert.equal(ident.pid, 555);
+  assert.equal(ident.responsiblePid, 555);
+  assert.equal(ident.signing.teamId, "TEAM123");
 });

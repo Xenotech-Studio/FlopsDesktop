@@ -778,8 +778,8 @@ void RemoveMainThreadFocusObservers() {
 
 int64_t ResolvePublicCgWindowIdForAxWindow(int32_t pid, AXUIElementRef winEl);
 
-// Must only be called on the main thread (uses AppKit NSWorkspace).
-ForegroundWindowInfo QueryForegroundWindow() {
+// Must only be called on the main thread (reads local AppKit NSWorkspace / NSApp state; zero AX/WindowServer IPC).
+ForegroundWindowInfo CaptureFrontmostAppSeedOnMainThread() {
   InstallMainThreadFocusObserverIfNeeded();
   RefreshMainThreadFocusSnapshot(false, 0);
   ForegroundWindowInfo info;
@@ -796,39 +796,44 @@ ForegroundWindowInfo QueryForegroundWindow() {
     if (app.bundleIdentifier) {
       info.bundleId = [app.bundleIdentifier UTF8String];
     }
+    if (info.pid > 0 && info.pid == static_cast<int32_t>(getpid()) && NSApp != nil) {
+      NSWindow* ownWin = [NSApp keyWindow] ?: [NSApp mainWindow];
+      if (ownWin && ownWin.windowNumber > 0) {
+        info.windowId = static_cast<int64_t>(ownWin.windowNumber);
+      }
+    }
+  }
+  return info;
+}
 
+// Thread-safe completion of foreground window ID & title via AX + CGWindowList (safe off AppKit main thread).
+ForegroundWindowInfo CompleteForegroundWindowInfo(ForegroundWindowInfo info, bool axTrusted) {
+  if (!info.valid || info.pid <= 0) {
+    return info;
+  }
+  @autoreleasepool {
     // Prefer true focused window ID for multi-window apps (e.g. Chrome with 2+ windows or helper windows).
-    // NEVER send synchronous Mach AX IPC from the main thread to self (causes 80ms self-deadlock on every call!):
-    // read AppKit keyWindow/mainWindow directly when FlopsDesktop itself is frontmost.
-    if (info.pid > 0) {
-      if (info.pid == static_cast<int32_t>(getpid())) {
-        if (NSApp != nil) {
-          NSWindow* ownWin = [NSApp keyWindow] ?: [NSApp mainWindow];
-          if (ownWin && ownWin.windowNumber > 0) {
-            info.windowId = static_cast<int64_t>(ownWin.windowNumber);
+    // NEVER send synchronous Mach AX IPC to self (causes self-deadlock on main thread and self-window AX crash).
+    if (info.pid != static_cast<int32_t>(getpid()) && axTrusted) {
+      AXUIElementRef appEl = AXUIElementCreateApplication(static_cast<pid_t>(info.pid));
+      if (appEl) {
+        AXUIElementSetMessagingTimeout(appEl, 0.08f);
+        CFTypeRef rawFocusedWin = nullptr;
+        if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &rawFocusedWin) == kAXErrorSuccess &&
+            rawFocusedWin && CFGetTypeID(rawFocusedWin) == AXUIElementGetTypeID()) {
+          AXUIElementRef focusedWin = static_cast<AXUIElementRef>(rawFocusedWin);
+          // CRITICAL: Bound messaging timeout on focusedWin itself (per AXUIElement.h, newly returned child
+          // elements otherwise inherit the 6s global default).
+          AXUIElementSetMessagingTimeout(focusedWin, 0.08f);
+          const int64_t axWinId = ResolvePublicCgWindowIdForAxWindow(info.pid, focusedWin);
+          if (axWinId > 0) {
+            info.windowId = axWinId;
           }
+          CFRelease(focusedWin);
+        } else if (rawFocusedWin) {
+          CFRelease(rawFocusedWin);
         }
-      } else if (AXIsProcessTrusted()) {
-        AXUIElementRef appEl = AXUIElementCreateApplication(static_cast<pid_t>(info.pid));
-        if (appEl) {
-          AXUIElementSetMessagingTimeout(appEl, 0.08f);
-          CFTypeRef rawFocusedWin = nullptr;
-          if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &rawFocusedWin) == kAXErrorSuccess &&
-              rawFocusedWin && CFGetTypeID(rawFocusedWin) == AXUIElementGetTypeID()) {
-            AXUIElementRef focusedWin = static_cast<AXUIElementRef>(rawFocusedWin);
-            // CRITICAL: Bound messaging timeout on focusedWin itself (per AXUIElement.h, newly returned child
-            // elements otherwise inherit the 6s global default and can freeze the Electron main thread for 12s!).
-            AXUIElementSetMessagingTimeout(focusedWin, 0.08f);
-            const int64_t axWinId = ResolvePublicCgWindowIdForAxWindow(info.pid, focusedWin);
-            if (axWinId > 0) {
-              info.windowId = axWinId;
-            }
-            CFRelease(focusedWin);
-          } else if (rawFocusedWin) {
-            CFRelease(rawFocusedWin);
-          }
-          CFRelease(appEl);
-        }
+        CFRelease(appEl);
       }
     }
 
@@ -869,6 +874,13 @@ ForegroundWindowInfo QueryForegroundWindow() {
     }
   }
   return info;
+}
+
+// Must only be called on the main thread (uses AppKit NSWorkspace).
+ForegroundWindowInfo QueryForegroundWindow() {
+  ForegroundWindowInfo seed = CaptureFrontmostAppSeedOnMainThread();
+  if (!seed.valid) return seed;
+  return CompleteForegroundWindowInfo(std::move(seed), AXIsProcessTrusted());
 }
 
 CGEventSourceRef CreatePrivateTaggedSource() {
@@ -2456,6 +2468,179 @@ SelfSigningInfo QuerySelfSigningInfo() {
   return kCached;
 }
 
+struct ProcessIdentityInfo {
+  pid_t pid = 0;
+  pid_t responsiblePid = -1;
+  std::string processPath;
+  std::string responsiblePath;
+  SelfSigningInfo signing;
+};
+
+ProcessIdentityInfo QueryProcessIdentityUncached() {
+  ProcessIdentityInfo ident;
+  ident.pid = getpid();
+  ident.responsiblePid = QueryResponsiblePid(ident.pid);
+  ident.processPath = QueryPidPath(ident.pid);
+  ident.responsiblePath = QueryPidPath(ident.responsiblePid);
+  ident.signing = QuerySelfSigningInfo();
+  return ident;
+}
+
+// Own PID, responsible PID, executable paths, and code signature are immutable for the lifetime of this process.
+const ProcessIdentityInfo& QueryProcessIdentity() {
+  static const ProcessIdentityInfo kCached = QueryProcessIdentityUncached();
+  return kCached;
+}
+
+struct StatusSnapshotData {
+  ProcessIdentityInfo identity;
+  bool accessibilityGranted = false;
+  bool screenRecordingGranted = false;
+  bool listenAccessGranted = false;
+  bool secureInputActive = false;
+  bool sessionLocked = false;
+  bool onConsole = true;
+  bool includeCursor = false;
+  double cursorX = 0.0;
+  double cursorY = 0.0;
+  bool monitorRunning = false;
+  bool listenerHealthy = false;
+  bool faultListenerLost = false;
+  int64_t monitorGen = 0;
+  int64_t activeWatchGen = 0;
+  int64_t controlEpoch = 1;
+  int64_t cooldownRemainingMs = 0;
+  int64_t lastPreemptAtMs = 0;
+  std::string lastPreemptKind = "none";
+  int64_t mouseOwnEchoCount = 0;
+  int64_t keyOwnEchoCount = 0;
+  bool includeForegroundWindow = false;
+  ForegroundWindowInfo foregroundWindow;
+};
+
+StatusSnapshotData CollectStatusSnapshot(
+    bool includeForegroundWindow,
+    bool includeCursor,
+    ForegroundWindowInfo fgSeed) {
+  StatusSnapshotData data;
+  data.identity = QueryProcessIdentity();
+  data.accessibilityGranted = AXIsProcessTrusted();
+  data.screenRecordingGranted = CGPreflightScreenCaptureAccess();
+  data.secureInputActive = IsSecureEventInputEnabled();
+  const SessionState sess = QuerySessionState();
+  data.sessionLocked = sess.screenLocked || !sess.onConsole;
+  data.onConsole = sess.onConsole;
+  const IOHIDAccessType listenAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+  data.listenAccessGranted = (listenAccess == kIOHIDAccessTypeGranted);
+  data.includeCursor = includeCursor;
+  if (includeCursor) {
+    const CGPoint cursor = GetCurrentCursorLocation();
+    data.cursorX = cursor.x;
+    data.cursorY = cursor.y;
+  }
+  data.includeForegroundWindow = includeForegroundWindow;
+  if (includeForegroundWindow) {
+    data.foregroundWindow = CompleteForegroundWindowInfo(std::move(fgSeed), data.accessibilityGranted);
+  }
+
+  const int64_t now = NowMs();
+  const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
+  data.cooldownRemainingMs = until > now ? (until - now) : 0;
+  data.monitorRunning = gMonitorRunning.load(std::memory_order_acquire);
+  data.listenerHealthy = IsMonitorHealthyNow();
+  data.faultListenerLost = gFaultListenerLost.load(std::memory_order_acquire);
+  data.monitorGen = static_cast<int64_t>(gMonitorLifecycleSeq.load(std::memory_order_acquire));
+  data.activeWatchGen = static_cast<int64_t>(gActiveWatchGen.load(std::memory_order_acquire));
+  data.controlEpoch = static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire));
+  data.lastPreemptAtMs = gLastPreemptWallMs.load(std::memory_order_relaxed);
+  data.lastPreemptKind = PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire));
+  data.mouseOwnEchoCount = static_cast<int64_t>(gMouseOwnEchoCount.load(std::memory_order_relaxed));
+  data.keyOwnEchoCount = static_cast<int64_t>(gKeyOwnEchoCount.load(std::memory_order_relaxed));
+  return data;
+}
+
+napi_value StatusSnapshotToJsObject(napi_env env, const StatusSnapshotData& data) {
+  napi_value obj;
+  napi_create_object(env, &obj);
+  SetPropBool(env, obj, "ok", true);
+  SetPropInt32(env, obj, "abiVersion", kNativeAbiVersion);
+  SetPropString(env, obj, "platform", "darwin");
+  SetPropInt32(env, obj, "pid", static_cast<int32_t>(data.identity.pid));
+  SetPropString(env, obj, "processPath", data.identity.processPath);
+  SetPropInt32(env, obj, "responsiblePid", static_cast<int32_t>(data.identity.responsiblePid));
+  SetPropString(env, obj, "responsiblePath", data.identity.responsiblePath);
+  SetPropBool(env, obj, "accessibilityGranted", data.accessibilityGranted);
+  SetPropBool(env, obj, "screenRecordingGranted", data.screenRecordingGranted);
+  SetPropBool(env, obj, "listenAccessGranted", data.listenAccessGranted);
+  SetPropBool(env, obj, "secureInputActive", data.secureInputActive);
+  SetPropBool(env, obj, "sessionLocked", data.sessionLocked);
+  SetPropBool(env, obj, "onConsole", data.onConsole);
+  SetPropBool(env, obj, "signingInspected", data.identity.signing.inspected);
+  SetPropBool(env, obj, "isAdHocSigned", data.identity.signing.isAdHocSigned);
+  SetPropString(env, obj, "teamId", data.identity.signing.teamId);
+  SetPropString(env, obj, "signingIdentifier", data.identity.signing.identifier);
+  if (data.includeCursor) {
+    SetPropDouble(env, obj, "cursorX", data.cursorX);
+    SetPropDouble(env, obj, "cursorY", data.cursorY);
+  }
+  SetPropBool(env, obj, "monitorRunning", data.monitorRunning);
+  SetPropBool(env, obj, "listenerHealthy", data.listenerHealthy);
+  SetPropBool(env, obj, "faultListenerLost", data.faultListenerLost);
+  SetPropInt64(env, obj, "monitorGen", data.monitorGen);
+  SetPropInt64(env, obj, "activeWatchGen", data.activeWatchGen);
+  SetPropBool(env, obj, "scopedTakeoverSignalsSupported", true);
+  SetPropBool(env, obj, "keyboardEventTimeTargetProven", false);
+  SetPropInt64(env, obj, "controlEpoch", data.controlEpoch);
+  SetPropInt64(env, obj, "cooldownRemainingMs", data.cooldownRemainingMs);
+  SetPropInt64(env, obj, "lastPreemptAtMs", data.lastPreemptAtMs);
+  SetPropString(env, obj, "lastPreemptKind", data.lastPreemptKind);
+  SetPropInt64(env, obj, "mouseOwnEchoCount", data.mouseOwnEchoCount);
+  SetPropInt64(env, obj, "keyOwnEchoCount", data.keyOwnEchoCount);
+  SetPropInt64(env, obj, "ownEchoCount", data.mouseOwnEchoCount + data.keyOwnEchoCount);
+  if (data.includeForegroundWindow) {
+    napi_set_named_property(env, obj, "foregroundWindow", MakeForegroundWindowObj(env, data.foregroundWindow));
+  } else {
+    napi_value nullVal;
+    napi_get_null(env, &nullVal);
+    napi_set_named_property(env, obj, "foregroundWindow", nullVal);
+  }
+  return obj;
+}
+
+void ParseStatusOptions(
+    napi_env env,
+    napi_callback_info info,
+    bool defaultIncludeForegroundWindow,
+    bool defaultIncludeCursor,
+    bool* outIncludeForegroundWindow,
+    bool* outIncludeCursor) {
+  bool includeFg = defaultIncludeForegroundWindow;
+  bool includeCur = defaultIncludeCursor;
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok && argc >= 1) {
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, argv[0], &vt) == napi_ok && vt == napi_object) {
+      napi_value fgVal = nullptr;
+      if (napi_get_named_property(env, argv[0], "includeForegroundWindow", &fgVal) == napi_ok && fgVal) {
+        napi_valuetype fvt = napi_undefined;
+        if (napi_typeof(env, fgVal, &fvt) == napi_ok && fvt == napi_boolean) {
+          napi_get_value_bool(env, fgVal, &includeFg);
+        }
+      }
+      napi_value curVal = nullptr;
+      if (napi_get_named_property(env, argv[0], "includeCursor", &curVal) == napi_ok && curVal) {
+        napi_valuetype cvt = napi_undefined;
+        if (napi_typeof(env, curVal, &cvt) == napi_ok && cvt == napi_boolean) {
+          napi_get_value_bool(env, curVal, &includeCur);
+        }
+      }
+    }
+  }
+  *outIncludeForegroundWindow = includeFg;
+  *outIncludeCursor = includeCur;
+}
+
 // ---- N-API Entrypoints ----
 
 napi_value SetEventCallback(napi_env env, napi_callback_info info) {
@@ -2492,64 +2677,57 @@ napi_value SetEventCallback(napi_env env, napi_callback_info info) {
   return MakeOkResult(env);
 }
 
-napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
+napi_value GetProcessIdentityApi(napi_env env, napi_callback_info /*info*/) {
+  const ProcessIdentityInfo& ident = QueryProcessIdentity();
   napi_value obj;
   napi_create_object(env, &obj);
-
-  const pid_t selfPid = getpid();
-  const pid_t respPid = QueryResponsiblePid(selfPid);
-  const std::string selfPath = QueryPidPath(selfPid);
-  const std::string respPath = QueryPidPath(respPid);
-  const bool accessibilityGranted = AXIsProcessTrusted();
-  const bool screenRecordingGranted = CGPreflightScreenCaptureAccess();
-  const bool secureInputActive = IsSecureEventInputEnabled();
-  const SessionState sess = QuerySessionState();
-  const SelfSigningInfo signing = QuerySelfSigningInfo();
-  const IOHIDAccessType listenAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
-  const CGPoint cursor = GetCurrentCursorLocation();
-  const ForegroundWindowInfo fg = QueryForegroundWindow();
-
-  const int64_t now = NowMs();
-  const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
-  const int64_t cooldownMs = until > now ? (until - now) : 0;
-  const uint64_t mouseEcho = gMouseOwnEchoCount.load(std::memory_order_relaxed);
-  const uint64_t keyEcho = gKeyOwnEchoCount.load(std::memory_order_relaxed);
-
   SetPropBool(env, obj, "ok", true);
   SetPropInt32(env, obj, "abiVersion", kNativeAbiVersion);
   SetPropString(env, obj, "platform", "darwin");
-  SetPropInt32(env, obj, "pid", static_cast<int32_t>(selfPid));
-  SetPropString(env, obj, "processPath", selfPath);
-  SetPropInt32(env, obj, "responsiblePid", static_cast<int32_t>(respPid));
-  SetPropString(env, obj, "responsiblePath", respPath);
-  SetPropBool(env, obj, "accessibilityGranted", accessibilityGranted);
-  SetPropBool(env, obj, "screenRecordingGranted", screenRecordingGranted);
-  SetPropBool(env, obj, "listenAccessGranted", listenAccess == kIOHIDAccessTypeGranted);
-  SetPropBool(env, obj, "secureInputActive", secureInputActive);
-  SetPropBool(env, obj, "sessionLocked", sess.screenLocked || !sess.onConsole);
-  SetPropBool(env, obj, "onConsole", sess.onConsole);
-  SetPropBool(env, obj, "signingInspected", signing.inspected);
-  SetPropBool(env, obj, "isAdHocSigned", signing.isAdHocSigned);
-  SetPropString(env, obj, "teamId", signing.teamId);
-  SetPropString(env, obj, "signingIdentifier", signing.identifier);
-  SetPropDouble(env, obj, "cursorX", cursor.x);
-  SetPropDouble(env, obj, "cursorY", cursor.y);
-  SetPropBool(env, obj, "monitorRunning", gMonitorRunning.load(std::memory_order_acquire));
-  SetPropBool(env, obj, "listenerHealthy", IsMonitorHealthyNow());
-  SetPropBool(env, obj, "faultListenerLost", gFaultListenerLost.load(std::memory_order_acquire));
-  SetPropInt64(env, obj, "monitorGen", static_cast<int64_t>(gMonitorLifecycleSeq.load(std::memory_order_acquire)));
-  SetPropInt64(env, obj, "activeWatchGen", static_cast<int64_t>(gActiveWatchGen.load(std::memory_order_acquire)));
-  SetPropBool(env, obj, "scopedTakeoverSignalsSupported", true);
-  SetPropBool(env, obj, "keyboardEventTimeTargetProven", false);
-  SetPropInt64(env, obj, "controlEpoch", static_cast<int64_t>(gControlEpoch.load(std::memory_order_acquire)));
-  SetPropInt64(env, obj, "cooldownRemainingMs", cooldownMs);
-  SetPropInt64(env, obj, "lastPreemptAtMs", gLastPreemptWallMs.load(std::memory_order_relaxed));
-  SetPropString(env, obj, "lastPreemptKind", PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire)));
-  SetPropInt64(env, obj, "mouseOwnEchoCount", static_cast<int64_t>(mouseEcho));
-  SetPropInt64(env, obj, "keyOwnEchoCount", static_cast<int64_t>(keyEcho));
-  SetPropInt64(env, obj, "ownEchoCount", static_cast<int64_t>(mouseEcho + keyEcho));
-  napi_set_named_property(env, obj, "foregroundWindow", MakeForegroundWindowObj(env, fg));
+  SetPropInt32(env, obj, "pid", static_cast<int32_t>(ident.pid));
+  SetPropString(env, obj, "processPath", ident.processPath);
+  SetPropInt32(env, obj, "responsiblePid", static_cast<int32_t>(ident.responsiblePid));
+  SetPropString(env, obj, "responsiblePath", ident.responsiblePath);
+  SetPropBool(env, obj, "signingInspected", ident.signing.inspected);
+  SetPropBool(env, obj, "isAdHocSigned", ident.signing.isAdHocSigned);
+  SetPropString(env, obj, "teamId", ident.signing.teamId);
+  SetPropString(env, obj, "signingIdentifier", ident.signing.identifier);
   return obj;
+}
+
+napi_value GetStatus(napi_env env, napi_callback_info info) {
+  bool includeFg = true;
+  bool includeCur = true;
+  ParseStatusOptions(env, info, true, true, &includeFg, &includeCur);
+  ForegroundWindowInfo fgSeed;
+  if (includeFg) {
+    fgSeed = CaptureFrontmostAppSeedOnMainThread();
+  }
+  const StatusSnapshotData data = CollectStatusSnapshot(includeFg, includeCur, std::move(fgSeed));
+  return StatusSnapshotToJsObject(env, data);
+}
+
+// Non-blocking off-main-thread live permission / session / security / monitor status probe.
+// Moves all synchronous TCC (AXIsProcessTrusted, CGPreflightScreenCaptureAccess, IOHIDCheckAccess),
+// WindowServer (CGSessionCopyCurrentDictionary, CGWindowListCopyWindowInfo), and AX IPC off CrBrowserMain.
+napi_value GetStatusAsyncApi(napi_env env, napi_callback_info info) {
+  bool includeFg = false;
+  bool includeCur = true;
+  ParseStatusOptions(env, info, false, true, &includeFg, &includeCur);
+  ForegroundWindowInfo fgSeed;
+  if (includeFg) {
+    fgSeed = CaptureFrontmostAppSeedOnMainThread();
+  }
+  // Ensure static process identity is initialized safely before/on worker; std::static init is C++11 thread-safe.
+  return ScheduleDedicatedAsyncWork<StatusSnapshotData>(
+      env,
+      "computer_use_get_status_async",
+      [includeFg, includeCur, fgSeed = std::move(fgSeed)](uint64_t) mutable -> StatusSnapshotData {
+        return CollectStatusSnapshot(includeFg, includeCur, std::move(fgSeed));
+      },
+      [](napi_env env, const StatusSnapshotData& data) -> napi_value {
+        return StatusSnapshotToJsObject(env, data);
+      });
 }
 
 napi_value StartMonitor(napi_env env, napi_callback_info info) {
@@ -10861,7 +11039,9 @@ napi_value Init(napi_env env, napi_value exports) {
   InstallMainThreadFocusObserverIfNeeded();
   SetPropInt32(env, exports, "abiVersion", kNativeAbiVersion);
   napi_property_descriptor props[] = {
+      {"getProcessIdentity", nullptr, GetProcessIdentityApi, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"getStatus", nullptr, GetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"getStatusAsync", nullptr, GetStatusAsyncApi, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"setEventCallback", nullptr, SetEventCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"startMonitor", nullptr, StartMonitor, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"stopMonitor", nullptr, StopMonitor, nullptr, nullptr, nullptr, napi_default, nullptr},

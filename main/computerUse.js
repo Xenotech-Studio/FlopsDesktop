@@ -1317,14 +1317,7 @@ function createComputerUseController(deps = {}) {
     }
   }
 
-  function getBackendStatus() {
-    if (!supported || !backend) {
-      return {
-        nativeAvailable: false,
-        nativeError: `Computer Use is not supported on platform '${platform}'.`,
-      };
-    }
-    const status = backend.getStatus();
+  function observeNativeStatusEpoch(status) {
     if (status && Number.isFinite(Number(status.controlEpoch))) {
       const ep = Number(status.controlEpoch);
       if (ep > lastObservedNativeEpoch) {
@@ -1335,6 +1328,31 @@ function createComputerUseController(deps = {}) {
       }
     }
     return status;
+  }
+
+  function getBackendStatus(options = undefined) {
+    if (!supported || !backend) {
+      return {
+        nativeAvailable: false,
+        nativeError: `Computer Use is not supported on platform '${platform}'.`,
+      };
+    }
+    const status = options !== undefined ? backend.getStatus(options) : backend.getStatus();
+    return observeNativeStatusEpoch(status);
+  }
+
+  async function getBackendStatusAsync(options = undefined) {
+    if (!supported || !backend) {
+      return {
+        nativeAvailable: false,
+        nativeError: `Computer Use is not supported on platform '${platform}'.`,
+      };
+    }
+    if (typeof backend.getStatusAsync === "function") {
+      const status = await backend.getStatusAsync(options);
+      return observeNativeStatusEpoch(status);
+    }
+    return getBackendStatus(options);
   }
 
   function computeControlState({ enabled, backendStatus }) {
@@ -1349,10 +1367,7 @@ function createComputerUseController(deps = {}) {
     return "armed_idle";
   }
 
-  function getStateSnapshot() {
-    const enabled = readEnabledSetting();
-    const backendStatus = getBackendStatus();
-    const { displays, topologyHash } = refreshTopologyFence();
+  function computeReadinessSummary({ enabled, backendStatus }) {
     const listenerHealthy = backendStatus?.listenerHealthy === true && !backendStatus?.faultListenerLost;
     const cooldownRemainingMs = Number.isFinite(Number(backendStatus?.cooldownRemainingMs))
       ? Math.max(0, Number(backendStatus.cooldownRemainingMs))
@@ -1363,32 +1378,52 @@ function createComputerUseController(deps = {}) {
     let readyForInput = false;
     if (supported && enabled) {
       if (platform === "darwin") {
-        readyForScreenshot = Boolean(backendStatus.screenRecording?.granted && !backendStatus.sessionLocked);
+        readyForScreenshot = Boolean(backendStatus?.screenRecording?.granted && !backendStatus?.sessionLocked);
         readyForInput = Boolean(
-          backendStatus.nativeAvailable &&
-          backendStatus.accessibility?.granted &&
-          !backendStatus.sessionLocked &&
-          !backendStatus.secureInputActive &&
+          backendStatus?.nativeAvailable &&
+          backendStatus?.accessibility?.granted &&
+          !backendStatus?.sessionLocked &&
+          !backendStatus?.secureInputActive &&
           listenerHealthy &&
           cooldownRemainingMs === 0,
         );
       } else if (platform === "win32") {
-        readyForScreenshot = Boolean(backendStatus.nativeAvailable && backendStatus.inputDesktopAccessible);
+        readyForScreenshot = Boolean(backendStatus?.nativeAvailable && backendStatus?.inputDesktopAccessible);
         readyForInput = Boolean(
-          backendStatus.nativeAvailable &&
-          backendStatus.inputDesktopAccessible &&
+          backendStatus?.nativeAvailable &&
+          backendStatus?.inputDesktopAccessible &&
           listenerHealthy &&
           cooldownRemainingMs === 0,
         );
       }
     }
+    return {
+      listenerHealthy,
+      cooldownRemainingMs,
+      controlState,
+      readyForScreenshot,
+      readyForInput,
+      ready: readyForScreenshot && readyForInput,
+    };
+  }
+
+  function buildStateSnapshot({ enabled, backendStatus }) {
+    const { displays, topologyHash } = refreshTopologyFence();
+    const {
+      listenerHealthy,
+      cooldownRemainingMs,
+      controlState,
+      readyForScreenshot,
+      readyForInput,
+      ready,
+    } = computeReadinessSummary({ enabled, backendStatus });
 
     return {
       ok: true,
       supported,
       platform,
       enabled,
-      ready: readyForScreenshot && readyForInput,
+      ready,
       ready_for_screenshot: readyForScreenshot,
       ready_for_input: readyForInput,
       control_state: controlState,
@@ -1436,6 +1471,18 @@ function createComputerUseController(deps = {}) {
       bridge_listening: Boolean(bridgeInfo?.url),
       checked_at: now(),
     };
+  }
+
+  function getStateSnapshot() {
+    const enabled = readEnabledSetting();
+    const backendStatus = getBackendStatus();
+    return buildStateSnapshot({ enabled, backendStatus });
+  }
+
+  async function getStateSnapshotAsync(options = {}) {
+    const enabled = readEnabledSetting();
+    const backendStatus = await getBackendStatusAsync(options);
+    return buildStateSnapshot({ enabled, backendStatus });
   }
 
   function broadcastState() {
@@ -2059,7 +2106,7 @@ function createComputerUseController(deps = {}) {
       if (visualHold) {
         touchExistingVisualHoldOrphanTimer(visualHold);
       }
-      return getStateSnapshot();
+      return getStateSnapshotAsync({ includeForegroundWindow: true, includeCursor: true });
     }
 
     const auth = requireAuthorized();
@@ -3306,6 +3353,7 @@ function createComputerUseController(deps = {}) {
     isExclusiveDirectUiBusy: () => Boolean(typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()),
     getBackend: () => backend,
     getBackendStatus,
+    getBackendStatusAsync,
     readMonotonicClockInternal,
     normalizeSetCheckboxArgs,
     normalizeDirectCheckboxBackendResult,
@@ -3505,18 +3553,38 @@ function createComputerUseController(deps = {}) {
             window_direct_ui_supported: windowDirectUiSupported,
           });
         }
-        const snap = getStateSnapshot();
-        return send(200, {
-          ok: true,
-          supported: snap.supported,
-          native_available: Boolean(snap.permissions?.nativeAvailable),
-          platform: snap.platform,
-          enabled: snap.enabled,
-          ready: snap.ready,
-          control_state: snap.control_state,
-          listener_healthy: snap.listener_healthy,
-          window_direct_ui_supported: windowDirectUiSupported,
-        });
+        // Non-blocking off-main-thread live status probe: keeps TCC/session/listener accuracy live
+        // without blocking Electron CrBrowserMain or querying foreground AX / display topology.
+        void getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false })
+          .then((backendStatus) => {
+            const latestEnabled = readEnabledSetting();
+            const summary = computeReadinessSummary({ enabled: latestEnabled, backendStatus });
+            return send(200, {
+              ok: true,
+              supported,
+              native_available: Boolean(backendStatus?.nativeAvailable),
+              platform,
+              enabled: latestEnabled,
+              ready: summary.ready,
+              control_state: summary.controlState,
+              listener_healthy: summary.listenerHealthy,
+              window_direct_ui_supported: windowDirectUiSupported,
+            });
+          })
+          .catch(() => {
+            return send(200, {
+              ok: true,
+              supported,
+              native_available: false,
+              platform,
+              enabled: readEnabledSetting(),
+              ready: false,
+              control_state: "fault_listener_lost",
+              listener_healthy: false,
+              window_direct_ui_supported: windowDirectUiSupported,
+            });
+          });
+        return;
       }
 
       if (req.method !== "POST" || (req.url !== "/exec" && req.url !== "/cancel" && req.url !== "/visual-clear")) {
@@ -3852,21 +3920,21 @@ function createComputerUseController(deps = {}) {
   }
 
   function registerIpcHandlers(ipcMain, { trustedAppPage = () => true } = {}) {
-    ipcMain.handle("computer-use:get-state", (event) => {
+    ipcMain.handle("computer-use:get-state", async (event) => {
       if (!trustedAppPage(event)) return { ok: false, error: "forbidden" };
-      return getStateSnapshot();
+      return getStateSnapshotAsync({ includeForegroundWindow: false, includeCursor: true });
     });
 
-    ipcMain.handle("computer-use:set-enabled", (event, payload) => {
+    ipcMain.handle("computer-use:set-enabled", async (event, payload) => {
       if (!trustedAppPage(event)) return { ok: false, error: "forbidden" };
       writeEnabledSetting(Boolean(payload?.enabled));
-      return getStateSnapshot();
+      return getStateSnapshotAsync({ includeForegroundWindow: false, includeCursor: true });
     });
 
-    ipcMain.handle("computer-use:emergency-stop", (event) => {
+    ipcMain.handle("computer-use:emergency-stop", async (event) => {
       if (!trustedAppPage(event)) return { ok: false, error: "forbidden" };
       writeEnabledSetting(false);
-      return getStateSnapshot();
+      return getStateSnapshotAsync({ includeForegroundWindow: false, includeCursor: true });
     });
 
     ipcMain.handle("computer-use:hud:emergency-stop", (event) => {

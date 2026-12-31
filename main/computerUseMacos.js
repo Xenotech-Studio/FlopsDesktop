@@ -92,19 +92,24 @@ function createMacosComputerUseBackend(deps = {}) {
     }
   }
 
-  function readPermissionsReadOnly() {
-    const loaded = ensureAddon();
-    let nativeStatus = null;
-    let statusError = null;
-    if (loaded.ok && typeof loaded.addon.getStatus === "function") {
-      try {
-        nativeStatus = loaded.addon.getStatus();
-      } catch (err) {
-        nativeStatus = null;
-        statusError = err?.message || String(err);
-      }
-    }
+  const inFlightStatusByKey = new Map();
 
+  function hasStaticRequiredAbi(loaded) {
+    if (!loaded || !loaded.ok || !loaded.addon) return false;
+    const rawAbi = loaded.addon.abiVersion;
+    if (rawAbi === undefined || rawAbi === null) {
+      // Fallback for legacy/minimal mocks that only expose abiVersion inside getStatus().
+      return !readPermissionsReadOnly({ includeForegroundWindow: false, includeCursor: false }).abiMismatch;
+    }
+    const addonAbiVersion = Number.isFinite(Number(rawAbi)) ? Number(rawAbi) : 0;
+    return Boolean(
+      addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
+      typeof loaded.addon.startMonitor === "function" &&
+      typeof loaded.addon.setEventCallback === "function",
+    );
+  }
+
+  function buildPermissionsFromNativeStatus(loaded, nativeStatus, statusError) {
     let accessibilityGranted = Boolean(nativeStatus?.accessibilityGranted);
     if (!nativeStatus && typeof systemPreferences?.isTrustedAccessibilityClient === "function") {
       try {
@@ -116,7 +121,11 @@ function createMacosComputerUseBackend(deps = {}) {
 
     let screenStatus = "unknown";
     let screenRecordingGranted = Boolean(nativeStatus?.screenRecordingGranted);
-    if (typeof systemPreferences?.getMediaAccessStatus === "function") {
+    // Avoid a redundant synchronous main-thread TCC XPC call via systemPreferences.getMediaAccessStatus("screen")
+    // when the native addon already queried CGPreflightScreenCaptureAccess() (same kTCCServiceScreenCapture gate).
+    if (nativeStatus && typeof nativeStatus.screenRecordingGranted === "boolean") {
+      screenStatus = screenRecordingGranted ? "granted" : "denied";
+    } else if (typeof systemPreferences?.getMediaAccessStatus === "function") {
       try {
         screenStatus = String(systemPreferences.getMediaAccessStatus("screen") || "unknown").trim().toLowerCase();
         if (screenStatus === "granted") {
@@ -214,6 +223,50 @@ function createMacosComputerUseBackend(deps = {}) {
         ? { x: nativeStatus.cursorX, y: nativeStatus.cursorY }
         : null,
     };
+  }
+
+  function readPermissionsReadOnly(options = {}) {
+    const loaded = ensureAddon();
+    let nativeStatus = null;
+    let statusError = null;
+    const includeForegroundWindow = options?.includeForegroundWindow !== false;
+    const includeCursor = options?.includeCursor !== false;
+    if (loaded.ok && typeof loaded.addon.getStatus === "function") {
+      try {
+        nativeStatus = loaded.addon.getStatus({ includeForegroundWindow, includeCursor });
+      } catch (err) {
+        nativeStatus = null;
+        statusError = err?.message || String(err);
+      }
+    }
+    return buildPermissionsFromNativeStatus(loaded, nativeStatus, statusError);
+  }
+
+  // Non-blocking live permission/session/security status probe off CrBrowserMain.
+  // Uses single-flight in-flight coalescing ONLY (never caches settled permission results across calls).
+  function readPermissionsAsync(options = {}) {
+    const loaded = ensureAddon();
+    const includeForegroundWindow = Boolean(options?.includeForegroundWindow);
+    const includeCursor = options?.includeCursor !== false;
+    if (!loaded.ok || typeof loaded.addon.getStatusAsync !== "function") {
+      return Promise.resolve(readPermissionsReadOnly({ includeForegroundWindow, includeCursor }));
+    }
+    const key = `${includeForegroundWindow ? 1 : 0}:${includeCursor ? 1 : 0}`;
+    const existing = inFlightStatusByKey.get(key);
+    if (existing) return existing;
+    const pending = Promise.resolve()
+      .then(() => loaded.addon.getStatusAsync({ includeForegroundWindow, includeCursor }))
+      .then(
+        (nativeStatus) => buildPermissionsFromNativeStatus(loaded, nativeStatus, null),
+        (err) => buildPermissionsFromNativeStatus(loaded, null, err?.message || String(err)),
+      )
+      .finally(() => {
+        if (inFlightStatusByKey.get(key) === pending) {
+          inFlightStatusByKey.delete(key);
+        }
+      });
+    inFlightStatusByKey.set(key, pending);
+    return pending;
   }
 
   function startMonitor(options = {}) {
@@ -401,7 +454,7 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   async function captureDisplay(display) {
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
     if (!perms.screenRecording.granted) {
       return {
         ok: false,
@@ -491,8 +544,7 @@ function createMacosComputerUseBackend(deps = {}) {
   function supportsConcurrentDirectUi() {
     const loaded = ensureAddon();
     if (!loaded.ok) return false;
-    const perms = readPermissionsReadOnly();
-    if (perms.abiMismatch) return false;
+    if (!hasStaticRequiredAbi(loaded)) return false;
     return Boolean(
       typeof loaded.addon.setScopedCheckboxState === "function" &&
       typeof loaded.addon.cancelScopedDirectUi === "function" &&
@@ -511,7 +563,7 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = readPermissionsReadOnly();
+    const perms = readPermissionsReadOnly({ includeForegroundWindow: false, includeCursor: false });
     if (perms.abiMismatch) {
       return {
         ok: false,
@@ -1203,8 +1255,7 @@ function createMacosComputerUseBackend(deps = {}) {
     if (destroyed) return false;
     const loaded = ensureAddon();
     if (!loaded.ok) return false;
-    const perms = readPermissionsReadOnly();
-    if (perms.abiMismatch) return false;
+    if (!hasStaticRequiredAbi(loaded)) return false;
     return Boolean(
       typeof loaded.addon.listWindows === "function" &&
       typeof loaded.addon.captureWindow === "function" &&
@@ -1222,7 +1273,10 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
     if (perms.abiMismatch || typeof loaded.addon.listWindows !== "function") {
       return {
         ok: false,
@@ -1305,7 +1359,10 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
     if (perms.abiMismatch || typeof loaded.addon.captureWindow !== "function") {
       return {
         ok: false,
@@ -1375,7 +1432,10 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    if (destroyed) {
+      return { ok: false, errorCode: "cancelled", error: "macOS Computer Use backend has been destroyed." };
+    }
     if (perms.abiMismatch || typeof loaded.addon.inspectWindowAxTree !== "function") {
       return {
         ok: false,
@@ -1459,7 +1519,7 @@ function createMacosComputerUseBackend(deps = {}) {
     });
   }
 
-  function performScopedAxAction(payload = {}) {
+  async function performScopedAxAction(payload = {}) {
     const makeInvalidObs = (reason) => ({
       version: 1,
       observationValid: false,
@@ -1504,7 +1564,16 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return preErr("cancelled", "macOS AX performScopedAxAction aborted before dispatch.", "cancelled");
+    }
+    if (activeCheckboxToken !== null) {
+      return preErr("control_busy", "Exclusive macOS AX direct UI call is active; refusing overlap.");
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return preErr("control_busy", "Previous macOS AX scoped operation on this target window has not yet settled.");
+    }
     if (
       perms.abiMismatch ||
       typeof loaded.addon.performScopedAxAction !== "function" ||
@@ -1656,7 +1725,7 @@ function createMacosComputerUseBackend(deps = {}) {
     });
   }
 
-  function performScopedWindowCoordAction(payload = {}) {
+  async function performScopedWindowCoordAction(payload = {}) {
     const makeInvalidObs = (reason) => ({
       version: 1,
       observationValid: false,
@@ -1702,7 +1771,16 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return preErr("cancelled", "macOS performScopedWindowCoordAction aborted before dispatch.", "cancelled");
+    }
+    if (activeCheckboxToken !== null) {
+      return preErr("control_busy", "Exclusive macOS AX direct UI call is active; refusing overlap.");
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return preErr("control_busy", "Previous macOS scoped operation on this target window has not yet settled.");
+    }
     if (
       perms.abiMismatch ||
       typeof loaded.addon.performScopedWindowCoordAction !== "function" ||
@@ -1868,7 +1946,7 @@ function createMacosComputerUseBackend(deps = {}) {
     });
   }
 
-  function performScopedWindowKeyboardAction(payload = {}) {
+  async function performScopedWindowKeyboardAction(payload = {}) {
     const makeInvalidObs = (reason) => ({
       version: 1,
       observationValid: false,
@@ -1914,7 +1992,16 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return preErr(loaded.errorCode || "native_addon_unavailable", loaded.error, "legacy_backend_missing_evidence");
-    const perms = readPermissionsReadOnly();
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false });
+    if (destroyed || cancelledScopedOpIds.has(opId) || (typeof payload.shouldAbort === "function" && payload.shouldAbort())) {
+      return preErr("cancelled", "macOS performScopedWindowKeyboardAction aborted before dispatch.", "cancelled");
+    }
+    if (activeCheckboxToken !== null) {
+      return preErr("control_busy", "Exclusive macOS AX direct UI call is active; refusing overlap.");
+    }
+    if (activeScopedTargets.has(targetKey)) {
+      return preErr("control_busy", "Previous macOS scoped operation on this target window has not yet settled.");
+    }
     if (
       perms.abiMismatch ||
       typeof loaded.addon.performScopedWindowKeyboardAction !== "function" ||
@@ -2107,6 +2194,7 @@ function createMacosComputerUseBackend(deps = {}) {
   return {
     platform: "darwin",
     getStatus: readPermissionsReadOnly,
+    getStatusAsync: readPermissionsAsync,
     startMonitor,
     stopMonitor,
     getForegroundWindow,

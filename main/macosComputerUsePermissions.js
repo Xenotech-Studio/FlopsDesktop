@@ -9,6 +9,7 @@ const { resolveMacosAddonPath } = require("./computerUseMacos");
 const PERMISSIONS_SNAPSHOT_SCHEMA_VERSION = 2;
 
 let cachedNativeAddon = undefined;
+let cachedLiveResponsibleIdentity = undefined;
 
 function readLiveMacosResponsibleIdentity({
   platform = process.platform,
@@ -20,17 +21,27 @@ function readLiveMacosResponsibleIdentity({
   if (platform !== "darwin") {
     return null;
   }
+  const useDefaultCache = loadAddon === require && fsImpl === fs && appRoot === path.resolve(__dirname, "..") && arch === process.arch;
+  if (useDefaultCache && cachedLiveResponsibleIdentity !== undefined) {
+    return cachedLiveResponsibleIdentity;
+  }
   try {
-    let addon = cachedNativeAddon;
+    let addon = useDefaultCache ? cachedNativeAddon : undefined;
     if (addon === undefined) {
       const addonPath = resolveMacosAddonPath({ appRoot, arch, fsImpl });
       addon = fsImpl.existsSync(addonPath) ? loadAddon(addonPath) : null;
-      cachedNativeAddon = addon;
+      if (useDefaultCache) {
+        cachedNativeAddon = addon;
+      }
     }
-    if (!addon || typeof addon.getStatus !== "function") {
+    if (!addon) {
       return null;
     }
-    const status = addon.getStatus();
+    // Prefer zero-IPC static getProcessIdentity() over getStatus() so permission panel refreshes
+    // never trigger synchronous TCC / WindowServer / foreground AX IPC on CrBrowserMain.
+    const status = typeof addon.getProcessIdentity === "function"
+      ? addon.getProcessIdentity()
+      : (typeof addon.getStatus === "function" ? addon.getStatus({ includeForegroundWindow: false, includeCursor: false }) : null);
     if (!status || status.ok !== true) {
       return null;
     }
@@ -42,13 +53,17 @@ function readLiveMacosResponsibleIdentity({
           identifier: typeof status.signingIdentifier === "string" ? status.signingIdentifier : "",
         }
       : null;
-    return {
+    const identity = {
       pid: Number.isInteger(status.pid) ? status.pid : process.pid,
       processPath: typeof status.processPath === "string" ? status.processPath : "",
       responsiblePid: Number.isInteger(status.responsiblePid) ? status.responsiblePid : -1,
       responsiblePath: typeof status.responsiblePath === "string" ? status.responsiblePath : "",
       signing,
     };
+    if (useDefaultCache) {
+      cachedLiveResponsibleIdentity = identity;
+    }
+    return identity;
   } catch (_e) {
     return null;
   }
