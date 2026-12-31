@@ -28,6 +28,22 @@ def stamp(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def fstat_path(path):
+    """Stat `path` via an open descriptor so it uses the same `os.fstat` semantics as `source`.
+
+    On Windows (CPython 3.12+), `os.fstat(fd)` populates `st_ctime_ns` from NTFS
+    `ChangeTime` whereas `os.stat(path)` / `Path.stat()` preserves legacy
+    `CreationTime`. Comparing `stamp(path.stat())` against `stamp(os.fstat(fd))`
+    falsely flags any file modified after creation as changed during read/save.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
 def select_range(value, size):
     if not value:
         return 0, size, 200
@@ -167,7 +183,11 @@ class FileStreams:
                          data=base64.b64encode(data).decode("ascii"))
                     pos += len(data)
                     seq += 1
-                if stamp(os.fstat(source.fileno())) != stamp(st) or stamp(path.stat()) != stamp(st):
+                try:
+                    path_st = fstat_path(path)
+                except OSError as exc:
+                    raise FileError(412, "File changed during read") from exc
+                if stamp(os.fstat(source.fileno())) != stamp(st) or stamp(path_st) != stamp(st):
                     raise FileError(412, "File changed during read")
                 emit("file_end", bytes_sent=end-start, version=meta["version"],
                      sha256=digest.hexdigest(), complete=True)
@@ -225,14 +245,20 @@ class FileStreams:
                     current.update(chunk)
                     if stamp(os.fstat(source.fileno())) != stamp(st):
                         raise FileError(412, "File changed during save check")
+                try:
+                    path_st = fstat_path(path)
+                except OSError as exc:
+                    raise FileError(412, "External modification: save refused") from exc
                 if (current.hexdigest() != msg["sha256"] or stamp(source_stat := os.fstat(source.fileno())) != stamp(st)
-                        or stamp(path.stat()) != stamp(source_stat)):
+                        or stamp(path_st) != stamp(source_stat)):
                     raise FileError(412, "External modification: save refused")
+                final_st = source_stat
                 if current.hexdigest() != digest.hexdigest():
                     os.chmod(name, stat.S_IMODE(st.st_mode))
                     source.close()  # Windows does not allow replacing an open destination
                     os.replace(name, path)
-                emit("file_end", **self.metadata(path, path.stat()), sha256=digest.hexdigest(), complete=True)
+                    final_st = fstat_path(path)
+                emit("file_end", **self.metadata(path, final_st), sha256=digest.hexdigest(), complete=True)
             finally:
                 self.write_lock.release()
         finally:
