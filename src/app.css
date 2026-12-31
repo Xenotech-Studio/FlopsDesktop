@@ -310,10 +310,14 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   visibility: hidden;
   pointer-events: none;
 }
-/* 非当前 tab：提示浏览器可跳过大量离屏内容的绘制（Chromium） */
+/* 非当前 tab：提示浏览器可跳过大量离屏内容的绘制（Chromium），并暂停隐藏层内的常驻 CSS 动画 */
 .chat-panel-layer:not(.is-active) {
   content-visibility: auto;
   contain-intrinsic-size: 0 480px;
+}
+.chat-panel-layer:not(.is-active),
+.chat-panel-layer:not(.is-active) * {
+  animation-play-state: paused !important;
 }
 .chat-panel-layer.is-active {
   visibility: visible;

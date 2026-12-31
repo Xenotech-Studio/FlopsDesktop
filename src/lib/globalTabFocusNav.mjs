@@ -82,6 +82,99 @@ const FOCUS_NAV_ACTIVE_ATTR = "data-global-tab-nav-focus";
 const FOCUS_NAV_SETTLE_ATTR = "data-global-tab-nav-settle";
 const ROVING_MANAGED_ATTR = "data-roving-tab-managed";
 const FOCUS_SETTLE_FALLBACK_MS = 400;
+const OBSERVER_ROVING_SYNC_DEBOUNCE_MS = 150;
+
+const ROVING_CONTROL_SELECTOR = [
+  "button",
+  "summary",
+  "[role='button']",
+  "[role='tab']",
+  ".tool-card",
+  ".thinking-block-toggle",
+  ".markdown-content-toolbar-end",
+  ".tool-card-safety-actions",
+  ".conversation-tab",
+  ".subscription-usage-ring",
+  ".desktop-update-ring",
+  "[data-coplanner-tab]",
+  "[data-cowriter-doc-tab]",
+  "[data-cocoder-tab]",
+  "[data-cobrowser-tab]",
+  `[${ROVING_MANAGED_ATTR}]`,
+].join(", ");
+
+const ROVING_STRUCTURAL_SELECTOR = [
+  ".app-top-bar",
+  ".app-top-bar__center",
+  ".app-top-bar__end",
+  ".main-mode-bar",
+  ".conversation-bar",
+  ".chat-panel-layer",
+  ".chat-area-scroll",
+  ".sidebar-mode-switcher",
+  ".conversation-status-capsules",
+  ".conv-sidebar",
+  '[aria-modal="true"]',
+  "dialog",
+  ".cobrowser-jsdialog",
+  ROVING_CONTROL_SELECTOR,
+].join(", ");
+
+const NON_ROVING_CONTENT_SELECTOR = [
+  ".markdown-content",
+  ".tool-card-body",
+  ".tool-card-output",
+  ".tool-card-pre",
+  ".xterm",
+  ".cm-editor",
+  ".flowdoc-editor",
+  ".ProseMirror",
+  '[contenteditable="true"]',
+].join(", ");
+
+function isRovingMutationRelevant(rec) {
+  const target = rec?.target;
+  if (!target || target.nodeType !== 1) return false;
+  if (target.closest?.(`[${BADGE_LAYER_ATTR}]`)) return false;
+  // Inactive keep-alive chat layers are excluded from collectGlobalTabStops(doc).
+  if (target.closest?.(".chat-panel-layer:not(.is-active)")) return false;
+
+  if (rec.type === "attributes") {
+    const name = rec.attributeName;
+    if (
+      name === "tabindex" ||
+      name === ROVING_MANAGED_ATTR ||
+      name === FOCUS_NAV_ACTIVE_ATTR ||
+      name === FOCUS_NAV_SETTLE_ATTR
+    ) {
+      return false;
+    }
+    if (name === "class") {
+      return Boolean(target.matches?.(ROVING_STRUCTURAL_SELECTOR));
+    }
+    // hidden / disabled / inert / aria-hidden / aria-disabled / data-scroll-hidden
+    if (target.closest?.(NON_ROVING_CONTENT_SELECTOR) && !target.matches?.(ROVING_CONTROL_SELECTOR)) {
+      return false;
+    }
+    return true;
+  }
+
+  if (rec.type === "childList") {
+    const insideNonRovingContent = Boolean(target.closest?.(NON_ROVING_CONTENT_SELECTOR));
+    const checkNodes = (list) => {
+      if (!list || list.length === 0) return false;
+      for (const n of list) {
+        if (!n || n.nodeType !== 1) continue;
+        if (!insideNonRovingContent) return true;
+        if (n.matches?.(ROVING_CONTROL_SELECTOR)) return true;
+      }
+      return false;
+    };
+    return checkNodes(rec.addedNodes) || checkNodes(rec.removedNodes);
+  }
+
+  return false;
+}
 
 let activeController = null;
 
@@ -821,6 +914,7 @@ export function createGlobalTabFocusController({
   let releaseNavEscClaim = null;
   let syncScheduled = false;
   let syncRafId = null;
+  let observerSyncTimer = null;
 
   /** Tracks original tabindex attribute (string | null) for elements whose tabindex we manage. */
   const managedTabIndexOriginals = new Map();
@@ -860,6 +954,10 @@ export function createGlobalTabFocusController({
    * so each multi-item region exposes EXACTLY ONE native Tab entry point.
    */
   const syncRovingTabIndices = (stopsOverride = null) => {
+    if (observerSyncTimer !== null) {
+      win?.clearTimeout?.(observerSyncTimer);
+      observerSyncTimer = null;
+    }
     if (!doc) return;
     if (!hasVisibleChatWorkspace(doc)) {
       restoreAllManagedTabIndices();
@@ -920,6 +1018,24 @@ export function createGlobalTabFocusController({
       syncRafId = win.requestAnimationFrame(run);
     } else {
       syncRafId = win.setTimeout?.(run, 0) ?? null;
+    }
+  };
+
+  // Coalesce background DOM mutations (e.g. streaming / batch tool card mounts) into
+  // a single trailing sync rather than forcing layout every animation frame.
+  // Tab / Arrow / focusin still run syncRovingTabIndices() synchronously.
+  const scheduleObserverRovingSync = () => {
+    if (!win) return;
+    if (observerSyncTimer !== null) {
+      win.clearTimeout?.(observerSyncTimer);
+    }
+    if (typeof win.setTimeout === "function") {
+      observerSyncTimer = win.setTimeout(() => {
+        observerSyncTimer = null;
+        scheduleRovingSync();
+      }, OBSERVER_ROVING_SYNC_DEBOUNCE_MS);
+    } else {
+      scheduleRovingSync();
     }
   };
 
@@ -1361,30 +1477,15 @@ export function createGlobalTabFocusController({
     let observer = null;
     if (typeof MutationObserver !== "undefined" && doc.body) {
       observer = new MutationObserver((records) => {
-        // Ignore our own roving attribute / badge layer mutations
-        const relevant = records.some((rec) => {
-          const target = rec.target;
-          if (target?.nodeType === 1 && target.closest?.(`[${BADGE_LAYER_ATTR}]`)) return false;
-          if (rec.type === "attributes") {
-            const name = rec.attributeName;
-            if (
-              name === "tabindex" ||
-              name === ROVING_MANAGED_ATTR ||
-              name === FOCUS_NAV_ACTIVE_ATTR ||
-              name === FOCUS_NAV_SETTLE_ATTR
-            ) {
-              return false;
-            }
-          }
-          return true;
-        });
-        if (relevant) scheduleRovingSync();
+        if (records.some(isRovingMutationRelevant)) {
+          scheduleObserverRovingSync();
+        }
       });
       observer.observe(doc.body, {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["class", "style", "hidden", "disabled", "inert", "aria-hidden", "aria-disabled", "data-scroll-hidden"],
+        attributeFilter: ["class", "hidden", "disabled", "inert", "aria-hidden", "aria-disabled", "data-scroll-hidden"],
       });
     }
 
@@ -1400,6 +1501,10 @@ export function createGlobalTabFocusController({
 
     return () => {
       observer?.disconnect();
+      if (observerSyncTimer !== null) {
+        win.clearTimeout?.(observerSyncTimer);
+        observerSyncTimer = null;
+      }
       if (syncRafId !== null) {
         if (typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(syncRafId);
         else win.clearTimeout?.(syncRafId);

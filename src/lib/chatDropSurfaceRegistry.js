@@ -14,6 +14,14 @@ import { hasVisibleBlockingModal } from "./escClaimRegistry.js";
 
 const BLOCKING_OVERLAY_SELECTOR = '[aria-modal="true"], dialog, .cobrowser-jsdialog, .chat-tab-overlay';
 
+function elementMatchesBlockingOverlay(node) {
+  if (!node || node.nodeType !== 1) return false;
+  try {
+    return typeof node.matches === "function" && node.matches(BLOCKING_OVERLAY_SELECTOR);
+  } catch (_e) {}
+  return false;
+}
+
 function nodeMatchesBlockingOverlay(node) {
   if (!node || node.nodeType !== 1) return false;
   try {
@@ -97,12 +105,19 @@ export function observeChatDropBlockingOverlays(hostEl, onChange) {
       } else if (rec.type === "attributes") {
         const target = rec.target;
         const attr = rec.attributeName || "";
+        // Avoid O(subtree) querySelector scans on attribute mutations: check O(1) matches()
+        // on the mutated element itself, or ancestor containment for visibility/blocking attrs.
         if (
           attr === "aria-modal" ||
           attr === "inert" ||
           attr === "open" ||
-          nodeMatchesBlockingOverlay(target) ||
-          (hostEl && target && typeof target.contains === "function" && target.contains(hostEl))
+          elementMatchesBlockingOverlay(target) ||
+          (hostEl &&
+            target &&
+            target.nodeType === 1 &&
+            (attr === "aria-hidden" || attr === "hidden" || attr === "class") &&
+            typeof target.contains === "function" &&
+            target.contains(hostEl))
         ) {
           schedule();
           return;
@@ -115,7 +130,7 @@ export function observeChatDropBlockingOverlays(hostEl, onChange) {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["aria-modal", "aria-hidden", "inert", "hidden", "open", "style", "class"],
+    attributeFilter: ["aria-modal", "aria-hidden", "inert", "hidden", "open", "class"],
   });
 
   return () => {

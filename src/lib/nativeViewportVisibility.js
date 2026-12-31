@@ -147,23 +147,64 @@ export function anyCobrowserAnchorOverlaps(rect) {
  *   RO 触发 0 次 / IO 触发 1 次 / **移动观察器 20 次**，left 轨迹 29→316 平滑收敛到终点。
  * 20 次≈每帧一次，所以视图是跟着动画走的，不是最后跳一下。
  */
-function observeMove(element, onMove) {
+const OBSERVE_MOVE_RATIO_EPSILON = 1e-4;
+const OBSERVE_MOVE_MAX_STATIC_RETRIES = 2;
+
+export function observeMove(element, onMove) {
   let io = null;
+  let zeroSizeRo = null;
   let timeoutId = 0;
+  let disposed = false;
+  let lastRectKey = "";
+  let consecutiveStaticRetries = 0;
   const root = document.documentElement;
-  const cleanup = () => {
+  const disconnectObservers = () => {
     clearTimeout(timeoutId);
+    timeoutId = 0;
     if (io) io.disconnect();
     io = null;
+    if (zeroSizeRo) zeroSizeRo.disconnect();
+    zeroSizeRo = null;
+  };
+  const cleanup = () => {
+    disposed = true;
+    disconnectObservers();
   };
   function refresh(skip, threshold) {
-    cleanup();
+    if (disposed) return;
+    disconnectObservers();
+    if (!element || element.isConnected === false) return;
     const { left, top, width, height } = element.getBoundingClientRect();
-    if (!skip) onMove();
+    const rectKey = `${Math.round(left)},${Math.round(top)},${Math.round(width)},${Math.round(height)}`;
+    const moved = Boolean(lastRectKey) && rectKey !== lastRectKey;
+    if (moved) {
+      consecutiveStaticRetries = 0;
+      lastRectKey = rectKey;
+      if (!skip) onMove();
+    } else if (!lastRectKey) {
+      lastRectKey = rectKey;
+      if (!skip) onMove();
+    }
     if (!width || !height) {
-      // 元素此刻没有尺寸（祖先 display:none 等）：没法取景，过一会儿自查一次，
-      // 否则观察器就此长眠 —— 元素恢复尺寸后再也不会通知。
-      timeoutId = setTimeout(() => refresh(true, 1), 500);
+      // 元素此刻没有尺寸（祖先 display:none 等）：优先用 ResizeObserver 事件唤醒，
+      // 避免常驻 500ms 轮询；仅在无 ResizeObserver 时回退到有限重试。
+      if (typeof ResizeObserver === "function") {
+        try {
+          zeroSizeRo = new ResizeObserver(() => {
+            if (disposed) return;
+            const r = element.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) refresh(false, 1);
+          });
+          zeroSizeRo.observe(element);
+          return;
+        } catch (_e) {
+          zeroSizeRo = null;
+        }
+      }
+      if (consecutiveStaticRetries < OBSERVE_MOVE_MAX_STATIC_RETRIES) {
+        consecutiveStaticRetries += 1;
+        timeoutId = setTimeout(() => refresh(true, 1), 500 * consecutiveStaticRetries);
+      }
       return;
     }
     const rootMargin =
@@ -172,12 +213,33 @@ function observeMove(element, onMove) {
     const th = Math.max(0, Math.min(1, threshold)) || 1;
     let isFirst = true;
     const cb = (entries) => {
+      if (disposed || !entries || !entries.length) return;
       const ratio = entries[0].intersectionRatio;
-      if (ratio !== th) {
-        if (!isFirst) return refresh(false, 1);
-        // 首帧就不等于目标比例：元素处在视口边缘，按实测比例重新取景后再观察
-        if (ratio === 0) timeoutId = setTimeout(() => refresh(false, 1e-7), 100);
-        else refresh(false, ratio);
+      if (Math.abs(ratio - th) > OBSERVE_MOVE_RATIO_EPSILON) {
+        if (!isFirst) {
+          const cur = element.getBoundingClientRect();
+          const curKey = `${Math.round(cur.left)},${Math.round(cur.top)},${Math.round(cur.width)},${Math.round(cur.height)}`;
+          if (curKey !== lastRectKey) {
+            return refresh(false, 1);
+          }
+          consecutiveStaticRetries += 1;
+          if (consecutiveStaticRetries <= OBSERVE_MOVE_MAX_STATIC_RETRIES) {
+            return refresh(true, 1);
+          }
+          return;
+        }
+        // 首帧就不等于目标比例：仅做阈值校准（skip=true，不触发虚假 onMove），
+        // 且限制静止状态下的连续重试次数，杜绝亚像素/ratio===0 自激死循环。
+        consecutiveStaticRetries += 1;
+        if (consecutiveStaticRetries > OBSERVE_MOVE_MAX_STATIC_RETRIES) {
+          disconnectObservers();
+          return;
+        }
+        if (ratio === 0) {
+          timeoutId = setTimeout(() => refresh(true, 1e-7), 100 * consecutiveStaticRetries);
+        } else {
+          refresh(true, ratio);
+        }
       }
       isFirst = false;
     };

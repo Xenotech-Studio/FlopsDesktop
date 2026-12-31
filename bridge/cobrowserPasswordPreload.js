@@ -162,11 +162,55 @@ function initializePasswordPreload() {
       positionSuggestions();
     }, 80);
   }
-  const formObserver = new MutationObserver(scheduleScan);
+  const isFormElementOrContainsInput = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.tagName;
+    if (tag === 'INPUT' || tag === 'FORM') return true;
+    return typeof node.getElementsByTagName === 'function' && node.getElementsByTagName('input').length > 0;
+  };
+  const isCandidateOrActiveAncestor = (node) => {
+    if (!node || node.nodeType !== 1 || typeof node.contains !== 'function') return false;
+    const active = document.activeElement;
+    if (active && active.tagName === 'INPUT' && node.contains(active)) return true;
+    for (const f of candidates.values()) {
+      if ((f.password && node.contains(f.password)) || (f.username && node.contains(f.username))) return true;
+    }
+    return false;
+  };
+  const isFormRelevantMutation = (records) => {
+    if (focus) return true;
+    const docFocused = document.hasFocus();
+    for (const rec of records) {
+      if (rec.type === 'childList') {
+        for (const n of rec.addedNodes) {
+          if (isFormElementOrContainsInput(n)) return true;
+        }
+        for (const n of rec.removedNodes) {
+          if (isFormElementOrContainsInput(n)) return true;
+        }
+      } else if (rec.type === 'attributes') {
+        const target = rec.target;
+        if (!target || target.nodeType !== 1) continue;
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'FORM') return true;
+        if ((docFocused || candidates.size > 0) && isCandidateOrActiveAncestor(target)) return true;
+      }
+    }
+    return false;
+  };
+  const formObserver = new MutationObserver((records) => {
+    if (isFormRelevantMutation(records)) scheduleScan();
+  });
   initializationCleanup.push(() => formObserver.disconnect());
   formObserver.observe(document, { childList: true, subtree: true, attributes: true,
     attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'readonly', 'type', 'autocomplete', 'form', 'action'] });
-  for (const event of ['DOMContentLoaded', 'resize', 'transitionend', 'animationend']) onWindow(event, scheduleScan, true);
+  for (const event of ['DOMContentLoaded', 'resize']) onWindow(event, scheduleScan, true);
+  const onTransitionOrAnimationEnd = (event) => {
+    if (focus || isFormElementOrContainsInput(event?.target) || isCandidateOrActiveAncestor(event?.target)) {
+      scheduleScan();
+    }
+  };
+  for (const event of ['transitionend', 'animationend']) onWindow(event, onTransitionOrAnimationEnd, true);
   onWindow('focusout', () => hideSuggestions(), true);
   onWindow('blur', () => hideSuggestions());
   onWindow('pointerdown', event => {
