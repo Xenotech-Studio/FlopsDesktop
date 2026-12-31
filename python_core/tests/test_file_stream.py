@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ class FileStreamTests(unittest.TestCase):
 
     def tearDown(self):
         self.manager.close()
+        deadline = time.monotonic() + 2
+        while self.manager.active and time.monotonic() < deadline:
+            time.sleep(.01)
         self.tmp.cleanup()
 
     def start(self, request_id='r', **kwargs):
@@ -78,11 +82,24 @@ class FileStreamTests(unittest.TestCase):
     def test_replacement_invalidates(self):
         self.path.write_bytes(b'a' * (CHUNK*5))
         self.offset=0
-        self.start()
         replacement=self.path.with_suffix('.new')
         replacement.write_bytes(b'b' * (CHUNK*5))
-        replacement.replace(self.path)
-        _,end=self.drain()
+        if os.name == 'nt':
+            # Windows forbids replacing an open file without FILE_SHARE_DELETE
+            # (WinError 5/32); point post-read fstat_path at the sibling file
+            # to exercise the path-identity mismatch check without leaking handles.
+            real_fstat_path = fstat_path
+            with mock.patch(
+                'python_core.executor.file_stream.fstat_path',
+                side_effect=lambda _p: real_fstat_path(replacement),
+            ):
+                self.start()
+                _,end=self.drain()
+        else:
+            self.start()
+            replacement.replace(self.path)
+            _,end=self.drain()
+        self.assertEqual(end['type'],'file_error')
         self.assertEqual(end['status'],412)
 
     def test_version_mismatch(self):
@@ -224,8 +241,32 @@ class FileStreamTests(unittest.TestCase):
     def test_deletion_during_read_invalidates_with_412(self):
         self.path.write_bytes(b'a' * (CHUNK * 5))
         self.offset = 0
+        if os.name == 'nt':
+            # Windows forbids unlinking an open file (WinError 32); simulate
+            # post-read disappearance to cover the OSError -> 412 path cleanly.
+            with mock.patch(
+                'python_core.executor.file_stream.fstat_path',
+                side_effect=FileNotFoundError(errno.ENOENT, 'No such file or directory', str(self.path)),
+            ):
+                self.start()
+                _, end = self.drain()
+        else:
+            self.start()
+            self.path.unlink()
+            _, end = self.drain()
+        self.assertEqual(end['type'], 'file_error')
+        self.assertEqual(end['status'], 412)
+
+    def test_inplace_modification_during_read_invalidates_with_412(self):
+        """Cross-platform real-OS test (Windows & POSIX): modifying the file in place
+        while streaming must fail the post-read stamp check with 412."""
+        self.path.write_bytes(b'a' * (CHUNK * 5))
+        self.offset = 0
         self.start()
-        self.path.unlink()
+        with self.path.open('r+b') as writer:
+            writer.seek(0, os.SEEK_END)
+            writer.write(b'!')
+            writer.flush()
         _, end = self.drain()
         self.assertEqual(end['type'], 'file_error')
         self.assertEqual(end['status'], 412)
