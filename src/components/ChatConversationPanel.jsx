@@ -14418,7 +14418,13 @@ function ChatConversationPanel({
           />
         </div>
       ) : null}
-      <PortForwardDialogHost visible={isActive} devices={cocoderDevices} roots={cocoderRoots} localDeviceId={session?.device_id || ""} />
+      <PortForwardDialogHost
+        visible={isActive}
+        session={session}
+        devices={cocoderDevices}
+        roots={cocoderRoots}
+        localDeviceId={localDeviceId || session?.device_id || ""}
+      />
       {isActive && cocoderWorkspacePick ? (
         <CocoderAddRootModal
           key={`${cocoderWorkspacePick.source}:${cocoderWorkspacePick.deviceId}:${cocoderWorkspacePick.dir}:${cocoderWorkspacePick.target?.path || ""}`}

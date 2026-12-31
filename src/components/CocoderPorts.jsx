@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { ArrowRight, Cable, ChevronRight, Plus, RefreshCw, Square, X } from "lucide-react";
 import { backdropDismiss } from "../cocoder-ui-core/lib/backdropDismiss.js";
 import { useEscClaim } from "../cocoder-ui-core/lib/escClaim.js";
+import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { isMissingIpcHandlerError } from "../lib/auxIpcError.mjs";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
 import "./CocoderPorts.css";
@@ -132,6 +134,8 @@ export function CocoderPortIndicator({
 const deviceIdOf = (row) => String(row?.deviceId || row?.device_id || "").trim();
 const unique = (items) => [...new Set(items.map(String).map((v) => v.trim()).filter(Boolean))];
 const emptyRemoteState = { deviceId: "", status: null, loading: false, error: "" };
+const emptyLiveDevicesState = { sessionKey: "", devices: null, loading: false, error: "" };
+const DEVICES_POLL_INTERVAL_MS = 5000;
 const readableRemoteError = (result) => {
   const raw = result?.message ?? result?.error;
   const text = raw == null ? "" : String(raw).trim();
@@ -146,7 +150,16 @@ const readableRemoteError = (result) => {
 };
 const listenerLabel = (value) => value === "listening" ? "正在监听" : value === "not_listening" ? "未监听" : "无法确认";
 
-export default function PortForwardDialogHost({ visible, devices = [], roots = [], localDeviceId = "", fallbackOnly = false, onBeforeOpen = null }) {
+export default function PortForwardDialogHost({
+  visible,
+  session = null,
+  devices = [],
+  roots = [],
+  localDeviceId = "",
+  fallbackOnly = false,
+  onBeforeOpen = null,
+  listDevices = cocoderListDevices,
+}) {
   const [open, setOpen] = useState(false), [showAll, setShowAll] = useState(false);
   const [initialIds, setInitialIds] = useState([]), [selected, setSelected] = useState("");
   const [adding, setAdding] = useState(false), [sourcePort, setSourcePort] = useState(""), [targetPort, setTargetPort] = useState("");
@@ -158,13 +171,115 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
   selectedRef.current = selected;
   const tabsRef = useRef(null);
   const [busy, setBusy] = useState(false);
+  const hasSession = Boolean(
+    session && String(session.server_base_url || "").trim() && String(session.access_token || "").trim(),
+  );
+  const sessionKey = hasSession
+    ? `${String(session.server_base_url).trim()}|${String(session.access_token).trim()}|${String(session.user_id || "").trim()}`
+    : "";
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const [liveDevicesState, setLiveDevicesState] = useState(emptyLiveDevicesState);
+  const devicesRequest = useRef(0);
+  const devicesAbortRef = useRef(null);
   useEscClaim(visible && open);
+  useBrowserOcclusionClaim(visible && open);
   const state = usePortForwardState(visible && open);
+  useEffect(() => {
+    devicesRequest.current += 1;
+    if (devicesAbortRef.current) {
+      try { devicesAbortRef.current.abort(); } catch (_e) {}
+      devicesAbortRef.current = null;
+    }
+    setLiveDevicesState(emptyLiveDevicesState);
+  }, [sessionKey]);
+  const refreshDevices = useCallback(async () => {
+    const activeSession = sessionRef.current;
+    if (!hasSession || !activeSession || typeof listDevices !== "function") return;
+    const requestId = ++devicesRequest.current;
+    if (devicesAbortRef.current) {
+      try { devicesAbortRef.current.abort(); } catch (_e) {}
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    devicesAbortRef.current = controller;
+    setLiveDevicesState((current) => {
+      const sameSession = current.sessionKey === sessionKey;
+      const next = {
+        sessionKey,
+        devices: sameSession ? current.devices : null,
+        loading: !sameSession || current.devices === null,
+        error: sameSession ? current.error : "",
+      };
+      return sameValue(current, next) ? current : next;
+    });
+    try {
+      const rows = await listDevices({ session: activeSession, signal: controller?.signal });
+      if (requestId !== devicesRequest.current) return;
+      if (!Array.isArray(rows)) {
+        setLiveDevicesState((current) => {
+          const sameSession = current.sessionKey === sessionKey;
+          const hasLoaded = sameSession && Array.isArray(current.devices);
+          const next = {
+            sessionKey,
+            devices: hasLoaded ? current.devices : null,
+            loading: false,
+            error: hasLoaded ? "" : "暂时无法读取在线设备列表",
+          };
+          return sameValue(current, next) ? current : next;
+        });
+        return;
+      }
+      setLiveDevicesState((current) => {
+        const next = { sessionKey, devices: rows, loading: false, error: "" };
+        return sameValue(current, next) ? current : next;
+      });
+    } catch (error) {
+      if (requestId !== devicesRequest.current || error?.name === "AbortError") return;
+      setLiveDevicesState((current) => {
+        const sameSession = current.sessionKey === sessionKey;
+        const hasLoaded = sameSession && Array.isArray(current.devices);
+        const next = {
+          sessionKey,
+          devices: hasLoaded ? current.devices : null,
+          loading: false,
+          error: hasLoaded ? "" : (readableRemoteError({ message: error?.message }) || "暂时无法读取在线设备列表"),
+        };
+        return sameValue(current, next) ? current : next;
+      });
+    } finally {
+      if (devicesAbortRef.current === controller) devicesAbortRef.current = null;
+    }
+  }, [hasSession, sessionKey, listDevices]);
+  useEffect(() => {
+    if (!visible || !open || !hasSession) {
+      devicesRequest.current += 1;
+      if (devicesAbortRef.current) {
+        try { devicesAbortRef.current.abort(); } catch (_e) {}
+        devicesAbortRef.current = null;
+      }
+      return undefined;
+    }
+    const refresh = () => { void refreshDevices(); };
+    refresh();
+    window.addEventListener("focus", refresh);
+    const timer = setInterval(refresh, DEVICES_POLL_INTERVAL_MS);
+    return () => {
+      devicesRequest.current += 1;
+      if (devicesAbortRef.current) {
+        try { devicesAbortRef.current.abort(); } catch (_e) {}
+        devicesAbortRef.current = null;
+      }
+      window.removeEventListener("focus", refresh);
+      clearInterval(timer);
+    };
+  }, [visible, open, hasSession, refreshDevices]);
+  const hasLiveDevices = hasSession && liveDevicesState.sessionKey === sessionKey && Array.isArray(liveDevicesState.devices);
+  const effectiveDevices = hasLiveDevices ? liveDevicesState.devices : (Array.isArray(devices) ? devices : []);
   const allDevices = useMemo(() => {
-    const rows = devices.map((d) => ({ id: deviceIdOf(d), name: d.name || d.device_name || deviceIdOf(d), online: d.online !== false }))
+    const rows = effectiveDevices.map((d) => ({ id: deviceIdOf(d), name: d.name || d.device_name || deviceIdOf(d), online: d.online !== false }))
       .filter((d) => d.id && d.id !== localDeviceId && d.online);
     return rows;
-  }, [devices, localDeviceId]);
+  }, [effectiveDevices, localDeviceId]);
   const rootIds = useMemo(() => unique(roots.map(deviceIdOf)).filter((id) => id !== localDeviceId), [roots, localDeviceId]);
   const primaryIds = initialIds.length ? initialIds : rootIds;
   const shown = useMemo(() => (showAll || !primaryIds.length ? allDevices : allDevices.filter((d) => primaryIds.includes(d.id))), [showAll, primaryIds, allDevices]);
@@ -228,7 +343,11 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [visible, open]);
-  useEffect(() => { if (open && !shown.some((d) => d.id === selected)) setSelected(shown[0]?.id || ""); }, [open, shown, selected]);
+  useEffect(() => {
+    if (!open || shown.some((d) => d.id === selected)) return;
+    const preferred = primaryIds.find((id) => shown.some((d) => d.id === id));
+    setSelected(preferred || shown[0]?.id || "");
+  }, [open, shown, selected, primaryIds]);
   useEffect(() => {
     setAdding(false); setSourcePort(""); setTargetPort(""); setSuggestedPort(""); setFormError("");
     suggestionRequest.current += 1;
@@ -248,7 +367,7 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
     }, 150);
     return () => clearTimeout(timer);
   }, [adding, sourcePort]);
-  const local = selected === localDeviceId;
+  const local = Boolean(localDeviceId) && selected === localDeviceId;
   const refreshRemote = useCallback(async (deviceId, { clear = false } = {}) => {
     const requestId = ++remoteRequest.current;
     if (!deviceId || deviceId === localDeviceId) { setRemoteState(emptyRemoteState); return; }
@@ -276,11 +395,11 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
     }
   }, [localDeviceId]);
   useEffect(() => {
-    if (!open || local) { remoteRequest.current += 1; setRemoteState(emptyRemoteState); return undefined; }
+    if (!visible || !open || local || !selected) { remoteRequest.current += 1; setRemoteState(emptyRemoteState); return undefined; }
     void refreshRemote(selected, { clear: true });
     const timer = setInterval(() => void refreshRemote(selected), 5000);
     return () => { clearInterval(timer); remoteRequest.current += 1; };
-  }, [open, local, selected, refreshRemote]);
+  }, [visible, open, local, selected, refreshRemote]);
   const remoteStatus = remoteState.deviceId === selected ? remoteState.status : null;
   const rows = local ? [...(state.status?.exports || []).map((r) => ({ ...r, kind: "export" })), ...(state.status?.imports || []).map((r) => ({ ...r, kind: "import" }))]
     : [...(Array.isArray(remoteStatus?.exports) ? remoteStatus.exports : state.remote.filter((r) => String(r.device_id || "") === selected))].map((r) => ({ ...r, kind: "remote" }));
@@ -340,11 +459,13 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
             <span><b>本机端口</b>{mapping?.local_port ? `127.0.0.1:${mapping.local_port}` : "未连接"}</span>
           </div><span className={`port-forward-listener is-${sourceListener || "unknown"}`}><i/>{listenerLabel(sourceListener)}</span><code title={id}>{id}</code>
             {row.kind === "remote" ? <><button disabled={busy || Boolean(mapping)} onClick={() => void act(() => api().importPort({ export: row.export }))}>{mapping ? "已连接" : "连接到本机"}</button><button className="port-forward-icon" disabled={busy} title="撤销远端转发" onClick={() => void act(() => api().deviceStop({ device_id: selected, id }))}><Square size={13}/></button></> : <button className="port-forward-icon" disabled={busy} title="停止转发" onClick={() => void act(() => api().stop({ id }))}><Square size={13}/></button>}</div>; })}
+        {!allDevices.length && liveDevicesState.error ? <p className="port-forward-message" role="alert">{liveDevicesState.error}</p> : null}
+        {!allDevices.length && liveDevicesState.loading ? <p className="port-forward-loading" role="status">正在读取设备列表…</p> : null}
         {!local && remoteState.error ? <p className="port-forward-message" role="alert">{remoteState.error}</p> : null}
         {!local && remoteState.loading && !rows.length ? <p className="port-forward-loading" role="status">正在读取端口转发…</p> : null}
         {adding ? <><form className="port-forward-form" onSubmit={(e) => { e.preventDefault(); void createForward(); }}><input aria-label="源机端口" inputMode="numeric" value={sourcePort} onChange={(e) => setSourcePort(e.target.value.replace(/\D/g, "").slice(0, 5))} placeholder="源机端口" autoFocus/><ArrowRight className="port-forward-form-arrow" aria-hidden="true"/><input aria-label="本机端口" inputMode="numeric" value={targetPort} onChange={(e) => setTargetPort(e.target.value.replace(/\D/g, "").slice(0, 5))} placeholder={suggestedPort || "本机端口"}/><button disabled={busy || !sourcePort || !selected || (!targetPort && !suggestedPort)}>添加</button></form>{formError ? <p className="port-forward-message" role="alert">{formError}</p> : null}</>
           : <button className="port-forward-add" disabled={!selected} onClick={() => setAdding(true)}><Plus size={16}/>增加端口转发</button>}
-      </div><footer><button disabled={state.loading || busy || (!local && remoteState.loading)} onClick={() => { void refreshState(); if (!local) void refreshRemote(selected); }}><RefreshCw size={13}/>刷新</button></footer>
+      </div><footer><button disabled={state.loading || busy || liveDevicesState.loading || (!local && remoteState.loading)} onClick={() => { void refreshState(); void refreshDevices(); if (!local && selected) void refreshRemote(selected); }}><RefreshCw size={13}/>刷新</button></footer>
     </section>
   </div>, document.body);
 }
