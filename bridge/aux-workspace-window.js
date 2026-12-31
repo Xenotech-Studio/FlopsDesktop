@@ -150,9 +150,84 @@
 
   let activePtrSession = null;
   let suppressClickUntil = 0;
+  let activeHandoffSlide = {
+    dragId: "",
+    itemKey: "",
+    deltaX: 0,
+    reducedMotion: false,
+    durationMs: 180,
+    played: false,
+    tabEl: null,
+    timer: null,
+    onEnd: null,
+  };
+
+  function prefersReducedMotionNow() {
+    try {
+      return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function clearStaticHandoffSlide() {
+    const h = activeHandoffSlide;
+    if (h.timer) {
+      clearTimeout(h.timer);
+      h.timer = null;
+    }
+    if (h.tabEl) {
+      if (h.onEnd) {
+        try { h.tabEl.removeEventListener("transitionend", h.onEnd); } catch (_e) {}
+      }
+      try {
+        h.tabEl.style.transform = "";
+        delete h.tabEl.dataset.handoffSlide;
+      } catch (_e) {}
+      h.tabEl = null;
+    }
+    h.onEnd = null;
+    h.played = false;
+    if (innerTabsEl) delete innerTabsEl.dataset.handoffSettling;
+  }
+
+  function clearStaticTabSlide(s, { detached = false } = {}) {
+    if (!s) return;
+    s.appliedTranslateX = 0;
+    s.inStripSliding = false;
+    if (!s.tabEl) return;
+    try {
+      s.tabEl.style.transform = "";
+      delete s.tabEl.dataset.ptrDragTx;
+      if (detached) {
+        s.tabEl.dataset.tabDragMode = "detached";
+      } else {
+        delete s.tabEl.dataset.tabDragMode;
+      }
+    } catch (_e) {}
+  }
+
+  function applyStaticTabSlide(s, clientX) {
+    if (!s || s.completed || s.cancelled || !s.tabEl || !Number.isFinite(clientX)) return;
+    let nextTx = Math.round(clientX - s.startX);
+    try {
+      const rect = s.tabEl.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.width) && rect.width > 0) {
+        const layoutLeft = rect.left - (s.appliedTranslateX || 0);
+        const grabX = Number.isFinite(s.grabOffset?.x) ? s.grabOffset.x : s.startX - layoutLeft;
+        nextTx = Math.round(clientX - grabX - layoutLeft);
+      }
+      s.appliedTranslateX = nextTx;
+      s.inStripSliding = true;
+      s.tabEl.dataset.tabDragMode = "in-strip";
+      s.tabEl.dataset.ptrDragTx = String(nextTx);
+      s.tabEl.style.transform = `translate3d(${nextTx}px, 0, 0)`;
+    } catch (_e) {}
+  }
 
   function cleanupPtrSession(s) {
     if (!s) return;
+    clearStaticTabSlide(s, { detached: false });
     if (s.tabEl && s.onLostCapture) {
       try { s.tabEl.removeEventListener("lostpointercapture", s.onLostCapture); } catch (_e) {}
     }
@@ -245,6 +320,11 @@
       completed: false,
       cancelled: false,
       dragId: "",
+      lastPhase: "tab-strip",
+      lastClientX: startX,
+      appliedTranslateX: 0,
+      inStripSliding: false,
+      moveSeq: 0,
       startPromise: null,
       onMove: null,
       onUp: null,
@@ -255,14 +335,28 @@
       onContextMenu: null,
     };
 
+    const isLocallyInStrip = (clientX, clientY, stripRect) => {
+      if (!stripRect || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return s.lastPhase === "tab-strip";
+      const padX = s.lastPhase === "tab-strip" ? 12 : 6;
+      const padY = s.lastPhase === "tab-strip" ? 10 : 5;
+      return (
+        clientX >= stripRect.x - padX &&
+        clientX <= stripRect.x + stripRect.width + padX &&
+        clientY >= stripRect.y - padY &&
+        clientY <= stripRect.y + stripRect.height + padY
+      );
+    };
+
     const computeReorderIndex = (clientX) => {
       const els = Array.from(innerTabsEl.querySelectorAll(".aux-inner-tab"));
       if (els.length <= 1) return -1;
       const fromIdx = els.findIndex((el) => el.dataset.itemKey === item.itemKey);
       let insertIdx = els.length;
       for (let i = 0; i < els.length; i += 1) {
-        const r = els[i].getBoundingClientRect();
-        if (clientX < r.left + r.width / 2) {
+        const raw = els[i].getBoundingClientRect();
+        const tx = Number(els[i].dataset?.ptrDragTx) || 0;
+        const left = raw.left - tx;
+        if (clientX < left + raw.width / 2) {
           insertIdx = i;
           break;
         }
@@ -281,6 +375,7 @@
       if (!s.started) {
         if (Math.hypot((Number(mv.clientX) || 0) - s.startX, (Number(mv.clientY) || 0) - s.startY) < 5) return;
         s.started = true;
+        clearStaticHandoffSlide();
         tabEl.classList.add("is-dragging");
         s.startPromise = Promise.resolve(
           aux.ptrDragStart({
@@ -296,6 +391,7 @@
             sourceTabSize: s.sourceTabSize,
             sourceTabOffset: s.sourceTabOffset,
             sourceContainerSize: s.sourceContainerSize,
+            prefersReducedMotion: prefersReducedMotionNow(),
             screenPoint: { x: Math.round(mv.screenX), y: Math.round(mv.screenY) },
           }),
         )
@@ -309,7 +405,16 @@
           .catch(() => null);
       }
       const stripRect = readClientRect(innerBarEl || innerTabsEl);
+      const clientX = Number(mv.clientX);
+      const clientY = Number(mv.clientY);
+      if (Number.isFinite(clientX)) s.lastClientX = clientX;
+      if (isLocallyInStrip(clientX, clientY, stripRect) && Number.isFinite(clientX)) {
+        applyStaticTabSlide(s, clientX);
+      } else {
+        clearStaticTabSlide(s, { detached: true });
+      }
       const pt = { x: Math.round(mv.screenX), y: Math.round(mv.screenY) };
+      const reqMoveSeq = ++s.moveSeq;
       void Promise.resolve(s.startPromise)
         .then((res) => {
           if (s.completed || s.cancelled) return null;
@@ -322,6 +427,17 @@
             sourceTabStripRect: stripRect,
             hasSourceReorderSlot: computeReorderIndex(mv.clientX) >= 0,
           });
+        })
+        .then((moveRes) => {
+          if (s.completed || s.cancelled || !moveRes || !moveRes.ok) return;
+          if (reqMoveSeq !== s.moveSeq) return;
+          const nextPhase = String(moveRes.phase || "tab-strip");
+          s.lastPhase = nextPhase;
+          if (nextPhase !== "tab-strip") {
+            clearStaticTabSlide(s, { detached: true });
+          } else if (!s.inStripSliding && Number.isFinite(s.lastClientX)) {
+            applyStaticTabSlide(s, s.lastClientX);
+          }
         })
         .catch(() => {});
     };
@@ -347,6 +463,7 @@
             screenPoint: pt,
             sourceTabStripRect: stripRect,
             hasSourceReorderSlot: toIndex >= 0,
+            prefersReducedMotion: prefersReducedMotionNow(),
           });
         })
         .then((endRes) => {
@@ -523,17 +640,24 @@
       labelEl.className = "aux-inner-tab-label";
       labelEl.textContent = item.title || item.url || "未命名页面";
 
-      const returnBtn = document.createElement("button");
-      returnBtn.type = "button";
-      returnBtn.className = "aux-inner-tab-return";
-      returnBtn.textContent = "↩";
-      returnBtn.title = "收回主窗口（不关闭页面）";
-      returnBtn.addEventListener("click", (e) => {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "aux-inner-tab-return";
+      closeBtn.textContent = "×";
+      closeBtn.title = "关闭标签页";
+      closeBtn.setAttribute("aria-label", "关闭标签页");
+      closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        void aux.reclaimItem(item.itemKey, true);
+        if (typeof aux.closeItem === "function") {
+          void aux.closeItem(item.itemKey).then((res) => {
+            if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+          });
+        } else {
+          void aux.reclaimItem(item.itemKey, true);
+        }
       });
 
-      tabEl.append(labelEl, returnBtn);
+      tabEl.append(labelEl, closeBtn);
       tabEl.addEventListener("click", () => {
         if (Date.now() < suppressClickUntil) return;
         void aux.selectInnerTab(item.itemKey);
@@ -591,7 +715,57 @@
       renderDialog(null);
     }
 
-    requestAnimationFrame(syncViewportBounds);
+    requestAnimationFrame(() => {
+      syncViewportBounds();
+      const handoff = state?.handoff;
+      if (!handoff || !handoff.dragId || activeHandoffSlide.dragId === handoff.dragId) return;
+      clearStaticHandoffSlide();
+      const targetKey = String(handoff.itemKey || "");
+      const tabEl = targetKey
+        ? Array.from(innerTabsEl.querySelectorAll(".aux-inner-tab")).find((el) => el.dataset.itemKey === targetKey) || null
+        : null;
+      const reduced = Boolean(handoff.reducedMotion || prefersReducedMotionNow());
+      let deltaX = 0;
+      if (!reduced && tabEl && Number.isFinite(Number(handoff.sourceTabInsetX))) {
+        try {
+          const resting = tabEl.getBoundingClientRect();
+          if (resting && Number.isFinite(resting.left) && resting.width > 0) {
+            const winW = Math.round(window.innerWidth || 0);
+            let targetStartX = Math.round(Number(handoff.sourceTabInsetX));
+            if (winW > 0) {
+              const maxStartX = Math.max(1, Math.round(winW - resting.width - 8));
+              targetStartX = Math.max(1, Math.min(maxStartX, targetStartX));
+            }
+            const rawDelta = Math.round(targetStartX - resting.left);
+            deltaX = Math.abs(rawDelta) <= 1 ? 0 : rawDelta;
+          }
+        } catch (_e) {}
+      }
+      activeHandoffSlide = {
+        dragId: handoff.dragId,
+        itemKey: targetKey,
+        deltaX,
+        reducedMotion: reduced,
+        durationMs: Number(handoff.durationMs) || 180,
+        played: false,
+        tabEl: Math.abs(deltaX) > 1 ? tabEl : null,
+        timer: null,
+        onEnd: null,
+      };
+      if (!reduced && tabEl && Math.abs(deltaX) > 1) {
+        try {
+          innerTabsEl.dataset.handoffSettling = "true";
+          tabEl.dataset.handoffSlide = "pinned";
+          tabEl.style.transform = `translate3d(${deltaX}px, 0, 0)`;
+        } catch (_e) {}
+      }
+      void aux.notifyHandoffReady?.({
+        dragId: handoff.dragId,
+        itemKey: targetKey,
+        deltaX,
+        reducedMotion: reduced,
+      }).catch(() => {});
+    });
   }
 
   btnReclaimActive.addEventListener("click", () => {
@@ -697,6 +871,35 @@
     if (activePtrSession && (!payload?.dragId || !activePtrSession.dragId || activePtrSession.dragId === payload.dragId)) {
       cancelPtrSession(payload?.reason || "main-cancelled", { notifyMain: false });
     }
+  });
+  aux.onHandoffPlay?.((payload) => {
+    if (!payload || typeof payload !== "object") return;
+    const h = activeHandoffSlide;
+    if (!h.dragId || (payload.dragId && payload.dragId !== h.dragId)) return;
+    if (h.played) return;
+    h.played = true;
+    const reduced = Boolean(payload.reducedMotion || h.reducedMotion || prefersReducedMotionNow());
+    const tabEl = h.tabEl;
+    if (reduced || !tabEl || Math.abs(h.deltaX) <= 1) {
+      clearStaticHandoffSlide();
+      return;
+    }
+    const durationMs = Math.max(40, Math.round(Number(payload.durationMs) || h.durationMs || 180));
+    try {
+      void tabEl.offsetWidth;
+      tabEl.dataset.handoffSlide = "animating";
+      tabEl.style.transform = "translate3d(0px, 0, 0)";
+    } catch (_e) {
+      clearStaticHandoffSlide();
+      return;
+    }
+    const finish = (ev) => {
+      if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+      clearStaticHandoffSlide();
+    };
+    h.onEnd = finish;
+    try { tabEl.addEventListener("transitionend", finish); } catch (_e) {}
+    h.timer = setTimeout(() => finish(null), durationMs + 70);
   });
 
   // aux:ready pushes initial aux:state synchronously from main; no redundant second fetch.

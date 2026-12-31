@@ -43,6 +43,11 @@ const PREVIEW_MIN_HEIGHT = 360;
 const PREVIEW_MAX_WIDTH = 1440;
 const PREVIEW_MAX_HEIGHT = 1080;
 const PREVIEW_OPACITY = 0.84;
+const HANDOFF_OPACITY_DURATION_MS = 180;
+const HANDOFF_TAB_SLIDE_DURATION_MS = 180;
+const HANDOFF_WARMUP_OPACITY = 0.01;
+const HANDOFF_MAX_WAIT_MS = 3500;
+const HANDOFF_REVEAL_SETTLE_MS = 32;
 const PREVIEW_WINDOW_TAB_INSET_X_DARWIN = 68;
 const PREVIEW_WINDOW_TAB_INSET_X_DEFAULT = 13;
 const PREVIEW_WINDOW_TAB_DEFAULT_INSET_Y = 7;
@@ -561,6 +566,64 @@ function resolvePointerDragDropAction({
   return { action: "cancel", reason: "no-valid-drop-target" };
 }
 
+/**
+ * Pure opacity ramp schedule for seamless tear-off handoff from translucent
+ * preview (`PREVIEW_OPACITY`) to opaque live auxiliary window (`1.0`).
+ * Respects `reducedMotion` by collapsing directly to a single final frame.
+ */
+function computeHandoffOpacitySteps({
+  fromOpacity = PREVIEW_OPACITY,
+  toOpacity = 1,
+  durationMs = HANDOFF_OPACITY_DURATION_MS,
+  reducedMotion = false,
+  frameMs = 16,
+} = {}) {
+  const start = Math.max(0.05, Math.min(1, Number.isFinite(Number(fromOpacity)) ? Number(fromOpacity) : PREVIEW_OPACITY));
+  const end = Math.max(start, Math.min(1, Number.isFinite(Number(toOpacity)) ? Number(toOpacity) : 1));
+  const dur = Math.max(0, Math.round(Number(durationMs) || 0));
+  if (reducedMotion || dur <= 0 || Math.abs(end - start) < 0.005) {
+    return [{ delayMs: 0, opacity: end }];
+  }
+  const stepMs = Math.max(8, Math.round(Number(frameMs) || 16));
+  const stepCount = Math.max(2, Math.ceil(dur / stepMs));
+  const frames = [];
+  for (let i = 0; i <= stepCount; i += 1) {
+    const progress = i / stepCount;
+    const eased = 1 - Math.pow(1 - progress, 3); // easeOutCubic
+    const delayMs = i === stepCount ? dur : Math.round(progress * dur);
+    const opacity = i === stepCount ? end : Number((start + (end - start) * eased).toFixed(4));
+    frames.push({ delayMs, opacity });
+  }
+  return frames;
+}
+
+/**
+ * Pure horizontal initial translateX delta for the newly detached tab inside
+ * the official aux window's tab bar so it begins at the exact horizontal
+ * coordinate of the preview window's tab pill and glides smoothly to 0.
+ */
+function computeHandoffTabSlideDelta({
+  sourceTabInsetX,
+  restingTabLeft,
+  windowWidth,
+  tabWidth = 160,
+  reducedMotion = false,
+} = {}) {
+  if (reducedMotion) return 0;
+  const srcX = Number(sourceTabInsetX);
+  const restX = Number(restingTabLeft);
+  if (!Number.isFinite(srcX) || !Number.isFinite(restX)) return 0;
+  const winW = Number(windowWidth);
+  const tabW = Number.isFinite(Number(tabWidth)) && Number(tabWidth) > 0 ? Number(tabWidth) : 160;
+  let targetStartX = Math.round(srcX);
+  if (Number.isFinite(winW) && winW > 0) {
+    const maxStartX = Math.max(1, Math.round(winW - tabW - 8));
+    targetStartX = Math.max(1, Math.min(maxStartX, targetStartX));
+  }
+  const delta = Math.round(targetStartX - restX);
+  return Math.abs(delta) <= 1 ? 0 : delta;
+}
+
 module.exports = {
   MAIN_HOST_ID,
   DRAG_START_DISTANCE_PX,
@@ -578,6 +641,11 @@ module.exports = {
   PREVIEW_MAX_WIDTH,
   PREVIEW_MAX_HEIGHT,
   PREVIEW_OPACITY,
+  HANDOFF_OPACITY_DURATION_MS,
+  HANDOFF_TAB_SLIDE_DURATION_MS,
+  HANDOFF_WARMUP_OPACITY,
+  HANDOFF_MAX_WAIT_MS,
+  HANDOFF_REVEAL_SETTLE_MS,
   PREVIEW_WINDOW_TAB_INSET_X_DARWIN,
   PREVIEW_WINDOW_TAB_INSET_X_DEFAULT,
   PREVIEW_WINDOW_TAB_DEFAULT_INSET_Y,
@@ -604,4 +672,6 @@ module.exports = {
   computeChipPreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
+  computeHandoffOpacitySteps,
+  computeHandoffTabSlideDelta,
 };

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   POINTER_DRAG_START_THRESHOLD_PX,
   createCobrowserPointerTabDragController,
+  getUntransformedTabRect,
 } from "../src/lib/cobrowserPointerTabDrag.mjs";
 import {
   registerChatDropSurface,
@@ -33,6 +34,9 @@ const { act } = require("react");
 const {
   DRAG_PHASES,
   PREVIEW_MODES,
+  PREVIEW_OPACITY,
+  HANDOFF_OPACITY_DURATION_MS,
+  HANDOFF_WARMUP_OPACITY,
   DRAG_START_DISTANCE_PX,
   CHIP_MIN_WIDTH,
   CHIP_DEFAULT_MIN_WIDTH,
@@ -52,6 +56,8 @@ const {
   computeChipPreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
+  computeHandoffOpacitySteps,
+  computeHandoffTabSlideDelta,
 } = require("../main/auxDragStateModel.js");
 
 const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager.js");
@@ -2922,4 +2928,324 @@ test("P2-1 & P2-2: cross-display layout compression gates reveal atomically (zer
   assert.deepEqual({ ...staticStarts[0].sourceContainerSize }, { width: 900, height: 644 }, "static multi-conv aux excludes 36px #conv-bar from sourceContainerSize.height");
   assert.deepEqual({ ...staticStarts[0].grabOffset }, { x: 60, y: 14 });
   sdom.window.dispatchEvent(new sdom.window.MouseEvent("pointerup", { bubbles: true, button: 0, clientX: 152, clientY: 96 }));
+});
+
+test("In-strip horizontal-locked tab drag: translate3d(dx,0,0), vertical lock, threshold detach, re-enter, out-of-order moveSeq guard, Esc cancel & untransformed reorder rects", async () => {
+  const win = makeFakeWindow();
+  const baseRect = { left: 120, top: 18, width: 160, height: 30, right: 280, bottom: 48 };
+  const tabEl = {
+    ...makeFakeTabElement(baseRect),
+    dataset: {},
+    style: { transform: "" },
+    getBoundingClientRect() {
+      const tx = Number(this.dataset.ptrDragTx) || 0;
+      return {
+        left: baseRect.left + tx,
+        right: baseRect.right + tx,
+        top: baseRect.top,
+        bottom: baseRect.bottom,
+        width: baseRect.width,
+        height: baseRect.height,
+        x: baseRect.left + tx,
+        y: baseRect.top,
+      };
+    },
+  };
+
+  let moveResolve1 = null;
+  let moveCallCount = 0;
+  const auxApi = {
+    ptrDragStart: async () => ({ ok: true, dragId: "hdrag-1" }),
+    ptrDragMove: (p) => {
+      moveCallCount += 1;
+      if (moveCallCount === 1) {
+        return new Promise((r) => { moveResolve1 = r; });
+      }
+      // Second call is already outside strip
+      return Promise.resolve({ ok: true, phase: p.screenPoint.y > 70 ? "detached-preview" : "tab-strip" });
+    },
+    ptrDragEnd: async () => ({ ok: true, action: "cancel" }),
+    ptrDragCancel: async () => ({ ok: true }),
+  };
+
+  const ctrl = createCobrowserPointerTabDragController({ getAuxApi: () => auxApi, win });
+  const stripRect = { x: 40, y: 12, width: 520, height: 38 };
+  ctrl.begin(
+    {
+      button: 0,
+      pointerId: 3,
+      clientX: 160, // grabOffset.x = 40 inside [120..280]
+      clientY: 32,
+      screenX: 160,
+      screenY: 32,
+      currentTarget: tabEl,
+      target: tabEl,
+    },
+    {
+      getSourceTabStripRect: () => stripRect,
+      buildStartPayload: () => ({ kind: "cobrowser", itemId: "w1", ownerConversationId: "conv-1" }),
+    },
+  );
+
+  // Move horizontally +45px and vertically +6px (still within TAB_STRIP_DETACH_PAD_Y=10):
+  win.dispatch("pointermove", { pointerId: 3, buttons: 1, clientX: 205, clientY: 38, screenX: 205, screenY: 38 });
+  assert.equal(tabEl.dataset.tabDragMode, "in-strip", "tab enters in-strip horizontal slide mode");
+  assert.equal(tabEl.dataset.ptrDragTx, "45", "horizontal translation matches exact pointer dx");
+  assert.equal(tabEl.style.transform, "translate3d(45px, 0, 0)", "vertical axis strictly locked to 0px");
+
+  // Untransformed layout rect stays at original layout position for reorder hit-testing!
+  const untransformed = getUntransformedTabRect(tabEl);
+  assert.equal(untransformed.left, 120);
+  assert.equal(untransformed.top, 18);
+
+  // Move vertically past detach threshold (strip bottom=50, padY=10 -> 50+10=60; y=85 exceeds!)
+  win.dispatch("pointermove", { pointerId: 3, buttons: 1, clientX: 215, clientY: 85, screenX: 215, screenY: 85 });
+  assert.equal(tabEl.dataset.tabDragMode, "detached", "crossing detach threshold switches tab to detached placeholder");
+  assert.equal(tabEl.style.transform, "", "inline transform cleared once detached into 2D window preview");
+  assert.equal(tabEl.dataset.ptrDragTx, undefined);
+
+  // Out-of-order late IPC response from move #1 (phase="tab-strip") MUST NOT resurrect in-strip slide!
+  await Promise.resolve();
+  moveResolve1?.({ ok: true, phase: "tab-strip" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(tabEl.dataset.tabDragMode, "detached", "stale in-strip IPC reply ignored after detach");
+  assert.equal(tabEl.style.transform, "");
+
+  // Drag back into tab strip -> re-engages horizontal slide with vertical lock
+  win.dispatch("pointermove", { pointerId: 3, buttons: 1, clientX: 190, clientY: 30, screenX: 190, screenY: 30 });
+  assert.equal(tabEl.dataset.tabDragMode, "in-strip");
+  assert.equal(tabEl.style.transform, "translate3d(30px, 0, 0)");
+
+  // Escape cancels cleanly & restores transform/attributes
+  win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(tabEl.style.transform, "");
+  assert.equal(tabEl.dataset.tabDragMode, undefined);
+  assert.equal(tabEl.dataset.ptrDragTx, undefined);
+  assert.equal(ctrl.isActive(), false);
+});
+
+test("Tear-off handoff model & manager lifecycle: visual-ready gating, opacity ramp, reduced-motion, live rollback on crash & privacy wipe", async () => {
+  // 1. Pure opacity steps & tab slide delta helpers
+  const steps = computeHandoffOpacitySteps({ fromOpacity: PREVIEW_OPACITY, toOpacity: 1, durationMs: HANDOFF_OPACITY_DURATION_MS });
+  assert.ok(steps.length >= 6, `expected smooth multi-frame opacity ramp, got ${steps.length}`);
+  assert.equal(steps[0].opacity, PREVIEW_OPACITY);
+  assert.equal(steps[steps.length - 1].opacity, 1);
+  for (let i = 1; i < steps.length; i += 1) {
+    assert.ok(steps[i].opacity >= steps[i - 1].opacity, "opacity monotonically non-decreasing");
+  }
+  const reducedSteps = computeHandoffOpacitySteps({ fromOpacity: PREVIEW_OPACITY, toOpacity: 1, reducedMotion: true });
+  assert.deepEqual(reducedSteps, [{ delayMs: 0, opacity: 1 }]);
+
+  assert.equal(
+    computeHandoffTabSlideDelta({ sourceTabInsetX: 280, restingTabLeft: 148, windowWidth: 920, tabWidth: 160 }),
+    132,
+  );
+  assert.equal(
+    computeHandoffTabSlideDelta({ sourceTabInsetX: 280, restingTabLeft: 148, windowWidth: 920, tabWidth: 160, reducedMotion: true }),
+    0,
+  );
+
+  // 2. Full manager handoff lifecycle with mock BrowserWindow & IPC
+  const createdAuxWindows = [];
+  const ipcHandlers = new Map();
+  const fakeIpcMain = {
+    handle(ch, fn) { ipcHandlers.set(ch, fn); },
+    on() {},
+  };
+
+  class HandoffFakeAux extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      this._b = { x: opts.x || 100, y: opts.y || 100, width: opts.width || 920, height: opts.height || 660 };
+      this._destroyed = false;
+      this._visible = false;
+      this._url = "";
+      this.opacityLog = [];
+      this.sentMessages = [];
+      this.boundsLog = [{ ...this._b }];
+      this.contentView = { children: [], removeChildView() {} };
+      const wc = new EventEmitter();
+      wc.mainFrame = {};
+      wc.isDestroyed = () => this._destroyed;
+      wc.getURL = () => this._url;
+      wc.setWindowOpenHandler = () => {};
+      wc.setVisualZoomLevelLimits = () => Promise.resolve();
+      wc.setZoomFactor = () => {};
+      wc.getZoomFactor = () => 1;
+      wc.send = (ch, data) => this.sentMessages.push({ ch, data });
+      this.webContents = wc;
+      createdAuxWindows.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return this._visible; }
+    isMinimized() { return false; }
+    isFocused() { return true; }
+    getBounds() { return { ...this._b }; }
+    getContentBounds() { return { ...this._b }; }
+    setBounds(b) { this._b = { ...b }; this.boundsLog.push({ ...b }); }
+    setOpacity(v) { this.opacityLog.push(Number(v)); }
+    show() { this._visible = true; this.emit("show"); }
+    showInactive() { this._visible = true; this.emit("show"); }
+    focus() {}
+    destroy() { this._destroyed = true; this._visible = false; this.emit("closed"); }
+    loadURL(u) { this._url = String(u || ""); return Promise.resolve(); }
+    loadFile(p) { this._url = `file://${p}`; return Promise.resolve(); }
+  }
+
+  let previewVisible = false;
+  let previewHideCalls = [];
+  let previewDragId = "";
+  const fakePreview = {
+    warm() {},
+    show(opts) { previewVisible = true; previewDragId = opts.dragId; return true; },
+    move() { return true; },
+    hide(opts) { previewVisible = false; previewHideCalls.push(opts || {}); return true; },
+    destroy() { previewVisible = false; },
+    isVisible: () => previewVisible,
+    isPresented: () => previewVisible,
+    isPreviewWindow: () => false,
+    getWindow: () => null,
+    getCurrentDragId: () => previewDragId,
+    getCurrentMode: () => (previewVisible ? "window" : "none"),
+  };
+
+  let curPt = { x: 650, y: 420 };
+  let applyBoundsCalls = 0;
+  let mountedWhenPreviewStillVisible = false;
+  const mainWin = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    webContents: { isDestroyed: () => false, mainFrame: {}, send() {}, getZoomFactor: () => 1, on() {} },
+    on() {},
+  };
+
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app: { isPackaged: false, on() {} },
+    BrowserWindow: HandoffFakeAux,
+    screen: {
+      getCursorScreenPoint: () => curPt,
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 }),
+      getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 }],
+    },
+    appRoot: ROOT,
+    getMainWindow: () => mainWin,
+    dragPreview: fakePreview,
+    handoffOpacityDurationMs: 60,
+    handoffRevealSettleMs: 16,
+    handoffMaxWaitMs: 400,
+    isPointOccludedByExternalApp: () => false,
+    browserView: {
+      setAuxHostBridge() {},
+      applyBounds() {
+        applyBoundsCalls += 1;
+        const latestAux = createdAuxWindows[createdAuxWindows.length - 1];
+        if (latestAux && latestAux.isVisible() && previewVisible) {
+          mountedWhenPreviewStillVisible = true;
+        }
+      },
+      isWindowAuxEligible: (id) => ({
+        ok: true,
+        summary: { id, globalId: `local:${id}`, ownerConversationId: "conv-H", title: "Live Doc", url: "https://live.test", live: true },
+      }),
+      getAuxWindowSummary: (id) => ({
+        id, globalId: `local:${id}`, ownerConversationId: "conv-H", title: "Live Doc", url: "https://live.test", live: true,
+      }),
+    },
+  });
+  mgr.registerIpcHandlers(fakeIpcMain);
+
+  // Start drag for tab #2 (sourceTabOffset.x = 260) & drag into desktop
+  const d1 = mgr.startPointerDrag("main", {
+    kind: "cobrowser",
+    itemId: "w-live-1",
+    ownerConversationId: "conv-H",
+    title: "Live Doc",
+    url: "https://live.test",
+    sourceTabStripRect: { x: 20, y: 12, width: 500, height: 38 },
+    sourceTabOffset: { x: 260, y: 10 },
+    sourceTabSize: { width: 160, height: 30 },
+    sourceContainerSize: { width: 820, height: 620 },
+    grabOffset: { x: 50, y: 14 },
+    screenPoint: { x: 330, y: 36 },
+  });
+  curPt = { x: 650, y: 420 };
+  mgr.movePointerDrag("main", { dragId: d1.dragId, screenPoint: curPt });
+  assert.equal(previewVisible, true, "preview shown in DETACHED_PREVIEW");
+
+  // Release -> creates aux window invisibly; preview MUST remain visible while aux shell loads!
+  const endRes = mgr.endPointerDrag("main", { dragId: d1.dragId, screenPoint: curPt });
+  assert.equal(endRes.action, "tear-off-new-aux");
+  assert.equal(createdAuxWindows.length, 1);
+  const aux1 = createdAuxWindows[0];
+  assert.equal(previewVisible, true, "preview stays visible during async aux window load (NO premature disappearance!)");
+  assert.equal(aux1.isVisible(), false, "official aux window stays hidden until shell+viewport ready");
+  assert.equal(aux1.opacityLog[0], 0);
+
+  // Even after ready-to-show fires alone, preview STILL stays up until shell+viewportBounds are ready
+  aux1.emit("ready-to-show");
+  assert.equal(previewVisible, true, "preview stays up past bare ready-to-show until viewport & tab pin ready");
+
+  // Simulate aux shell booting: aux:ready -> receives aux:state WITH handoff payload -> sets viewport -> notifies handoff ready
+  const auxEvent = { sender: aux1.webContents, senderFrame: aux1.webContents.mainFrame };
+  await ipcHandlers.get("aux:ready")(auxEvent);
+  const initStateMsg = aux1.sentMessages.find((m) => m.ch === "aux:state");
+  assert.ok(initStateMsg?.data?.handoff, "initial aux:state carries handoff metadata for tab pinning");
+  assert.equal(initStateMsg.data.handoff.sourceTabInsetX, 260);
+
+  await ipcHandlers.get("aux:set-viewport-bounds")(auxEvent, { x: 0, y: 76, width: 820, height: 544 });
+  await ipcHandlers.get("aux:handoff-shell-ready")(auxEvent, { dragId: d1.dragId, deltaX: 112 });
+
+  // During warmup: aux1 is shown at imperceptible HANDOFF_WARMUP_OPACITY while preview is STILL on top,
+  // and browserView.applyBounds() ran to mount the LIVE WebContentsView before swap!
+  assert.equal(aux1.isVisible(), true);
+  assert.equal(previewVisible, true, "preview still covers aux window during 2-frame live WebContentsView warmup");
+  assert.equal(mountedWhenPreviewStillVisible, true, "live WebContentsView mounted BEFORE preview hides");
+  assert.ok(aux1.opacityLog.includes(HANDOFF_WARMUP_OPACITY), "warmup used imperceptible non-zero opacity");
+
+  // Wait for warmup settle + opacity ramp completion
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(previewVisible, false, "preview hidden & cleared right at swap");
+  assert.ok(previewHideCalls.some((c) => c.clearImage === true && c.expectedDragId === d1.dragId), "preview wiped with clearImage:true");
+  const playMsg = aux1.sentMessages.find((m) => m.ch === "aux:handoff-play");
+  assert.ok(playMsg, "aux:handoff-play triggered horizontal tab slide");
+  assert.equal(playMsg.data.reducedMotion, false);
+  // Opacity log ramped smoothly from 0.84 -> 1.0
+  const postWarmupOpacities = aux1.opacityLog.filter((v) => v >= PREVIEW_OPACITY);
+  assert.ok(postWarmupOpacities.length >= 3, `expected smooth opacity ramp frames, got ${JSON.stringify(postWarmupOpacities)}`);
+  assert.equal(postWarmupOpacities[0], PREVIEW_OPACITY);
+  assert.equal(postWarmupOpacities[postWarmupOpacities.length - 1], 1);
+  // Window never jumped position!
+  for (const b of aux1.boundsLog) {
+    assert.deepEqual(b, aux1.boundsLog[0], "aux window bounds stayed fixed throughout handoff");
+  }
+
+  // 3. Crash (render-process-gone) during handoff -> atomic rollback to main + privacy clear!
+  const d2 = mgr.startPointerDrag("main", {
+    kind: "cobrowser",
+    itemId: "w-crash-2",
+    ownerConversationId: "conv-H",
+    title: "Crash Test",
+    url: "https://crash.test",
+    sourceTabStripRect: { x: 20, y: 12, width: 500, height: 38 },
+    screenPoint: { x: 200, y: 30 },
+  });
+  curPt = { x: 720, y: 460 };
+  mgr.movePointerDrag("main", { dragId: d2.dragId, screenPoint: curPt });
+  assert.equal(previewVisible, true);
+  const endCrash = mgr.endPointerDrag("main", { dragId: d2.dragId, screenPoint: curPt });
+  assert.equal(endCrash.action, "tear-off-new-aux");
+  const aux2 = createdAuxWindows[1];
+  assert.equal(previewVisible, true);
+  // Simulate shell renderer crash BEFORE ready!
+  aux2.webContents.emit("render-process-gone");
+  assert.equal(previewVisible, false, "preview immediately cleared on handoff crash");
+  assert.equal(mgr.getGlobalSnapshot().placements["cobrowser:w-crash-2"], undefined, "live page safely rolled back to main");
+
+  mgr.destroyAll();
 });

@@ -739,21 +739,55 @@ let cobrowserZoom = settings.COBROWSER_ZOOM_DEFAULT;
  *  存到 win 上则保证「读 B 不会让 A 的 ref 失效」（A 的 DOM 没被动过）。 */
 let snapshotSeq = 0;
 
-/** 把当前全局缩放应用到某个窗口的 webContents。纯 webContents API，不需 debugger。 */
+const { nextZoom: stepCobrowserZoom, ZOOM_DEFAULT: COBROWSER_ZOOM_DEFAULT_VALUE } = require("./cobrowserZoom");
+
+function getZoomForHost(hostAuxId = "") {
+  const auxId = String(hostAuxId || "").trim();
+  if (auxId && auxId !== "main") {
+    try {
+      const auxZoom = Number(auxHostBridge?.getHostZoom?.(auxId));
+      if (Number.isFinite(auxZoom) && auxZoom > 0) {
+        return settings.normalizeCobrowserZoom(auxZoom);
+      }
+    } catch (_e) {}
+  }
+  return cobrowserZoom;
+}
+
+function effectiveZoomForWindow(win) {
+  if (!win) return cobrowserZoom;
+  if (win._deviceEmulation) return 1;
+  const hostAuxId = auxHostBridge?.getHostAuxId?.(win.id) || "";
+  return getZoomForHost(hostAuxId);
+}
+
+/** 把当前宿主窗口的网页显示比例应用到某个窗口的 webContents。纯 webContents API，不需 debugger。 */
 function applyZoom(win) {
   try {
-    if (win && win.view && win.view.webContents) {
-      // 设备模拟态下这颗 zoom 归设备栏用（view = 设备尺寸 × zoom，见 deviceLayout），
-      // 全局那档缩放这时先让位 —— 两个都往 setZoomFactor 上写会互相覆盖。
-      // 设备模拟态下缩放由 metrics.scale 负责，这颗 zoomFactor 必须是 1：
-      // 两个都作用于同一块画面，会叠乘（实测 setZoomFactor 在 metrics 覆盖下只裁剪不缩放，
-      // 留着它有害无益）。全局那档缩放这时让位。
-      win.view.webContents.setZoomFactor(win._deviceEmulation ? 1 : cobrowserZoom);
+    if (win && win.view && win.view.webContents && !win.view.webContents.isDestroyed()) {
+      const wc = win.view.webContents;
+      // Enforce Chromium per-WebContents isolated zoom mode before applying factor so
+      // same-origin pages across main and independent aux windows never sync via HostZoomMap.
+      if (typeof wc.setZoomMode === "function") {
+        try { wc.setZoomMode("isolated"); } catch (_e) {}
+      }
+      const hostAuxId = auxHostBridge?.getHostAuxId?.(win.id) || "";
+      const targetZoom = win._deviceEmulation ? 1 : getZoomForHost(hostAuxId);
+      wc.setZoomFactor(targetZoom);
+      win._zoomHostKey = hostAuxId;
     }
   } catch (_e) {}
 }
 
-/** 改全局缩放：归一 → 落盘 → 回灌缓存 → 应用到所有活窗口（含离屏/被动窗口）。
+function syncWindowZoom(rawWid) {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  if (!win) return false;
+  applyZoom(win);
+  return true;
+}
+
+/** 改主窗口全局缩放：归一 → 落盘 → 回灌缓存 → 应用到主窗口托管的所有活窗口（不影响独立辅助窗口）。
  *
  *  缩放档位（ZOOM_LADDER）与步进现在只在渲染层算：⋮ 菜单发的是**绝对目标值**（view.setZoom），
  *  主进程不再从「方向」推档位，故这里不留 ladder。 */
@@ -762,9 +796,11 @@ function setCobrowserZoomAll(value) {
   try {
     settings.writeWindowCloseSetting({ cobrowserZoom });
   } catch (_e) {}
-  for (const [, win] of windows) applyZoom(win);
-  broadcastChromeZoom(); // chrome view（⋮ 菜单）开着时同步读数（外部变更）
-  // 外壳那份 zoom state 也要跟着走（跨机下拉的读数 / 步进起点）：任何来源改了缩放都广播给主窗口。
+  for (const [, win] of windows) {
+    if (!isAuxHosted(win.id)) applyZoom(win);
+  }
+  broadcastChromeZoom(""); // 仅当 chrome view 挂在主窗口时同步读数
+  // 外壳那份 zoom state 也要跟着走（跨机下拉的读数 / 步进起点）：主窗口改缩放时广播给主窗口。
   try {
     const mw = getMainWindow();
     if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
@@ -772,6 +808,27 @@ function setCobrowserZoomAll(value) {
     }
   } catch (_e) {}
   return cobrowserZoom;
+}
+
+/** 改指定独立辅助窗口的网页显示缩放比例：仅作用于该辅窗托管的标签，不落盘、不改主窗、不广播主窗。 */
+function setAuxHostZoom(auxId, value) {
+  const targetAuxId = String(auxId || "").trim();
+  if (!targetAuxId || targetAuxId === "main") {
+    return setCobrowserZoomAll(value);
+  }
+  const next = settings.normalizeCobrowserZoom(value);
+  try {
+    auxHostBridge?.setHostZoom?.(targetAuxId, next);
+  } catch (_e) {}
+  for (const [, win] of windows) {
+    const hostId = auxHostBridge?.getHostAuxId?.(win.id) || "";
+    if (hostId === targetAuxId) applyZoom(win);
+  }
+  broadcastChromeZoom(targetAuxId);
+  try {
+    auxHostBridge?.onHostZoomChanged?.(targetAuxId, next);
+  } catch (_e) {}
+  return next;
 }
 
 const { BROWSER_PARTITION } = require('./cobrowserSession');
@@ -942,6 +999,59 @@ function isAuxHosted(wid) {
     return false;
   }
 }
+async function closeAuxTab(rawWid, ownerConversationId = "") {
+  const wid = normalizeObjectId(rawWid);
+  const win = getWindow(wid);
+  if (!win) return { ok: false, blocked: true, reason: "window_not_found", userMessage: "未找到待关闭的标签页。" };
+  if (win.pendingDialog || win.pendingShowDocument || (lastWebAuthnWaiting?.windowId && lastWebAuthnWaiting.windowId === wid)) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "pending_confirmation",
+      userMessage: "该页面仍有待处理的弹窗或权限确认，请先处理后再关闭。",
+    };
+  }
+  const targetConv = groupKeyOf(ownerConversationId || win.ownerConversationId);
+  const wc = win.view && win.view.webContents;
+  if (wc && !wc.isDestroyed()) {
+    const { closeWebContentsSafely } = require("./cobrowserMemoryRelease");
+    const closed = await closeWebContentsSafely(wc, 2500);
+    if (!closed && !wc.isDestroyed()) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "beforeunload_prevented",
+        userMessage: "该网页阻止了关闭（可能存在未保存的内容），已安全保留页面。",
+      };
+    }
+  }
+  // WebContents closed cleanly (or was already destroyed): detach from conversation & clean up records.
+  const conv = convs.get(targetConv);
+  if (conv) {
+    const wasActive = conv.activeWindowId === wid;
+    const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
+    conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+    if (wasActive) {
+      conv.activeWindowId = nextActive;
+      if (!nextActive) conv._presentationSource = "user";
+    }
+    if (conv.agentWindowId === wid) conv.agentWindowId = null;
+    touchConv(targetConv);
+  }
+  if (win) win.sharedWith.delete(targetConv);
+  if (!convsReferencingWindow(wid).length) {
+    destroyWindow(wid, { forget: true, alreadyClosed: true });
+  } else {
+    applyBounds();
+    markWindowDirty(wid);
+    if (auxHostBridge) {
+      try { auxHostBridge.onWindowDestroyed?.(wid, targetConv); } catch (_e) {}
+    }
+  }
+  broadcastConvState(targetConv);
+  return { ok: true, closed: true, id: wid, ownerConversationId: targetConv };
+}
+
 function getAuxWindowSummary(rawWid) {
   const wid = normalizeObjectId(rawWid);
   const win = getWindow(wid);
@@ -4475,12 +4585,55 @@ const chromeView = {
   page: null,
   /** 当前呈现给哪个对话视口（gkey）。 */
   gkey: null,
+  /** 当前挂在哪个宿主窗口："" = 主窗口，非空 = 独立辅助窗口 auxWindowId。 */
+  hostAuxId: "",
+  /** 独立辅助窗口打开菜单时明确绑定的活动标签 windowId。 */
+  hostItemId: "",
+  /** 独立辅助窗口打开菜单时的视口矩形。 */
+  hostBounds: null,
   pendingPresent: null,
   /** 新建网页 view / 遮罩重排会把 chrome view 压下去，需要重新提到最顶。 */
   orderDirty: true,
 };
 
+function chromeHostWindow() {
+  if (chromeView.hostAuxId) {
+    const hw = auxHostBridge?.getHostWindow?.(chromeView.hostAuxId) || null;
+    return hw && !hw.isDestroyed() ? hw : null;
+  }
+  const mw = getMainWindow();
+  return mw && !mw.isDestroyed() ? mw : null;
+}
+
+function chromeTargetWindow() {
+  if (chromeView.hostAuxId && chromeView.hostItemId) {
+    const w = getWindow(chromeView.hostItemId);
+    if (w && !w.view?.webContents?.isDestroyed?.()) return w;
+  }
+  return activeWindowOf(chromeView.gkey || "");
+}
+
 const bookmarkManager = createBookmarkManager({ app, getServer: () => serverSync });
+
+function collectBroadcastHostWindows() {
+  const seen = new Set();
+  const add = (w) => {
+    if (w && !w.isDestroyed?.() && w.webContents && !w.webContents.isDestroyed?.()) {
+      seen.add(w);
+    }
+  };
+  try {
+    for (const w of BrowserWindow.getAllWindows()) add(w);
+  } catch (_e) {}
+  try { add(getMainWindow()); } catch (_e) {}
+  try {
+    const auxWins = auxHostBridge?.getAllHostWindows?.();
+    if (Array.isArray(auxWins)) {
+      for (const w of auxWins) add(w);
+    }
+  } catch (_e) {}
+  return seen;
+}
 
 function broadcastBookmarksChanged(bookmarks) {
   try {
@@ -4488,8 +4641,8 @@ function broadcastBookmarksChanged(bookmarks) {
       const wc = win.view.webContents;
       if (!wc.isDestroyed() && wc.getURL() === homePageUrl()) wc.send("browser:bookmarks-changed", { bookmarks });
     }
-    for (const w of BrowserWindow.getAllWindows()) {
-      if (w && !w.isDestroyed()) w.webContents.send("browser:bookmarks-changed", { bookmarks });
+    for (const w of collectBroadcastHostWindows()) {
+      w.webContents.send("browser:bookmarks-changed", { bookmarks });
     }
   } catch (_e) {}
 }
@@ -4542,15 +4695,29 @@ function ensureChromeView() {
       event.preventDefault();
       return;
     }
+    if (input.type === "keyDown" && (input.control || input.meta) && !input.alt) {
+      const zDir = input.key === "0" ? "reset" : ["+", "="].includes(input.key) ? "in" : input.key === "-" ? "out" : null;
+      if (zDir) {
+        event.preventDefault();
+        const hostAuxId = chromeView.hostAuxId || "";
+        const curZ = getZoomForHost(hostAuxId);
+        const nextZ = zDir === "reset" ? COBROWSER_ZOOM_DEFAULT_VALUE : stepCobrowserZoom(curZ, zDir === "in" ? 1 : -1);
+        if (hostAuxId) setAuxHostZoom(hostAuxId, nextZ);
+        else setCobrowserZoomAll(nextZ);
+        return;
+      }
+    }
     const chord = reloadChordOf(input);
     if (!chord) return;
-    const win = presentedWindow();
+    const win = chromeTargetWindow() || presentedWindow();
     if (!win) return;
     event.preventDefault();
     reloadPage(win, chord.hard);
   });
   try {
-    if (app && app.isPackaged) {
+    if (deps?.chromeViewUrl) {
+      void v.webContents.loadURL(String(deps.chromeViewUrl));
+    } else if (app && app.isPackaged) {
       const dedicatedHtml = path.join(chromeAppRoot(), "dist", "cobrowser-chrome.html");
       if (fs.existsSync(dedicatedHtml)) {
         void v.webContents.loadFile(dedicatedHtml);
@@ -4575,10 +4742,8 @@ function ensureChromeView() {
 /** 代理状态推给所有渲染窗口（地址栏那颗按钮的显隐与颜色靠它）。 */
 function broadcastProxyState(st) {
   try {
-    for (const w of BrowserWindow.getAllWindows()) {
-      if (!w || w.isDestroyed()) continue;
-      const wc = w.webContents;
-      if (wc && !wc.isDestroyed()) wc.send("cobrowserProxy:state", st);
+    for (const w of collectBroadcastHostWindows()) {
+      w.webContents.send("cobrowserProxy:state", st);
     }
   } catch (_e) {}
 }
@@ -4598,15 +4763,18 @@ function sendChromePresent() {
   }
   const needProxy = chromeView.mode === "proxy" || chromeView.mode === "proxyFailures";
   const needBookmarks = chromeView.mode === "bookmark" || chromeView.mode === "bookmarks";
-  const activeWin = activeWindowOf(chromeView.gkey || "");
+  const activeWin = chromeTargetWindow();
   const activePage = (!needProxy && chromeView.page) || (activeWin
     ? { url: activeWindowUrl(activeWin), title: activeWin.view?.webContents?.getTitle?.() || activeWin.title || "", iconCandidates: activeWin.iconCandidates || [] }
     : null);
+  const hostAuxId = chromeView.hostAuxId || "";
   const payload = {
     mode: chromeView.mode,
     openRevision: chromeView.openRevision || 0,
-    zoom: cobrowserZoom,
+    zoom: getZoomForHost(hostAuxId),
     groupKey: chromeView.gkey || "",
+    hostAuxId,
+    hostItemId: chromeView.hostItemId || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
     ...(needProxy ? { proxy: cobrowserProxy.publicState(activeWin?.id), activeProxyDomain: failureDomain(activePage?.url || "") } : {}),
     ...(needBookmarks ? { cachedBookmarks: bookmarkManager.readCache() } : {}),
@@ -4624,21 +4792,28 @@ function sendChromePresent() {
   }
 }
 
-/** 缩放变了、且 chrome 菜单开着 → 把新读数推给它（自发缩放已由命令返回值更新，这里覆盖外部变更）。 */
-function broadcastChromeZoom() {
+/** 缩放变了、且 chrome 菜单开在对应宿主窗口上 → 把新读数推给它。 */
+function broadcastChromeZoom(targetHostAuxId = "") {
   if (!chromeView.view || !chromeView.visible || !chromeView.ready) return;
+  const wantHost = String(targetHostAuxId || "");
+  if ((chromeView.hostAuxId || "") !== wantHost) return;
   try {
     const wc = chromeView.view.webContents;
-    if (wc && !wc.isDestroyed()) wc.send("cobrowserChrome:zoom", { zoom: cobrowserZoom });
+    if (wc && !wc.isDestroyed()) wc.send("cobrowserChrome:zoom", { zoom: getZoomForHost(wantHost) });
   } catch (_e) {}
 }
 
-/** 重复 addChildView = 提到最顶（Electron 文档明确语义），无需 removeChildView。 */
+/** 重复 addChildView = 提到最顶（Electron 文档明确语义），跨宿主先从旧窗口摘除再挂入当前宿主。 */
 function raiseChromeView() {
-  const mainWin = getMainWindow();
-  if (!mainWin || !chromeView.view) return;
+  const host = chromeHostWindow();
+  if (!host || !chromeView.view) return;
   try {
-    mainWin.contentView.addChildView(chromeView.view);
+    for (const bw of BrowserWindow.getAllWindows()) {
+      if (bw !== host && !bw.isDestroyed() && bw.contentView?.children?.includes(chromeView.view)) {
+        try { bw.contentView.removeChildView(chromeView.view); } catch (_e) {}
+      }
+    }
+    host.contentView.addChildView(chromeView.view);
     chromeView.orderDirty = false;
   } catch (_e) {}
 }
@@ -4658,7 +4833,7 @@ function chromeBoundsFor(rect, mode) {
   const w = Math.min(desiredW, rect.width);
   let desiredH = mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   if (mode === "proxy" || mode === "proxyFailures") {
-    const active = activeWindowOf(chromeView.gkey || "");
+    const active = chromeTargetWindow();
     const proxyState = cobrowserProxy.publicState(active?.id);
     const failureRows = proxyState.failures.length;
     const effectiveAuto = proxyState.effectiveAuto || {};
@@ -4698,6 +4873,13 @@ function chromeBoundsFor(rect, mode) {
 }
 
 function resolveChromeRect() {
+  if (chromeView.hostAuxId) {
+    const hw = chromeHostWindow();
+    if (!hw || !hw.isVisible() || hw.isMinimized()) return null;
+    const pres = chromeView.hostItemId ? getAuxPresentation(chromeView.hostItemId) : null;
+    const rect = pres?.bounds || chromeView.hostBounds || auxHostBridge?.getViewportBounds?.(chromeView.hostAuxId) || null;
+    return hasArea(rect) ? roundRect(rect) : null;
+  }
   if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
   if (passwordTabSurface.active && passwordTabSurface.visible && hasArea(passwordTabSurface.bounds)) {
     return roundRect(passwordTabSurface.bounds);
@@ -4720,7 +4902,7 @@ function resolveChromeRect() {
 
 /** 把 chrome view 贴到当前上屏视口矩形上；无上屏视口 → 隐藏。由 applyBounds / applyChromeOnly 调度。 */
 function applyChromeBounds(rect) {
-  if (embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
+  if (!chromeView.hostAuxId && embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
   if (!chromeView.view || !chromeView.visible) return;
   if (!rect || !hasArea(rect)) {
     hideChromeView("no-viewport");
@@ -4735,8 +4917,8 @@ function applyChromeBounds(rect) {
     chromeView.view.setBounds(chromeBoundsFor(rect, chromeView.mode));
     chromeView.view.setVisible(true);
   } catch (_e) {}
-  const mainWin = getMainWindow();
-  if (chromeView.orderDirty || (mainWin && mainWin.contentView.children.at(-1) !== chromeView.view)) raiseChromeView();
+  const host = chromeHostWindow();
+  if (chromeView.orderDirty || (host && host.contentView.children.at(-1) !== chromeView.view)) raiseChromeView();
 }
 
 /** Fast-path layout for chromeView toggles/mode switches without re-laying out every browser tab. */
@@ -4745,7 +4927,7 @@ function applyChromeOnly() {
 }
 
 function showChromeView(gkey, mode) {
-  if (embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
+  if (!chromeView.hostAuxId && embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
   ensureChromeView();
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
@@ -4754,13 +4936,20 @@ function showChromeView(gkey, mode) {
   chromeView.orderDirty = true;
   sendChromePresent();
   applyChromeOnly();
+  if (chromeView.hostAuxId) {
+    try { auxHostBridge?.onChromeVisibilityChanged?.(chromeView.hostAuxId, true); } catch (_e) {}
+  }
 }
 
 function hideChromeView(_reason) {
   if (!chromeView.view || !chromeView.visible) return;
+  const prevAuxId = chromeView.hostAuxId || "";
   chromeView.visible = false;
   chromeView.pendingPresent = null;
   chromeView.anchorX = null;
+  chromeView.hostAuxId = "";
+  chromeView.hostItemId = "";
+  chromeView.hostBounds = null;
   try {
     chromeView.view.setVisible(false);
   } catch (_e) {}
@@ -4770,6 +4959,50 @@ function hideChromeView(_reason) {
       if (wc && !wc.isDestroyed()) wc.send("cobrowserChrome:present", null);
     } catch (_e) {}
   }
+  if (prevAuxId) {
+    try { auxHostBridge?.onChromeVisibilityChanged?.(prevAuxId, false); } catch (_e) {}
+  }
+}
+
+function toggleAuxChrome({ auxId, gkey, itemId = "", mode = "menu", anchorX = null, bounds = null, page = null } = {}) {
+  const targetAuxId = String(auxId || "").trim();
+  if (!targetAuxId) return { ok: false, visible: false };
+  const want = ["proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  if (chromeView.visible && chromeView.hostAuxId === targetAuxId && chromeView.mode === want) {
+    hideChromeView("aux-toggle");
+    return { ok: true, visible: false };
+  }
+  const prevAuxId = chromeView.hostAuxId || "";
+  if (prevAuxId && prevAuxId !== targetAuxId) {
+    try { auxHostBridge?.onChromeVisibilityChanged?.(prevAuxId, false); } catch (_e) {}
+  }
+  chromeView.hostAuxId = targetAuxId;
+  chromeView.hostItemId = String(itemId || "").trim();
+  chromeView.hostBounds = bounds && hasArea(bounds) ? roundRect(bounds) : null;
+  chromeView.anchorX = parseOptionalAnchorX(anchorX);
+  chromeView.page = page && typeof page === "object"
+    ? {
+        url: String(page.url || ""),
+        title: String(page.title || ""),
+        iconCandidates: Array.isArray(page.iconCandidates) ? page.iconCandidates.slice(0, 12).map(safeIconUrl).filter(Boolean) : [],
+      }
+    : null;
+  if (want === "bookmark" && chromeView.hostItemId) {
+    const target = getWindow(chromeView.hostItemId);
+    if (target?.view?.webContents && !target.view.webContents.isDestroyed()) {
+      if (chromeView.page) chromeView.page.iconCandidates = target.iconCandidates || [];
+      try { target.view.webContents.send("browser:requestIcons", { includeSiteIcon: true }); } catch (_e) {}
+    }
+  }
+  showChromeView(groupKeyOf(gkey), want);
+  return { ok: true, visible: chromeView.visible };
+}
+
+function hideAuxChromeIfHosted(auxId, reason = "aux-dismiss") {
+  const targetAuxId = String(auxId || "").trim();
+  if (!targetAuxId || !chromeView.visible || chromeView.hostAuxId !== targetAuxId) return false;
+  hideChromeView(reason);
+  return true;
 }
 
 /** ⋮ 开关：开着就收起，否则以 menu 模式打开。 */
@@ -4964,6 +5197,7 @@ function applyBounds() {
             win._radius = 0;
           }
           if (typeof win.view.setVisible === "function") win.view.setVisible(true);
+          if (win._zoomHostKey !== auxPres.auxWindowId) applyZoom(win);
           if (win._shown !== true || boundsChanged) schedulePageRepaint(win);
           win._shown = true;
         }
@@ -5064,6 +5298,7 @@ function applyBounds() {
       // page above the prepass cover. Restore cover order before showing it.
       pageFirstPaint.prepare(win, real, onscreen);
       const boundsChanged = pageBounds(win, real, "layout");
+      if (onscreen && win._zoomHostKey !== "") applyZoom(win);
       // 模拟中的视口尺寸必须与这块 view 一模一样，否则页面按更大的版面排、view 只露出左上角。
       if (onscreen && win._deviceEmulation) syncDeviceMetrics(win);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
@@ -5150,7 +5385,7 @@ function applyBounds() {
       }
     }
   }
-  applyChromeBounds(chromeRect);
+  applyChromeBounds(chromeView.hostAuxId ? resolveChromeRect() : chromeRect);
   htmlFullscreen.raise(); // Native-fullscreen shell: page covers every auxiliary view.
   embeddedPrivateBrowser?.reconcile();
   require('./cobrowserExternalAppSurface').syncExternalAppSurface(getMainWindow());
@@ -6629,9 +6864,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     if (!presentingConvForWindow(win.id) && !getAuxPresentation(win.id)?.presented && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
     // Discovery is public; method execution retains its own origin/scope checks.
     const webApi = top && !!originOfUrl(event.senderFrame.url);
-    const zoomFactor = win._deviceEmulation
-      ? 1
-      : (typeof cobrowserZoom === "number" && Number.isFinite(cobrowserZoom) && cobrowserZoom > 0 ? cobrowserZoom : 1);
+    const zoomFactor = effectiveZoomForWindow(win);
     event.returnValue = {
       isolated: newDocumentScripts(win).join(";\n"),
       source: sources.join(";\n"),
@@ -7066,12 +7299,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   if (typeof wc.setZoomMode === "function") wc.setZoomMode("isolated");
   const zoomShortcut = (direction) => {
     if (!["in", "out", "reset"].includes(direction)) return;
-    if (isAuxHosted(win.id)) {
-      try {
-        const cur = wc.getZoomFactor();
-        const next = direction === "reset" ? 1 : direction === "in" ? Math.min(3, +(cur + 0.1).toFixed(2)) : Math.max(0.25, +(cur - 0.1).toFixed(2));
-        wc.setZoomFactor(next);
-      } catch (_e) {}
+    if (typeof isAuxHosted === "function" && isAuxHosted(win.id)) {
+      const hostAuxId = auxHostBridge?.getHostAuxId?.(win.id) || "";
+      if (hostAuxId) {
+        const curZ = getZoomForHost(hostAuxId);
+        const nextZ = direction === "reset"
+          ? COBROWSER_ZOOM_DEFAULT_VALUE
+          : stepCobrowserZoom(curZ, direction === "in" ? 1 : -1);
+        setAuxHostZoom(hostAuxId, nextZ);
+      }
       return;
     }
     const groupKey = presentingConvKeyForWindow(win.id);
@@ -11262,12 +11498,17 @@ async function runCommand(command, a, gkey, ctx) {
     // 全局网页显示比例（page zoom）。全机一份、跨对话共享，故忽略 conv：直接改全局 + 应用到
     // 所有活窗口 + 落盘。归本地视图管线（和 setBounds/setVisible 同列），不走服务器中继。
     case "view.setZoom": {
+      const targetAuxId = String(a.hostAuxId || "").trim();
+      if (targetAuxId && targetAuxId !== "main") {
+        const zoom = setAuxHostZoom(targetAuxId, a.zoom);
+        return { ok: true, zoom, hostAuxId: targetAuxId };
+      }
       const zoom = setCobrowserZoomAll(a.zoom);
       // 主动回一张缩放后的定格图：调缩放时菜单开着，原生视图正让位（面板显示的是 still），
       // 不重抓的话用户要等关掉菜单才看到变化。抓的是**本会话当前活动窗口**缩放后的实时帧。
       let still = null;
       const dw = activeWindowOf(gkey);
-      if (dw) {
+      if (dw && !isAuxHosted(dw.id)) {
         // 等渲染器把 zoom 应用 + 重排完再抓，否则抓到的还是旧帧（setZoomFactor 到渲染器生效是异步的）。
         await waitMs(140);
         still = await captureViewportStillFresh(dw);
@@ -11275,7 +11516,8 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, zoom, still };
     }
     case "view.getZoom": {
-      return { ok: true, zoom: cobrowserZoom };
+      const targetAuxId = String(a.hostAuxId || "").trim();
+      return { ok: true, zoom: getZoomForHost(targetAuxId) };
     }
     case "view.setVisible": {
       ensureMainWindowLifecycleHooks();
@@ -11301,7 +11543,7 @@ async function runCommand(command, a, gkey, ctx) {
       ensureMainWindowLifecycleHooks();
       conv.paneVisible = !!a.visible;
       if (a.bounds && hasArea(a.bounds)) conv.paneBounds = roundRect(a.bounds);
-      if (!conv.paneVisible && chromeView.visible && chromeView.gkey === gkey) {
+      if (!conv.paneVisible && chromeView.visible && !chromeView.hostAuxId && chromeView.gkey === gkey) {
         hideChromeView("pane-hidden");
       }
       if (conv.paneVisible) scheduleChromePrewarm();
@@ -11316,6 +11558,13 @@ async function runCommand(command, a, gkey, ctx) {
       // mode: menu | proxy | bookmark（当前页编辑）| bookmarks（收藏列表）。
       // **参数在这个 switch 里叫 a，不叫 payload** —— 上一版写成 payload 直接 ReferenceError，
       // 命令整条抛掉、被渲染层的 try/catch 静默吞了，表现就是"点 ⋮ 没反应"。
+      if (chromeView.hostAuxId) {
+        const prevAux = chromeView.hostAuxId;
+        chromeView.hostAuxId = "";
+        chromeView.hostItemId = "";
+        chromeView.hostBounds = null;
+        try { auxHostBridge?.onChromeVisibilityChanged?.(prevAux, false); } catch (_e) {}
+      }
       if (a.bounds && hasArea(a.bounds) && !embeddedPrivateBrowser?.blocksOrdinary()) {
         conv.paneBounds = roundRect(a.bounds);
         conv.paneVisible = true;
@@ -11349,14 +11598,21 @@ async function runCommand(command, a, gkey, ctx) {
     case "bookmarks.open": {
       const url = String(a.url || "").trim();
       if (!url) return { ok: false, error: "收藏网址为空" };
+      const targetAuxId = String(a.hostAuxId || chromeView.hostAuxId || "").trim();
       // 这条命令只在接收它的 Electron 主进程创建 WebContentsView；即使当前 UI 正在看远端，
       // 收藏列表也不会把 URL 中继给远端设备。
       const win = createWindow({ ownerConvId: gkey, url, passive: false });
-      attachWindowToConv(gkey, win.id, { active: true, origin: "user" });
+      attachWindowToConv(gkey, win.id, { active: !targetAuxId, origin: "user" });
+      if (targetAuxId && typeof auxHostBridge?.dockCreatedTabInAux === "function") {
+        auxHostBridge.dockCreatedTabInAux(targetAuxId, win.id, gkey);
+        applyZoom(win);
+      }
       broadcastConvState(gkey);
-      try { getMainWindow()?.webContents?.send("browser:bookmark-opened", { groupKey: gkey, windowId: win.id }); } catch (_e) {}
+      if (!targetAuxId) {
+        try { getMainWindow()?.webContents?.send("browser:bookmark-opened", { groupKey: gkey, windowId: win.id }); } catch (_e) {}
+      }
       hideChromeView("bookmark-open");
-      return { ok: true, id: win.id, ...convWindowsPayload(conv) };
+      return { ok: true, id: win.id, ...(targetAuxId ? { hostAuxId: targetAuxId } : {}), ...convWindowsPayload(conv) };
     }
 
     /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。
@@ -13225,13 +13481,30 @@ function registerIpcHandlers(ipcMain) {
   // never enter windows/convs, so all agent consumers see the ordinary registry only.
   ipcMain.handle('cobrowserChrome:private', async event => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
-    try { await embeddedPrivateBrowser.openFor(chromeView.gkey); hideChromeView('private'); return { ok: true }; }
+    const fromAux = Boolean(chromeView.hostAuxId);
+    const targetGkey = chromeView.gkey;
+    try {
+      await embeddedPrivateBrowser.openFor(targetGkey);
+      hideChromeView('private');
+      if (fromAux) {
+        const mw = getMainWindow();
+        if (mw && !mw.isDestroyed()) {
+          try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
+        }
+      }
+      return { ok: true };
+    }
     catch { return { ok: false, error: '无法打开临时浏览会话' }; }
   });
   ipcMain.handle('cobrowserChrome:openPortForward', event => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
-    getMainWindow()?.webContents.send('core:ports:open');
+    const fromAux = Boolean(chromeView.hostAuxId);
+    const mw = getMainWindow();
+    mw?.webContents.send('core:ports:open');
     hideChromeView('port-forward');
+    if (fromAux && mw && !mw.isDestroyed()) {
+      try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
+    }
     return { ok: true };
   });
   ipcMain.handle('browser:iconAsset', (event, payload) => {
@@ -13438,11 +13711,18 @@ function registerIpcHandlers(ipcMain) {
       : '';
     if (kind === 'settings' && !INTERNAL_SETTINGS_SUBPAGES.has(subpage)) return { ok: false, error: 'unsupported' };
     const gkey = chromeView.gkey || GLOBAL_GROUP;
-    const activeWin = activeWindowOf(gkey);
+    const fromAux = Boolean(chromeView.hostAuxId);
+    const activeWin = chromeTargetWindow();
     const origin = kind === 'settings' && subpage === 'data' ? (dataOrigin(payload?.origin || '') || '') : '';
     const targetWindowId = kind === 'passwords' ? (activeWin?.id || null) : null;
     hideChromeView('open-management-tab');
     const ok = emitOpenManagementTab({ conversationId: gkey, kind, subpage, origin, targetWindowId });
+    if (ok && fromAux) {
+      const mw = getMainWindow();
+      if (mw && !mw.isDestroyed()) {
+        try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
+      }
+    }
     return { ok };
   });
   ipcMain.handle('cobrowserManagement:passwordSurface', (event, payload = {}) => {
@@ -13533,17 +13813,17 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle('cobrowserChrome:addProxyConditions', async (event, payload) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
     if (payload?.source === "current") {
-      const w = activeWindowOf(chromeView.gkey || "");
+      const w = chromeTargetWindow();
       const row = failureDomain(activeWindowUrl(w));
       if (!row || !payload.domains?.includes(row.domain)) return { ok: false };
       return cobrowserProxy.addProxyConditions({ ...payload, rows: [row] });
     }
-    const tabId = activeWindowOf(chromeView.gkey || "")?.id;
+    const tabId = chromeTargetWindow()?.id;
     // A click queued before a tab switch must never apply to the new tab.
     if (!tabId || payload?.tabId !== tabId) return { ok: false };
     const revision = chromeView.openRevision;
     const result = await cobrowserProxy.addProxyConditions({ ...payload, tabId });
-    if (result.ok && chromeView.openRevision === revision && chromeView.mode === 'proxyFailures' && activeWindowOf(chromeView.gkey || '')?.id === tabId) {
+    if (result.ok && chromeView.openRevision === revision && chromeView.mode === 'proxyFailures' && chromeTargetWindow()?.id === tabId) {
       hideChromeView('proxy-conditions-applied');
     }
     return result;
@@ -13632,7 +13912,7 @@ function registerIpcHandlers(ipcMain) {
     if (!["left", "right", "bottom", "undock", "close"].includes(dock)) {
       return { ok: false, error: "invalid dock" };
     }
-    const win = activeWindowOf(chromeView.gkey || "");
+    const win = chromeTargetWindow();
     if (!win) return { ok: false, error: "no active browser tab" };
     try {
       if (dock === "close") {
@@ -13788,11 +14068,44 @@ module.exports = {
   isCastHostWindow,
   setAuxHostBridge,
   applyBounds,
+  getZoomForHost,
+  setAuxHostZoom,
+  syncWindowZoom,
+  toggleAuxChrome,
+  hideAuxChromeIfHosted,
+  getPublicProxyState: (wid) => cobrowserProxy.publicState(wid),
+  listBookmarks: () => bookmarkManager.list(),
+  openManagementTabFromAux: ({ conversationId, kind, subpage = "", origin = "", targetWindowId = null } = {}) => {
+    const rawKind = String(kind || "").trim().toLowerCase();
+    const resolvedKind = LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? "settings" : rawKind;
+    if (resolvedKind !== "passwords" && resolvedKind !== "settings") return { ok: false, error: "unsupported" };
+    const resolvedSubpage = resolvedKind === "settings"
+      ? (LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? rawKind : String(subpage || "").trim().toLowerCase())
+      : "";
+    if (resolvedKind === "settings" && !INTERNAL_SETTINGS_SUBPAGES.has(resolvedSubpage)) return { ok: false, error: "unsupported" };
+    const gkey = groupKeyOf(conversationId);
+    const resolvedOrigin = resolvedKind === "settings" && resolvedSubpage === "data" ? (dataOrigin(origin || "") || "") : "";
+    const ok = emitOpenManagementTab({
+      conversationId: gkey,
+      kind: resolvedKind,
+      subpage: resolvedSubpage,
+      origin: resolvedOrigin,
+      targetWindowId: resolvedKind === "passwords" ? (targetWindowId || null) : null,
+    });
+    if (ok) {
+      const mw = getMainWindow();
+      if (mw && !mw.isDestroyed()) {
+        try { if (mw.isMinimized()) mw.restore(); mw.show(); mw.focus(); } catch (_e) {}
+      }
+    }
+    return { ok };
+  },
   getAuxWindowSummary,
   isWindowAuxEligible,
   captureAuxPreviewSnapshot,
   resolveAuxPreviewFavicon,
   operateAuxWindow,
+  closeAuxTab,
   getClaimedExternalReference: (id, conversationId) => externalRequests.getClaimedRef(id, conversationId),
   getPendingExternalReference: (id) => externalRequests.getPendingById(id),
   getWebApiGrants: () => settings.readWindowCloseSetting().cobrowserWebApiGrants || [],

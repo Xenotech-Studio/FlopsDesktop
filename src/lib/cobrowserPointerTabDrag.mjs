@@ -56,6 +56,28 @@ export function serializeClientRect(el) {
   }
 }
 
+/**
+ * Returns the untransformed layout DOMRect for a tab element even while it is
+ * horizontally translated during in-strip pointer dragging, so reorder slot
+ * hit-testing and indicator placement remain strictly accurate with zero reflow.
+ */
+export function getUntransformedTabRect(el) {
+  if (!el || typeof el.getBoundingClientRect !== "function") return null;
+  const r = el.getBoundingClientRect();
+  const tx = Number(el.dataset?.ptrDragTx);
+  if (!Number.isFinite(tx) || tx === 0) return r;
+  return {
+    left: r.left - tx,
+    right: r.right - tx,
+    top: r.top,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+    x: r.left - tx,
+    y: r.top,
+  };
+}
+
 function pointInClientRect(clientX, clientY, rect, padX = 0, padY = 0) {
   if (!rect || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
   return (
@@ -74,6 +96,14 @@ function screenPointFromEvent(e) {
     return { x: Math.round(sx), y: Math.round(sy) };
   }
   return null;
+}
+
+function prefersReducedMotionNow(win) {
+  try {
+    return Boolean(win && typeof win.matchMedia === "function" && win.matchMedia("(prefers-reduced-motion: reduce)")?.matches);
+  } catch (_e) {
+    return false;
+  }
 }
 
 export function createCobrowserPointerTabDragController({
@@ -117,9 +147,69 @@ export function createCobrowserPointerTabDragController({
     }
   }
 
+  function computeInStripTranslateX(session, clientX) {
+    if (!session || !Number.isFinite(clientX)) return 0;
+    const el = session.captureEl;
+    if (el && typeof el.getBoundingClientRect === "function") {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.width) && rect.width > 0) {
+          const layoutLeft = rect.left - (session.appliedTranslateX || 0);
+          const grabX = Number.isFinite(session.grabOffset?.x)
+            ? session.grabOffset.x
+            : session.startClientX - layoutLeft;
+          return Math.round(clientX - grabX - layoutLeft);
+        }
+      } catch (_e) {}
+    }
+    return Math.round(clientX - session.startClientX);
+  }
+
+  function applyInStripHorizontalSlide(session, clientX) {
+    if (!session || session.completed || session.cancelled) return;
+    const el = session.captureEl;
+    const nextTx = computeInStripTranslateX(session, clientX);
+    session.appliedTranslateX = nextTx;
+    session.inStripSliding = true;
+    if (el) {
+      try {
+        if (el.dataset) {
+          el.dataset.tabDragMode = "in-strip";
+          el.dataset.ptrDragTx = String(nextTx);
+        }
+        if (el.style) {
+          el.style.transform = `translate3d(${nextTx}px, 0, 0)`;
+        }
+      } catch (_e) {}
+    }
+  }
+
+  function clearInStripHorizontalSlide(session, { detached = false } = {}) {
+    if (!session) return;
+    const el = session.captureEl;
+    session.appliedTranslateX = 0;
+    session.inStripSliding = false;
+    if (el) {
+      try {
+        if (el.style) {
+          el.style.transform = "";
+        }
+        if (el.dataset) {
+          delete el.dataset.ptrDragTx;
+          if (detached) {
+            el.dataset.tabDragMode = "detached";
+          } else {
+            delete el.dataset.tabDragMode;
+          }
+        }
+      } catch (_e) {}
+    }
+  }
+
   function finishLocalVisuals(session) {
     if (!session || !session.started || session.visualsCleared) return;
     session.visualsCleared = true;
+    clearInStripHorizontalSlide(session, { detached: false });
     try {
       session.onDragActiveChange?.(false);
     } catch (_e) {}
@@ -226,6 +316,11 @@ export function createCobrowserPointerTabDragController({
       captureEl: targetEl,
       startClientX,
       startClientY,
+      lastClientX: startClientX,
+      lastClientY: startClientY,
+      appliedTranslateX: 0,
+      inStripSliding: false,
+      moveSeq: 0,
       grabOffset,
       sourceTabSize,
       sourceTabOffset,
@@ -278,10 +373,19 @@ export function createCobrowserPointerTabDragController({
       const screenPoint = screenPointFromEvent(moveEv);
       const clientX = Number(moveEv.clientX);
       const clientY = Number(moveEv.clientY);
+      if (Number.isFinite(clientX)) session.lastClientX = clientX;
+      if (Number.isFinite(clientY)) session.lastClientY = clientY;
+
+      const inStripLocal = isLocallyInStrip(clientX, clientY, stripRect);
+      if (inStripLocal && Number.isFinite(clientX)) {
+        applyInStripHorizontalSlide(session, clientX);
+      } else {
+        clearInStripHorizontalSlide(session, { detached: true });
+      }
 
       let slot = null;
       if (
-        isLocallyInStrip(clientX, clientY, stripRect) &&
+        inStripLocal &&
         typeof session.computeReorderSlot === "function" &&
         Number.isFinite(clientX)
       ) {
@@ -295,6 +399,7 @@ export function createCobrowserPointerTabDragController({
       const auxNow = typeof getAuxApi === "function" ? getAuxApi() : null;
       if (!auxNow || typeof auxNow.ptrDragMove !== "function") return;
 
+      const reqMoveSeq = ++session.moveSeq;
       void Promise.resolve(session.startPromise)
         .then((startRes) => {
           if (session.completed || session.cancelled) return null;
@@ -310,22 +415,29 @@ export function createCobrowserPointerTabDragController({
         })
         .then((moveRes) => {
           if (session.completed || session.cancelled || !moveRes || !moveRes.ok) return;
+          if (reqMoveSeq !== session.moveSeq) return;
           const nextPhase = String(moveRes.phase || "tab-strip");
           const prevPhase = session.lastPhase;
           session.lastPhase = nextPhase;
           if (nextPhase !== "tab-strip") {
+            clearInStripHorizontalSlide(session, { detached: true });
             if (session.lastReorderSlot !== null) {
               session.lastReorderSlot = null;
               try {
                 session.onReorderSlotChange?.(null);
               } catch (_e) {}
             }
-          } else if (prevPhase !== "tab-strip" && typeof session.computeReorderSlot === "function" && Number.isFinite(clientX)) {
-            const refreshed = session.computeReorderSlot(clientX);
-            session.lastReorderSlot = refreshed;
-            try {
-              session.onReorderSlotChange?.(refreshed);
-            } catch (_e) {}
+          } else {
+            if (!session.inStripSliding && Number.isFinite(session.lastClientX)) {
+              applyInStripHorizontalSlide(session, session.lastClientX);
+            }
+            if (prevPhase !== "tab-strip" && typeof session.computeReorderSlot === "function" && Number.isFinite(session.lastClientX)) {
+              const refreshed = session.computeReorderSlot(session.lastClientX);
+              session.lastReorderSlot = refreshed;
+              try {
+                session.onReorderSlotChange?.(refreshed);
+              } catch (_e) {}
+            }
           }
         })
         .catch(() => {});
@@ -377,6 +489,7 @@ export function createCobrowserPointerTabDragController({
             sourceTabSize: session.sourceTabSize,
             sourceTabOffset: session.sourceTabOffset,
             sourceContainerSize: session.sourceContainerSize,
+            prefersReducedMotion: prefersReducedMotionNow(win),
             screenPoint: screenPointFromEvent(moveEv),
           }),
         )
@@ -445,6 +558,7 @@ export function createCobrowserPointerTabDragController({
             screenPoint: endPoint,
             sourceTabStripRect: stripRect,
             hasSourceReorderSlot: Boolean(finalSlot),
+            prefersReducedMotion: prefersReducedMotionNow(win),
           });
         })
         .then((res) => {

@@ -11,4 +11,17 @@ function normalizeZoom(value) {
   return Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, n)) * 100) / 100;
 }
 
-module.exports = { ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT, ZOOM_LADDER, normalizeZoom };
+function nextZoom(current, direction) {
+  const c = normalizeZoom(current);
+  const eps = 1e-6;
+  if (direction > 0) {
+    const higher = ZOOM_LADDER.find((z) => z > c + eps);
+    return higher !== undefined ? higher : ZOOM_LADDER[ZOOM_LADDER.length - 1];
+  }
+  for (let i = ZOOM_LADDER.length - 1; i >= 0; i -= 1) {
+    if (ZOOM_LADDER[i] < c - eps) return ZOOM_LADDER[i];
+  }
+  return ZOOM_LADDER[0];
+}
+
+module.exports = { ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT, ZOOM_LADDER, normalizeZoom, nextZoom };

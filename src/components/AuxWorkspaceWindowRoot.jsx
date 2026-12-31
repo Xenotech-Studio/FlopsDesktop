@@ -1,12 +1,17 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, Code2 } from "lucide-react";
+import { ArrowDownToLine, KeyRound, LibraryBig, MoreVertical, Network, Plus, Star, X } from "lucide-react";
 import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
 import CobrowserDialog from "./CobrowserDialog.jsx";
 import ExternalReferenceCard from "./ExternalReferenceCard.jsx";
 import ExternalWaitCard from "./ExternalWaitCard.jsx";
 import { formatComposerDraftErrorNotice } from "../lib/cobrowserShowDocBridge.js";
 import { computeTabReorderSlot } from "../flops-chat-ui/tabDragSession.js";
-import { createCobrowserPointerTabDragController, serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
+import {
+  createCobrowserPointerTabDragController,
+  getUntransformedTabRect,
+  serializeClientRect,
+} from "../lib/cobrowserPointerTabDrag.mjs";
+import { ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import "./AuxWorkspaceWindowRoot.css";
 
 function getInitialQueryParams() {
@@ -61,6 +66,16 @@ export default function AuxWorkspaceWindowRoot() {
   const [addressBarHidden, setAddressBarHidden] = useState(false);
   const [reloadPressed, setReloadPressed] = useState(false);
   const [draggingItemKey, setDraggingItemKey] = useState("");
+  const [handoffSettling, setHandoffSettling] = useState(false);
+  const [creatingTab, setCreatingTab] = useState(false);
+  const [bookmarks, setBookmarks] = useState([]);
+  const [proxyState, setProxyState] = useState({ mode: "direct", buttonEnabled: false });
+  const [chromeMenuOpen, setChromeMenuOpen] = useState(false);
+  const [tabContextMenu, setTabContextMenu] = useState(null);
+  const tabContextMenuRef = useRef(null);
+  const [auxZoom, setAuxZoom] = useState(ZOOM_DEFAULT);
+  const auxZoomRef = useRef(ZOOM_DEFAULT);
+  auxZoomRef.current = auxZoom;
   const [externalRefBusy, setExternalRefBusy] = useState(false);
   const [externalWaitBusy, setExternalWaitBusy] = useState(false);
   const [showDocCard, setShowDocCard] = useState(null);
@@ -80,11 +95,47 @@ export default function AuxWorkspaceWindowRoot() {
   const viewportRef = useRef(null);
   const tabBarRef = useRef(null);
   const innerTabsTrackRef = useRef(null);
+  const bookmarkBtnRef = useRef(null);
+  const bookmarkListBtnRef = useRef(null);
+  const proxyBtnRef = useRef(null);
+  const moreBtnRef = useRef(null);
   const noticeTimerRef = useRef(null);
   const reloadTimerRef = useRef(null);
   const auxStateRef = useRef(null);
   auxStateRef.current = auxState;
   const pointerDragRef = useRef(null);
+  const handoffSlideRef = useRef({
+    dragId: "",
+    itemKey: "",
+    deltaX: 0,
+    reducedMotion: false,
+    durationMs: 180,
+    played: false,
+    tabEl: null,
+    timer: null,
+    onEnd: null,
+  });
+
+  const clearHandoffTabSlide = useCallback(() => {
+    const h = handoffSlideRef.current;
+    if (h.timer) {
+      clearTimeout(h.timer);
+      h.timer = null;
+    }
+    if (h.tabEl) {
+      if (h.onEnd) {
+        try { h.tabEl.removeEventListener("transitionend", h.onEnd); } catch (_e) {}
+      }
+      try {
+        h.tabEl.style.transform = "";
+        delete h.tabEl.dataset.handoffSlide;
+      } catch (_e) {}
+      h.tabEl = null;
+    }
+    h.onEnd = null;
+    h.played = false;
+    setHandoffSettling(false);
+  }, []);
 
   // Source-window drag tracking for aux -> main / aux -> aux2 / same-window reorder
   const activeDragTokenRef = useRef(0);
@@ -130,7 +181,32 @@ export default function AuxWorkspaceWindowRoot() {
     if (!aux) return undefined;
     let alive = true;
     const offState = aux.onState?.((nextState) => {
-      if (alive) setAuxState(nextState);
+      if (!alive) return;
+      setAuxState(nextState);
+      const nextZ = Number(nextState?.zoom);
+      if (Number.isFinite(nextZ) && nextZ > 0) {
+        auxZoomRef.current = nextZ;
+        setAuxZoom(nextZ);
+      }
+      if (nextState?.proxyState && typeof nextState.proxyState === "object") {
+        setProxyState(nextState.proxyState);
+      }
+    });
+    const offBookmarks = aux.onBookmarksChanged?.((payload) => {
+      if (alive && Array.isArray(payload?.bookmarks)) setBookmarks(payload.bookmarks);
+    });
+    const offProxy = aux.onProxyState?.((st) => {
+      if (alive && st && typeof st === "object") setProxyState(st);
+    });
+    const offZoom = aux.onZoom?.((payload) => {
+      const z = Number(payload?.zoom);
+      if (alive && Number.isFinite(z) && z > 0) {
+        auxZoomRef.current = z;
+        setAuxZoom(z);
+      }
+    });
+    const offChromeVis = aux.onChromeVisibility?.((payload) => {
+      if (alive) setChromeMenuOpen(Boolean(payload?.visible));
     });
     const offPtrFeedback = aux.onPtrDragFeedback?.((payload) => {
       if (!alive) return;
@@ -148,18 +224,69 @@ export default function AuxWorkspaceWindowRoot() {
       if (!alive) return;
       pointerDragRef.current?.cancelFromMain?.(payload?.dragId || "", payload?.reason || "main-cancelled");
     });
+    const offHandoffPlay = aux.onHandoffPlay?.((payload) => {
+      if (!alive || !payload || typeof payload !== "object") return;
+      const h = handoffSlideRef.current;
+      if (!h.dragId || (payload.dragId && payload.dragId !== h.dragId)) return;
+      if (h.played) return;
+      h.played = true;
+      const reduced = Boolean(
+        payload.reducedMotion ||
+        h.reducedMotion ||
+        (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
+      );
+      const tabEl = h.tabEl;
+      if (reduced || !tabEl || Math.abs(h.deltaX) <= 1) {
+        clearHandoffTabSlide();
+        return;
+      }
+      const durationMs = Math.max(40, Math.round(Number(payload.durationMs) || h.durationMs || 180));
+      try {
+        void tabEl.offsetWidth;
+        tabEl.dataset.handoffSlide = "animating";
+        tabEl.style.transform = "translate3d(0px, 0, 0)";
+      } catch (_e) {
+        clearHandoffTabSlide();
+        return;
+      }
+      const finish = (ev) => {
+        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+        clearHandoffTabSlide();
+      };
+      h.onEnd = finish;
+      try { tabEl.addEventListener("transitionend", finish); } catch (_e) {}
+      h.timer = setTimeout(() => finish(null), durationMs + 70);
+    });
     void aux.ready?.().then((res) => {
       if (alive && res?.ok && res.state) {
         setAuxState(res.state);
       }
     }).catch(() => {});
+    void aux.listBookmarks?.().then((res) => {
+      if (alive && Array.isArray(res?.bookmarks)) setBookmarks(res.bookmarks);
+    }).catch(() => {});
+    void aux.getProxyState?.().then((res) => {
+      if (alive && res?.state && typeof res.state === "object") setProxyState(res.state);
+    }).catch(() => {});
+    void aux.getZoom?.().then((res) => {
+      const z = Number(res?.zoom);
+      if (alive && Number.isFinite(z) && z > 0) {
+        auxZoomRef.current = z;
+        setAuxZoom(z);
+      }
+    }).catch(() => {});
     return () => {
       alive = false;
       offState?.();
+      offBookmarks?.();
+      offProxy?.();
+      offZoom?.();
+      offChromeVis?.();
       offPtrFeedback?.();
       offPtrCancelled?.();
+      offHandoffPlay?.();
     };
-  }, [aux]);
+  }, [aux, clearHandoffTabSlide]);
 
   const usePointerTabDrag = Boolean(aux && typeof aux.ptrDragStart === "function");
   if (!pointerDragRef.current) {
@@ -170,7 +297,8 @@ export default function AuxWorkspaceWindowRoot() {
   }
   useEffect(() => () => {
     pointerDragRef.current?.cancel?.("unmount");
-  }, []);
+    clearHandoffTabSlide();
+  }, [clearHandoffTabSlide]);
 
   // Report aux tab strip client rect so main process can detect Chrome-style tab-strip merge
   // WITHOUT showing any full-viewport "drop into me" overlay on other windows.
@@ -371,7 +499,8 @@ export default function AuxWorkspaceWindowRoot() {
       !activeNavError &&
       !externalRefBusy &&
       !externalWaitBusy &&
-      !showDocCard,
+      !showDocCard &&
+      !tabContextMenu,
     );
     if (!hasNativePage) {
       void aux.setViewportBounds?.(null);
@@ -390,13 +519,90 @@ export default function AuxWorkspaceWindowRoot() {
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     });
-  }, [aux, auxState, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, addressBarHidden]);
+  }, [aux, auxState, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, tabContextMenu, addressBarHidden]);
 
   useLayoutEffect(() => {
     syncViewportBounds();
     const rafId = requestAnimationFrame(() => syncViewportBounds());
     return () => cancelAnimationFrame(rafId);
   }, [syncViewportBounds]);
+
+  // Tear-off handoff: pin the newly detached tab horizontally at its preview
+  // release position BEFORE first visible frame, sync viewport bounds, then
+  // notify main process that the aux shell is layout/paint ready for seamless swap.
+  useLayoutEffect(() => {
+    const handoff = auxState?.handoff;
+    if (!aux || !handoff || !handoff.dragId) return undefined;
+    if (handoffSlideRef.current.dragId === handoff.dragId) return undefined;
+
+    clearHandoffTabSlide();
+    const track = innerTabsTrackRef.current;
+    const targetKey = String(handoff.itemKey || "");
+    const tabEl = track && targetKey
+      ? Array.from(track.querySelectorAll(".browser-tab")).find((el) => el.dataset.itemKey === targetKey) || null
+      : null;
+    const reduced = Boolean(
+      handoff.reducedMotion ||
+      (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
+    );
+    let deltaX = 0;
+    if (!reduced && tabEl && Number.isFinite(Number(handoff.sourceTabInsetX))) {
+      try {
+        const resting = tabEl.getBoundingClientRect();
+        if (resting && Number.isFinite(resting.left) && resting.width > 0) {
+          const winW = Math.round(window.innerWidth || 0);
+          let targetStartX = Math.round(Number(handoff.sourceTabInsetX));
+          if (winW > 0) {
+            const maxStartX = Math.max(1, Math.round(winW - resting.width - 8));
+            targetStartX = Math.max(1, Math.min(maxStartX, targetStartX));
+          }
+          const rawDelta = Math.round(targetStartX - resting.left);
+          deltaX = Math.abs(rawDelta) <= 1 ? 0 : rawDelta;
+        }
+      } catch (_e) {}
+    }
+
+    handoffSlideRef.current = {
+      dragId: handoff.dragId,
+      itemKey: targetKey,
+      deltaX,
+      reducedMotion: reduced,
+      durationMs: Number(handoff.durationMs) || 180,
+      played: false,
+      tabEl: Math.abs(deltaX) > 1 ? tabEl : null,
+      timer: null,
+      onEnd: null,
+    };
+
+    if (!reduced && tabEl && Math.abs(deltaX) > 1) {
+      try {
+        tabEl.dataset.handoffSlide = "pinned";
+        tabEl.style.transform = `translate3d(${deltaX}px, 0, 0)`;
+      } catch (_e) {}
+      setHandoffSettling(true);
+    }
+
+    syncViewportBounds();
+    let cancelled = false;
+    const notify = () => {
+      if (cancelled) return;
+      syncViewportBounds();
+      void aux.notifyHandoffReady?.({
+        dragId: handoff.dragId,
+        itemKey: targetKey,
+        deltaX,
+        reducedMotion: reduced,
+      }).catch(() => {});
+    };
+    const rafId = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame(() => notify())
+      : 0;
+    if (!rafId) notify();
+    return () => {
+      cancelled = true;
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    };
+  }, [aux, auxState?.handoff?.dragId, auxState?.handoff?.itemKey, syncViewportBounds, clearHandoffTabSlide]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -461,6 +667,165 @@ export default function AuxWorkspaceWindowRoot() {
     [aux, activeItem, activeDialog],
   );
 
+  const handleNewTab = useCallback(async () => {
+    if (!aux?.newTab || creatingTab || !auxStateRef.current?.displayedConversationId) return;
+    setCreatingTab(true);
+    try {
+      const res = await aux.newTab();
+      if (res && res.ok === false && res.error) {
+        showNavNotice(`新建标签页失败：${res.error}`);
+      }
+    } catch (_e) {
+      showNavNotice("新建标签页失败，请重试");
+    } finally {
+      setCreatingTab(false);
+    }
+  }, [aux, creatingTab, showNavNotice]);
+
+  const computeChromeToggleViewport = useCallback((btnRef) => {
+    const vp = viewportRef.current;
+    const rect = vp ? vp.getBoundingClientRect() : null;
+    const bounds =
+      rect && rect.width > 0 && rect.height > 0
+        ? {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          }
+        : null;
+    const btnRect = btnRef?.current?.getBoundingClientRect?.() || null;
+    const anchorX =
+      btnRect && bounds
+        ? Math.round(btnRect.right - bounds.x)
+        : null;
+    return { anchorX, bounds };
+  }, []);
+
+  const toggleAuxChromeMode = useCallback(
+    async (mode, btnRef, page = null) => {
+      if (!aux?.toggleChrome) return;
+      const { anchorX, bounds } = computeChromeToggleViewport(btnRef);
+      try {
+        const res = await aux.toggleChrome({
+          mode,
+          bounds,
+          ...(anchorX != null ? { anchorX } : {}),
+          ...(page ? { page } : {}),
+        });
+        setChromeMenuOpen(Boolean(res?.visible));
+      } catch (_e) {
+        setChromeMenuOpen(false);
+      }
+    },
+    [aux, computeChromeToggleViewport],
+  );
+
+  const applyAuxZoom = useCallback(
+    (next) => {
+      if (!aux?.setZoom || !Number.isFinite(Number(next))) return;
+      const z = normalizeZoom(next);
+      auxZoomRef.current = z;
+      setAuxZoom(z);
+      void aux.setZoom(z).then((res) => {
+        const applied = Number(res?.zoom);
+        if (Number.isFinite(applied) && applied > 0) {
+          auxZoomRef.current = applied;
+          setAuxZoom(applied);
+        }
+      }).catch(() => {});
+    },
+    [aux],
+  );
+
+  // Dismiss right-click tab context menu on outside pointer/click, Escape, blur, or conversation/tab switch.
+  useEffect(() => {
+    setTabContextMenu(null);
+  }, [auxState?.displayedConversationId, auxState?.activeItemKey]);
+
+  useEffect(() => {
+    if (!tabContextMenu) return undefined;
+    const close = () => setTabContextMenu(null);
+    const onOutside = (ev) => {
+      if (tabContextMenuRef.current?.contains(ev.target)) return;
+      close();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener("mousedown", onOutside, true);
+    document.addEventListener("click", onOutside, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("mousedown", onOutside, true);
+      document.removeEventListener("click", onOutside, true);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", close);
+    };
+  }, [tabContextMenu]);
+
+  const handleCloseInnerItem = useCallback(
+    async (itemKey) => {
+      if (!aux || !itemKey) return;
+      const res = await aux.closeItem?.(itemKey);
+      if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+    },
+    [aux, showNavNotice],
+  );
+
+  const handleCloseConversationTabs = useCallback(
+    async (conversationId) => {
+      if (!aux || !conversationId) return;
+      const res = await aux.closeConversation?.(conversationId);
+      if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+    },
+    [aux, showNavNotice],
+  );
+
+  // Clicking anywhere in the aux shell outside toolbar buttons dismisses the open chrome menu.
+  useEffect(() => {
+    if (!chromeMenuOpen) return undefined;
+    const onDown = (ev) => {
+      if (moreBtnRef.current?.contains(ev.target)) return;
+      if (proxyBtnRef.current?.contains(ev.target)) return;
+      if (bookmarkBtnRef.current?.contains(ev.target)) return;
+      if (bookmarkListBtnRef.current?.contains(ev.target)) return;
+      void aux?.dismissChrome?.();
+      setChromeMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [aux, chromeMenuOpen]);
+
+  // Aux shell keyboard shortcuts: Cmd/Ctrl+T (new tab in displayed conversation) and
+  // Cmd/Ctrl+0/+/- (per-aux-window webpage zoom — NEVER scales shell UI!).
+  useEffect(() => {
+    if (!aux) return undefined;
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === "t" || e.key === "T") {
+        if (e.shiftKey) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void handleNewTab();
+        return;
+      }
+      const direction = e.key === "0" ? "reset"
+        : ["+", "="].includes(e.key) ? "in" : e.key === "-" ? "out" : null;
+      if (!direction) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (direction === "reset") applyAuxZoom(ZOOM_DEFAULT);
+      else applyAuxZoom(nextZoom(auxZoomRef.current, direction === "in" ? 1 : -1));
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [aux, handleNewTab, applyAuxZoom]);
+
   const renderWinControls = () => {
     if (!isWin32 || !aux) return null;
     return (
@@ -501,6 +866,12 @@ export default function AuxWorkspaceWindowRoot() {
   const items = Array.isArray(auxState?.items) ? auxState.items : [];
   const isEmptyAux = auxState?.displayMode === "empty" && items.length === 0;
   const showToolbar = Boolean(!addressBarHidden && !isEmptyAux && activeItem && activeItem.kind === "cobrowser");
+  const activeUrl = String(activeItem?.url || "");
+  const canBookmarkActive = Boolean(activeUrl && activeUrl !== "flops://newtab" && activeUrl !== "about:blank");
+  const bookmarked = Boolean(canBookmarkActive && bookmarks.some((item) => item.url === activeUrl));
+  const proxyOn = Boolean(proxyState && proxyState.mode && proxyState.mode !== "direct");
+  const proxyModeLabel =
+    proxyState?.mode === "proxy" ? "代理" : proxyState?.mode === "auto" ? "自动切换" : "直接连接";
   const singleConv = !showConvBar && conversations.length === 1 ? conversations[0] : null;
   const singleConvLabel = singleConv ? singleConv.title || singleConv.conversationId || "" : "";
   const matchesMainConversation = auxState?.matchesMainConversation !== false;
@@ -540,6 +911,20 @@ export default function AuxWorkspaceWindowRoot() {
                   data-conversation-id={conv.conversationId}
                   className={`aux-conv-tab${conv.active ? " is-active" : ""}`}
                   onClick={() => void aux?.syncConversation?.(conv.conversationId)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setTabContextMenu({
+                      kind: "conversation",
+                      conversationId: conv.conversationId,
+                      label: conv.title || conv.conversationId,
+                      placement: {
+                        top: Math.round(r.bottom + 4),
+                        left: Math.max(8, Math.min(Math.round(r.left), Math.max(8, (window.innerWidth || 600) - 230))),
+                      },
+                    });
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
@@ -551,18 +936,16 @@ export default function AuxWorkspaceWindowRoot() {
                   <span className="aux-conv-count">{conv.itemCount}</span>
                   <button
                     type="button"
-                    className="aux-conv-reclaim-btn"
-                    data-reclaim-conversation-id={conv.conversationId}
-                    title={`将「${conv.title || conv.conversationId}」在此辅助窗口中的全部页面收回主窗口（不关闭对话、不关闭网页）`}
-                    aria-label={`收回「${conv.title || conv.conversationId}」全部页面到主窗口`}
+                    className="aux-conv-reclaim-btn aux-conv-close-btn"
+                    data-close-conversation-id={conv.conversationId}
+                    title={`关闭「${conv.title || conv.conversationId}」在此辅助窗口中的页面（不删除对话，不影响主窗口）`}
+                    aria-label={`关闭「${conv.title || conv.conversationId}」在此辅助窗口中的页面`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void aux?.reclaimConversation?.(conv.conversationId, true).then((res) => {
-                        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-                      });
+                      void handleCloseConversationTabs(conv.conversationId);
                     }}
                   >
-                    <ArrowDownToLine size={12} strokeWidth={2.2} aria-hidden />
+                    <X size={12} strokeWidth={2.2} aria-hidden />
                   </button>
                 </div>
               ))
@@ -570,6 +953,91 @@ export default function AuxWorkspaceWindowRoot() {
         </div>
         {showConvBar ? renderWinControls() : null}
       </div>
+
+      {/* Right-click context menu for Layer-1 conversation tabs & Layer-2 webpage tabs */}
+      {tabContextMenu ? (
+        <div
+          ref={tabContextMenuRef}
+          className="webpage-header-subtab-dropdown cobrowser-tab-ctx-dropdown aux-tab-ctx-menu"
+          data-testid="aux-tab-context-menu"
+          style={{
+            position: "fixed",
+            top: tabContextMenu.placement.top,
+            left: tabContextMenu.placement.left,
+          }}
+          role="menu"
+          aria-label={tabContextMenu.kind === "conversation" ? "对话标签操作" : "网页标签操作"}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {tabContextMenu.kind === "conversation" ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                data-action="reclaim-conversation"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const cid = tabContextMenu.conversationId;
+                  setTabContextMenu(null);
+                  void aux?.reclaimConversation?.(cid, true).then((res) => {
+                    if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+                  });
+                }}
+              >
+                <ArrowDownToLine size={12} className="cobrowser-tab-ctx-dropdown__icon" aria-hidden />
+                <span>收回该对话页面到主窗口</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-action="close-conversation"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const cid = tabContextMenu.conversationId;
+                  setTabContextMenu(null);
+                  void handleCloseConversationTabs(cid);
+                }}
+              >
+                <X size={12} className="cobrowser-tab-ctx-dropdown__icon" aria-hidden />
+                <span>关闭该对话在此窗口的页面</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                data-action="reclaim-item"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const key = tabContextMenu.itemKey;
+                  setTabContextMenu(null);
+                  void aux?.reclaimItem?.(key, true).then((res) => {
+                    if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+                  });
+                }}
+              >
+                <ArrowDownToLine size={12} className="cobrowser-tab-ctx-dropdown__icon" aria-hidden />
+                <span>收回主窗口</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-action="close-item"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const key = tabContextMenu.itemKey;
+                  setTabContextMenu(null);
+                  void handleCloseInnerItem(key);
+                }}
+              >
+                <X size={12} className="cobrowser-tab-ctx-dropdown__icon" aria-hidden />
+                <span>关闭标签页</span>
+              </button>
+            </>
+          )}
+        </div>
+      ) : null}
 
       {/* Main CoBrowser workspace shell — reuses EXACT FlopsDesktop classes & shared components! */}
       <aside
@@ -579,7 +1047,11 @@ export default function AuxWorkspaceWindowRoot() {
         aria-label="辅助浏览器工作区"
       >
         {/* Layer 2: REAL shared .cowriter-doc-floating-bar.cobrowser-bar + <CobrowserTabItem> */}
-        <div ref={tabBarRef} className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar">
+        <div
+          ref={tabBarRef}
+          className="cowriter-doc-floating-bar cobrowser-bar aux-floating-bar"
+          data-handoff-settling={handoffSettling ? "true" : undefined}
+        >
           <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
             <div className="cobrowser-tab-rail">
               {singleConvLabel && singleConv ? (
@@ -632,17 +1104,26 @@ export default function AuxWorkspaceWindowRoot() {
                           windowId: item.itemId || "",
                           docSeq: item.meta?.iconDocSeq ?? null,
                         }}
-                        closeIcon={<ArrowDownToLine size={12} strokeWidth={2.2} aria-hidden />}
-                        closeTitle="收回原主窗口（不关闭原页面）"
-                        closeAriaLabel="收回原主窗口"
+                        closeTitle="关闭标签页"
+                        closeAriaLabel="关闭标签页"
                         canToggleActiveClick={item.kind === "cobrowser"}
                         onClick={() => void aux?.selectInnerTab?.(item.itemKey)}
                         onActiveClick={toggleAddressBar}
-                        onClose={() =>
-                          void aux?.reclaimItem?.(item.itemKey, true).then((res) => {
-                            if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
-                          })
-                        }
+                        onClose={() => void handleCloseInnerItem(item.itemKey)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const r = e.currentTarget.getBoundingClientRect();
+                          setTabContextMenu({
+                            kind: "item",
+                            itemKey: item.itemKey,
+                            label: item.title || item.url || "Untitled",
+                            placement: {
+                              top: Math.round(r.bottom + 4),
+                              left: Math.max(8, Math.min(Math.round(r.left), Math.max(8, (window.innerWidth || 600) - 210))),
+                            },
+                          });
+                        }}
                         onPointerDown={
                           usePointerTabDrag
                             ? (e, clickSuppressor) => {
@@ -670,7 +1151,7 @@ export default function AuxWorkspaceWindowRoot() {
                                     ownerConversationId: item.ownerConversationId,
                                     title: item.title,
                                     url: item.url,
-                                    canLosslessTransfer: true,
+                                    canLosslessTransfer: item.url !== "flops://newtab",
                                   }),
                                   computeReorderSlot: (clientX) => {
                                     const track = innerTabsTrackRef.current;
@@ -679,7 +1160,7 @@ export default function AuxWorkspaceWindowRoot() {
                                     if (els.length <= 1) return null;
                                     const fromIndex = els.findIndex((el) => el.dataset.itemKey === item.itemKey);
                                     return computeTabReorderSlot({
-                                      rects: els.map((el) => el.getBoundingClientRect()),
+                                      rects: els.map((el) => getUntransformedTabRect(el)),
                                       fromIndex,
                                       clientX,
                                       trackLeft: track.getBoundingClientRect().left,
@@ -687,6 +1168,7 @@ export default function AuxWorkspaceWindowRoot() {
                                     });
                                   },
                                   onDragActiveChange: (isActiveDrag) => {
+                                    if (isActiveDrag) clearHandoffTabSlide();
                                     setDraggingItemKey(isActiveDrag ? item.itemKey : "");
                                   },
                                   onReorderSlotChange: (slot) => {
@@ -810,6 +1292,18 @@ export default function AuxWorkspaceWindowRoot() {
                   ) : null}
                 </div>
               </div>
+              {auxState?.displayedConversationId ? (
+                <button
+                  type="button"
+                  className="browser-tab-new"
+                  disabled={creatingTab}
+                  onClick={() => void handleNewTab()}
+                  title="新建标签页"
+                  aria-label="新建标签页"
+                >
+                  <Plus size={15} aria-hidden="true" />
+                </button>
+              ) : null}
             </div>
           </div>
           <div className="cowriter-doc-close-slot cobrowser-actions aux-bar-actions">
@@ -860,18 +1354,96 @@ export default function AuxWorkspaceWindowRoot() {
               setAddressDraft(formatAddressUrl(activeItem?.url));
             }}
             onAddressSubmit={handleAddressSubmit}
-            trailingControls={
+            addressSuffix={
               <button
-                id="btn-devtools"
+                ref={bookmarkBtnRef}
                 type="button"
-                className="browser-nav-btn"
-                aria-label="开发者工具"
-                aria-pressed={activeItem?.meta?.devtoolsOpen ? "true" : "false"}
-                title="开发者工具"
-                onClick={() => void handleBrowserAction("devtools")}
+                className={`browser-nav-btn browser-address-star${bookmarked ? " is-bookmarked" : ""}`}
+                aria-label={bookmarked ? "编辑收藏" : "添加收藏"}
+                aria-pressed={bookmarked}
+                aria-haspopup="dialog"
+                title={
+                  !canBookmarkActive
+                    ? "默认页不能收藏"
+                    : bookmarked
+                      ? "编辑收藏"
+                      : "添加收藏"
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                disabled={!canBookmarkActive}
+                onClick={() =>
+                  void toggleAuxChromeMode("bookmark", bookmarkBtnRef, {
+                    url: activeUrl,
+                    title: activeItem?.title || activeUrl,
+                  })
+                }
               >
-                <Code2 size={16} />
+                <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
               </button>
+            }
+            trailingControls={
+              <>
+                {proxyState?.buttonEnabled ? (
+                  <button
+                    ref={proxyBtnRef}
+                    type="button"
+                    className="browser-nav-btn"
+                    aria-label="代理"
+                    aria-haspopup="menu"
+                    title={`代理：${proxyModeLabel}`}
+                    onClick={() => void toggleAuxChromeMode("proxy", proxyBtnRef)}
+                    style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
+                  >
+                    <Network size={16} />
+                    {proxyOn ? (
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          position: "absolute",
+                          right: 4,
+                          bottom: 4,
+                          width: 6,
+                          height: 6,
+                          borderRadius: 999,
+                          background: "#1a73e8",
+                        }}
+                      />
+                    ) : null}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="browser-nav-btn"
+                  aria-label="密码与通行密钥管理"
+                  title="密码与通行密钥管理"
+                  onClick={() => void aux?.openManagementTab?.({ kind: "passwords" })}
+                >
+                  <KeyRound size={16} />
+                </button>
+                <button
+                  ref={bookmarkListBtnRef}
+                  type="button"
+                  className="browser-nav-btn"
+                  aria-label="收藏夹"
+                  aria-haspopup="dialog"
+                  title="收藏夹"
+                  onClick={() => void toggleAuxChromeMode("bookmarks", bookmarkListBtnRef)}
+                >
+                  <LibraryBig size={16} />
+                </button>
+                <button
+                  ref={moreBtnRef}
+                  type="button"
+                  className="browser-nav-btn cobrowser-more-btn"
+                  aria-label="更多"
+                  aria-haspopup="menu"
+                  aria-expanded={chromeMenuOpen}
+                  title="更多"
+                  onClick={() => void toggleAuxChromeMode("menu", moreBtnRef)}
+                >
+                  <MoreVertical size={16} />
+                </button>
+              </>
             }
           />
         ) : null}

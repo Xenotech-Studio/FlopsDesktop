@@ -7,6 +7,13 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   ready: () => ipcRenderer.invoke("aux:ready"),
   getState: () => ipcRenderer.invoke("aux:get-state"),
   setViewportBounds: (bounds) => ipcRenderer.invoke("aux:set-viewport-bounds", bounds),
+  notifyHandoffReady: (payload) => ipcRenderer.invoke("aux:handoff-shell-ready", payload || {}),
+  onHandoffPlay: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:handoff-play", handler);
+    return () => ipcRenderer.removeListener("aux:handoff-play", handler);
+  },
   syncConversation: (conversationId) =>
     ipcRenderer.invoke("aux:sync-conversation", { conversationId, userInitiated: true }),
   selectInnerTab: (itemKey) => ipcRenderer.invoke("aux:select-inner-tab", { itemKey }),
@@ -16,6 +23,10 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.invoke("aux:reclaim-item", { itemKey, activateInMain }),
   reclaimConversation: (conversationId, activateInMain = true) =>
     ipcRenderer.invoke("aux:reclaim-conversation", { conversationId, activateInMain }),
+  closeItem: (itemKey) =>
+    ipcRenderer.invoke("aux:close-item", { itemKey }),
+  closeConversation: (conversationId) =>
+    ipcRenderer.invoke("aux:close-conversation", { conversationId }),
   iconAsset: (payload) => ipcRenderer.invoke("browser:iconAsset", payload),
   externalWaitAction: (payload) => ipcRenderer.invoke("browser:externalWaitAction", payload),
   onExternalWaits: (cb) => {
@@ -36,6 +47,38 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   decideShowDocument: (payload) => ipcRenderer.invoke("aux:showdoc-decide", payload),
   browserAction: (itemId, action, args = {}) =>
     ipcRenderer.invoke("aux:browser-action", { itemId, action, args }),
+  newTab: () => ipcRenderer.invoke("aux:new-tab"),
+  toggleChrome: (payload) => ipcRenderer.invoke("aux:toggle-chrome", payload || {}),
+  dismissChrome: () => ipcRenderer.invoke("aux:dismiss-chrome"),
+  setZoom: (zoom) => ipcRenderer.invoke("aux:set-zoom", { zoom }),
+  getZoom: () => ipcRenderer.invoke("aux:get-zoom"),
+  listBookmarks: () => ipcRenderer.invoke("aux:list-bookmarks"),
+  getProxyState: () => ipcRenderer.invoke("aux:get-proxy-state"),
+  openManagementTab: (payload) => ipcRenderer.invoke("aux:open-management-tab", payload || {}),
+  onBookmarksChanged: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("browser:bookmarks-changed", handler);
+    return () => ipcRenderer.removeListener("browser:bookmarks-changed", handler);
+  },
+  onProxyState: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("cobrowserProxy:state", handler);
+    return () => ipcRenderer.removeListener("cobrowserProxy:state", handler);
+  },
+  onZoom: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:zoom", handler);
+    return () => ipcRenderer.removeListener("aux:zoom", handler);
+  },
+  onChromeVisibility: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:chrome-visibility", handler);
+    return () => ipcRenderer.removeListener("aux:chrome-visibility", handler);
+  },
   dragStart: (payload) => ipcRenderer.invoke("aux:drag-start", payload),
   dragComplete: (payload) => ipcRenderer.invoke("aux:drag-complete", payload),
   dragCancel: (dragId, opts) =>

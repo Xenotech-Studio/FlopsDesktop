@@ -44,6 +44,10 @@ const ROOT = path.resolve(__dirname, "..");
 
 let failNextAuxCreate = false;
 
+const auxAudit = {
+  windows: [],
+};
+
 class NonIntrusiveAuxWindow extends BrowserWindow {
   constructor(opts = {}) {
     if (failNextAuxCreate) {
@@ -56,9 +60,29 @@ class NonIntrusiveAuxWindow extends BrowserWindow {
       skipTaskbar: true,
       opacity: 0,
     });
+    this._auditRecord = {
+      win: this,
+      opacityCalls: [],
+      boundsCalls: [{ ...this.getBounds() }],
+    };
+    auxAudit.windows.push(this._auditRecord);
     try {
       this.setIgnoreMouseEvents(true);
     } catch {}
+  }
+  setOpacity(val) {
+    this._auditRecord?.opacityCalls.push({ value: Number(val), at: Date.now() });
+    // Keep physical OS opacity at 0 in automated test runs so zero test windows ever flash on user's desktop.
+    try {
+      return super.setOpacity(0);
+    } catch {}
+  }
+  setBounds(b, animate) {
+    const res = super.setBounds(b, animate);
+    try {
+      this._auditRecord?.boundsCalls.push({ ...this.getBounds() });
+    } catch {}
+    return res;
   }
   show() {
     try {
@@ -1291,7 +1315,313 @@ setTimeout(() => app.exit(0), 10000).unref();
     `);
     await until(() => !previewCtrl.isVisible(), 4000, "Escape cancels multi-conv aux drag cleanly");
 
-    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (15/15 MainHarness+RealAux scenarios)");
+    // -------------------------------------------------------------------------
+    // Scenario 16: Real MainHarness in-strip horizontal-locked tab drag -> threshold detach -> re-enter -> Esc cancel
+    // -------------------------------------------------------------------------
+    // Close auxBw14 from Scenario 14/15 so its tabs reclaim cleanly to main & don't overlap main coordinates.
+    if (auxBw14 && !auxBw14.isDestroyed()) auxBw14.close();
+    await until(() => auxWorkspace.getGlobalSnapshot().auxWindows.length === 0, 4000, "Scenario 14/15 aux reclaimed before Scenario 16");
+    const created16 = await browserView.execCommand(
+      "tab.new",
+      { url: `${fixtureSrv.baseUrl}/?tag=in-strip-16` },
+      { origin: "user", conversationId: "conv-A" },
+    );
+    assert.ok(created16?.id, "created live tab for Scenario 16");
+    await mainWin.webContents.executeJavaScript(`
+      window.__harness.setTabs([
+        { id: "dummy-left", globalId: "local:dummy-left", ownerConversationId: "conv-A", title: "Left Neighbor", url: "https://left.test", eligible: false },
+        { id: ${JSON.stringify(created16.id)}, globalId: ${JSON.stringify("local:" + created16.id)}, ownerConversationId: "conv-A", title: "In-Strip Live Tab", url: ${JSON.stringify(fixtureSrv.baseUrl + "/?tag=in-strip-16")}, eligible: true }
+      ]);
+    `);
+    const mainStripBox = await until(
+      () =>
+        mainWin.webContents.executeJavaScript(`
+          (() => {
+            const t = document.querySelector('[data-cobrowser-tab=${JSON.stringify(created16.id)}]');
+            if (!t) return null;
+            const r = t.getBoundingClientRect();
+            return r.width > 0 ? { tabId: t.getAttribute('data-cobrowser-tab'), left: r.left, top: r.top, width: r.width, height: r.height } : null;
+          })()
+        `),
+      4000,
+      "Scenario 16 tab rendered in MainHarness",
+    );
+    const mc16 = mainWin.getContentBounds();
+    const down16X = Math.round(mainStripBox.left + 32);
+    const down16Y = Math.round(mainStripBox.top + 12);
+    // Horizontal drag (+44px, dy=+4px within vertical pad): tab moves horizontally ONLY, preview stays hidden!
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const t = document.querySelector('[data-cobrowser-tab="${mainStripBox.tabId}"]');
+        t.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 21, clientX: ${down16X}, clientY: ${down16Y}, screenX: ${mc16.x + down16X}, screenY: ${mc16.y + down16Y} }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 21, clientX: ${down16X + 44}, clientY: ${down16Y + 4}, screenX: ${mc16.x + down16X + 44}, screenY: ${mc16.y + down16Y + 4} }));
+      })();
+    `);
+    const slid16 = await until(
+      () =>
+        mainWin.webContents.executeJavaScript(`
+          (() => {
+            const t = document.querySelector('[data-cobrowser-tab="${mainStripBox.tabId}"]');
+            if (!t || t.dataset.tabDragMode !== 'in-strip') return null;
+            const r = t.getBoundingClientRect();
+            return { mode: t.dataset.tabDragMode, tx: t.dataset.ptrDragTx, top: Math.round(r.top), left: Math.round(r.left), opacity: getComputedStyle(t).opacity };
+          })()
+        `),
+      4000,
+      "main tab slides horizontally in-strip",
+    );
+    assert.equal(slid16.mode, "in-strip");
+    assert.equal(Number(slid16.tx), 44);
+    assert.ok(Math.abs(slid16.top - Math.round(mainStripBox.top)) <= 1, `tab Y locked in strip (${slid16.top} vs ${Math.round(mainStripBox.top)})`);
+    assert.equal(Number(slid16.opacity), 1, "in-strip sliding tab stays fully opaque");
+    assert.equal(previewCtrl.isVisible(), false, "no floating window preview before detach threshold");
+
+    // Cross vertical detach threshold -> tab switches to detached placeholder & 2D window preview appears
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 21, clientX: ${down16X + 44}, clientY: ${down16Y + 130}, screenX: ${mc16.x + down16X + 44}, screenY: ${mc16.y + down16Y + 130} }));
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 4000, "crossing threshold spawns 2D preview");
+    const det16 = await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const t = document.querySelector('[data-cobrowser-tab="${mainStripBox.tabId}"]');
+        return { mode: t.dataset.tabDragMode || '', transform: t.style.transform || '' };
+      })()
+    `);
+    assert.equal(det16.mode, "detached");
+    assert.equal(det16.transform, "");
+
+    // Drag back into strip -> preview hides & horizontal slide resumes; Esc cancels cleanly
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 21, clientX: ${down16X + 20}, clientY: ${down16Y}, screenX: ${mc16.x + down16X + 20}, screenY: ${mc16.y + down16Y} }));
+    `);
+    await until(() => !previewCtrl.isVisible(), 4000, "dragging back hides preview");
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    `);
+    const postEsc16 = await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const t = document.querySelector('[data-cobrowser-tab="${mainStripBox.tabId}"]');
+        return { mode: t.dataset.tabDragMode || '', transform: t.style.transform || '' };
+      })()
+    `);
+    assert.equal(postEsc16.mode, "");
+    assert.equal(postEsc16.transform, "");
+
+    // -------------------------------------------------------------------------
+    // Scenario 17: Real Tear-Off Seamless Live-View Handoff (same WebContents id, 0 new navigation,
+    //              exact bounds alignment, smooth opacity ramp 0.84 -> 1.0, horizontal tab settle, privacy wipe)
+    // -------------------------------------------------------------------------
+    const created17 = await browserView.execCommand(
+      "tab.new",
+      { url: `${fixtureSrv.baseUrl}/?tag=page-handoff` },
+      { origin: "user", conversationId: "conv-A" },
+    );
+    assert.ok(created17?.id, "created live page for Scenario 17");
+    const win17 = bvProbe.windows.get(created17.id);
+    const wcId17Before = win17.view.webContents.id;
+    await until(() => !win17.view.webContents.isLoading() && win17.view.webContents.getURL().includes("page-handoff"), 6000, "page-handoff loaded");
+    let navCount17 = 0;
+    win17.view.webContents.on("did-start-navigation", () => { navCount17 += 1; });
+    await win17.view.webContents.executeJavaScript(`window.__handoffStateToken = "ALIVE_17";`);
+
+    // Add tab to MainHarness as 2nd tab so its sourceTabOffset.x is well to the right of resting aux tab slot!
+    await mainWin.webContents.executeJavaScript(`
+      window.__harness.setTabs((prev) => [
+        ...prev,
+        { id: ${JSON.stringify(created17.id)}, globalId: ${JSON.stringify("local:" + created17.id)}, ownerConversationId: "conv-A", title: "Handoff Live Tab", url: ${JSON.stringify(fixtureSrv.baseUrl + "/?tag=page-handoff")}, eligible: true }
+      ]);
+    `);
+    const tab17Geom = await until(
+      () =>
+        mainWin.webContents.executeJavaScript(`
+          (() => {
+            const t = document.querySelector('[data-cobrowser-tab=${JSON.stringify(created17.id)}]');
+            if (!t) return null;
+            const r = t.getBoundingClientRect();
+            return r.width > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
+          })()
+        `),
+      4000,
+      "handoff tab rendered in MainHarness",
+    );
+    const d17DownX = Math.round(tab17Geom.left + 36);
+    const d17DownY = Math.round(tab17Geom.top + 14);
+    const d17DropScreenX = 520;
+    const d17DropScreenY = 180;
+    const auxCountBefore17 = auxAudit.windows.length;
+    await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const t = document.querySelector('[data-cobrowser-tab=${JSON.stringify(created17.id)}]');
+        t.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, pointerId: 22, clientX: ${d17DownX}, clientY: ${d17DownY}, screenX: ${mc16.x + d17DownX}, screenY: ${mc16.y + d17DownY} }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, pointerId: 22, clientX: ${d17DownX + 160}, clientY: ${d17DownY + 220}, screenX: ${d17DropScreenX}, screenY: ${d17DropScreenY} }));
+      })();
+    `);
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 5000, "Scenario 17 preview presented");
+    const previewBoundsBeforeDrop17 = previewCtrl.getLastBounds();
+
+    // Release on desktop -> seamless live-view handoff!
+    await mainWin.webContents.executeJavaScript(`
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, buttons: 0, pointerId: 22, clientX: ${d17DownX + 160}, clientY: ${d17DownY + 220}, screenX: ${d17DropScreenX}, screenY: ${d17DropScreenY} }));
+    `);
+    const auxRec17 = await until(
+      () => (auxAudit.windows.length > auxCountBefore17 ? auxAudit.windows[auxAudit.windows.length - 1] : null),
+      5000,
+      "Scenario 17 official aux window created",
+    );
+    // Wait until opacity ramp completes at 1.0 and preview is cleared!
+    await until(
+      () =>
+        !previewCtrl.isVisible() &&
+        auxRec17.opacityCalls.length >= 3 &&
+        auxRec17.opacityCalls[auxRec17.opacityCalls.length - 1].value === 1,
+      8000,
+      "Scenario 17 seamless opacity ramp finished and preview cleared",
+    );
+    // Verify SAME live WebContentsView, ZERO new navigation, preserved JS state & ownerConversationId!
+    assert.equal(win17.view.webContents.id, wcId17Before, "EXACT same WebContents id after tear-off handoff");
+    assert.equal(navCount17, 0, "ZERO new navigation during live tear-off handoff");
+    assert.equal(
+      await win17.view.webContents.executeJavaScript("window.__handoffStateToken"),
+      "ALIVE_17",
+      "live webpage JS state preserved intact",
+    );
+    const placement17 = auxWorkspace.getGlobalSnapshot().placements[`cobrowser:${created17.id}`];
+    assert.equal(placement17?.ownerConversationId, "conv-A", "ownerConversationId preserved");
+    assert.ok(auxRec17.win.contentView.children.includes(win17.view), "live WebContentsView mounted directly in official aux window");
+
+    // Verify exact window landing coordinates & zero jump across handoff!
+    const finalBounds17 = auxRec17.win.getBounds();
+    assert.ok(Math.abs(finalBounds17.x - previewBoundsBeforeDrop17.x) <= 2, `window X matches preview (${finalBounds17.x} vs ${previewBoundsBeforeDrop17.x})`);
+    assert.ok(Math.abs(finalBounds17.y - previewBoundsBeforeDrop17.y) <= 2, `window Y matches preview (${finalBounds17.y} vs ${previewBoundsBeforeDrop17.y})`);
+    assert.ok(Math.abs(finalBounds17.width - previewBoundsBeforeDrop17.width) <= 2, "window width matches preview");
+    assert.ok(Math.abs(finalBounds17.height - previewBoundsBeforeDrop17.height) <= 2, "window height matches preview");
+
+    // Verify continuous opacity progression (warmup 0.01 -> 0.84 -> ... -> 1.0)
+    const opVals17 = auxRec17.opacityCalls.map((c) => c.value);
+    const ramp17 = opVals17.filter((v) => v >= 0.83);
+    assert.ok(ramp17.length >= 4, `expected multi-frame opacity ramp from 0.84->1.0, got ${JSON.stringify(opVals17)}`);
+    assert.ok(Math.abs(ramp17[0] - 0.84) <= 0.01);
+    assert.equal(ramp17[ramp17.length - 1], 1);
+    for (let i = 1; i < ramp17.length; i += 1) {
+      assert.ok(ramp17[i] >= ramp17[i - 1], `monotonic opacity ramp: ${JSON.stringify(ramp17)}`);
+    }
+
+    // Verify preview window DOM wiped clean (privacy invariant)
+    const pvCleared17 = await previewCtrl.getWindow().webContents.executeJavaScript(`
+      ({ cleared: document.documentElement.dataset.cleared, title: document.getElementById('pv-title').textContent, snap: document.getElementById('pv-snapshot').getAttribute('src') || '' })
+    `);
+    assert.equal(pvCleared17.cleared, "true");
+    assert.equal(pvCleared17.title, "");
+    assert.equal(pvCleared17.snap, "");
+
+    // Verify aux tab settled cleanly to resting position (transform cleared)
+    await until(
+      () =>
+        auxRec17.win.webContents.executeJavaScript(`
+          (() => {
+            const t = document.querySelector('[data-item-key=${JSON.stringify("cobrowser:" + created17.id)}]');
+            return Boolean(t && !t.dataset.handoffSlide && !t.style.transform);
+          })()
+        `),
+      4000,
+      "detached tab settled cleanly to final resting position",
+    );
+
+    // Close Scenario 17 aux window before Scenario 18 so coordinates don't overlap auxRec17
+    if (auxRec17.win && !auxRec17.win.isDestroyed()) auxRec17.win.close();
+    await until(() => auxWorkspace.getGlobalSnapshot().auxWindows.length === 0, 4000, "Scenario 17 aux closed cleanly before Scenario 18");
+
+    // -------------------------------------------------------------------------
+    // Scenario 18: prefers-reduced-motion tear-off handoff -> single-step opacity 1.0, zero tab slide, live WebContentsView
+    // -------------------------------------------------------------------------
+    const created18 = await browserView.execCommand(
+      "tab.new",
+      { url: `${fixtureSrv.baseUrl}/?tag=page-reduced-motion` },
+      { origin: "user", conversationId: "conv-A" },
+    );
+    const win18 = bvProbe.windows.get(created18.id);
+    const wcId18Before = win18.view.webContents.id;
+    await until(() => !win18.view.webContents.isLoading() && win18.view.webContents.getURL().includes("page-reduced-motion"), 6000, "page-reduced-motion loaded");
+    let navCount18 = 0;
+    win18.view.webContents.on("did-start-navigation", () => { navCount18 += 1; });
+
+    const auxCountBefore18 = auxAudit.windows.length;
+    const d18 = auxWorkspace.startPointerDrag("main", {
+      kind: "cobrowser",
+      itemId: created18.id,
+      ownerConversationId: "conv-A",
+      title: "Reduced Motion Tab",
+      url: `${fixtureSrv.baseUrl}/?tag=page-reduced-motion`,
+      sourceTabStripRect: { x: 20, y: 12, width: 500, height: 38 },
+      sourceTabOffset: { x: 280, y: 10 },
+      sourceTabSize: { width: 160, height: 30 },
+      sourceContainerSize: { width: 820, height: 620 },
+      grabOffset: { x: 40, y: 14 },
+      prefersReducedMotion: true,
+      screenPoint: { x: 340, y: 36 },
+    });
+    auxWorkspace.movePointerDrag("main", { dragId: d18.dragId, screenPoint: { x: mc16.x + 260, y: mc16.y + 240 } });
+    await until(() => previewCtrl.isPresented() && previewCtrl.getCurrentMode() === "window", 5000, "Scenario 18 preview presented");
+    const end18 = auxWorkspace.endPointerDrag("main", {
+      dragId: d18.dragId,
+      screenPoint: { x: mc16.x + 260, y: mc16.y + 240 },
+      prefersReducedMotion: true,
+    });
+    assert.equal(end18.action, "tear-off-new-aux");
+    const auxRec18 = await until(
+      () => (auxAudit.windows.length > auxCountBefore18 ? auxAudit.windows[auxAudit.windows.length - 1] : null),
+      5000,
+      "Scenario 18 aux window created",
+    );
+    await until(
+      () =>
+        !previewCtrl.isVisible() &&
+        auxRec18.opacityCalls.some((c) => c.value === 1),
+      8000,
+      "Scenario 18 reduced-motion handoff completed directly at opacity 1",
+    );
+    const ramp18 = auxRec18.opacityCalls.map((c) => c.value).filter((v) => v >= 0.5);
+    assert.deepEqual(ramp18, [1], `reduced-motion snaps straight to opacity 1 without multi-frame ramp (${JSON.stringify(ramp18)})`);
+    assert.equal(win18.view.webContents.id, wcId18Before, "reduced-motion keeps exact same WebContents id");
+    assert.equal(navCount18, 0, "reduced-motion triggers zero new navigations");
+    if (auxRec18.win && !auxRec18.win.isDestroyed()) auxRec18.win.close();
+    await until(() => auxWorkspace.getGlobalSnapshot().auxWindows.length === 0, 4000, "Scenario 18 aux closed cleanly before Scenario 19");
+
+    // -------------------------------------------------------------------------
+    // Scenario 19: Rapid close during handoff -> safe rollback to main, zero preview leak, same live WebContents id
+    // -------------------------------------------------------------------------
+    const created19 = await browserView.execCommand(
+      "tab.new",
+      { url: `${fixtureSrv.baseUrl}/?tag=page-rapid-close` },
+      { origin: "user", conversationId: "conv-A" },
+    );
+    const win19 = bvProbe.windows.get(created19.id);
+    const wcId19Before = win19.view.webContents.id;
+    await until(() => !win19.view.webContents.isLoading(), 6000, "page-rapid-close loaded");
+    const auxCountBefore19 = auxAudit.windows.length;
+    const d19 = auxWorkspace.startPointerDrag("main", {
+      kind: "cobrowser",
+      itemId: created19.id,
+      ownerConversationId: "conv-A",
+      title: "Rapid Close Tab",
+      url: `${fixtureSrv.baseUrl}/?tag=page-rapid-close`,
+      sourceTabStripRect: { x: 20, y: 12, width: 500, height: 38 },
+      screenPoint: { x: 200, y: 36 },
+    });
+    auxWorkspace.movePointerDrag("main", { dragId: d19.dragId, screenPoint: { x: mc16.x + 280, y: mc16.y + 260 } });
+    await until(() => previewCtrl.isPresented(), 5000, "Scenario 19 preview presented");
+    const end19 = auxWorkspace.endPointerDrag("main", { dragId: d19.dragId, screenPoint: { x: mc16.x + 280, y: mc16.y + 260 } });
+    assert.equal(end19.action, "tear-off-new-aux");
+    const auxRec19 = auxAudit.windows[auxAudit.windows.length - 1];
+    assert.ok(auxAudit.windows.length > auxCountBefore19);
+    // Close aux window IMMEDIATELY while handoff is still loading!
+    auxRec19.win.close();
+    await until(() => !previewCtrl.isVisible(), 4000, "rapid close clears preview immediately");
+    assert.equal(auxWorkspace.getGlobalSnapshot().placements[`cobrowser:${created19.id}`], undefined, "tab safely reclaimed to main");
+    assert.equal(win19.view.webContents.isDestroyed(), false, "live WebContentsView survived rapid close");
+    assert.equal(win19.view.webContents.id, wcId19Before, "exact same WebContents id preserved after rapid close rollback");
+
+    console.log("PASS: cobrowser-chrome-tab-drag isolated real Electron E2E (19/19 MainHarness+RealAux scenarios)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();

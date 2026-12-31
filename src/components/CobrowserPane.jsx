@@ -56,7 +56,11 @@ import {
   tabDragSession,
 } from "../flops-chat-ui/index.js";
 import { createCobrowserAuxDragGuard } from "../lib/cobrowserAuxDragGuard.mjs";
-import { createCobrowserPointerTabDragController, serializeClientRect } from "../lib/cobrowserPointerTabDrag.mjs";
+import {
+  createCobrowserPointerTabDragController,
+  getUntransformedTabRect,
+  serializeClientRect,
+} from "../lib/cobrowserPointerTabDrag.mjs";
 import { CobrowserAddressBar, CobrowserTabItem, isTabActivationKey, shouldToggleAddressBarOnTabClick } from "./CobrowserChromeShared.jsx";
 
 let relayTimingSequence = 0;
@@ -1279,19 +1283,31 @@ function OrdinaryCobrowserPane({
   // auxiliary window are hidden from main window's tab bar & presentation (no placeholder,
   // no "已移出" card, no server layout/ownership mutation).
   const isLocalIdAuxHidden = useCallback(
-    (lid) => Boolean(targetDeviceId === localDeviceId && lid && auxPlacementForLocalId(lid)),
-    [targetDeviceId, localDeviceId, auxPlacementForLocalId],
+    (lid) => Boolean(!isCross && lid && auxPlacementForLocalId(lid)),
+    [isCross, auxPlacementForLocalId],
   );
   const auxHiddenSharedIds = useMemo(() => {
     const set = new Set();
-    if (targetDeviceId !== localDeviceId) return set;
+    if (isCross) return set;
     for (const t of tabs) {
       if (t?.id && t?.sharedTabId && auxPlacementForLocalId(t.id)) {
         set.add(String(t.sharedTabId));
       }
     }
+    for (const shared of sharedTabs) {
+      const sid = String(shared?.shared_tab_id || "").trim();
+      if (!sid) continue;
+      for (const inst of Array.isArray(shared?.instances) ? shared.instances : []) {
+        if (!inst) continue;
+        if (localDeviceId && inst.device_id && String(inst.device_id) !== String(localDeviceId)) continue;
+        const instWinId = String(inst.window_id || inst.local_window_id || inst.localId || "").trim();
+        if (instWinId && auxPlacementForLocalId(instWinId)) {
+          set.add(sid);
+        }
+      }
+    }
     return set;
-  }, [tabs, targetDeviceId, localDeviceId, auxPlacementForLocalId]);
+  }, [tabs, sharedTabs, isCross, localDeviceId, auxPlacementForLocalId]);
   const mainEffectiveDisplaySharedSelection = useMemo(() => {
     const cloudId = String(displaySharedSelection?.shared_tab_id || "");
     if (!cloudId || !auxHiddenSharedIds.has(cloudId)) return displaySharedSelection;
@@ -1302,8 +1318,8 @@ function OrdinaryCobrowserPane({
     return { ...displaySharedSelection, shared_tab_id: "" };
   }, [displaySharedSelection, auxHiddenSharedIds, localMainSharedOverrideId, sharedTabs]);
   const mainVisibleLiveTabs = useMemo(
-    () => (targetDeviceId === localDeviceId ? tabs.filter((t) => !(t?.id && auxPlacementForLocalId(t.id))) : tabs),
-    [tabs, targetDeviceId, localDeviceId, auxPlacementForLocalId],
+    () => (!isCross ? tabs.filter((t) => !(t?.id && auxPlacementForLocalId(t.id))) : tabs),
+    [tabs, isCross, auxPlacementForLocalId],
   );
   const mainVisibleActiveId = activeId && !isLocalIdAuxHidden(activeId) ? activeId : null;
   const activeTab = mainVisibleLiveTabs.find((t) => t.id === mainVisibleActiveId) || null;
@@ -1843,7 +1859,7 @@ function OrdinaryCobrowserPane({
       sharedId ? t.shared_tab_id === sharedId : t.globalId === dragId,
     );
     return computeTabReorderSlot({
-      rects: els.map((el) => el.getBoundingClientRect()),
+      rects: els.map((el) => getUntransformedTabRect(el)),
       fromIndex,
       clientX: Number(clientX),
       trackLeft: track.getBoundingClientRect().left,
@@ -3754,11 +3770,17 @@ function OrdinaryCobrowserPane({
   const localBrowserStateReady = Boolean(
     isCross || !browser || stateReadyFor === `${conversationId}:${targetDeviceId}`,
   );
+  const remoteMetadataReady = Boolean(
+    !canFetchSharedTabs ||
+    sharedTabsFetchedFor === conversationId ||
+    serverFetchedAt > 0 ||
+    sharedBootstrapFailure === conversationId,
+  );
   const auxAutoCollapseDataReady = Boolean(
     auxGlobalStateReady &&
     localBrowserStateReady &&
     privateGroupReady &&
-    (!canFetchSharedTabs || (sharedTabsFetchedFor === conversationId && serverFetchedAt > 0)),
+    remoteMetadataReady,
   );
   const allLocalTabsHiddenInAux = Boolean(
     hiddenAuxTabCount > 0 &&
@@ -3770,13 +3792,13 @@ function OrdinaryCobrowserPane({
     if (auxCollapseVisitRef.current.key !== visitKey) {
       auxCollapseVisitRef.current = { key: visitKey, observedMainVisible: false };
     }
-    if (auxGlobalStateReady && localBrowserStateReady && mainVisibleTabCount > 0) {
+    if (auxGlobalStateReady && mainVisibleTabCount > 0) {
       auxCollapseVisitRef.current.observedMainVisible = true;
     }
     if (!allLocalTabsHiddenInAux) {
       auxCollapsedForConvRef.current = "";
     }
-  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, localBrowserStateReady, mainVisibleTabCount, conversationId, convEpoch]);
+  }, [allLocalTabsHiddenInAux, auxGlobalStateReady, mainVisibleTabCount, conversationId, convEpoch]);
   useEffect(() => {
     if (isCross || hiddenAuxTabCount <= 0) return;
     const activeLegacyHidden = Boolean(activeId && isLocalIdAuxHidden(activeId));
@@ -3790,7 +3812,7 @@ function OrdinaryCobrowserPane({
       (selectedSharedTab && !auxHiddenSharedIds.has(String(selectedSharedTab.shared_tab_id || ""))) ||
       (mainVisibleActiveId && mainVisibleAllTabs.some((t) => t.isCurrentDevice && t.localId === mainVisibleActiveId)),
     );
-    if (!activeLegacyHidden && !activeSharedHidden && hasVisibleMainSelection) return;
+    if (!allLocalTabsHiddenInAux && !activeLegacyHidden && !activeSharedHidden && hasVisibleMainSelection) return;
 
     const fallback = pickMainFallbackAfterAuxMove({
       visibleSharedTabs: mainVisibleSharedTabs,
@@ -6286,18 +6308,18 @@ function OrdinaryCobrowserPane({
                 <p>正在恢复标签页…</p>
                 <p className="cobrowser-remote-empty-hint">正在等待本机网页实体恢复，当前不会继续展示旧标签画面。</p>
               </div>
-            ) : tabs.length === 0 && sharedTabs.length === 0 && canFetchSharedTabs &&
+            ) : !allLocalTabsHiddenInAux && tabs.length === 0 && sharedTabs.length === 0 && canFetchSharedTabs &&
                 sharedTabsFetchedFor !== conversationId && sharedBootstrapFailure === conversationId ? (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="empty" role="status">
                 <p>无法读取此对话的标签页</p>
               </div>
-            ) : tabs.length === 0 && sharedTabsFetchedFor === conversationId && sharedTabs.length === 0 ? (
+            ) : !allLocalTabsHiddenInAux && tabs.length === 0 && sharedTabsFetchedFor === conversationId && sharedTabs.length === 0 ? (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="empty">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />
                 <p>这个对话还没有打开的标签页</p>
                 <p className="cobrowser-remote-empty-hint">{emptyHint}</p>
               </div>
-            ) : tabs.length === 0 && sharedTabs.length > 0 ? (
+            ) : !allLocalTabsHiddenInAux && tabs.length === 0 && sharedTabs.length > 0 ? (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="shared-unselected" role="status">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />
                 <p>请选择上方的共享标签页</p>

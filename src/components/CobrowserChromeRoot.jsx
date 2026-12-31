@@ -446,6 +446,7 @@ export default function CobrowserChromeRoot() {
   const [privateError, setPrivateError] = useState('');
   const mode = present ? present.mode : null;
   const groupKey = present ? present.groupKey || "" : "";
+  const hostAuxId = present ? String(present.hostAuxId || "") : "";
   const [zoom, setZoom] = useState(ZOOM_DEFAULT);
 
   // 订阅主进程推送：present（渲染什么）+ zoom（读数变更）。
@@ -510,12 +511,14 @@ export default function CobrowserChromeRoot() {
       const z = normalizeZoom(next);
       setZoom(z); // 乐观更新读数
       try {
-        const res = await core?.browser?.setZoom?.(z, groupKey);
+        const res = hostAuxId
+          ? await core?.browser?.command?.("view.setZoom", { zoom: z, hostAuxId }, groupKey)
+          : await core?.browser?.setZoom?.(z, groupKey);
         const applied = Number(res && res.result && res.result.zoom);
         if (Number.isFinite(applied) && applied > 0) setZoom(applied);
       } catch (_e) {}
     },
-    [core, groupKey],
+    [core, groupKey, hostAuxId],
   );
 
   const stepZoom = useCallback(
@@ -890,7 +893,7 @@ export default function CobrowserChromeRoot() {
           const title = item.name || item.title || item.url;
           const subtitle = isFolder ? `${bookmarks.filter(x => x.parentFolderId === item.id).length} 项` : item.url;
           return <div key={item.id} className="cbchrome-bookmark-row" data-id={item.id}>
-            <button type="button" className="cbchrome-bookmark-open" title={isFolder ? title : `${title}\n${item.url}`} onClick={() => isFolder ? (setListFolder(item.id), setBookmarkQuery(''), setFolderDraft(null)) : void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
+            <button type="button" className="cbchrome-bookmark-open" title={isFolder ? title : `${title}\n${item.url}`} onClick={() => isFolder ? (setListFolder(item.id), setBookmarkQuery(''), setFolderDraft(null)) : void core?.browser?.command?.("bookmarks.open", { url: item.url, ...(hostAuxId ? { hostAuxId } : {}) }, groupKey)}>
               {isFolder ? <BookmarkFolderIcon folder={item} items={bookmarks} /> : <BookmarkIcon url={item.url} iconUrl={item.iconUrl} />}
               <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{title}</span><span className="cbchrome-bookmark-url">{subtitle}</span></span>
             </button>

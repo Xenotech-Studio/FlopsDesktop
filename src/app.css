@@ -10909,9 +10909,23 @@ html[data-theme="dark"] .cobrowser-shared-choice--with-preview .cobrowser-shared
   margin-top: 6px;
 }
 
-/* 拖拽重排：拖起来的那个半透明，落点画一条竖线。与 cocoder 文件 tab 同一套观感。 */
+/* 拖拽重排：拖起来的那个半透明，落点画一条竖线。与 cocoder 文件 tab 同一套观感。
+ * 网页标签栏内水平跟手拖动（data-tab-drag-mode="in-strip"）时保持不透明并浮于同栏其他标签上方，
+ * 超过脱离阈值（data-tab-drag-mode="detached"）后转为低透明度占位，由半透明独立窗口预览接管。 */
 .browser-tab--dragging {
   opacity: 0.4;
+}
+.cobrowser-bar .browser-tab.browser-tab--dragging[data-tab-drag-mode="in-strip"],
+.browser-tab.browser-tab--dragging[data-tab-drag-mode="in-strip"] {
+  opacity: 1;
+  position: relative;
+  z-index: 6;
+  transition: none;
+  cursor: grabbing;
+  will-change: transform;
+}
+.browser-tab.browser-tab--dragging[data-tab-drag-mode="detached"] {
+  opacity: 0.35;
 }
 /* 指示线相对 track 定位（left 由 JS 按落点算好） */
 .cobrowser-tabs-track {

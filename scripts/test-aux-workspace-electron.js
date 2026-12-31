@@ -376,7 +376,7 @@ app.whenReady().then(async () => {
           navWidth: parseFloat(navCs.width),
           navHeight: parseFloat(navCs.height),
           navRadius: parseFloat(navCs.borderRadius),
-          hasDownArrowIcon: Boolean(closeSvg && closeSvg.classList.contains("lucide-arrow-down-to-line")),
+          hasCloseXIcon: Boolean(closeSvg && closeSvg.classList.contains("lucide-x")),
         };
       })()`),
     10000,
@@ -387,7 +387,7 @@ app.whenReady().then(async () => {
   assert.ok(Math.abs(aux1ShellInfo.tabHeight - 30.5) <= 1, `shared .browser-tab height must match main 30.5px token, got ${aux1ShellInfo.tabHeight}`);
   assert.ok(aux1ShellInfo.tabRadius >= 14, `shared .browser-tab pill radius expected, got ${aux1ShellInfo.tabRadius}`);
   assert.ok(Math.abs(aux1ShellInfo.navHeight - 30.5) <= 1 && Math.abs(aux1ShellInfo.navWidth - 30.5) <= 1, `shared .browser-nav-btn must match 30.5x30.5 token, got ${aux1ShellInfo.navWidth}x${aux1ShellInfo.navHeight}`);
-  assert.equal(aux1ShellInfo.hasDownArrowIcon, true, "Layer-2 aux tab must use downward-arrow reclaim icon");
+  assert.equal(aux1ShellInfo.hasCloseXIcon, true, "Layer-2 aux tab reuses main X close icon");
 
   // ── 2. B2 Security: aux1 will-navigate blocks external & file:// URLs ───────
   const originalAuxUrl = aux1Bw.webContents.getURL();
@@ -726,28 +726,44 @@ app.whenReady().then(async () => {
   assert.equal(mainFocusCalls, 0);
   assert.equal(auxMgr.getAuxWindowSnapshot(auxCId).displayedConversationId, "conv-C");
 
-  // Layer-2 downward-arrow reclaim button click inside auxC -> reclaims tabC1 & closes empty auxC
+  // Layer-2 right-click reclaim inside auxC -> reclaims tabC1 & closes empty auxC
   await until(
-    () => auxCBw.webContents.executeJavaScript(`Boolean(document.querySelector("#inner-tabs .browser-tab-close svg.lucide-arrow-down-to-line"))`),
+    () => auxCBw.webContents.executeJavaScript(`Boolean(document.querySelector("#inner-tabs .browser-tab-close svg.lucide-x"))`),
     5000,
-    "auxC Layer-2 downward-arrow reclaim button ready",
+    "auxC Layer-2 X close button ready",
   );
-  await auxCBw.webContents.executeJavaScript(`document.querySelector("#inner-tabs .browser-tab-close").click()`);
-  await until(() => auxCBw.isDestroyed(), 5000, "empty auxC closed after Layer-2 reclaim click");
+  await auxCBw.webContents.executeJavaScript(
+    `document.querySelector("#inner-tabs .browser-tab").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))`,
+  );
+  await until(
+    () => auxCBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-action="reclaim-item"]'))`).catch(() => false),
+    4000,
+    "auxC Layer-2 context menu ready",
+  );
+  await auxCBw.webContents.executeJavaScript(`setTimeout(() => document.querySelector('[data-action="reclaim-item"]')?.click(), 0)`).catch(() => {});
+  await until(() => auxCBw.isDestroyed(), 5000, "empty auxC closed after Layer-2 context-menu reclaim");
   assert.equal(tabC1.win.view.webContents.id, tabC1.wcId);
   assert.equal(tabC1.win.ownerConversationId, "conv-C");
 
-  // Layer-1 conversation reclaim button click inside aux1 (2 tabs in conv-D -> reclaims BOTH without touching conv-A/conv-B!)
+  // Layer-1 conversation right-click reclaim inside aux1 (2 tabs in conv-D -> reclaims BOTH without touching conv-A/conv-B!)
   const tabD1 = await createLiveTab("conv-D", "d1");
   const tabD2 = await createLiveTab("conv-D", "d2");
   auxMgr.detachOrMoveItem({ kind: "cobrowser", itemId: tabD1.win.id, ownerConversationId: "conv-D", targetAuxWindowId: aux1Id, activateWindow: false, activateInAux: false });
   auxMgr.detachOrMoveItem({ kind: "cobrowser", itemId: tabD2.win.id, ownerConversationId: "conv-D", targetAuxWindowId: aux1Id, activateWindow: false, activateInAux: false });
   await until(
-    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-reclaim-conversation-id="conv-D"] svg.lucide-arrow-down-to-line'))`),
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-close-conversation-id="conv-D"] svg.lucide-x'))`),
     5000,
-    "Layer-1 conv-D downward-arrow reclaim button rendered in aux1",
+    "Layer-1 conv-D X close button rendered in aux1",
   );
-  await aux1Bw.webContents.executeJavaScript(`document.querySelector('[data-reclaim-conversation-id="conv-D"]').click()`);
+  await aux1Bw.webContents.executeJavaScript(
+    `document.querySelector('[data-conversation-id="conv-D"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))`,
+  );
+  await until(
+    () => aux1Bw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-action="reclaim-conversation"]'))`).catch(() => false),
+    4000,
+    "Layer-1 conv-D context menu ready",
+  );
+  await aux1Bw.webContents.executeJavaScript(`document.querySelector('[data-action="reclaim-conversation"]').click()`);
   await until(
     () => !auxMgr.getAuxWindowSnapshot(aux1Id)?.conversations?.some((c) => c.conversationId === "conv-D"),
     5000,

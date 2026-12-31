@@ -389,7 +389,7 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
   };
   globalThis.cancelAnimationFrame = (id) => { pendingRafs.delete(id); clearTimeout(id); };
 
-  const calls = { reclaimItem: [], reclaimConv: [], syncConv: [], browserAction: [] };
+  const calls = { reclaimItem: [], reclaimConv: [], closeItem: [], closeConv: [], syncConv: [], browserAction: [] };
   dom.window.flopsAuxWindow = {
     platform: "darwin",
     ready: () =>
@@ -429,6 +429,8 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
     selectInnerTab: () => Promise.resolve({ ok: true }),
     reclaimItem: (key, activate) => { calls.reclaimItem.push({ key, activate }); return Promise.resolve({ ok: true }); },
     reclaimConversation: (cid, activate) => { calls.reclaimConv.push({ cid, activate }); return Promise.resolve({ ok: true }); },
+    closeItem: (key) => { calls.closeItem.push({ key }); return Promise.resolve({ ok: true }); },
+    closeConversation: (cid) => { calls.closeConv.push({ cid }); return Promise.resolve({ ok: true }); },
     browserAction: (id, action, args) => { calls.browserAction.push({ id, action, args }); return Promise.resolve({ ok: true }); },
   };
 
@@ -463,6 +465,7 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
   );
 
   const ptrDragMod = await import("../src/lib/cobrowserPointerTabDrag.mjs");
+  const zoomMod = await import("../src/lib/cobrowserZoom.mjs");
   const tabDragSessionMod = { exports: {} };
   new Function("require", "module", "exports", compileCjs("src/flops-chat-ui/tabDragSession.js"))(
     (id) => require(id),
@@ -480,6 +483,7 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
       if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("cobrowserShowDocBridge.js")) return auxBridgeMod.exports;
       if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragMod;
+      if (id.endsWith("cobrowserZoom.mjs")) return zoomMod;
       if (id.endsWith("tabDragSession.js")) return tabDragSessionMod.exports;
       if (id.endsWith(".css")) return {};
       return require(id);
@@ -512,22 +516,39 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
     assert.ok(dom.window.document.querySelector(".cobrowser-bar .browser-tab.is-active"), "uses exact shared .cobrowser-bar .browser-tab");
     assert.ok(dom.window.document.querySelector(".browser-addressbar.cobrowser-addressbar .browser-address-input"), "uses exact shared .cobrowser-addressbar");
 
-    const innerReclaimBtn = dom.window.document.querySelector("#inner-tabs .browser-tab-close");
-    const innerIcon = innerReclaimBtn?.querySelector("svg");
-    assert.ok(innerIcon && innerIcon.classList.contains("lucide-arrow-down-to-line"), "Layer-2 aux tab uses downward arrow reclaim icon (NOT Enter)");
+    const innerCloseBtn = dom.window.document.querySelector("#inner-tabs .browser-tab-close");
+    const innerIcon = innerCloseBtn?.querySelector("svg");
+    assert.ok(innerIcon && innerIcon.classList.contains("lucide-x"), "Layer-2 aux tab reuses main X close icon");
     await act(async () => {
-      innerReclaimBtn.click();
+      innerCloseBtn.click();
+    });
+    assert.deepEqual(calls.closeItem, [{ key: "cobrowser:win-a1" }]);
+
+    const convCloseBtn = dom.window.document.querySelector('[data-close-conversation-id="conv-A"]');
+    const convIcon = convCloseBtn?.querySelector("svg");
+    assert.ok(convIcon && convIcon.classList.contains("lucide-x"), "Layer-1 conversation tab reuses main X close icon");
+    await act(async () => {
+      convCloseBtn.click();
+    });
+    assert.deepEqual(calls.closeConv, [{ cid: "conv-A" }]);
+    assert.equal(calls.syncConv.length, 0, "clicking close button on conv tab must stopPropagation and NOT trigger syncConv");
+
+    // Right-click menus provide lossless reclaim for both Layer 2 and Layer 1
+    await act(async () => {
+      dom.window.document.querySelector('#inner-tabs [data-item-key="cobrowser:win-a1"]').dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      dom.window.document.querySelector('[data-action="reclaim-item"]').click();
     });
     assert.deepEqual(calls.reclaimItem, [{ key: "cobrowser:win-a1", activate: true }]);
 
-    const convReclaimBtn = dom.window.document.querySelector('[data-reclaim-conversation-id="conv-A"]');
-    const convIcon = convReclaimBtn?.querySelector("svg");
-    assert.ok(convIcon && convIcon.classList.contains("lucide-arrow-down-to-line"), "Layer-1 conversation tab uses downward arrow reclaim icon");
     await act(async () => {
-      convReclaimBtn.click();
+      dom.window.document.querySelector('[data-conversation-id="conv-A"]').dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      dom.window.document.querySelector('[data-action="reclaim-conversation"]').click();
     });
     assert.deepEqual(calls.reclaimConv, [{ cid: "conv-A", activate: true }]);
-    assert.equal(calls.syncConv.length, 0, "clicking reclaim button on conv tab must stopPropagation and NOT trigger syncConv");
 
     await act(async () => {
       root.unmount();
@@ -5776,6 +5797,7 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
     sharedChromeMod.exports,
   );
   const ptrDragModB1 = await import("../src/lib/cobrowserPointerTabDrag.mjs");
+  const zoomModB1 = await import("../src/lib/cobrowserZoom.mjs");
   const tabDragSessionModB1 = { exports: {} };
   new Function("require", "module", "exports", compileFile("src/flops-chat-ui/tabDragSession.js"))(
     (id) => require(id),
@@ -5793,6 +5815,7 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
       if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: StubComp };
       if (id.endsWith("cobrowserShowDocBridge.js")) return showDocBridgeMod.exports;
       if (id.endsWith("cobrowserPointerTabDrag.mjs")) return ptrDragModB1;
+      if (id.endsWith("cobrowserZoom.mjs")) return zoomModB1;
       if (id.endsWith("tabDragSession.js")) return tabDragSessionModB1.exports;
       if (id.endsWith(".css")) return {};
       return require(id);

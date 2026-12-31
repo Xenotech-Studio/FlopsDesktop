@@ -508,9 +508,17 @@ app.whenReady().then(async () => {
     );
     assert.equal(tabB1.getNavCount(), 0);
 
-    // 7. Clicking reclaim button inside active tabB1 -> reclaims tabB1 to main without toggling address bar or reloading
+    // 7. Right-click reclaim inside active tabB1 -> reclaims tabB1 to main without toggling address bar or reloading
     await auxBw.webContents.executeJavaScript(
-      `document.querySelector('[data-item-key="cobrowser:${tabB1.win.id}"] .browser-tab-close').dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }))`,
+      `document.querySelector('[data-item-key="cobrowser:${tabB1.win.id}"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))`,
+    );
+    await until(
+      () => auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-action="reclaim-item"]'))`).catch(() => false),
+      4000,
+      "tabB1 context menu opened",
+    );
+    await auxBw.webContents.executeJavaScript(
+      `document.querySelector('[data-action="reclaim-item"]').click()`,
     );
     await until(
       async () => {
@@ -523,7 +531,7 @@ app.whenReady().then(async () => {
     const toolbarStillVisibleAfterReclaim = await auxBw.webContents.executeJavaScript(
       `Boolean(document.getElementById("browser-toolbar"))`,
     );
-    assert.equal(toolbarStillVisibleAfterReclaim, true, "reclaim button must NOT toggle address bar");
+    assert.equal(toolbarStillVisibleAfterReclaim, true, "reclaim action must NOT toggle address bar");
     assert.equal(tabB1.getNavCount(), 0, "tabB1 must NOT reload on reclaim");
     assert.equal(tabB1.win.view.webContents.id, tabB1.wcId);
 

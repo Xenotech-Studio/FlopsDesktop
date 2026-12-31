@@ -49,7 +49,7 @@ export function filterMainVisibleCobrowserTabs({
   const sharedList = Array.isArray(presentedSharedTabs) ? presentedSharedTabs : [];
   const legacyList = Array.isArray(allTabs) ? allTabs : [];
   const liveList = Array.isArray(liveTabs) ? liveTabs : [];
-  const isLocalView = Boolean(localDeviceId) && String(targetDeviceId || "") === String(localDeviceId || "");
+  const isLocalView = !targetDeviceId || !localDeviceId || String(targetDeviceId) === String(localDeviceId);
 
   const hiddenLocalIds = new Set();
   const hiddenSharedIds = new Set();
@@ -60,6 +60,20 @@ export function filterMainVisibleCobrowserTabs({
       if (isItemHostedInAux(placements, "cobrowser", lid)) {
         hiddenLocalIds.add(lid);
         if (lt.sharedTabId) hiddenSharedIds.add(String(lt.sharedTabId));
+      }
+    }
+    for (const shared of sharedList) {
+      const sid = String(shared?.shared_tab_id || "").trim();
+      if (!sid) continue;
+      const instances = Array.isArray(shared?.instances) ? shared.instances : [];
+      for (const inst of instances) {
+        if (!inst) continue;
+        if (localDeviceId && inst.device_id && String(inst.device_id) !== String(localDeviceId)) continue;
+        const instWinId = String(inst.window_id || inst.local_window_id || inst.localId || "").trim();
+        if (instWinId && isItemHostedInAux(placements, "cobrowser", instWinId)) {
+          hiddenLocalIds.add(instWinId);
+          hiddenSharedIds.add(sid);
+        }
       }
     }
   }
@@ -74,7 +88,7 @@ export function filterMainVisibleCobrowserTabs({
   const visibleLegacyTabs = [];
   for (const tab of legacyList) {
     const lid = String(tab?.localId || "").trim();
-    if (isLocalView && tab?.isCurrentDevice && lid && isItemHostedInAux(placements, "cobrowser", lid)) {
+    if (isLocalView && tab?.isCurrentDevice !== false && lid && isItemHostedInAux(placements, "cobrowser", lid)) {
       hiddenLocalIds.add(lid);
       continue;
     }

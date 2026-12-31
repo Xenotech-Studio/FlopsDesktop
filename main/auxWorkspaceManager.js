@@ -4,9 +4,16 @@ const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { createAuxWorkspaceState, MAIN_HOST_ID } = require("./auxWorkspaceState");
+const { ZOOM_DEFAULT, normalizeZoom } = require("./cobrowserZoom");
 const {
   DRAG_PHASES,
   PREVIEW_MODES,
+  PREVIEW_OPACITY,
+  HANDOFF_OPACITY_DURATION_MS,
+  HANDOFF_TAB_SLIDE_DURATION_MS,
+  HANDOFF_WARMUP_OPACITY,
+  HANDOFF_MAX_WAIT_MS,
+  HANDOFF_REVEAL_SETTLE_MS,
   normalizeRect,
   clientRectToScreenRect,
   computeWindowPreviewLayout,
@@ -14,6 +21,7 @@ const {
   computeChipPreviewBounds,
   resolvePointerDragTarget,
   resolvePointerDragDropAction,
+  computeHandoffOpacitySteps,
 } = require("./auxDragStateModel");
 const { createAuxDragPreviewController } = require("./auxDragPreview");
 const { createAuxWindowOcclusionChecker } = require("./auxWindowOcclusion");
@@ -461,7 +469,328 @@ function createAuxWorkspaceManager() {
     return { ok: true, cancelled: true, reason };
   }
 
+  function clearHandoffTimers(rec) {
+    const h = rec?.handoff;
+    if (!h) return;
+    if (h.warmupTimer) {
+      clearTimeout(h.warmupTimer);
+      h.warmupTimer = null;
+    }
+    if (h.watchdogTimer) {
+      clearTimeout(h.watchdogTimer);
+      h.watchdogTimer = null;
+    }
+    if (Array.isArray(h.opacityTimers)) {
+      for (const t of h.opacityTimers) {
+        try { clearTimeout(t); } catch (_e) {}
+      }
+      h.opacityTimers = [];
+    }
+  }
+
+  function clearPreviewForHandoff(auxId, dragId = "") {
+    if (previewHandoffAuxId && (!auxId || previewHandoffAuxId === auxId)) {
+      const expectedId = dragId || previewHandoffDragId;
+      previewHandoffAuxId = "";
+      previewHandoffDragId = "";
+      try { dragPreview?.hide({ clearImage: true, expectedDragId: expectedId }); } catch (_e) {}
+    }
+  }
+
+  function animateWindowOpacity(rec, { fromOpacity = PREVIEW_OPACITY, toOpacity = 1, reducedMotion = false, onComplete = null } = {}) {
+    if (!rec || !rec.bw || rec.bw.isDestroyed() || rec.closing) {
+      if (typeof onComplete === "function") onComplete();
+      return;
+    }
+    if (Array.isArray(rec._opacityTimers)) {
+      for (const t of rec._opacityTimers) {
+        try { clearTimeout(t); } catch (_e) {}
+      }
+      rec._opacityTimers = [];
+    }
+    const bw = rec.bw;
+    const durationMs = Number.isFinite(Number(deps?.handoffOpacityDurationMs))
+      ? Number(deps.handoffOpacityDurationMs)
+      : HANDOFF_OPACITY_DURATION_MS;
+    const steps = computeHandoffOpacitySteps({
+      fromOpacity,
+      toOpacity,
+      durationMs,
+      reducedMotion,
+    });
+    const first = steps[0];
+    if (first && typeof bw.setOpacity === "function") {
+      try { bw.setOpacity(first.opacity); } catch (_e) {}
+    }
+    if (steps.length <= 1) {
+      if (typeof onComplete === "function") onComplete();
+      return;
+    }
+    rec._opacityTimers = [];
+    for (let i = 1; i < steps.length; i += 1) {
+      const step = steps[i];
+      const isLast = i === steps.length - 1;
+      const timer = setTimeout(() => {
+        if (!rec || rec.closing || !rec.bw || rec.bw.isDestroyed()) return;
+        if (typeof rec.bw.setOpacity === "function") {
+          try { rec.bw.setOpacity(step.opacity); } catch (_e) {}
+        }
+        if (isLast) {
+          rec._opacityTimers = [];
+          if (typeof onComplete === "function") onComplete();
+        }
+      }, step.delayMs);
+      if (timer.unref) timer.unref();
+      rec._opacityTimers.push(timer);
+      if (rec.handoff && Array.isArray(rec.handoff.opacityTimers)) {
+        rec.handoff.opacityTimers.push(timer);
+      }
+    }
+  }
+
+  function applyExactBoundsIfDrifted(bw, targetBounds) {
+    if (!bw || bw.isDestroyed() || !targetBounds || typeof bw.setBounds !== "function") return;
+    let needsSet = true;
+    try {
+      if (typeof bw.getBounds === "function") {
+        const cur = bw.getBounds();
+        if (
+          cur &&
+          Math.abs(cur.x - targetBounds.x) <= 1 &&
+          Math.abs(cur.y - targetBounds.y) <= 1 &&
+          Math.abs(cur.width - targetBounds.width) <= 1 &&
+          Math.abs(cur.height - targetBounds.height) <= 1
+        ) {
+          needsSet = false;
+        }
+      }
+    } catch (_e) {}
+    if (needsSet) {
+      try { bw.setBounds(targetBounds); } catch (_e) {}
+    }
+  }
+
+  function commitHandoffReveal(auxId, { forced = false } = {}) {
+    const rec = hostWindows.get(auxId);
+    const h = rec?.handoff;
+    if (!rec || !h || h.stage === "animating" || h.stage === "done" || h.stage === "aborted") {
+      clearPreviewForHandoff(auxId);
+      return;
+    }
+    if (rec.closing || !rec.bw || rec.bw.isDestroyed()) {
+      clearHandoffTimers(rec);
+      h.stage = "aborted";
+      rec.handoff = null;
+      clearPreviewForHandoff(auxId, h.dragId);
+      return;
+    }
+
+    clearHandoffTimers(rec);
+    h.stage = "animating";
+    const bw = rec.bw;
+    const reduced = Boolean(h.reducedMotion || forced);
+
+    // Ensure official window is shown & aligned at exact handoff bounds before preview clears.
+    if (!rec.visible) {
+      try {
+        if (typeof bw.setOpacity === "function") bw.setOpacity(reduced ? 1 : h.fromOpacity);
+      } catch (_e) {}
+      applyExactBoundsIfDrifted(bw, h.targetBounds);
+      try {
+        if (rec.activateOnReady) {
+          bw.show();
+        } else {
+          bw.showInactive();
+        }
+      } catch (_e) {}
+      applyExactBoundsIfDrifted(bw, h.targetBounds);
+      rec.visible = true;
+      deps?.browserView?.applyBounds?.();
+    } else {
+      applyExactBoundsIfDrifted(bw, h.targetBounds);
+    }
+
+    // Step 1: Set official window to exact starting opacity (0.84 or 1.0 under reduced-motion)
+    // BEFORE hiding the preview window so there is ZERO empty/invisible frame between them!
+    animateWindowOpacity(rec, {
+      fromOpacity: reduced ? 1 : h.fromOpacity,
+      toOpacity: 1,
+      reducedMotion: reduced,
+      onComplete: () => {
+        if (rec.handoff === h) {
+          h.stage = "done";
+          rec.handoff = null;
+          sendAuxSnapshot(auxId);
+        }
+      },
+    });
+
+    // Step 2: Immediately clear & hide the click-through preview window (privacy-safe wipe).
+    clearPreviewForHandoff(auxId, h.dragId);
+
+    // Step 3: Focus official aux window in-place (without jumping bounds).
+    if (rec.activateOnReady) {
+      try { bw.focus?.(); } catch (_e) {}
+    }
+
+    // Step 4: Trigger horizontal tab settle slide inside aux window's tab row.
+    if (rec.ready && bw.webContents && !bw.webContents.isDestroyed?.()) {
+      try {
+        bw.webContents.send("aux:handoff-play", {
+          dragId: h.dragId,
+          itemKey: h.itemKey,
+          reducedMotion: reduced,
+          durationMs: HANDOFF_TAB_SLIDE_DURATION_MS,
+        });
+      } catch (_e) {}
+    }
+    deps?.browserView?.applyBounds?.();
+  }
+
+  function maybeAdvanceHandoff(auxId) {
+    const rec = hostWindows.get(auxId);
+    const h = rec?.handoff;
+    if (!rec || !h || h.stage !== "loading" || rec.closing || !rec.bw || rec.bw.isDestroyed()) return;
+
+    // Visual readiness gate: wait until aux shell has booted, pinned the tab horizontally,
+    // reported non-empty viewportBounds, AND painted its initial DOM frame!
+    if (!h.shellReady || !rec.viewportBounds) return;
+
+    h.stage = "warming";
+    const bw = rec.bw;
+    try {
+      if (typeof bw.setOpacity === "function") bw.setOpacity(HANDOFF_WARMUP_OPACITY);
+    } catch (_e) {}
+    applyExactBoundsIfDrifted(bw, h.targetBounds);
+    try {
+      if (typeof bw.showInactive === "function") {
+        bw.showInactive();
+      } else {
+        bw.show();
+      }
+    } catch (_e) {}
+    applyExactBoundsIfDrifted(bw, h.targetBounds);
+    rec.visible = true;
+
+    // Reparent the LIVE WebContentsView into this aux window NOW while still imperceptible
+    // underneath the always-on-top preview window (same WebContents id, zero reload!).
+    deps?.browserView?.applyBounds?.();
+
+    const settleMs = Number.isFinite(Number(deps?.handoffRevealSettleMs))
+      ? Math.max(0, Math.round(Number(deps.handoffRevealSettleMs)))
+      : HANDOFF_REVEAL_SETTLE_MS;
+    if (settleMs <= 0) {
+      commitHandoffReveal(auxId);
+      return;
+    }
+    h.warmupTimer = setTimeout(() => {
+      if (rec.handoff === h) h.warmupTimer = null;
+      commitHandoffReveal(auxId);
+    }, settleMs);
+    if (h.warmupTimer.unref) h.warmupTimer.unref();
+  }
+
+  function abortHandoffWithRollback(auxId, reason = "handoff-failed") {
+    const rec = hostWindows.get(auxId);
+    const h = rec?.handoff;
+    if (!rec || !h || h.stage === "done" || h.stage === "aborted") {
+      clearPreviewForHandoff(auxId);
+      return false;
+    }
+    clearHandoffTimers(rec);
+    h.stage = "aborted";
+    rec.handoff = null;
+    clearPreviewForHandoff(auxId, h.dragId);
+
+    // Safe atomic rollback: restore the live WebContentsView back to its prior host
+    // (previous aux window if still alive, otherwise main window) without destroying it!
+    const prev = h.prevPlacement;
+    if (rec.bw && !rec.bw.isDestroyed()) {
+      detachAllChildViewsFrom(rec.bw);
+    }
+    let rolledBackToPrevAux = false;
+    if (
+      prev &&
+      prev.hostWindowId &&
+      prev.hostWindowId !== MAIN_HOST_ID &&
+      prev.hostWindowId !== auxId &&
+      hostWindows.has(prev.hostWindowId)
+    ) {
+      try {
+        const placedBack = state.placeItemInAux({
+          kind: prev.kind,
+          itemId: prev.itemId,
+          ownerConversationId: prev.ownerConversationId,
+          targetAuxWindowId: prev.hostWindowId,
+          title: prev.title,
+          url: prev.url,
+          meta: prev.meta,
+          canLosslessTransfer: true,
+          activateInAux: true,
+        });
+        rolledBackToPrevAux = Boolean(placedBack?.ok);
+      } catch (_e) {}
+    }
+    if (!rolledBackToPrevAux) {
+      reclaimWholeAuxSafely(auxId, reason);
+    } else {
+      destroyAuxBrowserWindow(auxId);
+      deps?.browserView?.applyBounds?.();
+      broadcastAllAuxSnapshots();
+      broadcastGlobalStateToMain();
+    }
+    return true;
+  }
+
+  function finalizeAllActiveHandoffsImmediate(reason = "interrupted") {
+    for (const [auxId, rec] of hostWindows.entries()) {
+      if (!rec) continue;
+      if (Array.isArray(rec._opacityTimers) && rec._opacityTimers.length > 0) {
+        for (const t of rec._opacityTimers) {
+          try { clearTimeout(t); } catch (_e) {}
+        }
+        rec._opacityTimers = [];
+        if (rec.bw && !rec.bw.isDestroyed() && typeof rec.bw.setOpacity === "function") {
+          try { rec.bw.setOpacity(1); } catch (_e) {}
+        }
+      }
+      if (!rec.handoff) continue;
+      const h = rec.handoff;
+      clearHandoffTimers(rec);
+      h.stage = "done";
+      rec.handoff = null;
+      if (!rec.closing && rec.bw && !rec.bw.isDestroyed()) {
+        if (typeof rec.bw.setOpacity === "function") {
+          try { rec.bw.setOpacity(1); } catch (_e) {}
+        }
+        if (!rec.visible && (h.windowReadyToShow || rec.ready)) {
+          rec.visible = true;
+          try {
+            if (rec.activateOnReady) rec.bw.show();
+            else rec.bw.showInactive();
+          } catch (_e) {}
+          deps?.browserView?.applyBounds?.();
+        }
+        if (rec.ready && rec.bw.webContents && !rec.bw.webContents.isDestroyed?.()) {
+          try {
+            rec.bw.webContents.send("aux:handoff-play", {
+              dragId: h.dragId,
+              itemKey: h.itemKey,
+              reducedMotion: true,
+              durationMs: 0,
+              reason,
+            });
+          } catch (_e) {}
+        }
+        sendAuxSnapshot(auxId);
+      }
+    }
+    previewHandoffAuxId = "";
+    previewHandoffDragId = "";
+  }
+
   function cancelAllDragsForSystemEvent(reason = "system-interrupt") {
+    finalizeAllActiveHandoffsImmediate(reason);
     if (activePtrDrag) {
       cancelPointerDrag(activePtrDrag.dragId, reason);
     } else {
@@ -834,9 +1163,9 @@ function createAuxWorkspaceManager() {
 
     const refDescriptor = buildAuthoritativeRefDescriptor(sourceWindowId, payload, liveSummary);
     const dragId = `ptr-drag-${++ptrDragSeq}`;
-    // Immediately cancel any stale deferred-hide handoff from an immediately preceding tear-off!
-    previewHandoffAuxId = "";
-    previewHandoffDragId = "";
+    // Immediately finalize any in-flight tear-off handoff & clear stale preview before starting a new drag!
+    finalizeAllActiveHandoffsImmediate("new-drag-started");
+    try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
     const srcStrip = normalizeRect(payload?.sourceTabStripRect);
     if (srcStrip) {
       tabStripClientRects.set(sourceWindowId, srcStrip);
@@ -866,6 +1195,7 @@ function createAuxWorkspaceManager() {
       sourceTabSize: scaledSourceTabSize,
       sourceTabOffset: scaledSourceTabOffset,
       sourceContainerSize: scaledSourceContainerSize,
+      prefersReducedMotion: Boolean(payload?.prefersReducedMotion),
       lastWindowTabInsetX: null,
       lastWindowTabInsetY: null,
       lastWindowTabWidth: null,
@@ -1059,14 +1389,18 @@ function createAuxWorkspaceManager() {
     }
 
     if (decision.action === "tear-off-new-aux") {
+      const reducedMotion = Boolean(
+        payload?.prefersReducedMotion !== undefined
+          ? payload.prefersReducedMotion
+          : cur.prefersReducedMotion,
+      );
       // Single-tab aux window dragged outside: reposition existing live aux window directly
-      // without creating/destroying a BrowserWindow!
+      // without creating/destroying a BrowserWindow, preserving in-place opacity settle!
       if (cur.sourceWindowId !== MAIN_HOST_ID) {
         const srcSnap = state.getAuxWindowSnapshot(cur.sourceWindowId);
         const totalItemsInSrc = (srcSnap?.conversations || []).reduce((sum, c) => sum + c.itemCount, 0);
         const srcRec = hostWindows.get(cur.sourceWindowId);
         if (totalItemsInSrc <= 1 && srcRec?.bw && !srcRec.bw.isDestroyed()) {
-          try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
           const curBounds = srcRec.bw.getBounds();
           const target = decision.bounds || {
             x: (pt?.x ?? curBounds.x) - curBounds.width / 2,
@@ -1079,11 +1413,23 @@ function createAuxWorkspaceManager() {
             width: curBounds.width,
             height: curBounds.height,
           });
+          const previewWasVisible = Boolean(dragPreview?.isVisible?.());
           try {
             srcRec.bw.setBounds(clamped);
+            if (previewWasVisible && !reducedMotion && typeof srcRec.bw.setOpacity === "function") {
+              srcRec.bw.setOpacity(PREVIEW_OPACITY);
+            }
             srcRec.bw.show();
             srcRec.bw.focus();
           } catch (_e) {}
+          try { dragPreview?.hide({ clearImage: true, expectedDragId: cur.dragId }); } catch (_e) {}
+          if (previewWasVisible) {
+            animateWindowOpacity(srcRec, {
+              fromOpacity: PREVIEW_OPACITY,
+              toOpacity: 1,
+              reducedMotion,
+            });
+          }
           return {
             ok: true,
             action: "repositioned-single-aux",
@@ -1093,6 +1439,23 @@ function createAuxWorkspaceManager() {
         }
       }
 
+      const previewWasVisible = Boolean(dragPreview?.isVisible?.());
+      const tearOffHandoff = previewWasVisible
+        ? {
+            dragId: cur.dragId,
+            itemKey: cur.itemKey,
+            itemId: cur.itemId,
+            ownerConversationId: cur.ownerConversationId,
+            sourceWindowId: cur.sourceWindowId,
+            fromOpacity: PREVIEW_OPACITY,
+            reducedMotion,
+            sourceTabInsetX: Number.isFinite(cur.lastWindowTabInsetX) ? cur.lastWindowTabInsetX : null,
+            sourceTabInsetY: Number.isFinite(cur.lastWindowTabInsetY) ? cur.lastWindowTabInsetY : null,
+            sourceTabWidth: Number.isFinite(cur.lastWindowTabWidth) ? cur.lastWindowTabWidth : null,
+            sourceTabHeight: Number.isFinite(cur.lastWindowTabHeight) ? cur.lastWindowTabHeight : null,
+          }
+        : null;
+
       const detached = detachOrMoveItem({
         kind: cur.kind,
         itemId: cur.itemId,
@@ -1100,14 +1463,9 @@ function createAuxWorkspaceManager() {
         dropPoint: pt,
         targetBounds: decision.bounds,
         activateWindow: true,
+        tearOffHandoff,
       });
-      if (detached.ok && detached.isNewWindow && detached.auxWindowId && dragPreview?.isVisible?.()) {
-        // Seamless handoff: hide preview when new aux window emits ready-to-show (max 240ms fallback),
-        // strictly scoped to `cur.dragId` so a subsequent rapid drag can never inherit stale pixels or timers.
-        previewHandoffAuxId = detached.auxWindowId;
-        previewHandoffDragId = cur.dragId;
-        dragPreview.hide({ clearImage: true, deferMs: 240, expectedDragId: cur.dragId });
-      } else {
+      if (!detached.ok || !detached.isNewWindow || !detached.auxWindowId || !tearOffHandoff) {
         try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
       }
       return { ...detached, action: detached.ok ? "tear-off-new-aux" : "blocked" };
@@ -1214,9 +1572,31 @@ function createAuxWorkspaceManager() {
   }
 
   function enrichAuxSnapshot(snap) {
+    const rec = snap?.auxWindowId ? hostWindows.get(snap.auxWindowId) : null;
+    const h = rec?.handoff;
+    const handoffPayload =
+      h && (h.stage === "loading" || h.stage === "warming")
+        ? {
+            dragId: h.dragId,
+            itemKey: h.itemKey,
+            sourceTabInsetX: h.sourceTabInsetX,
+            sourceTabWidth: h.sourceTabWidth,
+            reducedMotion: Boolean(h.reducedMotion),
+            durationMs: HANDOFF_TAB_SLIDE_DURATION_MS,
+          }
+        : null;
+    const enrichedItems = (snap.items || []).map(enrichItem);
+    const activeItem = enrichedItems.find((i) => i.itemKey === snap.activeItemKey) || enrichedItems[0] || null;
+    let proxyState = null;
+    try {
+      proxyState = deps?.browserView?.getPublicProxyState?.(activeItem?.itemId) || null;
+    } catch (_e) {}
     return {
       ...snap,
-      items: (snap.items || []).map(enrichItem),
+      items: enrichedItems,
+      zoom: rec && Number.isFinite(rec.zoomFactor) ? rec.zoomFactor : ZOOM_DEFAULT,
+      ...(proxyState ? { proxyState } : {}),
+      ...(handoffPayload ? { handoff: handoffPayload } : {}),
     };
   }
 
@@ -1340,11 +1720,25 @@ function createAuxWorkspaceManager() {
 
   function destroyAuxBrowserWindow(auxId) {
     tabStripClientRects.delete(auxId);
+    try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-destroyed"); } catch (_e) {}
     if (activePtrDrag && activePtrDrag.sourceWindowId === auxId) {
       cancelPointerDrag(activePtrDrag.dragId, "source-window-destroyed");
     }
     const rec = hostWindows.get(auxId);
     if (!rec) return;
+    clearHandoffTimers(rec);
+    if (Array.isArray(rec._opacityTimers)) {
+      for (const t of rec._opacityTimers) {
+        try { clearTimeout(t); } catch (_e) {}
+      }
+      rec._opacityTimers = [];
+    }
+    if (rec.handoff) {
+      const hDragId = rec.handoff.dragId;
+      rec.handoff.stage = "aborted";
+      rec.handoff = null;
+      clearPreviewForHandoff(auxId, hDragId);
+    }
     rec.closing = true;
     rec.visible = false;
     hostWindows.delete(auxId);
@@ -1362,7 +1756,23 @@ function createAuxWorkspaceManager() {
   }
 
   function reclaimWholeAuxSafely(auxId, reason = "aux-window-closed") {
+    try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, reason); } catch (_e) {}
     const rec = hostWindows.get(auxId);
+    if (rec) {
+      clearHandoffTimers(rec);
+      if (Array.isArray(rec._opacityTimers)) {
+        for (const t of rec._opacityTimers) {
+          try { clearTimeout(t); } catch (_e) {}
+        }
+        rec._opacityTimers = [];
+      }
+      if (rec.handoff) {
+        const hDragId = rec.handoff.dragId;
+        rec.handoff.stage = "aborted";
+        rec.handoff = null;
+        clearPreviewForHandoff(auxId, hDragId);
+      }
+    }
     if (rec?.bw && !rec.bw.isDestroyed()) {
       detachAllChildViewsFrom(rec.bw);
     }
@@ -1370,6 +1780,11 @@ function createAuxWorkspaceManager() {
     hostWindows.delete(auxId);
     if ((res.reclaimed || []).length > 0 && !getMainWindow()) {
       ensureMainWindowAvailable();
+    }
+    for (const item of res.reclaimed || []) {
+      if (item.kind === "cobrowser") {
+        try { deps?.browserView?.syncWindowZoom?.(item.itemId); } catch (_e) {}
+      }
     }
     deps?.browserView?.applyBounds?.();
     broadcastGlobalStateToMain({
@@ -1380,7 +1795,27 @@ function createAuxWorkspaceManager() {
     return res;
   }
 
-  function createAuxBrowserWindow(auxId, { dropPoint = null, targetBounds = null, activate = true } = {}) {
+  function resolveInheritedZoomForNewAux(sourceHostId = MAIN_HOST_ID) {
+    const src = String(sourceHostId || MAIN_HOST_ID).trim() || MAIN_HOST_ID;
+    if (src !== MAIN_HOST_ID) {
+      const srcRec = hostWindows.get(src);
+      if (srcRec && Number.isFinite(srcRec.zoomFactor) && srcRec.zoomFactor > 0) {
+        return normalizeZoom(srcRec.zoomFactor);
+      }
+    }
+    try {
+      const mainZoom = Number(deps?.browserView?.getZoomForHost?.(""));
+      if (Number.isFinite(mainZoom) && mainZoom > 0) {
+        return normalizeZoom(mainZoom);
+      }
+    } catch (_e) {}
+    return ZOOM_DEFAULT;
+  }
+
+  function createAuxBrowserWindow(
+    auxId,
+    { dropPoint = null, targetBounds = null, activate = true, tearOffHandoff = null, prevPlacement = null, sourceHostId = MAIN_HOST_ID } = {},
+  ) {
     const existing = hostWindows.get(auxId);
     if (existing && existing.bw && !existing.bw.isDestroyed()) {
       return existing;
@@ -1450,6 +1885,7 @@ function createAuxWorkspaceManager() {
       } catch (_e) {}
     });
 
+    const inheritedZoom = resolveInheritedZoomForNewAux(sourceHostId);
     const rec = {
       id: auxId,
       bw,
@@ -1460,12 +1896,61 @@ function createAuxWorkspaceManager() {
       hiddenForBackground: false,
       zOrder: ++zOrderCounter,
       activateOnReady: activate !== false,
+      zoomFactor: inheritedZoom,
+      handoff: null,
+      _opacityTimers: [],
     };
+    if (tearOffHandoff && tearOffHandoff.dragId) {
+      rec.handoff = {
+        ...tearOffHandoff,
+        targetBounds: bounds,
+        prevPlacement: prevPlacement || null,
+        stage: "loading",
+        windowReadyToShow: false,
+        shellReady: false,
+        warmupTimer: null,
+        watchdogTimer: null,
+        opacityTimers: [],
+      };
+      previewHandoffAuxId = auxId;
+      previewHandoffDragId = tearOffHandoff.dragId;
+      // If bounds were clamped to display workArea, align preview immediately so handoff has 0px jump.
+      if (
+        normTargetBounds &&
+        (bounds.x !== normTargetBounds.x ||
+          bounds.y !== normTargetBounds.y ||
+          bounds.width !== normTargetBounds.width ||
+          bounds.height !== normTargetBounds.height)
+      ) {
+        try { dragPreview?.move?.(bounds); } catch (_e) {}
+      }
+      try {
+        if (typeof bw.setOpacity === "function") bw.setOpacity(0);
+      } catch (_e) {}
+      const maxWaitMs = Number.isFinite(Number(deps?.handoffMaxWaitMs)) && Number(deps.handoffMaxWaitMs) > 0
+        ? Math.round(Number(deps.handoffMaxWaitMs))
+        : HANDOFF_MAX_WAIT_MS;
+      rec.handoff.watchdogTimer = setTimeout(() => {
+        if (!rec.handoff || rec.handoff.stage === "done" || rec.handoff.stage === "aborted") return;
+        rec.handoff.watchdogTimer = null;
+        if (rec.closing || !rec.bw || rec.bw.isDestroyed()) {
+          abortHandoffWithRollback(auxId, "handoff-timeout-destroyed");
+          return;
+        }
+        // Degrade gracefully if aux shell took too long: never strand preview on screen.
+        commitHandoffReveal(auxId, { forced: true });
+      }, maxWaitMs);
+      if (rec.handoff.watchdogTimer.unref) rec.handoff.watchdogTimer.unref();
+    }
     hostWindows.set(auxId, rec);
 
     // Shell renderer crash recovery: safely detach live CoBrowser views and reclaim to main!
     bw.webContents.on("render-process-gone", () => {
       if (rec.closing || shuttingDown) return;
+      if (rec.handoff && rec.handoff.stage !== "done") {
+        abortHandoffWithRollback(auxId, "aux-renderer-gone-during-handoff");
+        return;
+      }
       rec.closing = true;
       rec.visible = false;
       reclaimWholeAuxSafely(auxId, "aux-renderer-gone");
@@ -1492,6 +1977,7 @@ function createAuxWorkspaceManager() {
       // On macOS, AppKit occlusion notifications can emit `hide` while bw.isVisible() is still true.
       // Ignore phantom occlusion hides; genuine hides have bw.isVisible() === false synchronously.
       if (!bw.isDestroyed() && bw.isVisible()) return;
+      try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-hidden"); } catch (_e) {}
       if (activePtrDrag && activePtrDrag.sourceWindowId === auxId) {
         cancelPointerDrag(activePtrDrag.dragId, "aux-hidden");
       }
@@ -1499,6 +1985,7 @@ function createAuxWorkspaceManager() {
       deps?.browserView?.applyBounds?.();
     });
     bw.on("minimize", () => {
+      try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-minimized"); } catch (_e) {}
       if (activePtrDrag && activePtrDrag.sourceWindowId === auxId) {
         cancelPointerDrag(activePtrDrag.dragId, "aux-minimized");
       }
@@ -1543,6 +2030,11 @@ function createAuxWorkspaceManager() {
 
     bw.once("ready-to-show", () => {
       if (bw.isDestroyed() || rec.closing) return;
+      if (rec.handoff && rec.handoff.stage !== "done" && rec.handoff.stage !== "aborted") {
+        rec.handoff.windowReadyToShow = true;
+        maybeAdvanceHandoff(auxId);
+        return;
+      }
       rec.visible = true;
       if (rec.activateOnReady) {
         try { bw.show(); } catch (_e) {}
@@ -1564,8 +2056,20 @@ function createAuxWorkspaceManager() {
     const staticHtmlPath = path.join(appRoot, "bridge", "aux-workspace-window.html");
 
     if (deps?.useStaticAuxShell === true) {
+      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, _validatedUrl, isMainFrame) => {
+        if (!isMainFrame || errorCode === -3 || bw.isDestroyed()) return;
+        if (rec.handoff && rec.handoff.stage !== "done") {
+          abortHandoffWithRollback(auxId, "aux-static-shell-load-failed");
+        }
+      });
       void bw.loadFile(staticHtmlPath, { query: queryObj });
     } else if (deps?.app?.isPackaged) {
+      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, _validatedUrl, isMainFrame) => {
+        if (!isMainFrame || errorCode === -3 || bw.isDestroyed()) return;
+        if (rec.handoff && rec.handoff.stage !== "done") {
+          abortHandoffWithRollback(auxId, "aux-packaged-shell-load-failed");
+        }
+      });
       void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
     } else {
       const devOrigin = String(deps?.devServerOrigin || DEFAULT_DEV_SERVER_ORIGIN);
@@ -1573,14 +2077,18 @@ function createAuxWorkspaceManager() {
       const devUrl = `${devOrigin}/?${qs}#/${AUX_ROUTE_HASH}`;
       let fellBack = false;
       bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, validatedUrl, isMainFrame) => {
-        if (!isMainFrame || fellBack || bw.isDestroyed()) return;
-        if (String(validatedUrl || "").startsWith(devOrigin) && errorCode !== -3) {
+        if (!isMainFrame || bw.isDestroyed() || errorCode === -3) return;
+        if (!fellBack && String(validatedUrl || "").startsWith(devOrigin)) {
           fellBack = true;
           if (fs.existsSync(distIndexPath)) {
             void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
           } else {
             void bw.loadFile(staticHtmlPath, { query: queryObj });
           }
+          return;
+        }
+        if (rec.handoff && rec.handoff.stage !== "done") {
+          abortHandoffWithRollback(auxId, "aux-shell-load-failed");
         }
       });
       void bw.loadURL(devUrl);
@@ -1682,11 +2190,13 @@ function createAuxWorkspaceManager() {
     activateWindow = true,
     activateInAux = true,
     syncConversation = false,
+    tearOffHandoff = null,
   } = {}) {
     const validated = validateTransfer({ kind, itemId, ownerConversationId });
     if (!validated.ok) return validated;
 
     const prevPlacement = state.getItemPlacement(kind, itemId);
+    const sourceHostId = prevPlacement?.hostWindowId || MAIN_HOST_ID;
     const placed = state.placeItemInAux({
       kind,
       itemId,
@@ -1706,6 +2216,9 @@ function createAuxWorkspaceManager() {
         dropPoint,
         targetBounds,
         activate: activateWindow,
+        tearOffHandoff: placed.isNewWindow ? tearOffHandoff : null,
+        prevPlacement,
+        sourceHostId,
       });
     } catch (_err) {
       // Atomic rollback: NEVER leave live WebContentsView orphaned in state if BrowserWindow creation fails!
@@ -1749,6 +2262,9 @@ function createAuxWorkspaceManager() {
       });
     }
 
+    if (kind === "cobrowser") {
+      try { deps?.browserView?.syncWindowZoom?.(itemId); } catch (_e) {}
+    }
     deps?.browserView?.applyBounds?.();
     broadcastAllAuxSnapshots();
     broadcastGlobalStateToMain();
@@ -1768,6 +2284,99 @@ function createAuxWorkspaceManager() {
       ownerConversationId: placed.ownerConversationId,
       isNewWindow: placed.isNewWindow,
       emptiedAuxWindowIds: placed.emptiedAuxWindowIds,
+    };
+  }
+
+  function validateCloseItem(rec) {
+    if (!rec) {
+      return { ok: false, blocked: true, reason: "item_not_in_aux", userMessage: "未找到待关闭的标签页。" };
+    }
+    if (rec.kind === "cobrowser") {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      blocked: true,
+      reason: "unsupported_close_kind",
+      userMessage: `暂不支持在辅助窗口直接关闭 ${rec.kind} 类型标签，已安全保留以防丢失未保存内容。`,
+    };
+  }
+
+  async function closeItemInAux({ auxWindowId, itemKey } = {}) {
+    const auxId = String(auxWindowId || "").trim();
+    const key = String(itemKey || "").trim();
+    if (!auxId || !key) {
+      return { ok: false, blocked: true, reason: "invalid_args", userMessage: "无效的标签页参数。" };
+    }
+    const existing = Object.values(state.getGlobalSnapshot().placements).find((p) => p.itemKey === key);
+    if (!existing || existing.hostWindowId !== auxId) {
+      return { ok: false, blocked: true, reason: "forbidden", userMessage: "该标签页不在此辅助窗口中。" };
+    }
+    const check = validateCloseItem(existing);
+    if (!check.ok) return check;
+    try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-close-item"); } catch (_e) {}
+
+    if (typeof deps?.browserView?.closeAuxTab === "function") {
+      const closeRes = await deps.browserView.closeAuxTab(existing.itemId, existing.ownerConversationId);
+      if (!closeRes || !closeRes.ok) {
+        return closeRes || { ok: false, blocked: true, reason: "close_failed", userMessage: "关闭网页失败，已安全保留页面。" };
+      }
+      // Ensure placement is cleaned up even if mock closeAuxTab did not invoke onWindowDestroyed.
+      const stillThere = state.getItemPlacement(existing.kind, existing.itemId);
+      if (stillThere) {
+        const removed = state.removeDestroyedItem({ kind: existing.kind, itemId: existing.itemId });
+        for (const emptyId of removed.emptiedAuxWindowIds || []) {
+          destroyAuxBrowserWindow(emptyId);
+        }
+        if (hostWindows.has(auxId)) sendAuxSnapshot(auxId);
+        deps?.browserView?.applyBounds?.();
+        broadcastGlobalStateToMain();
+      }
+      return {
+        ok: true,
+        closed: true,
+        itemKey: existing.itemKey,
+        itemId: existing.itemId,
+        ownerConversationId: existing.ownerConversationId,
+      };
+    }
+    return { ok: false, blocked: true, reason: "close_unavailable", userMessage: "当前环境不支持关闭网页标签，已安全保留页面。" };
+  }
+
+  async function closeConversationInAux({ auxWindowId, conversationId } = {}) {
+    const auxId = String(auxWindowId || "").trim();
+    const convId = String(conversationId || "").trim();
+    if (!auxId || !convId) {
+      return { ok: false, blocked: true, reason: "invalid_args", closedItems: [], blockedItems: [] };
+    }
+    const snap = state.getAuxWindowSnapshot(auxId);
+    if (!snap || !snap.conversations.some((c) => c.conversationId === convId)) {
+      return { ok: false, blocked: true, reason: "conversation_not_in_aux", closedItems: [], blockedItems: [] };
+    }
+    const placements = Object.values(state.getGlobalSnapshot().placements).filter(
+      (p) => p && p.hostWindowId === auxId && p.ownerConversationId === convId,
+    );
+    const closedItems = [];
+    const blockedItems = [];
+    for (const p of placements) {
+      const res = await closeItemInAux({ auxWindowId: auxId, itemKey: p.itemKey });
+      if (res && res.ok) {
+        closedItems.push({ itemKey: p.itemKey, itemId: p.itemId, ownerConversationId: p.ownerConversationId });
+      } else {
+        blockedItems.push({
+          itemKey: p.itemKey,
+          itemId: p.itemId,
+          reason: res?.reason || "blocked",
+          userMessage: res?.userMessage || "部分页面未能关闭，已安全保留。",
+        });
+      }
+    }
+    return {
+      ok: blockedItems.length === 0,
+      blocked: blockedItems.length > 0,
+      closedItems,
+      blockedItems,
+      userMessage: blockedItems[0]?.userMessage || "",
     };
   }
 
@@ -1818,6 +2427,9 @@ function createAuxWorkspaceManager() {
         .catch(() => {});
     }
 
+    if (res.kind === "cobrowser") {
+      try { deps?.browserView?.syncWindowZoom?.(res.itemId); } catch (_e) {}
+    }
     deps?.browserView?.applyBounds?.();
     broadcastAllAuxSnapshots();
     broadcastGlobalStateToMain({
@@ -1876,6 +2488,11 @@ function createAuxWorkspaceManager() {
               { origin: "user", conversationId: preferred.ownerConversationId },
             )
             .catch(() => {});
+        }
+      }
+      for (const item of reclaimed) {
+        if (item.kind === "cobrowser") {
+          try { deps?.browserView?.syncWindowZoom?.(item.itemId); } catch (_e) {}
         }
       }
       deps?.browserView?.applyBounds?.();
@@ -2316,6 +2933,80 @@ function createAuxWorkspaceManager() {
         ? placement.hostWindowId
         : "";
     },
+    getHostWindow(auxId) {
+      const rec = hostWindows.get(String(auxId || "").trim());
+      return rec && rec.bw && !rec.bw.isDestroyed() ? rec.bw : null;
+    },
+    getViewportBounds(auxId) {
+      const rec = hostWindows.get(String(auxId || "").trim());
+      return rec?.viewportBounds || null;
+    },
+    getAllHostWindows() {
+      const out = [];
+      for (const rec of hostWindows.values()) {
+        if (rec?.bw && !rec.bw.isDestroyed?.()) out.push(rec.bw);
+      }
+      return out;
+    },
+    getHostZoom(auxId) {
+      const rec = hostWindows.get(String(auxId || "").trim());
+      return rec && Number.isFinite(rec.zoomFactor) ? rec.zoomFactor : null;
+    },
+    setHostZoom(auxId, zoom) {
+      const rec = hostWindows.get(String(auxId || "").trim());
+      if (!rec) return null;
+      rec.zoomFactor = normalizeZoom(zoom);
+      return rec.zoomFactor;
+    },
+    onHostZoomChanged(auxId, zoom) {
+      const rec = hostWindows.get(String(auxId || "").trim());
+      if (rec && rec.bw && !rec.bw.isDestroyed() && rec.ready) {
+        try { rec.bw.webContents.send("aux:zoom", { zoom: normalizeZoom(zoom) }); } catch (_e) {}
+      }
+    },
+    onChromeVisibilityChanged(auxId, visible) {
+      const rec = hostWindows.get(String(auxId || "").trim());
+      if (rec && rec.bw && !rec.bw.isDestroyed() && rec.ready) {
+        try { rec.bw.webContents.send("aux:chrome-visibility", { visible: Boolean(visible) }); } catch (_e) {}
+      }
+    },
+    dockCreatedTabInAux(auxId, itemId, ownerConversationId) {
+      const targetAuxId = String(auxId || "").trim();
+      const wid = String(itemId || "").trim();
+      const ownerConv = String(ownerConversationId || "").trim();
+      const rec = hostWindows.get(targetAuxId);
+      if (!rec || rec.closing || !rec.bw || rec.bw.isDestroyed() || !wid || !ownerConv) {
+        return { ok: false, error: "aux_unavailable" };
+      }
+      const liveSummary = deps?.browserView?.getAuxWindowSummary?.(wid) || null;
+      const placed = state.placeItemInAux({
+        kind: "cobrowser",
+        itemId: wid,
+        ownerConversationId: liveSummary?.ownerConversationId || ownerConv,
+        targetAuxWindowId: targetAuxId,
+        title: liveSummary?.title || "新标签页",
+        url: liveSummary?.url || "flops://newtab",
+        meta: {
+          loading: Boolean(liveSummary?.loading),
+          canGoBack: Boolean(liveSummary?.canGoBack),
+          canGoForward: Boolean(liveSummary?.canGoForward),
+          faviconUrls: liveSummary?.faviconUrls || [],
+          iconScopeEpoch: liveSummary?.iconScopeEpoch ?? null,
+          iconDocSeq: liveSummary?.iconDocSeq ?? null,
+          special: liveSummary?.special || "",
+          sharedTabId: liveSummary?.sharedTabId || "",
+          live: true,
+        },
+        canLosslessTransfer: true,
+        activateInAux: true,
+      });
+      if (!placed.ok) return placed;
+      try { deps?.browserView?.syncWindowZoom?.(wid); } catch (_e) {}
+      deps?.browserView?.applyBounds?.();
+      sendAuxSnapshot(targetAuxId);
+      broadcastGlobalStateToMain();
+      return { ok: true, auxWindowId: targetAuxId, itemId: wid, itemKey: placed.itemKey, ownerConversationId: placed.ownerConversationId };
+    },
     onShowDocumentAborted(wid, ownerConversationId, requestId) {
       const mw = getMainWindow();
       if (!mw || mw.isDestroyed() || !mw.webContents || mw.webContents.isDestroyed()) return;
@@ -2458,6 +3149,7 @@ function createAuxWorkspaceManager() {
     ipcMain.handle("aux:get-state", (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (auxId) {
+        try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-conv-switch"); } catch (_e) {}
         const snap = state.getAuxWindowSnapshot(auxId);
         return snap ? { ok: true, state: enrichAuxSnapshot(snap) } : { ok: false, error: "not_found" };
       }
@@ -2503,7 +3195,27 @@ function createAuxWorkspaceManager() {
         rec.viewportBounds = null;
       }
       deps?.browserView?.applyBounds?.();
+      if (rec.handoff && rec.handoff.stage === "loading") {
+        maybeAdvanceHandoff(auxId);
+      }
       return { ok: true };
+    });
+
+    ipcMain.handle("aux:handoff-shell-ready", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const rec = hostWindows.get(auxId);
+      if (!rec || !rec.handoff) return { ok: true, ignored: true };
+      const reqDragId = String(payload?.dragId || "");
+      if (reqDragId && rec.handoff.dragId && reqDragId !== rec.handoff.dragId) {
+        return { ok: true, ignored: true };
+      }
+      if (payload?.reducedMotion === true) {
+        rec.handoff.reducedMotion = true;
+      }
+      rec.handoff.shellReady = true;
+      maybeAdvanceHandoff(auxId);
+      return { ok: true, stage: rec.handoff?.stage || "done" };
     });
 
     // Main-window ONLY: aux windows cannot overwrite global conversation title map.
@@ -2522,6 +3234,7 @@ function createAuxWorkspaceManager() {
       if (!cid) return { ok: false, error: "invalid_conversation_id" };
       const auxId = getAuxCallerId(event);
       if (auxId) {
+        try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-conv-switch"); } catch (_e) {}
         const snap = state.getAuxWindowSnapshot(auxId);
         const holdsConv = Boolean(snap?.conversations?.some((c) => c.conversationId === cid));
         if (!holdsConv) return { ok: false, error: "forbidden_conversation_not_in_aux" };
@@ -2588,6 +3301,7 @@ function createAuxWorkspaceManager() {
       const cid = String(payload?.conversationId || "").trim();
       if (!cid) return { ok: false, error: "invalid_conversation_id" };
       if (auxId) {
+        try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-conv-switch"); } catch (_e) {}
         const snap = state.getAuxWindowSnapshot(auxId);
         const holdsConv = Boolean(snap?.conversations?.some((c) => c.conversationId === cid));
         if (!holdsConv) return { ok: false, error: "forbidden_conversation_not_in_aux" };
@@ -2604,6 +3318,26 @@ function createAuxWorkspaceManager() {
         auxWindowId: targetAuxId,
         conversationId: cid,
         activateInMain: payload?.activateInMain !== false,
+      });
+    });
+
+    // Aux window ONLY: genuinely close a webpage tab (or all tabs of one conversation in THIS aux window),
+    // honoring beforeunload/unsaved-content protection and never touching other conversations or main window.
+    ipcMain.handle("aux:close-item", async (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      return closeItemInAux({
+        auxWindowId: auxId,
+        itemKey: payload?.itemKey,
+      });
+    });
+
+    ipcMain.handle("aux:close-conversation", async (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      return closeConversationInAux({
+        auxWindowId: auxId,
+        conversationId: payload?.conversationId,
       });
     });
 
@@ -2630,6 +3364,7 @@ function createAuxWorkspaceManager() {
       if (!targetAuxId) return { ok: false, error: "forbidden" };
       const res = state.selectInnerTabInAux(targetAuxId, payload?.itemKey);
       if (res.ok) {
+        try { deps?.browserView?.hideAuxChromeIfHosted?.(targetAuxId, "aux-tab-switch"); } catch (_e) {}
         sendAuxSnapshot(targetAuxId);
         deps?.browserView?.applyBounds?.();
         broadcastGlobalStateToMain();
@@ -2661,6 +3396,116 @@ function createAuxWorkspaceManager() {
       const res = await deps?.browserView?.operateAuxWindow?.(itemId, payload?.action, payload?.args || {});
       sendAuxSnapshot(auxId);
       return res || { ok: false, error: "unavailable" };
+    });
+
+    // Create a brand-new CoBrowser tab owned by THIS aux window's currently displayed conversation
+    // (never leaking to main window's active conversation!) and dock it directly in this aux window.
+    ipcMain.handle("aux:new-tab", async (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const snap = state.getAuxWindowSnapshot(auxId);
+      const targetConvId = String(snap?.displayedConversationId || "").trim();
+      if (!targetConvId) return { ok: false, error: "no_displayed_conversation" };
+      if (typeof deps?.browserView?.execCommand !== "function") {
+        return { ok: false, error: "unavailable" };
+      }
+      try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-new-tab"); } catch (_e) {}
+      const created = await deps.browserView.execCommand(
+        "tab.new",
+        { url: "flops://newtab", localFirst: true },
+        { origin: "user", conversationId: targetConvId },
+      );
+      if (!created || !created.ok || !created.id) {
+        return { ok: false, error: created?.error || "new_tab_failed" };
+      }
+      return browserViewBridge.dockCreatedTabInAux(auxId, created.id, targetConvId);
+    });
+
+    ipcMain.handle("aux:toggle-chrome", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const rec = hostWindows.get(auxId);
+      const snap = state.getAuxWindowSnapshot(auxId);
+      if (!rec || !snap) return { ok: false, error: "not_found" };
+      const activeItem = (snap.items || []).find((i) => i.itemKey === snap.activeItemKey) || snap.items?.[0] || null;
+      const gkey = String(snap.displayedConversationId || activeItem?.ownerConversationId || "").trim();
+      if (!gkey) return { ok: false, error: "no_displayed_conversation" };
+      if (typeof deps?.browserView?.toggleAuxChrome !== "function") {
+        return { ok: false, error: "unavailable" };
+      }
+      return deps.browserView.toggleAuxChrome({
+        auxId,
+        gkey,
+        itemId: activeItem?.itemId || "",
+        mode: payload?.mode || "menu",
+        anchorX: payload?.anchorX ?? null,
+        bounds: payload?.bounds || rec.viewportBounds || null,
+        page: payload?.page || null,
+      });
+    });
+
+    ipcMain.handle("aux:dismiss-chrome", (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-renderer-dismiss"); } catch (_e) {}
+      return { ok: true };
+    });
+
+    ipcMain.handle("aux:set-zoom", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      if (typeof deps?.browserView?.setAuxHostZoom !== "function") {
+        const rec = hostWindows.get(auxId);
+        if (!rec) return { ok: false, error: "not_found" };
+        rec.zoomFactor = normalizeZoom(payload?.zoom);
+        return { ok: true, zoom: rec.zoomFactor };
+      }
+      const zoom = deps.browserView.setAuxHostZoom(auxId, payload?.zoom);
+      return { ok: true, zoom };
+    });
+
+    ipcMain.handle("aux:get-zoom", (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const rec = hostWindows.get(auxId);
+      return { ok: true, zoom: rec && Number.isFinite(rec.zoomFactor) ? rec.zoomFactor : ZOOM_DEFAULT };
+    });
+
+    ipcMain.handle("aux:list-bookmarks", async (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      if (typeof deps?.browserView?.listBookmarks !== "function") {
+        return { ok: true, bookmarks: [] };
+      }
+      return deps.browserView.listBookmarks();
+    });
+
+    ipcMain.handle("aux:get-proxy-state", (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const snap = state.getAuxWindowSnapshot(auxId);
+      const activeItem = (snap?.items || []).find((i) => i.itemKey === snap.activeItemKey) || snap?.items?.[0] || null;
+      const stateVal = deps?.browserView?.getPublicProxyState?.(activeItem?.itemId) || null;
+      return { ok: true, state: stateVal };
+    });
+
+    ipcMain.handle("aux:open-management-tab", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      const snap = state.getAuxWindowSnapshot(auxId);
+      const activeItem = (snap?.items || []).find((i) => i.itemKey === snap.activeItemKey) || snap?.items?.[0] || null;
+      const conversationId = String(snap?.displayedConversationId || activeItem?.ownerConversationId || "").trim();
+      if (typeof deps?.browserView?.openManagementTabFromAux !== "function") {
+        return { ok: false, error: "unavailable" };
+      }
+      try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-open-management-tab"); } catch (_e) {}
+      return deps.browserView.openManagementTabFromAux({
+        conversationId,
+        kind: payload?.kind,
+        subpage: payload?.subpage || "",
+        origin: payload?.origin || "",
+        targetWindowId: activeItem?.itemId || null,
+      });
     });
 
     ipcMain.handle("aux:drag-start", (event, payload) => {
@@ -3060,7 +3905,9 @@ function createAuxWorkspaceManager() {
     clearDragTimeout();
     clearPtrDragTimeout();
     activePtrDrag = null;
+    finalizeAllActiveHandoffsImmediate("destroy-all");
     previewHandoffAuxId = "";
+    previewHandoffDragId = "";
     mainChatSurface = null;
     mainDocVisible = true;
     tabStripClientRects.clear();
@@ -3087,6 +3934,8 @@ function createAuxWorkspaceManager() {
     detachOrMoveItem,
     reclaimItemToMain,
     reclaimConversationToMain,
+    closeItemInAux,
+    closeConversationInAux,
     syncActiveConversation,
     acceptExternalDropOnAux,
     acceptReclaimDropOnMain,
@@ -3140,6 +3989,7 @@ function createAuxWorkspaceManager() {
     getGlobalSnapshot: () => state.getGlobalSnapshot(),
     getAuxWindowSnapshot: (auxId) => state.getAuxWindowSnapshot(auxId),
     getHostBrowserWindow: (auxId) => hostWindows.get(auxId)?.bw || null,
+    getHostZoom: (auxId) => hostWindows.get(auxId)?.zoomFactor ?? null,
     destroyAll,
     __state: state,
   };

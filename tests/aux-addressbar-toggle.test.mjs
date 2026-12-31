@@ -359,6 +359,7 @@ test("AuxWorkspaceWindowRoot: active tab toggles address bar, syncs viewport bou
     const calls = {
       selectInnerTab: [],
       reclaimItem: [],
+      closeItem: [],
       syncConversation: [],
       browserAction: [],
       viewportBounds: [],
@@ -483,7 +484,12 @@ test("AuxWorkspaceWindowRoot: active tab toggles address bar, syncs viewport bou
         calls.reclaimItem.push({ itemKey, activateInMain });
         return { ok: true };
       },
+      closeItem: async (itemKey) => {
+        calls.closeItem.push({ itemKey });
+        return { ok: true, closed: true };
+      },
       reclaimConversation: async () => ({ ok: true }),
+      closeConversation: async () => ({ ok: true }),
       syncConversation: async (conversationId) => {
         calls.syncConversation.push(conversationId);
         currentState = makeConvState({
@@ -573,16 +579,17 @@ test("AuxWorkspaceWindowRoot: active tab toggles address bar, syncs viewport bou
       "native viewport bounds shrink back when address bar reappears",
     );
 
-    // Reclaim button inside active tab A2 -> reclaims only, does NOT hide address bar
+    // Close button inside active tab A2 -> closes only, does NOT hide address bar
     await act(async () => {
       tabA2().querySelector(".browser-tab-close").dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 0 }));
       flushRaf();
     });
-    assert.equal(calls.reclaimItem.length, 1);
-    assert.equal(calls.reclaimItem[0].itemKey, "cobrowser:win-a2");
-    assert.ok(doc.getElementById("browser-toolbar"), "reclaim button must NOT toggle address bar");
+    assert.equal(calls.closeItem.length, 1);
+    assert.equal(calls.closeItem[0].itemKey, "cobrowser:win-a2");
+    assert.equal(calls.reclaimItem.length, 0, "tab close button closes instead of reclaiming");
+    assert.ok(doc.getElementById("browser-toolbar"), "close button must NOT toggle address bar");
 
-    // Middle-click / right-click on active tab -> does NOT toggle address bar
+    // Middle-click / right-click on active tab -> does NOT toggle address bar (right-click opens context menu with reclaim!)
     await act(async () => {
       tabA2().dispatchEvent(new win.MouseEvent("auxclick", { bubbles: true, button: 1 }));
       tabA2().dispatchEvent(new win.MouseEvent("click", { bubbles: true, button: 1 }));
@@ -590,6 +597,11 @@ test("AuxWorkspaceWindowRoot: active tab toggles address bar, syncs viewport bou
       tabA2().dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true, button: 2 }));
     });
     assert.ok(doc.getElementById("browser-toolbar"), "middle/right click must NOT toggle address bar");
+    // Dismiss right-click context menu via Escape before continuing
+    await act(async () => {
+      doc.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      flushRaf();
+    });
 
     // Drag active tab A2 onto A1 (reorder) + dragend + immediate trailing click -> does NOT toggle address bar
     await act(async () => {
