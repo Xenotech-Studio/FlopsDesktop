@@ -16,6 +16,7 @@ import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ExternalLink, FileText, Folder, Globe, MessagesSquare } from "lucide-react";
 import {
+  applyCowriterDocHandoffBeforeMount,
   clearMainReclaimHandoffs,
   consumeMainReclaimHandoff,
   extractFlowtaskHandoff,
@@ -2534,9 +2535,14 @@ function App() {
   const auxOrderSendSeqRef = useRef(0);
   const [auxPersistenceWarning, setAuxPersistenceWarning] = useState(null);
   const [auxHostedFlowtaskByProjectId, setAuxHostedFlowtaskByProjectId] = useState({});
+  const [auxReclaimedProjectFocus, setAuxReclaimedProjectFocus] = useState(null);
   const detachedFlowtaskProjectsRef = useRef({});
   const selectedProjectRef = useRef(selectedProject);
   selectedProjectRef.current = selectedProject;
+  const projectMenuItemsRef = useRef(projectMenuItems);
+  projectMenuItemsRef.current = projectMenuItems;
+  const sessionRefForAux = useRef(session);
+  sessionRefForAux.current = session;
 
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
@@ -2577,6 +2583,14 @@ function App() {
       if (snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object") {
         for (const [k, handoff] of Object.entries(snap.reclaimHandoffByKey)) {
           stashMainReclaimHandoff(k, handoff);
+          // Eagerly seed FlowDoc Yjs pool even if the owning conversation panel is currently unmounted!
+          // `cowriterDocSession` keeps entries with pending queues alive until mounted & synced.
+          if (handoff?.kind === "cowriter" && handoff.docId) {
+            const m = String(k).match(/^cowriter:([^:]+)::/);
+            if (m && m[1]) {
+              applyCowriterDocHandoffBeforeMount(handoff.docId, m[1], handoff);
+            }
+          }
         }
       }
       if (Array.isArray(snap.reclaimedItems) && snap.reclaimedItems.length > 0) {
@@ -2592,12 +2606,40 @@ function App() {
             lsSet(LS_KEYS.projectSubtab, handoff.activeSubTab);
           }
           if (snap.activateInMain !== false) {
-            const cached = detachedFlowtaskProjectsRef.current[pid];
-            if (cached) {
-              setStandaloneBrowserOpen(false);
-              setDocsOpen(false);
-              setActiveTab("chat");
-              setSelectedProject(cached);
+            const cached =
+              detachedFlowtaskProjectsRef.current[pid] ||
+              (Array.isArray(projectMenuItemsRef.current)
+                ? projectMenuItemsRef.current.find((p) => String(p?.id) === pid)
+                : null) ||
+              { id: pid, name: String(handoff?.title || it.title || pid) };
+            setStandaloneBrowserOpen(false);
+            setDocsOpen(false);
+            setActiveTab("chat");
+            setSelectedProject(cached);
+            if (handoff?.selectedTaskId) {
+              setAuxReclaimedProjectFocus({
+                requestId: `reclaim-${Date.now()}-${pid}`,
+                projectId: pid,
+                taskId: String(handoff.selectedTaskId),
+              });
+            }
+            // If reclaimed after a restart where local cache only had the minimal fallback,
+            // hydrate authoritative project metadata from /api/flowtask/projects!
+            const curSession = sessionRefForAux.current;
+            const base = String(curSession?.server_base_url || "").trim().replace(/\/$/, "");
+            if (base && (!cached.description && !cached.users)) {
+              void fetch(`${base}/api/flowtask/projects`, { headers: buildAuthHeaders() })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data) => {
+                  if (!alive || !data) return;
+                  const list = Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
+                  const full = list.find((p) => String(p?.id) === pid);
+                  if (full) {
+                    detachedFlowtaskProjectsRef.current[pid] = full;
+                    setSelectedProject((prev) => (prev && String(prev.id) === pid ? { ...prev, ...full } : prev));
+                  }
+                })
+                .catch(() => {});
             }
           }
         }
@@ -3493,6 +3535,9 @@ function App() {
       }
       try {
         clearMainReclaimHandoffs();
+        detachedFlowtaskProjectsRef.current = {};
+        setAuxHostedFlowtaskByProjectId({});
+        setAuxReclaimedProjectFocus(null);
         await coreApi.auxWorkspace?.resetForAccountChange?.("logout");
       } catch {}
       await coreApi.logout();
@@ -4706,6 +4751,8 @@ function App() {
                 const itemKey = makeAuxItemKey("coplanner", String(pid || ""), "__flowtask__");
                 if (itemKey) void coreApi?.auxWorkspace?.reclaimItem?.({ itemKey, activateInMain: true }).catch(() => {});
               }}
+              auxProjectFocusRequest={auxReclaimedProjectFocus}
+              onAuxProjectFocusConsumed={() => setAuxReclaimedProjectFocus(null)}
               projectSubTab={projectSubTab}
               setProjectSubTab={setProjectSubTab}
               projectChatOpen={projectChatOpen}

@@ -170,6 +170,8 @@ export default function ChatTab({
   auxHostedProjectWindowId = "",
   onFocusAuxProjectWindow = null,
   onReclaimAuxProject = null,
+  auxProjectFocusRequest = null,
+  onAuxProjectFocusConsumed = null,
   projectSubTab = "chat",
   setProjectSubTab,
   /** 项目工作区右侧「对话卡」开关（ProjectChatDock）；由 App 持有以便顶栏按钮直接切换 */
@@ -551,6 +553,14 @@ export default function ChatTab({
     },
     [setProjectSubTab],
   );
+
+  // Focus reclaimed standalone FlowTask selectedTaskId when returning from an aux window.
+  useEffect(() => {
+    if (!auxProjectFocusRequest?.taskId || !selectedProject) return;
+    if (auxProjectFocusRequest.projectId && String(selectedProject.id) !== String(auxProjectFocusRequest.projectId)) return;
+    void requestProjectGraphFocus(auxProjectFocusRequest.taskId, auxProjectFocusRequest.projectId);
+    onAuxProjectFocusConsumed?.();
+  }, [auxProjectFocusRequest, selectedProject, requestProjectGraphFocus, onAuxProjectFocusConsumed]);
 
   /** 任务节点右键菜单额外项：与 CoplannerPane 里那两项一字不差（同一业务语义，反向宿主）。 */
   const projectGraphNodeMenuExtras = useMemo(() => {

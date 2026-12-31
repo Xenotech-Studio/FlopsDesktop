@@ -1664,10 +1664,13 @@ function evaluatePersistedItemAuthority(
   }
 
   // Non-CoBrowser collaborative editor tabs verified against live conversation + authoritative cowriter_layout.
+  // Supports BOTH modern bucketed format (no `layout_mode`, sub-buckets `cocoder`/`cowriter`/`coplanner`)
+  // AND legacy single-slot format (`layout_mode: "cowriter" | "cocoder" | "coplanner" | "default"` with
+  // top-level `doc_ids` / `project_ids` / `open_files`).
   // Strictly distinguishes:
   //   1. Missing `cowriter_layout` key on /meta (unknown / legacy server) -> UNKNOWN_RETRYABLE (never prune!)
-  //   2. Authoritative `cowriter_layout` present (including `{}` / `null` / popped sub-bucket when all tabs
-  //      were closed or mode switched to default) -> CONFIRMED_CLOSED if item/bucket is absent (never resurrect!)
+  //   2. Authoritative `cowriter_layout` present (including `{}` / `null` / `default` / popped sub-bucket)
+  //      -> CONFIRMED_CLOSED if item/bucket is absent (never resurrect!)
   //   3. Explicitly present in layout (+ FlowTask project existence check for coplanner) -> CONFIRMED_ALIVE.
   const hasAuthoritativeLayout =
     convCheck.meta?.hasCowriterLayout === true ||
@@ -1680,6 +1683,24 @@ function evaluatePersistedItemAuthority(
     const layout = convCheck.meta?.cowriterLayout;
     if (!layout || typeof layout !== "object") {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_layout_cleared" };
+    }
+    const legacyMode = cleanStr(layout.layout_mode);
+    if (legacyMode) {
+      if (legacyMode !== "cocoder") {
+        return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_legacy_mode_closed" };
+      }
+      if (Array.isArray(layout.project_ids) && layout.project_ids.length === 0) {
+        return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_roots_removed_in_layout" };
+      }
+      const openFiles = Array.isArray(layout.open_files) ? layout.open_files : [];
+      if (!openFiles.includes(item.itemId)) {
+        return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cocoder_file_closed_in_layout" };
+      }
+      return {
+        verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+        reason: "cocoder_file_alive",
+        resolvedItem: { ...item },
+      };
     }
     const cc = layout.cocoder && typeof layout.cocoder === "object" ? layout.cocoder : null;
     if (!cc) {
@@ -1704,9 +1725,12 @@ function evaluatePersistedItemAuthority(
       return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "cowriter_layout_missing_from_meta" };
     }
     const layout = convCheck.meta?.cowriterLayout;
-    const docIds = layout && typeof layout === "object" && Array.isArray(layout.cowriter?.doc_ids)
-      ? layout.cowriter.doc_ids
-      : [];
+    const legacyMode = layout && typeof layout === "object" ? cleanStr(layout.layout_mode) : "";
+    const docIds = legacyMode
+      ? (legacyMode === "cowriter" && Array.isArray(layout.doc_ids) ? layout.doc_ids : [])
+      : (layout && typeof layout === "object" && Array.isArray(layout.cowriter?.doc_ids)
+          ? layout.cowriter.doc_ids
+          : []);
     if (!docIds.includes(item.itemId)) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "cowriter_doc_closed_in_layout" };
     }
@@ -1722,9 +1746,14 @@ function evaluatePersistedItemAuthority(
       return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "cowriter_layout_missing_from_meta" };
     }
     const layout = convCheck.meta?.cowriterLayout;
-    const projectIds = layout && typeof layout === "object" && Array.isArray(layout.coplanner?.project_ids)
-      ? layout.coplanner.project_ids.map((x) => cleanStr(x))
-      : [];
+    const legacyMode = layout && typeof layout === "object" ? cleanStr(layout.layout_mode) : "";
+    const projectIds = legacyMode
+      ? (legacyMode === "coplanner" && Array.isArray(layout.project_ids)
+          ? layout.project_ids.map((x) => cleanStr(x))
+          : [])
+      : (layout && typeof layout === "object" && Array.isArray(layout.coplanner?.project_ids)
+          ? layout.coplanner.project_ids.map((x) => cleanStr(x))
+          : []);
     if (!projectIds.includes(cleanStr(item.itemId))) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "coplanner_project_closed_in_layout" };
     }

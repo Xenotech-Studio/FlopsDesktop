@@ -10,15 +10,29 @@
  */
 
 import { EditorView } from "@codemirror/view";
+import { base64ToBytes, wrapKConvForWire } from "../flops-chat-ui/crypto/index.js";
 import {
   exportDocSessionUpdate,
   inspectDocSessionSyncState,
   seedDocSessionUpdate,
 } from "../flowdoc/cowriterDocSession.js";
 
-const MAIN_HANDOFF_TTL_MS = 60000;
-const pendingMainReclaimHandoffs = new Map(); // itemKey -> { handoff, storedAt }
+const MAIN_HANDOFF_CLEAN_TTL_MS = 5 * 60 * 1000;
+const pendingMainReclaimHandoffs = new Map(); // itemKey -> { handoff, storedAt, persistent }
 const mainReclaimListeners = new Set();
+
+function isDirtyOrUnsyncedHandoff(handoff) {
+  if (!handoff || typeof handoff !== "object") return false;
+  if (handoff.kind === "cocoder" && handoff.dirty && typeof handoff.content === "string") return true;
+  if (
+    handoff.kind === "cowriter" &&
+    ((Array.isArray(handoff.pendingQueueBase64) && handoff.pendingQueueBase64.length > 0) ||
+      Number(handoff.pendingQueueCount || 0) > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 // Pure in-memory clean content digest & sticky dirty tracking per CoCoder fileKey.
 // Never written to disk; cleared on logout.
@@ -74,7 +88,11 @@ export function makeAuxItemKey(kind, itemId, ownerConversationId = "") {
 export function stashMainReclaimHandoff(itemKey, handoff) {
   const key = String(itemKey || "").trim();
   if (!key || !handoff || typeof handoff !== "object") return;
-  pendingMainReclaimHandoffs.set(key, { handoff, storedAt: Date.now() });
+  pendingMainReclaimHandoffs.set(key, {
+    handoff,
+    storedAt: Date.now(),
+    persistent: isDirtyOrUnsyncedHandoff(handoff),
+  });
   for (const fn of mainReclaimListeners) {
     try { fn(key, handoff); } catch (_e) {}
   }
@@ -84,7 +102,8 @@ export function peekMainReclaimHandoff(itemKey) {
   const key = String(itemKey || "").trim();
   const entry = pendingMainReclaimHandoffs.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.storedAt > MAIN_HANDOFF_TTL_MS) {
+  // Never expire unsaved CoCoder drafts or unsynced FlowDoc queues while logged in!
+  if (!entry.persistent && Date.now() - entry.storedAt > MAIN_HANDOFF_CLEAN_TTL_MS) {
     pendingMainReclaimHandoffs.delete(key);
     return null;
   }
@@ -104,10 +123,67 @@ export function subscribeMainReclaimHandoff(cb) {
   return () => mainReclaimListeners.delete(cb);
 }
 
+// Module-level transport pubkey cache for FlowDoc K_conv RSA-OAEP wrapping (cleared on logout/account switch).
+let auxTransportPubkeyCache = { base: "", pem: "" };
+
+export function clearAuxTransportPubkeyCache() {
+  auxTransportPubkeyCache = { base: "", pem: "" };
+}
+
+/**
+ * Shared production K_conv wire-wrapping helper matching main window's exact crypto contract:
+ *  - calls `getConversationKConv({ conversation_id: convId })` (strict snake_case parameter)
+ *  - verifies `k_conv_b64` string and conversation_id match
+ *  - fetches `${serverBaseUrl}/api/transport/pubkey` and wraps raw key bytes via RSA-OAEP `wrapKConvForWire`
+ *  - zeroes raw key bytes in `finally`
+ *  - returns `null` on ANY failure (NEVER returns raw `k_conv_b64` or error response objects!).
+ */
+export function createAuxKConvWireGetter({
+  conversationId,
+  serverBaseUrl,
+  getConversationKConv,
+  getAuthHeaders,
+  fetchFn = typeof fetch === "function" ? fetch : null,
+} = {}) {
+  const convId = String(conversationId || "").trim();
+  const base = String(serverBaseUrl || "").trim().replace(/\/+$/, "");
+  return async () => {
+    if (!convId || !base || typeof getConversationKConv !== "function" || typeof fetchFn !== "function") {
+      return null;
+    }
+    let keyBytes = null;
+    try {
+      const kconvRes = await getConversationKConv({ conversation_id: convId });
+      const b64 = typeof kconvRes?.k_conv_b64 === "string" ? kconvRes.k_conv_b64.trim() : "";
+      if (!b64 || (kconvRes?.conversation_id && String(kconvRes.conversation_id) !== convId)) {
+        return null;
+      }
+      let pem = auxTransportPubkeyCache.base === base ? auxTransportPubkeyCache.pem : "";
+      if (!pem) {
+        const headers = typeof getAuthHeaders === "function" ? getAuthHeaders() : {};
+        const res = await fetchFn(`${base}/api/transport/pubkey`, { headers, cache: "no-store" });
+        if (!res || !res.ok) return null;
+        const data = await res.json();
+        pem = String(data?.pubkey_pem || "").trim();
+        if (!pem) return null;
+        auxTransportPubkeyCache = { base, pem };
+      }
+      keyBytes = base64ToBytes(b64);
+      if (!keyBytes || keyBytes.length === 0) return null;
+      return wrapKConvForWire(keyBytes, pem);
+    } catch (_e) {
+      return null;
+    } finally {
+      try { keyBytes?.fill(0); } catch (_e) {}
+    }
+  };
+}
+
 export function clearMainReclaimHandoffs() {
   pendingMainReclaimHandoffs.clear();
   cocoderCleanBaselineDigests.clear();
   cocoderStickyDirtyKeys.clear();
+  clearAuxTransportPubkeyCache();
 }
 
 /* ───────────────────────── CoCoder DOM / CM6 Handoff ───────────────────────── */
@@ -222,9 +298,10 @@ export function inspectCocoderDomState(
   const dirtyIndi = Boolean(scope.querySelector(".cocoder-save-indi--dirty"));
   const savingIndi = Boolean(scope.querySelector(".cocoder-save-indi--saving"));
   const errorIndi = Boolean(scope.querySelector(".cocoder-save-indi--error"));
-  const extChanged = Boolean(scope.querySelector(".cocoder-ext-banner"));
-  const loadError = Boolean(scope.querySelector(".cocoder-view-error"));
-  const domOffline = Boolean(offline || scope.classList.contains("cocoder-view--offline"));
+  const extChanged = Boolean(scope.querySelector(".cocoder-ext-banner, .cocoder-view-extbanner"));
+  const loadError = Boolean(scope.querySelector(".cocoder-view-hint--error, .cocoder-view-error"));
+  const loadOffline = Boolean(scope.querySelector(".cocoder-view-hint--offline"));
+  const domOffline = Boolean(offline || loadOffline || scope.classList.contains("cocoder-view--offline"));
   const fk = cocoderFileKeyOf(file);
   let dirty = dirtyIndi || savingIndi || errorIndi;
   if (dirty && fk) {
@@ -272,6 +349,7 @@ export function inspectCocoderDomState(
     saveStatus,
     extChanged,
     loadError,
+    loadOffline,
     safeMode: Boolean(safeMode),
     offline: domOffline,
     offlineDirty: Boolean(domOffline && dirty),
@@ -407,13 +485,17 @@ export function applyCocoderDomHandoff(
   const tryApply = () => {
     if (cancelled) return;
     const scope = findCocoderViewScopeForFile(containerEl, targetFile);
-    if (scope && scope.querySelector(".cocoder-view-error")) {
-      if (handoff.dirty && typeof handoff.content === "string") {
-        onTimeoutOrError?.({ reason: "load_error", handoff });
-      } else {
-        onApplied?.({ ok: false, status: "load_error" });
+    if (scope) {
+      const hasLoadErr = Boolean(scope.querySelector(".cocoder-view-hint--error, .cocoder-view-error"));
+      const hasLoadOffline = Boolean(scope.querySelector(".cocoder-view-hint--offline"));
+      if (hasLoadErr || hasLoadOffline) {
+        if (handoff.dirty && typeof handoff.content === "string") {
+          onTimeoutOrError?.({ reason: hasLoadOffline ? "load_offline" : "load_error", handoff });
+        } else {
+          onApplied?.({ ok: false, status: hasLoadOffline ? "load_offline" : "load_error" });
+        }
+        return;
       }
-      return;
     }
     const found = scope ? findCocoderEditorViewInScope(scope) : null;
     if (!found?.view) {
@@ -496,7 +578,14 @@ export function applyCocoderDomHandoff(
 
 export async function checkCocoderCloseSafety(
   containerEl,
-  { safeMode = false, offline = false, file = null, deviceName = "", hasUnappliedDraft = false } = {},
+  {
+    safeMode = false,
+    offline = false,
+    file = null,
+    deviceName = "",
+    hasUnappliedDraft = false,
+    hasPendingDirtyHandoff = false,
+  } = {},
 ) {
   if (hasUnappliedDraft) {
     return {
@@ -504,6 +593,14 @@ export async function checkCocoderCloseSafety(
       blocked: true,
       reason: "unapplied_draft_conflict",
       userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先在冲突横幅中处理后再关闭。",
+    };
+  }
+  if (hasPendingDirtyHandoff) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "pending_dirty_handoff",
+      userMessage: "该文件仍有尚未落地到编辑器的跨窗未保存草稿，已阻止关闭以防丢失内容。",
     };
   }
   const st = inspectCocoderDomState(containerEl, { safeMode, offline, file, deviceName });

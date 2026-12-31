@@ -862,7 +862,13 @@ test("P0-3: CoCoder background keep-alive dirty tab isolation, baseline digest c
         <div class="cocoder-view-header">
           <div class="cocoder-view-breadcrumb" title="/repo/err.js"></div>
         </div>
-        <div class="cocoder-view-error">Load failed</div>
+        <div class="cocoder-view-hint cocoder-view-hint--error">读取失败：文件通道 HTTP 500</div>
+      </div>
+      <div class="cocoder-view cocoder-view--hidden">
+        <div class="cocoder-view-header">
+          <div class="cocoder-view-breadcrumb" title="/repo/offline.js"></div>
+        </div>
+        <div class="cocoder-view-hint cocoder-view-hint--offline">执行端已离线，暂时无法读取</div>
       </div>
     </div>
   </body></html>`);
@@ -872,6 +878,7 @@ test("P0-3: CoCoder background keep-alive dirty tab isolation, baseline digest c
     inspectCocoderDomState,
     extractCocoderDomHandoff,
     applyCocoderDomHandoff,
+    checkCocoderCloseSafety,
     computeTextDigest,
   } = await import("../src/lib/auxWorkspaceHandoff.js");
 
@@ -890,7 +897,7 @@ test("P0-3: CoCoder background keep-alive dirty tab isolation, baseline digest c
   assert.equal(blockedBg.blocked, true);
   assert.equal(blockedBg.reason, "cocoder_dirty_editor_unavailable");
 
-  // 3. Load error on target view invokes onTimeoutOrError instead of silently dropping unsaved draft!
+  // 3. Real `.cocoder-view-hint--error` (HTTP 500) & `.cocoder-view-hint--offline` invoke onTimeoutOrError immediately!
   const errResult = await new Promise((resolve) => {
     applyCocoderDomHandoff(
       pane,
@@ -912,4 +919,194 @@ test("P0-3: CoCoder background keep-alive dirty tab isolation, baseline digest c
   });
   assert.equal(errResult.reason, "load_error");
   assert.equal(errResult.handoff.content, "unsaved important draft");
+
+  const offResult = await new Promise((resolve) => {
+    applyCocoderDomHandoff(
+      pane,
+      {
+        kind: "cocoder",
+        deviceId: "dev-1",
+        path: "/repo/offline.js",
+        dirty: true,
+        baseContentKnown: true,
+        baseContentHash: computeTextDigest("orig"),
+        content: "unsaved offline draft",
+      },
+      {
+        maxWaitMs: 300,
+        onTimeoutOrError: (info) => resolve(info),
+        onApplied: (info) => resolve({ wrong: info }),
+      },
+    );
+  });
+  assert.equal(offResult.reason, "load_offline");
+  assert.equal(offResult.handoff.content, "unsaved offline draft");
+
+  // 4. Pending dirty handoff (still loading / pre-consume) MUST block close immediately!
+  const pendingBlock = await checkCocoderCloseSafety(pane, {
+    file: { deviceId: "dev-1", path: "/repo/active.js" },
+    hasPendingDirtyHandoff: true,
+  });
+  assert.equal(pendingBlock.ok, false);
+  assert.equal(pendingBlock.blocked, true);
+  assert.equal(pendingBlock.reason, "pending_dirty_handoff");
+});
+
+test("EXP0 + P1-8: Restore authority supports legacy single-slot cowriter_layout AND still prunes closed items", () => {
+  const legacyCowriterAlive = evaluatePersistedItemAuthority(
+    { kind: "cowriter", storageKind: STORAGE_KINDS.COWRITER_DOC, ownerConversationId: "conv-leg", itemId: "doc-leg-1" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { layout_mode: "cowriter", doc_ids: ["doc-leg-1"] } } } },
+  );
+  assert.equal(legacyCowriterAlive.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
+
+  const legacyCowriterClosed = evaluatePersistedItemAuthority(
+    { kind: "cowriter", storageKind: STORAGE_KINDS.COWRITER_DOC, ownerConversationId: "conv-leg", itemId: "doc-leg-closed" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { layout_mode: "cowriter", doc_ids: ["doc-leg-1"] } } } },
+  );
+  assert.equal(legacyCowriterClosed.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+
+  const legacyCocoderAlive = evaluatePersistedItemAuthority(
+    { kind: "cocoder", storageKind: STORAGE_KINDS.COCODER_FILE, ownerConversationId: "conv-leg", itemId: "dev-1:/repo/a.js" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { layout_mode: "cocoder", project_ids: ["dev-1:/repo"], open_files: ["dev-1:/repo/a.js"] } } } },
+  );
+  assert.equal(legacyCocoderAlive.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
+
+  const legacyDefaultClosed = evaluatePersistedItemAuthority(
+    { kind: "cowriter", storageKind: STORAGE_KINDS.COWRITER_DOC, ownerConversationId: "conv-leg", itemId: "doc-leg-1" },
+    { deviceId: "dev-1", convCheck: { meta: { status: "alive", hasCowriterLayout: true, cowriterLayout: { layout_mode: "default" } } } },
+  );
+  assert.equal(legacyDefaultClosed.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+});
+
+test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logout, and per-device offlineDevicePatch merges across conversations", async () => {
+  const {
+    stashMainReclaimHandoff,
+    peekMainReclaimHandoff,
+    clearMainReclaimHandoffs,
+  } = await import("../src/lib/auxWorkspaceHandoff.js");
+
+  clearMainReclaimHandoffs();
+  stashMainReclaimHandoff("cocoder:conv-bg::dev-1:/a.js", {
+    kind: "cocoder",
+    dirty: true,
+    content: "long-lived background unsaved buffer",
+  });
+  assert.equal(peekMainReclaimHandoff("cocoder:conv-bg::dev-1:/a.js")?.content, "long-lived background unsaved buffer");
+  clearMainReclaimHandoffs();
+  assert.equal(peekMainReclaimHandoff("cocoder:conv-bg::dev-1:/a.js"), null);
+
+  // Per-device offline patch merge in auxWorkspaceManager: conv B reporting dev-2 online MUST NOT wipe dev-1 offline!
+  const { mgr, ipcHandlers, mainEv, auxWins, auxEvFor } = makeMockHarness();
+  try {
+    const d1 = mgr.detachOrMoveItem({
+      kind: "cocoder",
+      itemId: "dev-1:/repo/a.js",
+      ownerConversationId: "conv-A",
+      title: "a.js",
+      meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/a.js" },
+    });
+    assert.equal(d1.ok, true);
+    const auxEv = auxEvFor(auxWins[0]);
+    ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: {
+        server_base_url: "https://flops.example.test",
+        access_token: "tok-1",
+        user_id: "u-1",
+        device_id: "dev-local",
+        deviceOfflinePatch: { "dev-1": true },
+      },
+    });
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { deviceOfflinePatch: { "dev-2": false } },
+    });
+    const ctx = ipcHandlers.get("aux:get-session-context")(auxEv);
+    assert.deepEqual(ctx.session.offlineDeviceIds, ["dev-1"], "conv B reporting dev-2 online must NOT clear dev-1 offline");
+  } finally {
+    mgr.destroyAll();
+  }
+});
+
+test("EXP3 + P0-2: Production createAuxKConvWireGetter enforces { conversation_id }, wraps via RSA-OAEP, and returns null on error/mismatch/pubkey-500", async () => {
+  const crypto = require("node:crypto");
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const { createAuxKConvWireGetter, clearAuxTransportPubkeyCache } = await import("../src/lib/auxWorkspaceHandoff.js");
+  clearAuxTransportPubkeyCache();
+
+  const rawKey = crypto.randomBytes(32);
+  const rawB64 = rawKey.toString("base64");
+  const receivedPayloads = [];
+  let pubkeyStatus = 200;
+
+  const getter = createAuxKConvWireGetter({
+    conversationId: "conv-A",
+    serverBaseUrl: "https://flops.example.test",
+    getConversationKConv: async (payload) => {
+      receivedPayloads.push(payload);
+      if (!payload || payload.conversation_id !== "conv-A") {
+        return { ok: false, status: 400, error: "conversation_id is required" };
+      }
+      return { ok: true, conversation_id: "conv-A", k_conv_b64: rawB64 };
+    },
+    getAuthHeaders: () => ({ Authorization: "Bearer tok-1" }),
+    fetchFn: async (url) => {
+      assert.equal(url, "https://flops.example.test/api/transport/pubkey");
+      return {
+        ok: pubkeyStatus === 200,
+        status: pubkeyStatus,
+        json: async () => (pubkeyStatus === 200 ? { pubkey_pem: publicKey } : { detail: "err" }),
+      };
+    },
+  });
+
+  // 1. Valid path: passes `{ conversation_id: "conv-A" }`, returns RSA-OAEP ciphertext (NOT plaintext!)
+  const wrapped = await getter();
+  assert.deepEqual(receivedPayloads[0], { conversation_id: "conv-A" });
+  assert.equal(typeof wrapped, "string");
+  assert.notEqual(wrapped, rawB64, "wire header must NEVER be plaintext k_conv_b64");
+  const decrypted = crypto.privateDecrypt(
+    { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+    Buffer.from(wrapped, "base64"),
+  );
+  assert.equal(Buffer.compare(decrypted, rawKey), 0, "decrypted wire key must match exact 32-byte K_conv");
+
+  // 2. Error response object from core -> MUST return null (NEVER return raw error object or "[object Object]")
+  const errGetter = createAuxKConvWireGetter({
+    conversationId: "conv-A",
+    serverBaseUrl: "https://flops.example.test",
+    getConversationKConv: async () => ({ ok: false, status: 400, error: "conversation_id is required" }),
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ pubkey_pem: publicKey }) }),
+  });
+  assert.equal(await errGetter(), null);
+
+  // 3. Mismatched conversation_id -> MUST return null
+  const mismatchGetter = createAuxKConvWireGetter({
+    conversationId: "conv-A",
+    serverBaseUrl: "https://flops.example.test",
+    getConversationKConv: async () => ({ ok: true, conversation_id: "conv-OTHER", k_conv_b64: rawB64 }),
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ pubkey_pem: publicKey }) }),
+  });
+  assert.equal(await mismatchGetter(), null);
+
+  // 4. Pubkey endpoint HTTP 500 -> MUST return null (NEVER fall back to raw k_conv_b64!)
+  clearAuxTransportPubkeyCache();
+  pubkeyStatus = 500;
+  assert.equal(await getter(), null);
+  clearAuxTransportPubkeyCache();
+});
+
+test("P0-3: ChatConversationPanel CoCoder context menu handler NEVER calls preventDefault/stopPropagation and preserves native CocoderPane menu", () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), "src/components/ChatConversationPanel.jsx"), "utf8");
+  const start = src.indexOf("const handleCocoderWrapperContextMenu = useCallback(");
+  assert.ok(start > 0, "handleCocoderWrapperContextMenu must exist");
+  const body = src.slice(start, start + 1200);
+  assert.ok(!body.includes("e.preventDefault()"), "must NEVER preventDefault on CoCoder tab context menu");
+  assert.ok(!body.includes("e.stopPropagation()"), "must NEVER stopPropagation on CoCoder tab context menu");
+  assert.ok(body.includes(".cocoder-tab-ctx-dropdown[role='menu']"), "must attach portal to native CocoderPane menu");
+  assert.ok(body.includes('file.kind !== "file"'), "must not alter context menu for git/lens/performance tabs");
 });

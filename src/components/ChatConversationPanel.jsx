@@ -23,6 +23,7 @@ import { filterMainVisibleItemsByKind } from "./auxTabDisplayFilter.mjs";
 import {
   applyCocoderDomHandoff,
   applyCowriterDocHandoffBeforeMount,
+  checkCocoderCloseSafety,
   consumeMainReclaimHandoff,
   extractCocoderDomHandoff,
   extractCowriterDocHandoff,
@@ -31,7 +32,7 @@ import {
   snapshotCleanCocoderBaselinesInContainer,
   stashMainReclaimHandoff,
 } from "../lib/auxWorkspaceHandoff.js";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
   MANUAL_COMPACTION_UNKNOWN_MESSAGE,
@@ -12470,18 +12471,30 @@ function ChatConversationPanel({
       if (cid && Array.isArray(snap.openedSubdocs) && snap.openedSubdocs.length > 0) {
         const subMine = snap.openedSubdocs.filter((sd) => sd && String(sd.ownerConversationId) === cid && sd.docId);
         if (subMine.length > 0) {
-          setCowriterOpenDocIds((prev) => {
-            const next = [...prev];
-            let changed = false;
-            for (const sd of subMine) {
-              const id = String(sd.docId);
-              if (!next.includes(id)) {
-                next.push(id);
-                changed = true;
-              }
+          const prevIds = Array.isArray(cowriterOpenDocIdsRef.current) ? cowriterOpenDocIdsRef.current : [];
+          const next = [...prevIds];
+          let changed = false;
+          for (const sd of subMine) {
+            const id = String(sd.docId);
+            if (!next.includes(id)) {
+              next.push(id);
+              changed = true;
             }
-            return changed ? next : prev;
-          });
+          }
+          if (changed) {
+            setCowriterOpenDocIds(next);
+            // Persist opened subdocuments to server cowriter_layout so restart restore retains them!
+            const serverIds = next.filter((id) => !String(id).startsWith("draft:") && !String(id).startsWith("cowriter-create-draft:"));
+            const activeSub = String(subMine[subMine.length - 1].docId || "");
+            if (serverIds.length > 0) {
+              void patchLayoutTracked({
+                conversation_id: cid,
+                layout_mode: "cowriter",
+                doc_ids: serverIds,
+                active_doc_id: serverIds.includes(activeSub) ? activeSub : serverIds[serverIds.length - 1],
+              });
+            }
+          }
         }
       }
       if (cid && Array.isArray(snap.closedAuxItems) && snap.closedAuxItems.length > 0) {
@@ -12597,19 +12610,46 @@ function ChatConversationPanel({
     }
   }, [cowriterAllHostedInAux, coplannerAllHostedInAux, cocoderAllHostedInAux, pickFallbackLayoutMode]);
 
-  // Sync executor offline device IDs to main process so auxiliary CoCoder windows receive
-  // exact live offline state (read-only lock & offline-dirty close/migration protection).
+  // Sync per-device offline status to main process ONLY after cocoderDevices has loaded
+  // (prevents an unloaded conversation from overwriting another conversation's offline device set!).
   const lastOfflineSyncSigRef = useRef("");
   useEffect(() => {
-    if (!isActive || !coreApi?.auxWorkspace?.setConversationTitles) return;
-    const ids = Array.from(cocoderOfflineDeviceIds || []).map((x) => String(x || "").trim()).filter(Boolean).sort();
-    const sig = ids.join("\0");
+    if (!cocoderDevicesLoaded || !coreApi?.auxWorkspace?.setConversationTitles) return;
+    const deviceIds = new Set();
+    for (const d of cocoderDevices || []) {
+      const id = String(d?.device_id || d?.id || "").trim();
+      if (id) deviceIds.add(id);
+    }
+    for (const id of cocoderOfflineDeviceIds || []) {
+      const clean = String(id || "").trim();
+      if (clean) deviceIds.add(clean);
+    }
+    if (deviceIds.size === 0) return;
+    const deviceOfflinePatch = {};
+    const sorted = Array.from(deviceIds).sort();
+    for (const id of sorted) {
+      deviceOfflinePatch[id] = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(id));
+    }
+    const sig = sorted.map((id) => `${id}:${deviceOfflinePatch[id] ? 1 : 0}`).join("\0");
     if (sig === lastOfflineSyncSigRef.current) return;
     lastOfflineSyncSigRef.current = sig;
     void coreApi.auxWorkspace
-      .setConversationTitles({ __sessionMeta__: { offlineDeviceIds: ids } })
+      .setConversationTitles({ __sessionMeta__: { deviceOfflinePatch } })
       .catch(() => {});
-  }, [isActive, coreApi, cocoderOfflineDeviceIds]);
+  }, [cocoderDevicesLoaded, cocoderDevices, coreApi, cocoderOfflineDeviceIds]);
+
+  // Consume any stashed FlowDoc reclaim handoffs that arrived while this conversation panel was
+  // unmounted or in background (never expires dirty/unsynced queues!).
+  useEffect(() => {
+    if (!panelId || visibleCowriterOpenDocIds.length === 0) return;
+    for (const docId of visibleCowriterOpenDocIds) {
+      const key = makeAuxItemKey("cowriter", docId, panelId);
+      const handoff = consumeMainReclaimHandoff(key);
+      if (handoff && handoff.kind === "cowriter") {
+        applyCowriterDocHandoffBeforeMount(docId, panelId, handoff);
+      }
+    }
+  }, [panelId, visibleCowriterOpenDocIds]);
 
   // Eagerly record clean CoCoder baselines for all mounted file views (active + background keep-alive)
   // so cross-window handoff can reliably detect concurrent remote modifications!
@@ -12820,7 +12860,7 @@ function ChatConversationPanel({
       }
       const isOffline = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
       // Inspect the REAL mounted keep-alive `.cocoder-view` for BOTH active AND background tabs!
-      const extracted = extractCocoderDomHandoff(cocoderPaneShellRef.current, {
+      let extracted = extractCocoderDomHandoff(cocoderPaneShellRef.current, {
         safeMode: cocoderSafeMode,
         offline: isOffline,
         file,
@@ -12829,6 +12869,31 @@ function ChatConversationPanel({
       if (!extracted.ok) {
         showAuxCollabNotice(extracted.userMessage || "当前代码文件状态暂不支持跨窗迁移");
         return;
+      }
+      // Prevent safeMode=false unmount double-write race: CocoderFileView auto-flushes on unmount
+      // when `!safeMode && dirty`, which would race with aux window's initial read. Wait briefly for
+      // save confirmation first; if still dirty, block safely instead of racing!
+      if (extracted.dirty && !cocoderSafeMode) {
+        const flushCheck = await checkCocoderCloseSafety(cocoderPaneShellRef.current, {
+          safeMode: false,
+          offline: isOffline,
+          file,
+          deviceName: cocoderDeviceLabels[file.deviceId] || "",
+        });
+        if (!flushCheck.ok) {
+          showAuxCollabNotice("文件正待自动保存，请等待保存完成或开启保护模式后再移出，以避免双窗并发写盘冲突。");
+          return;
+        }
+        extracted = extractCocoderDomHandoff(cocoderPaneShellRef.current, {
+          safeMode: cocoderSafeMode,
+          offline: isOffline,
+          file,
+          deviceName: cocoderDeviceLabels[file.deviceId] || "",
+        });
+        if (!extracted.ok) {
+          showAuxCollabNotice(extracted.userMessage || "当前代码文件状态暂不支持跨窗迁移");
+          return;
+        }
       }
       const res = await auxApi.detachItem({
         kind: "cocoder",
@@ -12866,35 +12931,48 @@ function ChatConversationPanel({
     ],
   );
 
+  // Preserve 100% of CocoderPane's native right-click context menu (关闭/关闭其他/复制路径/定位等)
+  // for ALL tabs! Never call preventDefault/stopPropagation; for ordinary file tabs ONLY,
+  // portal native-styled detach items directly into CocoderPane's mounted `.cocoder-tab-ctx-dropdown`.
   const handleCocoderWrapperContextMenu = useCallback(
     (e) => {
       if (!coreApi?.auxWorkspace?.detachItem) return;
       const tabEl = e.target?.closest?.("[data-cocoder-tab]");
-      if (!tabEl) return;
+      if (!tabEl) {
+        setCocoderTabAuxMenu(null);
+        return;
+      }
       const fileKey = String(tabEl.getAttribute("data-cocoder-tab") || "").trim();
       if (!fileKey) return;
       const file = cocoderOpenFiles.find((f) => f.key === fileKey);
-      e.preventDefault();
-      e.stopPropagation();
-      setCocoderTabAuxMenu({
-        x: Math.max(8, Math.min(e.clientX, (typeof window !== "undefined" ? window.innerWidth : 1200) - 220)),
-        y: Math.max(8, Math.min(e.clientY, (typeof window !== "undefined" ? window.innerHeight : 800) - 180)),
-        fileKey,
-        file: file || null,
+      // Do NOT alter context menu for non-file tabs (git / lens / performance).
+      if (!file || file.kind !== "file") {
+        setCocoderTabAuxMenu(null);
+        return;
+      }
+      // Let CocoderPane's native onContextMenu run first, then attach portal onto its live menu container.
+      requestAnimationFrame(() => {
+        const menuEl = document.querySelector(".cocoder-tab-ctx-dropdown[role='menu']");
+        if (menuEl && document.body.contains(menuEl)) {
+          setCocoderTabAuxMenu({ fileKey, file, hostEl: menuEl });
+        } else {
+          setCocoderTabAuxMenu(null);
+        }
       });
     },
     [coreApi, cocoderOpenFiles],
   );
 
   useEffect(() => {
-    if (!cocoderTabAuxMenu) return undefined;
-    const close = () => setCocoderTabAuxMenu(null);
-    const onKey = (ev) => { if (ev.key === "Escape") close(); };
-    window.addEventListener("pointerdown", close);
-    window.addEventListener("keydown", onKey);
+    const hostEl = cocoderTabAuxMenu?.hostEl;
+    if (!hostEl) return undefined;
+    const clearIfDetached = () => {
+      if (!document.body.contains(hostEl)) setCocoderTabAuxMenu(null);
+    };
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(clearIfDetached) : null;
+    mo?.observe(document.body, { childList: true });
     return () => {
-      window.removeEventListener("pointerdown", close);
-      window.removeEventListener("keydown", onKey);
+      mo?.disconnect();
     };
   }, [cocoderTabAuxMenu]);
 
@@ -12911,7 +12989,7 @@ function ChatConversationPanel({
       const isOrdinaryFile = Boolean(file && file.kind === "file");
       const isOffline = Boolean(isOrdinaryFile && cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
       // Inspect the REAL mounted keep-alive `.cocoder-view` for BOTH active AND background tabs!
-      const extracted = !isOrdinaryFile
+      let extracted = !isOrdinaryFile
         ? { ok: false, userMessage: "CoCoder 终端/Git/磁盘透镜/性能监控标签暂不支持跨窗迁移，已阻止拖出。" }
         : extractCocoderDomHandoff(cocoderPaneShellRef.current, {
             safeMode: cocoderSafeMode,
@@ -12919,6 +12997,22 @@ function ChatConversationPanel({
             file,
             deviceName: cocoderDeviceLabels[file.deviceId] || "",
           });
+      // Prevent safeMode=false unmount double-write race during synchronous dragStart:
+      // trigger save and ask user to drag once auto-save finishes (~1s) or enable safeMode!
+      if (extracted.ok && extracted.dirty && !cocoderSafeMode) {
+        void checkCocoderCloseSafety(cocoderPaneShellRef.current, {
+          safeMode: false,
+          offline: isOffline,
+          file,
+          deviceName: cocoderDeviceLabels[file.deviceId] || "",
+        }).catch(() => {});
+        extracted = {
+          ok: false,
+          blocked: true,
+          reason: "cocoder_autosave_pending",
+          userMessage: "文件有尚未落盘的自动保存改动，请等待约 1 秒保存完成或开启保护模式后再拖出，以避免双窗并发写盘冲突。",
+        };
+      }
       const promise = auxApi
         .dragStart({
           kind: "cocoder",
@@ -15127,42 +15221,43 @@ function ChatConversationPanel({
               {auxCollabNotice}
             </div>
           ) : null}
-          {cocoderTabAuxMenu ? (
-            <div
-              className="cowriter-doc-tab-menu"
-              role="menu"
-              style={{ position: "fixed", left: `${cocoderTabAuxMenu.x}px`, top: `${cocoderTabAuxMenu.y}px`, zIndex: 9999 }}
-              onPointerDown={(ev) => ev.stopPropagation()}
-            >
-              <button
-                type="button"
-                role="menuitem"
-                className="cowriter-doc-tab-menu-item"
-                onClick={() => {
-                  const fk = cocoderTabAuxMenu.fileKey;
-                  setCocoderTabAuxMenu(null);
-                  void detachCocoderFileToAux(fk);
-                }}
-              >
-                移到新辅助窗口
-              </button>
-              {(auxWindowList || []).map((win, idx) => (
-                <button
-                  key={win.auxWindowId}
-                  type="button"
-                  role="menuitem"
-                  className="cowriter-doc-tab-menu-item"
-                  onClick={() => {
-                    const fk = cocoderTabAuxMenu.fileKey;
-                    setCocoderTabAuxMenu(null);
-                    void detachCocoderFileToAux(fk, { targetAuxWindowId: win.auxWindowId });
-                  }}
-                >
-                  移到辅助窗口 #{idx + 1}
-                </button>
-              ))}
-            </div>
-          ) : null}
+          {cocoderTabAuxMenu?.hostEl && document.body.contains(cocoderTabAuxMenu.hostEl)
+            ? createPortal(
+                <>
+                  <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={() => {
+                      const fk = cocoderTabAuxMenu.fileKey;
+                      setCocoderTabAuxMenu(null);
+                      try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (_e) {}
+                      void detachCocoderFileToAux(fk);
+                    }}
+                  >
+                    <ArrowUpRight size={12} className="cocoder-tab-ctx-dropdown__icon" aria-hidden /> 移到新辅助窗口
+                  </button>
+                  {(auxWindowList || []).map((win, idx) => (
+                    <button
+                      key={win.auxWindowId}
+                      type="button"
+                      role="menuitem"
+                      className="webpage-header-subtab-dropdown__item"
+                      onClick={() => {
+                        const fk = cocoderTabAuxMenu.fileKey;
+                        setCocoderTabAuxMenu(null);
+                        try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (_e) {}
+                        void detachCocoderFileToAux(fk, { targetAuxWindowId: win.auxWindowId });
+                      }}
+                    >
+                      <ArrowUpRight size={12} className="cocoder-tab-ctx-dropdown__icon" aria-hidden /> 移到辅助窗口 #{idx + 1}
+                    </button>
+                  ))}
+                </>,
+                cocoderTabAuxMenu.hostEl,
+              )
+            : null}
           <div
             className="cowriter-doc-pane-resize-handle"
             onMouseDown={onCowriterPaneResizeStart}

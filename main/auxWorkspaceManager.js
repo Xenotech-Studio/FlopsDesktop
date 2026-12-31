@@ -266,13 +266,43 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  // Per-device offline map merged across conversations so an unloaded or switched conversation
+  // can NEVER overwrite another conversation's known offline executor state. Cleared on logout.
+  const deviceOfflineMap = new Map(); // deviceId -> boolean
+
   function updateSessionContext(patch) {
     if (patch === null) {
+      deviceOfflineMap.clear();
       currentSessionContext = null;
       broadcastSessionContextToAux();
       return;
     }
-    const merged = { ...(currentSessionContext || {}), ...(patch || {}) };
+    const p = patch && typeof patch === "object" ? { ...patch } : {};
+    if (p.deviceOfflinePatch && typeof p.deviceOfflinePatch === "object") {
+      for (const [devId, isOff] of Object.entries(p.deviceOfflinePatch)) {
+        const cleanDev = String(devId || "").trim();
+        if (!cleanDev) continue;
+        deviceOfflineMap.set(cleanDev, Boolean(isOff));
+      }
+      delete p.deviceOfflinePatch;
+      p.offlineDeviceIds = Array.from(deviceOfflineMap.entries())
+        .filter(([, isOff]) => isOff)
+        .map(([devId]) => devId)
+        .sort();
+    } else if (Array.isArray(p.offlineDeviceIds)) {
+      deviceOfflineMap.clear();
+      for (const devId of p.offlineDeviceIds) {
+        const cleanDev = String(devId || "").trim();
+        if (cleanDev) deviceOfflineMap.set(cleanDev, true);
+      }
+    }
+    const merged = { ...(currentSessionContext || {}), ...p };
+    if (deviceOfflineMap.size > 0) {
+      merged.offlineDeviceIds = Array.from(deviceOfflineMap.entries())
+        .filter(([, isOff]) => isOff)
+        .map(([devId]) => devId)
+        .sort();
+    }
     const next = sanitizeSessionContext(merged);
     if (!next) return;
     const prevJson = currentSessionContext ? JSON.stringify(currentSessionContext) : "";

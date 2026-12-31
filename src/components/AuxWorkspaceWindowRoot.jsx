@@ -101,6 +101,9 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   const [sessionContext, setSessionContext] = useState(null);
   const [mountedCollabItems, setMountedCollabItems] = useState({});
   const [multiKindModule, setMultiKindModule] = useState(null);
+  const multiKindModuleRef = useRef(null);
+  multiKindModuleRef.current = multiKindModule;
+  const lastSessionAccountSigRef = useRef("");
   const multiKindLoadStartedRef = useRef(false);
   const [incomingHtml5Drag, setIncomingHtml5Drag] = useState(null);
   const [incomingTabStripDrop, setIncomingTabStripDrop] = useState(false);
@@ -367,7 +370,19 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     });
     const offSession = aux.onSessionContext?.((nextSession) => {
       if (!alive) return;
-      setSessionContext(nextSession && typeof nextSession === "object" ? nextSession : null);
+      const normalized = nextSession && typeof nextSession === "object" ? nextSession : null;
+      const nextSig = normalized
+        ? `${String(normalized.user_id || "").trim()}@${String(normalized.server_base_url || "").trim().replace(/\/+$/, "").toLowerCase()}`
+        : "";
+      const prevSig = lastSessionAccountSigRef.current;
+      // On logout (null) OR cross-account switch, immediately wipe ALL module-level singletons
+      // (flowtaskCoreInit._session, file_to_url.remoteBase, cowriterDocSession POOL, CoCoder baselines,
+      // and transport pubkey cache) even when this aux window stays alive hosting a `__global__` tab!
+      if (!normalized || (prevSig && nextSig && prevSig !== nextSig)) {
+        try { multiKindModuleRef.current?.resetAuxMultiKindSingletons?.(); } catch (_e) {}
+      }
+      lastSessionAccountSigRef.current = nextSig;
+      setSessionContext(normalized);
     });
     const offDragState = aux.onDragState?.((payload) => {
       if (!alive) return;

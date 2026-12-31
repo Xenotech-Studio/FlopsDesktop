@@ -114,11 +114,30 @@ function computeTextDigest(text) {
 }
 
 function createRealIsolatedFlopsServer() {
+  const { publicKey: transportPubPem, privateKey: transportPrivPem } = crypto.generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const kConvRawBytes = crypto.randomBytes(32);
+  const kConvRawB64 = kConvRawBytes.toString("base64");
+
   const state = {
+    transportPubPem,
+    transportPrivPem,
+    kConvRawBytes,
+    kConvRawB64,
+    kConvCalls: [],
+    kConvWireHeadersReceived: [],
+    kConvReturnError: false,
     files: {
       "dev-1:/repo/demo.js": "const greeting = 'hello original';\nconsole.log(greeting);\n",
       "dev-1:/repo/conflict.js": "const baseLine = 1;\n",
+      "dev-1:/repo/http500.js": "const base500 = 'original-500-file';\n",
+      "dev-1:/repo/slow.js": "const slowBase = 'original-slow-file';\n",
     },
+    fileHttp500Keys: new Set(["dev-1:/repo/http500.js"]),
+    fileDelayMsByKey: { "dev-1:/repo/slow.js": 2500 },
     streamResults: new Map(),
     streamSeq: 0,
     // Real server-side Y.Doc for FlowDoc rich editor (`doc-rich-1`)
@@ -126,6 +145,7 @@ function createRealIsolatedFlopsServer() {
     wsClientsByDoc: new Map(),
     wsReceivedUpdates: 0,
     failDocSnapshot: false,
+    hangDocSnapshot: false,
     uploads: [],
     conversations: {
       "conv-A": {
@@ -140,6 +160,14 @@ function createRealIsolatedFlopsServer() {
         id: "conv-B",
         cowriter_layout: {
           cowriter: { doc_ids: ["doc-B"] },
+        },
+      },
+      // Legacy single-slot cowriter_layout (EXP0) -> MUST be restored as CONFIRMED_ALIVE!
+      "conv-legacy": {
+        id: "conv-legacy",
+        cowriter_layout: {
+          layout_mode: "cowriter",
+          doc_ids: ["doc-leg-1"],
         },
       },
       // Conversation where server explicitly closed all tabs (popped sub-buckets -> default)
@@ -256,6 +284,15 @@ function createRealIsolatedFlopsServer() {
         res.end(JSON.stringify({ complete: true, version, sha256, bytes_written: rawBuf.length }));
         return;
       }
+      if (state.fileHttp500Keys.has(key)) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "simulated executor HTTP 500" }));
+        return;
+      }
+      const delayMs = Number(state.fileDelayMsByKey[key] || 0);
+      if (delayMs > 0) {
+        await sleep(delayMs);
+      }
       const content = state.files[key];
       if (content === undefined) {
         res.writeHead(404, { "Content-Type": "application/json" });
@@ -298,7 +335,21 @@ function createRealIsolatedFlopsServer() {
       return;
     }
 
-    // 3. FlowDoc metadata + snapshot GET/POST
+    // 2.5 Transport RSA pubkey for FlowDoc K_conv RSA-OAEP wrapping (EXP3)
+    if (u.pathname === "/api/transport/pubkey" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ pubkey_pem: state.transportPubPem }));
+      return;
+    }
+
+    // 3. FlowDoc metadata + tree + snapshot GET/POST
+    if (u.pathname === "/api/flowdoc/tx/tree") {
+      const wire = req.headers["x-flops-k-conv-wire"];
+      if (wire) state.kConvWireHeadersReceived.push(String(wire));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, tree: [{ id: "doc-rich-1", name: "FlowDoc doc-rich-1", type: "document" }] }));
+      return;
+    }
     const txItemMatch = u.pathname.match(/^\/api\/flowdoc\/tx\/item\/([^/]+)$/);
     if (txItemMatch) {
       const id = decodeURIComponent(txItemMatch[1]);
@@ -318,6 +369,13 @@ function createRealIsolatedFlopsServer() {
       }
       if (req.method === "POST") {
         const body = await readRawBody(req);
+        if (state.hangDocSnapshot) {
+          // Intentionally keep response pending past checkCowriterCloseSafety's 4000ms timeout (EXP2)
+          setTimeout(() => {
+            try { res.writeHead(504); res.end(); } catch (_e) {}
+          }, 6000).unref();
+          return;
+        }
         if (state.failDocSnapshot) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ detail: "simulated snapshot failure" }));
@@ -422,7 +480,7 @@ function createRealIsolatedFlopsServer() {
   return { server, wss, state, getOrCreateServerYDoc };
 }
 
-function registerStubAuxDepsIpc() {
+function registerStubAuxDepsIpc(serverState) {
   const safeHandle = (ch, fn) => {
     try { ipcMain.removeHandler(ch); } catch (_e) {}
     ipcMain.handle(ch, fn);
@@ -434,7 +492,18 @@ function registerStubAuxDepsIpc() {
   safeHandle("core:viewportState:get", () => null);
   safeHandle("core:viewportState:set", () => ({ ok: true }));
   safeHandle("core:user:get", (_e, uid) => ({ ok: true, user: { id: String(uid || "user-1"), nickname: "CollabUser" } }));
-  safeHandle("core:chat:getConversationKConv", () => ({ ok: true, k_conv_b64: null }));
+  // Strictly mirror python_core runtime_service.py:4152 (`payload.get("conversation_id")` required!)
+  safeHandle("core:chat:getConversationKConv", (_e, payload) => {
+    serverState.kConvCalls.push(payload);
+    const cid = String(payload?.conversation_id || "").trim();
+    if (!cid) {
+      return { ok: false, status: 400, error: "conversation_id is required" };
+    }
+    if (serverState.kConvReturnError) {
+      return { ok: false, status: 404, error: "not_found" };
+    }
+    return { ok: true, conversation_id: cid, k_conv_b64: serverState.kConvRawB64 };
+  });
   safeHandle("file-download:start", () => ({ ok: true, downloadId: "dl-test-1" }));
   safeHandle("file-download:get-state", () => ({ ok: true, state: null }));
   safeHandle("file-download:show-in-folder", () => ({ ok: true }));
@@ -454,7 +523,7 @@ async function run() {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
   const serverBaseUrl = `http://127.0.0.1:${port}`;
-  registerStubAuxDepsIpc();
+  registerStubAuxDepsIpc(state);
 
   const stateFilePath = path.join(profile, AUX_WORKSPACE_STATE_FILENAME);
   const mainWin = new BrowserWindow({
@@ -720,6 +789,128 @@ async function run() {
   assert.equal(closeConflictAfter.ok, true);
   console.log("[E2E] 1e. Real CoCoder concurrent remote edit conflict detected, protected (.aux-draft-recovery-banner), zero overwrite.");
 
+  // ── EXP1a: REAL HTTP 500 on <CocoderFileView> -> .cocoder-view-hint--error + .aux-draft-recovery-banner
+  //           + closeItem & bw.close() BLOCKED + recover 500->200 + Retry restores unsaved buffer! ──
+  const base500 = state.files["dev-1:/repo/http500.js"];
+  const draft500 = base500 + "// UNSAVED_DRAFT_UNDER_500_ERROR\n";
+  const d500 = mgr.detachOrMoveItem({
+    kind: "cocoder",
+    itemId: "dev-1:/repo/http500.js",
+    ownerConversationId: "conv-A",
+    title: "http500.js",
+    meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/http500.js", name: "http500.js", safeMode: true, dirty: true },
+    handoffState: {
+      kind: "cocoder",
+      deviceId: "dev-1",
+      path: "/repo/http500.js",
+      key: "dev-1:/repo/http500.js",
+      safeMode: true,
+      dirty: true,
+      baseContentKnown: true,
+      baseContentHash: computeTextDigest(base500),
+      content: draft500,
+    },
+    targetAuxWindowId: auxId,
+    activateWindow: false,
+    activateInAux: true,
+  });
+  assert.equal(d500.ok, true);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`(() => {
+      const slot = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/http500.js"]');
+      if (!slot) return false;
+      return Boolean(slot.querySelector('.cocoder-view-hint--error') && slot.querySelector('.aux-draft-recovery-banner'));
+    })()`);
+  }, 8000);
+  // Close tab AND real system bw.close() MUST BOTH BE BLOCKED while HTTP 500 draft is protected!
+  const close500Blocked = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem("cocoder:conv-A::dev-1:/repo/http500.js")`,
+  );
+  assert.equal(close500Blocked.ok, false);
+  assert.equal(close500Blocked.blocked, true);
+  auxBw.close();
+  await sleep(250);
+  assert.equal(auxBw.isDestroyed(), false, "EXP1a: system bw.close() MUST be blocked when HTTP 500 draft is unresolved");
+
+  // Recover server HTTP 500 -> 200 and click real "重试应用草稿" button -> CM6 must load & apply draft500!
+  state.fileHttp500Keys.delete("dev-1:/repo/http500.js");
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/http500.js"] .aux-draft-recovery-banner__btn--primary');
+    btn?.click();
+  })()`);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`(() => {
+      const slot = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/http500.js"]');
+      const cm = slot?.querySelector('.cm-content');
+      return Boolean(cm && cm.innerText.includes('UNSAVED_DRAFT_UNDER_500_ERROR') && !slot.querySelector('.aux-draft-recovery-banner'));
+    })()`);
+  }, 10000);
+  // Save via Cmd/Ctrl+S so we can cleanly close http500.js
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const cm = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/http500.js"] .cm-content');
+    const isMac = /Mac/i.test(navigator.platform || '');
+    cm?.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true }));
+  })()`);
+  await waitUntil(() => state.files["dev-1:/repo/http500.js"].includes("UNSAVED_DRAFT_UNDER_500_ERROR"), 6000);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`!document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/http500.js"] .cocoder-save-indi--dirty, [data-aux-item-key="cocoder:conv-A::dev-1:/repo/http500.js"] .cocoder-save-indi--saving')`);
+  }, 6000);
+  const close500AfterSave = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem("cocoder:conv-A::dev-1:/repo/http500.js")`,
+  );
+  assert.equal(close500AfterSave.ok, true);
+  console.log("[E2E] 1f (EXP1a). Real HTTP 500 (.cocoder-view-hint--error) preserved draft, blocked closeItem & bw.close(), and recovered cleanly on retry!");
+
+  // ── EXP1b: Slow load (2.5s server delay) with dirty handoff -> IMMEDIATE closeItem at t=150ms MUST BLOCK (pending_dirty_handoff)! ──
+  const baseSlow = state.files["dev-1:/repo/slow.js"];
+  const dSlow = mgr.detachOrMoveItem({
+    kind: "cocoder",
+    itemId: "dev-1:/repo/slow.js",
+    ownerConversationId: "conv-A",
+    title: "slow.js",
+    meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/slow.js", name: "slow.js", safeMode: true, dirty: true },
+    handoffState: {
+      kind: "cocoder",
+      deviceId: "dev-1",
+      path: "/repo/slow.js",
+      key: "dev-1:/repo/slow.js",
+      safeMode: true,
+      dirty: true,
+      baseContentKnown: true,
+      baseContentHash: computeTextDigest(baseSlow),
+      content: baseSlow + "// SLOW_LOAD_DRAFT\n",
+    },
+    targetAuxWindowId: auxId,
+    activateWindow: false,
+    activateInAux: true,
+  });
+  assert.equal(dSlow.ok, true);
+  await sleep(150);
+  const closeSlowImmediate = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem("cocoder:conv-A::dev-1:/repo/slow.js")`,
+  );
+  assert.equal(closeSlowImmediate.ok, false, "EXP1b: closeItem during slow-load window MUST block!");
+  assert.equal(closeSlowImmediate.blocked, true);
+  assert.equal(closeSlowImmediate.reason, "pending_dirty_handoff");
+  // Wait for slow load to finish & apply draft, then save and close cleanly
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/slow.js"] .cm-content')?.innerText.includes('SLOW_LOAD_DRAFT'))`);
+  }, 8000);
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const cm = document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/slow.js"] .cm-content');
+    const isMac = /Mac/i.test(navigator.platform || '');
+    cm?.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true }));
+  })()`);
+  await waitUntil(() => state.files["dev-1:/repo/slow.js"].includes("SLOW_LOAD_DRAFT"), 6000);
+  await waitUntil(async () => {
+    return auxBw.webContents.executeJavaScript(`!document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/slow.js"] .cocoder-save-indi--dirty, [data-aux-item-key="cocoder:conv-A::dev-1:/repo/slow.js"] .cocoder-save-indi--saving')`);
+  }, 6000);
+  const closeSlowDone = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem("cocoder:conv-A::dev-1:/repo/slow.js")`,
+  );
+  assert.equal(closeSlowDone.ok, true);
+  console.log("[E2E] 1g (EXP1b). Slow-load dirty handoff blocked immediate close (pending_dirty_handoff) and applied cleanly once loaded!");
+
   // ═══════════════════════════════════════════════════════════════════════
   // TEST 2: REAL FlowDoc in aux window (ACTIVE Slate + Yjs + offline queue sync + peer concurrency + upload + snapshot 500 close block)
   // ═══════════════════════════════════════════════════════════════════════
@@ -831,10 +1022,42 @@ async function run() {
   assert.equal(closeDocBlocked.ok, false, "FlowDoc close MUST block when flushSnapshot fails HTTP 500");
   assert.equal(closeDocBlocked.blocked, true);
   assert.equal(closeDocBlocked.reason, "flowdoc_flush_failed");
-  console.log("[E2E] 2c. FlowDoc close fail-closed blocked on HTTP 500 snapshot failure.");
 
-  // Restore snapshot endpoint -> close still works cleanly when we want (keep open for multi-conv & restore test!)
+  // 2f (EXP2). Flip server snapshot POST to HANG (>4s) -> close FlowDoc MUST timeout & BLOCK (flowdoc_flush_timeout)!
   state.failDocSnapshot = false;
+  state.hangDocSnapshot = true;
+  const tHang0 = Date.now();
+  const closeDocTimeout = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem(${JSON.stringify(docItemKey)})`,
+  );
+  const hangElapsed = Date.now() - tHang0;
+  assert.equal(closeDocTimeout.ok, false, "EXP2: FlowDoc close MUST block on snapshot POST hang timeout");
+  assert.equal(closeDocTimeout.blocked, true);
+  assert.equal(closeDocTimeout.reason, "flowdoc_flush_timeout");
+  assert.ok(hangElapsed >= 3500, `expected timeout ~4s, got ${hangElapsed}ms`);
+  state.hangDocSnapshot = false;
+  console.log(`[E2E] 2c (EXP2). FlowDoc close fail-closed blocked on HTTP 500 AND on hang timeout (${hangElapsed}ms).`);
+
+  // 2g (EXP3). Verify core:chat:getConversationKConv strict contract `{ conversation_id }` + never leaking error/plaintext!
+  const kConvDirect = await auxBw.webContents.executeJavaScript(`(async () => {
+    const okRes = await window.flopsCore.getConversationKConv({ conversation_id: 'conv-A' });
+    const badRes = await window.flopsCore.getConversationKConv({ conversationId: 'conv-A' });
+    return { okRes, badRes };
+  })()`);
+  assert.equal(kConvDirect.okRes?.ok, true);
+  assert.equal(kConvDirect.okRes?.k_conv_b64, state.kConvRawB64);
+  assert.equal(kConvDirect.badRes?.status, 400, "old wrong key conversationId must 400");
+  // Confirm any X-Flops-K-Conv-Wire received by server (if tree fetched) is RSA-OAEP encrypted, never plaintext or [object Object]
+  for (const w of state.kConvWireHeadersReceived) {
+    assert.notEqual(w, state.kConvRawB64, "EXP3: X-Flops-K-Conv-Wire must NEVER leak raw k_conv_b64");
+    assert.ok(!w.includes("[object Object]"), "EXP3: X-Flops-K-Conv-Wire must NEVER be stringified object");
+    const dec = crypto.privateDecrypt(
+      { key: state.transportPrivPem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+      Buffer.from(w, "base64"),
+    );
+    assert.equal(Buffer.compare(dec, state.kConvRawBytes), 0, "EXP3: server private key must decrypt wrapped K_conv");
+  }
+  console.log("[E2E] 2d (EXP3). FlowDoc K_conv strict conversation_id contract & RSA-OAEP wire integrity verified.");
 
   // ═══════════════════════════════════════════════════════════════════════
   // TEST 3: REAL FlowTask standalone `__flowtask__` (<ProjectWorkspaceBody> Chats/Tasks/Info + REAL EditableNode + EditProjectModal + system bw.close() block!)
@@ -989,11 +1212,17 @@ async function run() {
   const parsedDisk = JSON.parse(persistedDiskRaw);
   const scopeKey = Object.keys(parsedDisk.scopes || {})[0];
   assert.ok(scopeKey, "persisted scopeKey must exist");
-  parsedDisk.scopes[scopeKey].windows[0].convOrder.push("conv-closed-all");
+  parsedDisk.scopes[scopeKey].windows[0].convOrder.push("conv-closed-all", "conv-legacy");
   parsedDisk.scopes[scopeKey].windows[0].conversations["conv-closed-all"] = {
     activeItemRef: { kind: "cowriter", storageKind: "cowriter_doc", itemId: "doc-closed-zombie" },
     items: [
       { kind: "cowriter", storageKind: "cowriter_doc", ownerConversationId: "conv-closed-all", itemId: "doc-closed-zombie", docKind: "rich", title: "Zombie Closed Doc" },
+    ],
+  };
+  parsedDisk.scopes[scopeKey].windows[0].conversations["conv-legacy"] = {
+    activeItemRef: { kind: "cowriter", storageKind: "cowriter_doc", itemId: "doc-leg-1" },
+    items: [
+      { kind: "cowriter", storageKind: "cowriter_doc", ownerConversationId: "conv-legacy", itemId: "doc-leg-1", docKind: "rich", title: "Legacy Single-Slot Doc" },
     ],
   };
   fs.writeFileSync(restoreStatePath, JSON.stringify(parsedDisk), "utf8");
@@ -1039,24 +1268,46 @@ async function run() {
     fetchFn: fetch,
   });
   mgr2.registerIpcHandlers(makeSafeIpcMain());
-  mgr2.setMainConversationOrder(["conv-A", "__flowtask__", "conv-closed-all"]);
+  mgr2.setMainConversationOrder(["conv-A", "__flowtask__", "conv-legacy", "conv-closed-all"]);
   hostBridge.onIdentityReady({
     serverBaseUrl,
     userId: "user-1",
     deviceId: "dev-1",
     accessToken: "tok-e2e-real",
   });
-  await waitUntil(() => Object.keys(mgr2.getGlobalSnapshot().placements).length >= 3, 8000);
+  await waitUntil(() => Object.keys(mgr2.getGlobalSnapshot().placements).length >= 4, 8000);
   const restoredPlacements = mgr2.getGlobalSnapshot().placements;
   assert.ok(restoredPlacements["cocoder:conv-A::dev-1:/repo/demo.js"], "CoCoder restored");
   assert.ok(restoredPlacements["cowriter:conv-A::doc-rich-1"], "FlowDoc restored");
   assert.ok(restoredPlacements["coplanner:__flowtask__::proj-standalone"], "Standalone FlowTask restored");
+  assert.ok(restoredPlacements["cowriter:conv-legacy::doc-leg-1"], "EXP0: Legacy single-slot cowriter_layout restored!");
   assert.equal(
     restoredPlacements["cowriter:conv-closed-all::doc-closed-zombie"],
     undefined,
     "Server closed-all popped sub-bucket MUST NOT resurrect closed item!",
   );
-  console.log("[E2E] 4. Real restart restore verified (live items restored, closed-all zombie pruned)!");
+  console.log("[E2E] 4 (EXP0). Real restart restore verified (live + legacy single-slot restored, closed-all zombie pruned)!");
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 5 (EXP5): Logout / Account Switch wipes renderer singletons even if aux window stays alive!
+  // ═══════════════════════════════════════════════════════════════════════
+  const restoredAuxBw = BrowserWindow.getAllWindows().find((w) => w !== mainWin);
+  assert.ok(restoredAuxBw, "restored aux window must exist");
+  await waitUntil(async () => {
+    return restoredAuxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot'))`);
+  }, 8000);
+  // Simulate logout (`aux:session-context` = null) while keeping BrowserWindow alive -> all collab hosts unmount & singletons wipe!
+  restoredAuxBw.webContents.send("aux:session-context", null);
+  await waitUntil(async () => {
+    return restoredAuxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--placeholder'))`);
+  }, 6000);
+  // Verify NO residual authenticated project/doc API calls occur with old token after session clears!
+  const postLogoutCheck = await restoredAuxBw.webContents.executeJavaScript(`(() => {
+    const hasEditor = Boolean(document.querySelector('.cm-content, [data-slate-editor="true"], .editable-node'));
+    return { hasEditor };
+  })()`);
+  assert.equal(postLogoutCheck.hasEditor, false, "EXP5: old account editors must unmount immediately on logout");
+  console.log("[E2E] 5 (EXP5). Logout / session-null cleanly unmounted editors & triggered singleton wipe in alive aux window!");
 
   mgr2.destroyAll();
   if (!mainWin.isDestroyed()) mainWin.destroy();

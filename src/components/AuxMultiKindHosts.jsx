@@ -19,6 +19,7 @@ import CocoderFileView from "../cocoder-ui-core/components/CocoderFileView.jsx";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
 import { parseRootId, pathBasename } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
+import { __resetDocSessionPool } from "../flowdoc/cowriterDocSession.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import { FlowDocItemMetaProvider } from "../flops-chat-ui";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -39,6 +40,10 @@ import {
   applyCowriterDocHandoffBeforeMount,
   checkCocoderCloseSafety,
   checkCowriterCloseSafety,
+  clearAuxTransportPubkeyCache,
+  clearCocoderCleanBaselines,
+  clearMainReclaimHandoffs,
+  createAuxKConvWireGetter,
   extractCocoderDomHandoff,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
@@ -55,6 +60,19 @@ const STANDALONE_PROJECT_SUBTABS = [
   { key: "graph", label: "Tasks" },
   { key: "info", label: "Info" },
 ];
+
+/**
+ * Wipe ALL renderer module-level singletons inside an auxiliary BrowserWindow on logout or
+ * account switch (even when the aux BrowserWindow itself remains alive hosting a `__global__` tab).
+ */
+export function resetAuxMultiKindSingletons() {
+  try { clearAuxTransportPubkeyCache(); } catch (_e) {}
+  try { setFlowtaskSession(null); } catch (_e) {}
+  try { setFlowdocRemoteBase(""); } catch (_e) {}
+  try { __resetDocSessionPool(); } catch (_e) {}
+  try { clearCocoderCleanBaselines(); } catch (_e) {}
+  try { clearMainReclaimHandoffs(); } catch (_e) {}
+}
 
 /**
  * Renders the appropriate tab leading icon for non-CoBrowser items inside
@@ -135,6 +153,10 @@ export function AuxCocoderItemHost({
   const safeModeRef = useRef(safeMode);
   safeModeRef.current = safeMode;
   const [handoffState, setHandoffState] = useState(null);
+  const handoffStateRef = useRef(null);
+  handoffStateRef.current = handoffState;
+  // Protects unsaved handoff even in the pre-consume window BEFORE `aux.consumeItemHandoff` resolves.
+  const pendingConsumeDirtyRef = useRef(Boolean(item?.meta?.dirty));
   const [handoffRetryNonce, setHandoffRetryNonce] = useState(0);
   // Protects unsaved cross-window draft if remote file changed concurrently or load failed/timed out.
   // Never silently overwritten or silently dropped!
@@ -170,14 +192,19 @@ export function AuxCocoderItemHost({
     void Promise.resolve()
       .then(() => aux.consumeItemHandoff?.(item.itemKey))
       .then((res) => {
-        if (!alive || !res?.ok || !res.handoff) return;
+        if (!alive) return;
+        pendingConsumeDirtyRef.current = false;
+        if (!res?.ok || !res.handoff) return;
         if (typeof res.handoff.safeMode === "boolean") {
           setSafeMode(res.handoff.safeMode);
           safeModeRef.current = res.handoff.safeMode;
         }
+        handoffStateRef.current = res.handoff;
         setHandoffState(res.handoff);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive) pendingConsumeDirtyRef.current = false;
+      });
     return () => {
       alive = false;
     };
@@ -189,33 +216,41 @@ export function AuxCocoderItemHost({
     return applyCocoderDomHandoff(containerRef.current, handoffState, {
       maxWaitMs: 12000,
       onApplied: () => {
+        handoffStateRef.current = null;
         setHandoffState(null);
+        draftRecoveryRef.current = null;
         setDraftRecovery(null);
       },
       onConflict: ({ reason, remoteText, draftText, handoff }) => {
         // Force safeMode so user must explicitly review & save — never auto-overwrite concurrent remote edits!
         setSafeMode(true);
         safeModeRef.current = true;
+        handoffStateRef.current = null;
         setHandoffState(null);
-        setDraftRecovery({
+        const rec = {
           type: "conflict",
           reason,
           remoteText,
           draftText,
           handoff,
-        });
+        };
+        draftRecoveryRef.current = rec;
+        setDraftRecovery(rec);
         onNotify?.("检测到远端文件并发修改，已保留您的跨窗草稿并开启保护模式，未覆盖远端内容。");
       },
       onTimeoutOrError: ({ reason, handoff }) => {
         setSafeMode(true);
         safeModeRef.current = true;
+        handoffStateRef.current = null;
         setHandoffState(null);
-        setDraftRecovery({
+        const rec = {
           type: "load_failed",
           reason,
           draftText: typeof handoff?.content === "string" ? handoff.content : "",
           handoff,
-        });
+        };
+        draftRecoveryRef.current = rec;
+        setDraftRecovery(rec);
         onNotify?.("文件加载失败或超时，跨窗未保存草稿已保留在内存中，未丢弃。");
       },
     });
@@ -232,6 +267,17 @@ export function AuxCocoderItemHost({
         blockedReason: "unapplied_draft_conflict",
         blockedMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理。",
         handoffSnapshot: draftRecoveryRef.current.handoff || null,
+      }).catch(() => {});
+      return;
+    }
+    if (pendingConsumeDirtyRef.current || (handoffStateRef.current && handoffStateRef.current.dirty)) {
+      void aux.reportItemLiveState(item.itemKey, {
+        dirty: true,
+        offline: isOfflineRef.current,
+        offlineDirty: isOfflineRef.current,
+        blockedReason: "pending_dirty_handoff",
+        blockedMessage: "文件仍在加载跨窗未保存草稿，已阻止关闭以防丢失内容。",
+        ...(handoffStateRef.current ? { handoffSnapshot: handoffStateRef.current } : {}),
       }).catch(() => {});
       return;
     }
@@ -339,6 +385,14 @@ export function AuxCocoderItemHost({
             userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先在横幅中处理后再关闭。",
           };
         }
+        if (pendingConsumeDirtyRef.current || Boolean(handoffStateRef.current?.dirty)) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "pending_dirty_handoff",
+            userMessage: "该文件仍有尚未落地到编辑器的跨窗未保存草稿，已阻止关闭以防丢失内容。",
+          };
+        }
         if (!containerRef.current) return { ok: true };
         return checkCocoderCloseSafety(containerRef.current, {
           safeMode: safeModeRef.current,
@@ -346,6 +400,7 @@ export function AuxCocoderItemHost({
           file,
           deviceName,
           hasUnappliedDraft: Boolean(draftRecoveryRef.current),
+          hasPendingDirtyHandoff: Boolean(pendingConsumeDirtyRef.current || handoffStateRef.current?.dirty),
         });
       },
       exportHandoff: async () => {
@@ -355,6 +410,14 @@ export function AuxCocoderItemHost({
             blocked: true,
             reason: "unapplied_draft_conflict",
             userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理后再迁移或关闭窗口。",
+          };
+        }
+        if (pendingConsumeDirtyRef.current || Boolean(handoffStateRef.current?.dirty)) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "pending_dirty_handoff",
+            userMessage: "该文件仍在加载跨窗未保存草稿，请等待加载完成或处理异常后再迁移/关闭窗口。",
           };
         }
         if (!containerRef.current) return { ok: true, handoff: null };
@@ -399,6 +462,8 @@ export function AuxCocoderItemHost({
   const handleRetryApplyDraft = useCallback(() => {
     const rec = draftRecoveryRef.current;
     if (!rec?.handoff) return;
+    handoffStateRef.current = rec.handoff;
+    draftRecoveryRef.current = null;
     setDraftRecovery(null);
     setHandoffState(rec.handoff);
     setHandoffRetryNonce((n) => n + 1);
@@ -485,6 +550,7 @@ export function AuxCocoderItemHost({
         </div>
       ) : null}
       <CocoderFileView
+        key={handoffRetryNonce}
         session={session}
         file={file}
         deviceName={deviceName}
@@ -544,25 +610,31 @@ export function AuxFlowDocItemHost({
     return h;
   }, [token, session?.device_id]);
 
-  // Match main window's real getConversationKConv wiring for encrypted conversation transcription/audio decryption.
-  const getKConvWire = useCallback(async () => {
+  // Strict 1:1 match with main window's `getCurrentConversationKConvWire` crypto contract:
+  // delegates to shared `createAuxKConvWireGetter` (`{ conversation_id }` + RSA-OAEP wrapping, null on failure).
+  const getKConvWire = useMemo(() => {
     const fn = aux?.getConversationKConv || (typeof window !== "undefined" ? window.flopsCore?.getConversationKConv : null);
-    if (!convId || typeof fn !== "function") return null;
-    try {
-      const res = await fn({ conversationId: convId });
-      return res?.k_conv_b64 || res?.kConvB64 || res || null;
-    } catch (_e) {
-      return null;
-    }
-  }, [aux, convId]);
+    return createAuxKConvWireGetter({
+      conversationId: convId,
+      serverBaseUrl,
+      getConversationKConv: fn,
+      getAuthHeaders,
+    });
+  }, [aux, convId, serverBaseUrl, getAuthHeaders]);
 
   const txBase = useMemo(
     () => (serverBaseUrl ? `${serverBaseUrl}/api/flowdoc/tx` : "/api/flowdoc/tx"),
     [serverBaseUrl],
   );
   const treeManager = useMemo(
-    () => new DocTreeManager({ getAuthHeaders, baseUrl: txBase, conversationId: convId }),
-    [getAuthHeaders, txBase, convId],
+    () =>
+      new DocTreeManager({
+        getAuthHeaders,
+        baseUrl: txBase,
+        getConversationId: () => convId,
+        getKConvWire,
+      }),
+    [getAuthHeaders, txBase, convId, getKConvWire],
   );
   const auxCoreAdapter = useMemo(() => buildAuxCoreAdapter(aux), [aux]);
 
