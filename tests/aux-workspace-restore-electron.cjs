@@ -36,6 +36,7 @@ function startMockFlopsServer() {
   const legacyWindowsByConv = new Map(); // cid -> row[]
   const apiCalls = [];
   let faultMode = "none"; // "none" | "503" | "401" | "proxy404" | "drop"
+  let authoritativeLists = true;
   const convFaultById = new Map(); // per-conversation fault override
 
   const server = http.createServer((req, res) => {
@@ -86,19 +87,28 @@ function startMockFlopsServer() {
       return;
     }
 
-    if (parsed.pathname === "/api/cobrowser/shared_tabs" && req.method === "GET") {
+    if (parsed.pathname === "/api/cobrowser/restore-authority" && req.method === "GET") {
       const cid = parsed.searchParams.get("conversation_id") || "";
-      const rows = sharedTabsByConv.get(cid) || [];
+      if (!authoritativeLists) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "Not Found" }));
+        return;
+      }
+      const sharedRows = sharedTabsByConv.get(cid) || [];
+      const winRows = legacyWindowsByConv.get(cid) || [];
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, shared_tabs: rows, shared_selection: null, shared_order_revision: 1 }));
+      res.end(JSON.stringify({
+        ok: true,
+        storage_verified: true,
+        shared_tabs: sharedRows,
+        windows: winRows,
+      }));
       return;
     }
 
-    if (parsed.pathname === "/api/cobrowser/windows" && req.method === "GET") {
-      const cid = parsed.searchParams.get("conversation_id") || "";
-      const rows = legacyWindowsByConv.get(cid) || [];
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, windows: rows }));
+    if (parsed.pathname === "/api/cobrowser/shared_tabs" || parsed.pathname === "/api/cobrowser/windows") {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ detail: "Legacy list endpoint must NEVER be called by restore!" }));
       return;
     }
 
@@ -116,6 +126,7 @@ function startMockFlopsServer() {
         legacyWindowsByConv,
         apiCalls,
         setFaultMode: (m) => { faultMode = m; },
+        setAuthoritativeLists: (v) => { authoritativeLists = Boolean(v); },
         setConvFault: (cid, m) => {
           if (!m || m === "none") convFaultById.delete(cid);
           else convFaultById.set(cid, m);

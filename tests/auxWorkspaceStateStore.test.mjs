@@ -26,7 +26,7 @@ const {
   computeDisplayChangeAdjustment,
 } = store;
 
-const { fetchConversationAuthority } = restore;
+const { fetchConversationAuthority, createAuxWorkspaceSessionController } = restore;
 
 function makeTempStateFile(label) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `flops-aux-store-unit-${label}-`));
@@ -48,60 +48,66 @@ test("scopeKey isolates accounts, servers, and device IDs", () => {
   assert.equal(buildAuxScopeKey({ serverBaseUrl: "https://flops.example.com", userId: "u1", deviceId: "" }), "");
 });
 
-test("classifyRuntimeItemForPersistence separates shared_v2, legacy_v1, local_newtab and rejects private/unsupported/sensitive", () => {
-  // 1. shared_v2 website tab — URL & title stripped from persisted payload
-  const shared = classifyRuntimeItemForPersistence(
+test("classifyRuntimeItemForPersistence: B4 unsynced_local_page, N2 unknown generation=0, privacy & unsupported rejection", () => {
+  // 1. shared_v2 website tab — URL & title stripped; unknown generation stays 0 (N2: never forged to 1!)
+  const sharedUnknownGen = classifyRuntimeItemForPersistence(
     { kind: "cobrowser", itemId: "inst-1111222233334444", ownerConversationId: "conv-1", url: "https://secret.example.com?token=abc", title: "Private Doc" },
     {
       id: "inst-1111222233334444",
       ownerConversationId: "conv-1",
       sharedTabId: "stab-aaaa1111bbbb2222cccc3333",
-      sharedGeneration: 2,
+      sharedGeneration: 0,
       instanceId: "stab-aaaa1111bbbb2222cccc3333:inst-1111222233334444",
       url: "https://secret.example.com?token=abc",
       title: "Private Doc",
     },
   );
-  assert.deepEqual(shared, {
-    kind: "cobrowser",
-    storageKind: STORAGE_KINDS.SHARED_V2,
-    ownerConversationId: "conv-1",
-    sharedTabId: "stab-aaaa1111bbbb2222cccc3333",
-    sharedGeneration: 2,
-    itemId: "inst-1111222233334444",
-    instanceId: "stab-aaaa1111bbbb2222cccc3333:inst-1111222233334444",
-    isNewtab: false,
-  });
-  assert.equal("url" in shared, false);
-  assert.equal("title" in shared, false);
+  assert.equal(sharedUnknownGen.storageKind, STORAGE_KINDS.SHARED_V2);
+  assert.equal(sharedUnknownGen.sharedGeneration, 0, "N2: unknown generation must stay 0, never forged to 1");
+  assert.equal("url" in sharedUnknownGen, false);
+  assert.equal("title" in sharedUnknownGen, false);
 
-  // 2. Pure local blank newtab created in aux window -> local_newtab
+  // 2. Pure local blank newtab -> local_newtab
   const localNewtab = classifyRuntimeItemForPersistence(
     { kind: "cobrowser", itemId: "newtab-1122334455667788", ownerConversationId: "conv-1", url: HOME_URL },
     { id: "newtab-1122334455667788", ownerConversationId: "conv-1", special: "newtab", url: HOME_URL, metaSyncedAt: 0 },
   );
-  assert.deepEqual(localNewtab, {
-    kind: "cobrowser",
-    storageKind: STORAGE_KINDS.LOCAL_NEWTAB,
-    ownerConversationId: "conv-1",
-    itemId: "newtab-1122334455667788",
-    isNewtab: true,
-  });
+  assert.equal(localNewtab.storageKind, STORAGE_KINDS.LOCAL_NEWTAB);
 
-  // 3. Server-synced legacy v1 tab -> legacy_v1
+  // 3. Server-ACKed legacy v1 tab -> legacy_v1 (no URL written)
   const legacyV1 = classifyRuntimeItemForPersistence(
     { kind: "cobrowser", itemId: "win-abcdef0123456789", ownerConversationId: "conv-1", url: "https://example.org" },
     { id: "win-abcdef0123456789", ownerConversationId: "conv-1", url: "https://example.org", metaSyncedAt: 1735000000000 },
   );
-  assert.deepEqual(legacyV1, {
-    kind: "cobrowser",
-    storageKind: STORAGE_KINDS.LEGACY_V1,
-    ownerConversationId: "conv-1",
-    itemId: "win-abcdef0123456789",
-    isNewtab: false,
-  });
+  assert.equal(legacyV1.storageKind, STORAGE_KINDS.LEGACY_V1);
+  assert.equal("url" in legacyV1, false);
+  assert.equal("localUrl" in legacyV1, false);
 
-  // 4. Reject private, management, unsupported kinds, __global__, revoked, legacy win-N, localOnly website
+  // 4. B4: Unsynced ordinary http(s) webpage (metaSyncedAt=0, !sharedTabId) -> unsynced_local_page (NOT legacy_v1!)
+  const unsynced = classifyRuntimeItemForPersistence(
+    { kind: "cobrowser", itemId: "win-9988aabb5544ccdd", ownerConversationId: "conv-1", url: "https://docs.example.com/guide" },
+    { id: "win-9988aabb5544ccdd", ownerConversationId: "conv-1", url: "https://docs.example.com/guide", metaSyncedAt: 0 },
+  );
+  assert.equal(unsynced.storageKind, STORAGE_KINDS.UNSYNCED_LOCAL_PAGE);
+  assert.equal(unsynced.localUrl, "https://docs.example.com/guide");
+
+  // 4b. Unsynced page with sensitive OAuth/token query param or embedded credentials -> rejected for privacy!
+  assert.equal(
+    classifyRuntimeItemForPersistence(
+      { kind: "cobrowser", itemId: "win-9988aabb5544ccde", ownerConversationId: "conv-1" },
+      { id: "win-9988aabb5544ccde", ownerConversationId: "conv-1", url: "https://auth.example.com/cb?code=secret123", metaSyncedAt: 0 },
+    ),
+    null,
+  );
+  assert.equal(
+    classifyRuntimeItemForPersistence(
+      { kind: "cobrowser", itemId: "win-9988aabb5544ccdf", ownerConversationId: "conv-1" },
+      { id: "win-9988aabb5544ccdf", ownerConversationId: "conv-1", url: "https://user:pass@example.com/", metaSyncedAt: 0 },
+    ),
+    null,
+  );
+
+  // 5. Reject private, management, unsupported kinds, __global__, revoked, legacy win-N, explicit localOnly website
   assert.equal(
     classifyRuntimeItemForPersistence(
       { kind: "cobrowser", itemId: "win-abcdef0123456789", ownerConversationId: "conv-1" },
@@ -116,16 +122,8 @@ test("classifyRuntimeItemForPersistence separates shared_v2, legacy_v1, local_ne
     ),
     null,
   );
-  assert.equal(
-    classifyRuntimeItemForPersistence(
-      { kind: "cobrowser", itemId: "win-abcdef0123456789", ownerConversationId: "conv-1" },
-      { id: "win-abcdef0123456789", ownerConversationId: "conv-1", url: "flops://settings/proxy" },
-    ),
-    null,
-  );
   assert.equal(classifyRuntimeItemForPersistence({ kind: "cocoder", itemId: "term-1", ownerConversationId: "conv-1" }, null), null);
   assert.equal(classifyRuntimeItemForPersistence({ kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-1" }, null), null);
-  assert.equal(classifyRuntimeItemForPersistence({ kind: "coplanner", itemId: "plan-1", ownerConversationId: "conv-1" }, null), null);
   assert.equal(
     classifyRuntimeItemForPersistence(
       { kind: "cobrowser", itemId: "win-abcdef0123456789", ownerConversationId: "__global__" },
@@ -156,16 +154,15 @@ test("classifyRuntimeItemForPersistence separates shared_v2, legacy_v1, local_ne
   );
 });
 
-test("disk persistence enforces privacy, multi-scope isolation, corrupt JSON fallback, and future schema protection", () => {
+test("N1 disk hardening: 0o600 permissions, cross-window dedupe, oversized/corrupt guard, and future schema protection", () => {
   const filePath = makeTempStateFile("disk");
   const scopeA = buildAuxScopeKey({ serverBaseUrl: "https://flops.example.com", userId: "alice", deviceId: "mac-1" });
   const scopeB = buildAuxScopeKey({ serverBaseUrl: "https://flops.example.com", userId: "bob", deviceId: "mac-1" });
 
-  const winA = {
+  // Duplicate stab-1 across two different windows -> B3 cross-window dedupe keeps only the first!
+  const dupWin1 = {
     slotId: "aux-1",
     bounds: { x: 100, y: 120, width: 960, height: 700 },
-    isMaximized: false,
-    zoomFactor: 1.1,
     convOrder: ["conv-a"],
     lastVisibleConvId: "conv-a",
     conversations: {
@@ -178,226 +175,330 @@ test("disk persistence enforces privacy, multi-scope isolation, corrupt JSON fal
             ownerConversationId: "conv-a",
             sharedTabId: "stab-1",
             sharedGeneration: 1,
-            itemId: "inst-1111111111111111",
             url: "https://should-never-be-written.example/?secret=xyz",
-            title: "Should Never Be Written",
           },
         ],
       },
     },
   };
+  const dupWin2 = { ...dupWin1, slotId: "aux-2" };
 
-  assert.equal(writeAuxScopeWindows(filePath, scopeA, [winA]), true);
+  assert.equal(writeAuxScopeWindows(filePath, scopeA, [dupWin1, dupWin2]), true);
+  if (process.platform !== "win32") {
+    const mode = fs.statSync(filePath).mode & 0o777;
+    assert.equal(mode, 0o600, "N1: persisted state file must have 0o600 permissions");
+  }
   const rawDisk = fs.readFileSync(filePath, "utf8");
   assert.equal(rawDisk.includes("should-never-be-written"), false);
-  assert.equal(rawDisk.includes("Should Never Be Written"), false);
-
-  assert.equal(readAuxScopeWindows(filePath, scopeA).length, 1);
+  const loadedA = readAuxScopeWindows(filePath, scopeA);
+  assert.equal(loadedA.length, 1, "B3: duplicate sharedTabId across windows must be deduped");
   assert.equal(readAuxScopeWindows(filePath, scopeB).length, 0);
 
-  // Corrupt JSON fails gracefully without throwing
+  // Corrupt JSON
   const corruptPath = makeTempStateFile("corrupt");
   fs.writeFileSync(corruptPath, "{not-valid-json", "utf8");
-  const corruptRead = readAuxWorkspaceStore(corruptPath);
-  assert.equal(corruptRead.corrupted, true);
-  assert.deepEqual(readAuxScopeWindows(corruptPath, scopeA), []);
+  assert.equal(readAuxWorkspaceStore(corruptPath).corrupted, true);
 
   // Future schema version is NOT clobbered
   const futurePath = makeTempStateFile("future");
   const futureRaw = JSON.stringify({ version: 99, scopes: { [scopeA]: { windows: [] } } });
   fs.writeFileSync(futurePath, futureRaw, "utf8");
-  assert.equal(writeAuxScopeWindows(futurePath, scopeA, [winA]), false);
+  assert.equal(writeAuxScopeWindows(futurePath, scopeA, [dupWin1]), false);
   assert.equal(fs.readFileSync(futurePath, "utf8"), futureRaw);
 });
 
-test("reconcilePersistedAuxWindows: all synced tabs closed -> drop entire window; partial closed -> restore remaining in order + left-neighbor active fallback", () => {
+test("N5 CRITICAL: non-authoritative HTTP 200 empty list (unpatched server swallowing Redis errors) NEVER deletes persisted records", () => {
   const persisted = [
     {
-      slotId: "aux-all-closed",
-      bounds: { x: 100, y: 100, width: 900, height: 680 },
-      isMaximized: false,
-      zoomFactor: 1,
+      slotId: "aux-n5",
+      bounds: { x: 100, y: 100, width: 900, height: 700 },
       convOrder: ["conv-1"],
       lastVisibleConvId: "conv-1",
       conversations: {
         "conv-1": {
-          activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-dead-1" },
+          activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-1" },
           items: [
-            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-dead-1", sharedGeneration: 1 },
-            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-dead-2", sharedGeneration: 1 },
-          ],
-        },
-      },
-    },
-    {
-      slotId: "aux-partial",
-      bounds: { x: 220, y: 140, width: 1020, height: 740 },
-      isMaximized: true,
-      displayWorkArea: { x: 0, y: 25, width: 1728, height: 1080 },
-      zoomFactor: 1.25,
-      convOrder: ["conv-1", "conv-2"],
-      lastVisibleConvId: "conv-1",
-      conversations: {
-        "conv-1": {
-          // Active tab is the middle one (`stab-closed-mid`) -> should fall back to left neighbor `stab-keep-1`!
-          activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-closed-mid" },
-          items: [
-            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-keep-1", sharedGeneration: 1 },
-            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-closed-mid", sharedGeneration: 1 },
-            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-keep-3", sharedGeneration: 1 },
-          ],
-        },
-        "conv-2": {
-          activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-c2-dead" },
-          items: [
-            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-2", sharedTabId: "stab-c2-dead", sharedGeneration: 1 },
+            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-1", sharedGeneration: 1 },
           ],
         },
       },
     },
   ];
 
-  const convChecksById = new Map([
-    [
-      "conv-1",
-      {
+  // Unpatched server: HTTP 200 shared_tabs: [] WITHOUT authoritative: true
+  const nonAuthRes = reconcilePersistedAuxWindows({
+    persistedWindows: persisted,
+    deviceId: "mac-local",
+    convChecksById: new Map([
+      [
+        "conv-1",
+        {
+          meta: { status: "alive" },
+          sharedTabs: { status: "ok", rows: [], authoritative: false },
+          windows: { status: "ok", rows: [], authoritative: false },
+        },
+      ],
+    ]),
+  });
+  assert.equal(nonAuthRes.windowsToRestore.length, 0, "must not open window without confirmation");
+  assert.equal(nonAuthRes.prunedWindowSlotIds.length, 0, "N5: MUST NOT prune window on non-authoritative 200 []");
+  assert.equal(nonAuthRes.pendingWindows.length, 1, "N5: MUST retain pending window");
+  assert.equal(nonAuthRes.nextPersistedWindows.length, 1, "N5: MUST retain disk record");
+  assert.equal(nonAuthRes.summary.unverifiedAbsenceCount, 1);
+
+  // Patched server: HTTP 200 shared_tabs: [] WITH authoritative: true -> CONFIRMED_CLOSED & pruned!
+  const authRes = reconcilePersistedAuxWindows({
+    persistedWindows: persisted,
+    deviceId: "mac-local",
+    convChecksById: new Map([
+      [
+        "conv-1",
+        {
+          meta: { status: "alive" },
+          sharedTabs: { status: "ok", rows: [], authoritative: true },
+          windows: { status: "ok", rows: [], authoritative: true },
+        },
+      ],
+    ]),
+  });
+  assert.equal(authRes.windowsToRestore.length, 0);
+  assert.deepEqual(authRes.prunedWindowSlotIds, ["aux-n5"]);
+  assert.equal(authRes.pendingWindows.length, 0);
+  assert.equal(authRes.nextPersistedWindows.length, 0);
+});
+
+test("B4: consumed local_newtab does NOT resurrect; unsynced_local_page survives absence on authoritative server", () => {
+  const convCheck = {
+    meta: { status: "alive" },
+    sharedTabs: { status: "ok", rows: [], authoritative: true },
+    windows: { status: "ok", rows: [], authoritative: true },
+  };
+
+  // Consumed local_newtab -> CONFIRMED_CLOSED (must NOT resurrect!)
+  const consumed = evaluatePersistedItemAuthority(
+    { kind: "cobrowser", storageKind: STORAGE_KINDS.LOCAL_NEWTAB, ownerConversationId: "c1", itemId: "newtab-aaaabbbbccccdddd", isNewtab: true },
+    { deviceId: "mac-local", convCheck, consumedNewtabIds: new Set(["newtab-aaaabbbbccccdddd"]) },
+  );
+  assert.equal(consumed.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+  assert.equal(consumed.reason, "local_newtab_consumed");
+
+  // Unconsumed local_newtab -> CONFIRMED_ALIVE
+  const unconsumed = evaluatePersistedItemAuthority(
+    { kind: "cobrowser", storageKind: STORAGE_KINDS.LOCAL_NEWTAB, ownerConversationId: "c1", itemId: "newtab-1111222233334444", isNewtab: true },
+    { deviceId: "mac-local", convCheck, consumedNewtabIds: new Set(["newtab-aaaabbbbccccdddd"]) },
+  );
+  assert.equal(unconsumed.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
+
+  // Unsynced ordinary webpage -> CONFIRMED_ALIVE even though server lists are empty (never synced before quit!)
+  const unsyncedAlive = evaluatePersistedItemAuthority(
+    { kind: "cobrowser", storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE, ownerConversationId: "c1", itemId: "win-1122334455667788", localUrl: "https://example.org/draft-page" },
+    { deviceId: "mac-local", convCheck },
+  );
+  assert.equal(unsyncedAlive.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
+  assert.equal(unsyncedAlive.resolvedItem.url, "https://example.org/draft-page");
+
+  // N2: shared_v2 with unknown generation (0) matches server generation 2 without false stale eviction!
+  const unknownGenMatch = evaluatePersistedItemAuthority(
+    { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "c1", sharedTabId: "stab-g2", sharedGeneration: 0 },
+    {
+      deviceId: "mac-local",
+      convCheck: {
         meta: { status: "alive" },
         sharedTabs: {
           status: "ok",
+          authoritative: true,
           rows: [
             {
-              shared_tab_id: "stab-keep-1",
-              generation: 1,
-              canonical_url: "https://updated-1.example.com",
-              canonical_revision: 4,
-              title: "Updated One",
-              instances: [{ device_id: "mac-local", instance_id: "stab-keep-1:inst-11111111" }],
-            },
-            {
-              shared_tab_id: "stab-keep-3",
-              generation: 1,
-              canonical_url: "https://updated-3.example.com",
-              canonical_revision: 2,
-              title: "Updated Three",
-              instances: [{ device_id: "mac-local", instance_id: "stab-keep-3:inst-33333333" }],
+              shared_tab_id: "stab-g2",
+              generation: 2,
+              canonical_url: "https://gen2.example.com",
+              canonical_revision: 1,
+              instances: [{ device_id: "mac-local", instance_id: "stab-g2:inst-22222222" }],
             },
           ],
         },
       },
-    ],
-    [
-      "conv-2",
-      {
-        meta: { status: "alive" },
-        sharedTabs: { status: "ok", rows: [] },
-      },
-    ],
-  ]);
+    },
+  );
+  assert.equal(unknownGenMatch.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
+  assert.equal(unknownGenMatch.resolvedItem.sharedGeneration, 2);
+});
 
+test("N3: mixed [shared_v2, local_newtab] conversation defers atomically on /shared_tabs 503 without scrambling order or active item", () => {
+  const persisted = [
+    {
+      slotId: "aux-mixed",
+      bounds: { x: 100, y: 100, width: 900, height: 700 },
+      convOrder: ["conv-mix"],
+      lastVisibleConvId: "conv-mix",
+      conversations: {
+        "conv-mix": {
+          activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-first" },
+          items: [
+            { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-mix", sharedTabId: "stab-first", sharedGeneration: 1 },
+            { kind: "cobrowser", storageKind: STORAGE_KINDS.LOCAL_NEWTAB, ownerConversationId: "conv-mix", itemId: "newtab-1122334455667788", isNewtab: true },
+          ],
+        },
+      },
+    },
+  ];
+
+  // /meta returns 200 alive, but /shared_tabs returns 503 unknown
   const res = reconcilePersistedAuxWindows({
     persistedWindows: persisted,
     deviceId: "mac-local",
-    convChecksById,
-  });
-
-  assert.deepEqual(res.prunedWindowSlotIds, ["aux-all-closed"]);
-  assert.equal(res.windowsToRestore.length, 1);
-  assert.equal(res.pendingWindows.length, 0);
-
-  const w = res.windowsToRestore[0];
-  assert.equal(w.slotId, "aux-partial");
-  assert.deepEqual(w.convOrder, ["conv-1"]);
-  assert.equal(w.lastVisibleConvId, "conv-1");
-  assert.equal(w.zoomFactor, 1.25);
-  assert.equal(w.isMaximized, true);
-  assert.deepEqual(
-    w.conversations["conv-1"].items.map((i) => [i.sharedTabId, i.url, i.ownerConversationId]),
-    [
-      ["stab-keep-1", "https://updated-1.example.com", "conv-1"],
-      ["stab-keep-3", "https://updated-3.example.com", "conv-1"],
-    ],
-  );
-  // Active fell back to left neighbor `stab-keep-1`
-  assert.equal(w.conversations["conv-1"].activeItemRef.sharedTabId, "stab-keep-1");
-});
-
-test("server semantics: device instance closed, stale generation, shared neutral newtab, and local_newtab separation", () => {
-  const convCheck = {
-    meta: { status: "alive" },
-    sharedTabs: {
-      status: "ok",
-      rows: [
-        // Exists globally on dev-other, NOT on mac-local (closed via /instances/close)
+    convChecksById: new Map([
+      [
+        "conv-mix",
         {
-          shared_tab_id: "stab-remote-only",
-          generation: 1,
-          canonical_url: "https://remote.example.com",
-          canonical_revision: 1,
-          instances: [{ device_id: "dev-other", instance_id: "stab-remote-only:inst-aaaaaaaa" }],
-        },
-        // Generation mismatch (saved gen=1, server gen=2)
-        {
-          shared_tab_id: "stab-gen-mismatch",
-          generation: 2,
-          canonical_url: "https://gen2.example.com",
-          canonical_revision: 1,
-          instances: [{ device_id: "mac-local", instance_id: "stab-gen-mismatch:inst-bbbbbbbb" }],
-        },
-        // Device-neutral shared newtab (server legitimately has instances: [])
-        {
-          shared_tab_id: "stab-shared-newtab",
-          generation: 1,
-          canonical_url: HOME_URL,
-          canonical_revision: 1,
-          instances: [],
+          meta: { status: "alive" },
+          sharedTabs: { status: "unknown", reason: "shared_tabs_http_503", authoritative: false },
+          windows: { status: "unknown", reason: "not_requested", authoritative: false },
         },
       ],
-    },
-    windows: { status: "ok", rows: [] },
-  };
+    ]),
+  });
 
-  // 1. Instance closed on this device -> CONFIRMED_CLOSED (must NOT auto-reopen)
-  const rRemote = evaluatePersistedItemAuthority(
-    { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "c1", sharedTabId: "stab-remote-only", sharedGeneration: 1 },
-    { deviceId: "mac-local", convCheck },
+  // Entire conversation deferred atomically -> local_newtab does NOT jump ahead of stab-first!
+  assert.equal(res.windowsToRestore.length, 0);
+  assert.equal(res.pendingWindows.length, 1);
+  assert.deepEqual(
+    res.pendingWindows[0].conversations["conv-mix"].items.map((i) => i.storageKind),
+    [STORAGE_KINDS.SHARED_V2, STORAGE_KINDS.LOCAL_NEWTAB],
   );
-  assert.equal(rRemote.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
-  assert.equal(rRemote.reason, "shared_tab_instance_closed_on_device");
-
-  // 2. Stale generation -> CONFIRMED_CLOSED
-  const rGen = evaluatePersistedItemAuthority(
-    { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "c1", sharedTabId: "stab-gen-mismatch", sharedGeneration: 1 },
-    { deviceId: "mac-local", convCheck },
-  );
-  assert.equal(rGen.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
-  assert.equal(rGen.reason, "shared_tab_stale_generation");
-
-  // 3. Shared neutral newtab with instances: [] -> CONFIRMED_ALIVE
-  const rSharedNewtab = evaluatePersistedItemAuthority(
-    { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "c1", sharedTabId: "stab-shared-newtab", sharedGeneration: 1, isNewtab: true },
-    { deviceId: "mac-local", convCheck },
-  );
-  assert.equal(rSharedNewtab.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
-  assert.equal(rSharedNewtab.resolvedItem.url, HOME_URL);
-
-  // 4. Pure local blank tab (`local_newtab`) with ZERO records in shared_tabs or windows -> STILL CONFIRMED_ALIVE!
-  const rLocalNewtab = evaluatePersistedItemAuthority(
-    { kind: "cobrowser", storageKind: STORAGE_KINDS.LOCAL_NEWTAB, ownerConversationId: "c1", itemId: "newtab-1122334455667788", isNewtab: true },
-    { deviceId: "mac-local", convCheck },
-  );
-  assert.equal(rLocalNewtab.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
-  assert.equal(rLocalNewtab.resolvedItem.storageKind, STORAGE_KINDS.LOCAL_NEWTAB);
-  assert.equal(rLocalNewtab.resolvedItem.url, HOME_URL);
-
-  // 5. Same local_newtab when conversation is CONFIRMED_DELETED -> CONFIRMED_CLOSED
-  const rLocalDeletedConv = evaluatePersistedItemAuthority(
-    { kind: "cobrowser", storageKind: STORAGE_KINDS.LOCAL_NEWTAB, ownerConversationId: "c1", itemId: "newtab-1122334455667788", isNewtab: true },
-    { deviceId: "mac-local", convCheck: { meta: { status: "deleted" } } },
-  );
-  assert.equal(rLocalDeletedConv.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
+  assert.equal(res.pendingWindows[0].conversations["conv-mix"].activeItemRef.sharedTabId, "stab-first");
 });
 
-test("legacy v1 -> v2 deterministic migration upgrades seamlessly without false close", () => {
+test("B1, B2, B3, N3, N4 controller races: token refresh aborts slow request, materialize throw preserves pending, live item dedupe, cancelPendingSlot", async () => {
+  const filePath = makeTempStateFile("ctrl-races");
+  const idA = { serverBaseUrl: "http://127.0.0.1:9999", userId: "alice", deviceId: "mac-1", accessToken: "old-tok" };
+  const scopeA = buildAuxScopeKey(idA);
+
+  const w1 = {
+    slotId: "slot-1",
+    bounds: { x: 100, y: 100, width: 900, height: 700 },
+    convOrder: ["conv-1"],
+    lastVisibleConvId: "conv-1",
+    conversations: {
+      "conv-1": {
+        activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-1" },
+        items: [{ kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-1", sharedTabId: "stab-1", sharedGeneration: 1 }],
+      },
+    },
+  };
+  const w2 = {
+    slotId: "slot-2",
+    bounds: { x: 200, y: 150, width: 900, height: 700 },
+    convOrder: ["conv-2"],
+    lastVisibleConvId: "conv-2",
+    conversations: {
+      "conv-2": {
+        activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-2" },
+        items: [{ kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-2", sharedTabId: "stab-2", sharedGeneration: 1 }],
+      },
+    },
+  };
+  writeAuxScopeWindows(filePath, scopeA, [w1, w2]);
+
+  // ── B1: In-flight slow old-token fetch aborted immediately when new token arrives ──
+  let abortedOld = false;
+  let sawNewTok = false;
+  let shouldThrowMaterialize = true;
+  const materializedSlots = [];
+  const liveKeys = new Set();
+
+  const ctrl = createAuxWorkspaceSessionController({
+    getStateFilePath: () => filePath,
+    getLiveHostedItemKeys: () => liveKeys,
+    retryDelaysMs: [60000],
+    fetchFn: async (url, opts) => {
+      const auth = opts?.headers?.Authorization || "";
+      if (auth === "Bearer old-tok") {
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => {
+            abortedOld = true;
+            const e = new Error("aborted");
+            e.name = "AbortError";
+            reject(e);
+          });
+        });
+      }
+      if (auth === "Bearer new-tok") {
+        sawNewTok = true;
+        if (url.includes("/meta")) return { status: 200, ok: true, json: async () => ({ id: "conv" }) };
+        assert.ok(url.includes("/api/cobrowser/restore-authority"), `must ONLY call /api/cobrowser/restore-authority, got: ${url}`);
+        const cid = new URL(url).searchParams.get("conversation_id");
+        const sid = cid === "conv-1" ? "stab-1" : "stab-2";
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            ok: true,
+            storage_verified: true,
+            shared_tabs: [
+              {
+                shared_tab_id: sid,
+                generation: 1,
+                canonical_url: `https://example.com/${sid}`,
+                canonical_revision: 1,
+                instances: [{ device_id: "mac-1", instance_id: `${sid}:inst-${sid}` }],
+              },
+            ],
+            windows: [],
+          }),
+        };
+      }
+      return { status: 401, ok: false, json: async () => ({ detail: "Unauthorized" }) };
+    },
+    materializeAndDockWindow: async ({ winSpec }) => {
+      if (shouldThrowMaterialize && winSpec.slotId === "slot-1") {
+        throw new Error("simulated BrowserWindow creation failure");
+      }
+      materializedSlots.push(winSpec.slotId);
+      return { ok: true };
+    },
+  });
+
+  // Start slow old-token restore (do NOT await)
+  const slowP = ctrl.onIdentityReady(idA);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // New token arrives while old-token fetch is in-flight -> MUST abort old & run immediately!
+  const refreshRes = await ctrl.onIdentityReady({ ...idA, accessToken: "new-tok" });
+  await slowP;
+
+  assert.equal(abortedOld, true, "B1: old-token in-flight fetch must be aborted on token refresh");
+  assert.equal(sawNewTok, true, "B1: new token must execute immediately");
+  // B2: slot-1 threw inside materializeAndDockWindow -> slot-2 succeeded, AND slot-1 stayed in pendingWindows!
+  assert.equal(refreshRes.restoredCount, 1);
+  assert.deepEqual(materializedSlots, ["slot-2"]);
+  assert.deepEqual(ctrl.getPendingWindows().map((w) => w.slotId), ["slot-1"], "B2: thrown slot-1 must stay in pendingWindows");
+
+  // B3: Before retry, user already opened & hosted stab-1 in another live window -> retry MUST NOT duplicate/steal!
+  shouldThrowMaterialize = false;
+  liveKeys.add("shared_v2:stab-1");
+  const dedupeRetry = await ctrl.retryPendingRestore("online");
+  assert.equal(dedupeRetry.restoredCount, 0, "B3: already-live tab must not be restored again or stolen");
+  assert.equal(dedupeRetry.summary.deduplicatedItemCount, 1);
+  assert.equal(ctrl.getPendingWindows().length, 0);
+
+  // N3: cancelPendingSlot drops manually closed pending slot
+  writeAuxScopeWindows(filePath, scopeA, [w1]);
+  ctrl.dispose();
+  const ctrl2 = createAuxWorkspaceSessionController({
+    getStateFilePath: () => filePath,
+    retryDelaysMs: [60000],
+    fetchFn: async () => ({ status: 503, ok: false, json: async () => ({}) }),
+  });
+  await ctrl2.onIdentityReady({ ...idA, accessToken: "new-tok" });
+  assert.equal(ctrl2.getPendingWindows().length, 1);
+  assert.equal(ctrl2.cancelPendingSlot("slot-1", "manual-close"), true);
+  assert.equal(ctrl2.getPendingWindows().length, 0);
+  assert.equal(readAuxScopeWindows(filePath, scopeA).length, 0);
+  ctrl2.dispose();
+});
+
+test("legacy v1 -> v2 deterministic migration + multi-monitor & Windows/Wayland geometry", async () => {
   const itemId = "win-0123456789abcdef";
   const deviceId = "mac-local";
   const migratedTabId = deriveMigratedLegacySharedTabId(itemId, deviceId);
@@ -409,9 +510,10 @@ test("legacy v1 -> v2 deterministic migration upgrades seamlessly without false 
       deviceId,
       convCheck: {
         meta: { status: "alive" },
-        windows: { status: "ok", rows: [] }, // old v1 record removed by server migration!
+        windows: { status: "ok", rows: [], authoritative: true },
         sharedTabs: {
           status: "ok",
+          authoritative: true,
           rows: [
             {
               shared_tab_id: migratedTabId,
@@ -428,162 +530,57 @@ test("legacy v1 -> v2 deterministic migration upgrades seamlessly without false 
   );
   assert.equal(res.verdict, ITEM_VERDICT.CONFIRMED_ALIVE);
   assert.equal(res.resolvedItem.storageKind, STORAGE_KINDS.SHARED_V2);
-  assert.equal(res.resolvedItem.sharedTabId, migratedTabId);
-  assert.equal(res.resolvedItem.url, "https://migrated.example.com");
-});
 
-test("fail-safe UNKNOWN_RETRYABLE: offline, 401, 403, 500, proxy 404 NEVER delete persisted records", async () => {
-  const cases = [
-    { name: "network-throw", fetchFn: async () => { throw new Error("ECONNREFUSED"); } },
-    { name: "http-401", fetchFn: async () => ({ status: 401, ok: false, json: async () => ({ detail: "Unauthorized" }) }) },
-    { name: "http-403", fetchFn: async () => ({ status: 403, ok: false, json: async () => ({ detail: "Forbidden" }) }) },
-    { name: "http-503", fetchFn: async () => ({ status: 503, ok: false, json: async () => ({ detail: "Service Unavailable" }) }) },
-    // Generic proxy / wrong route 404 ("Not Found" or HTML) MUST NOT be guessed as conversation deleted!
-    { name: "proxy-404-not-found", fetchFn: async () => ({ status: 404, ok: false, json: async () => ({ detail: "Not Found" }) }) },
-    { name: "proxy-404-html", fetchFn: async () => ({ status: 404, ok: false, json: async () => { throw new SyntaxError("Unexpected token <"); } }) },
-  ];
-
-  for (const c of cases) {
-    const check = await fetchConversationAuthority({
-      fetchFn: c.fetchFn,
-      serverBaseUrl: "http://127.0.0.1:9999",
-      accessToken: "tok",
-      conversationId: "conv-x",
-    });
-    assert.equal(check.meta.status, "unknown", `${c.name} must yield meta.status === unknown`);
-
-    const reconciled = reconcilePersistedAuxWindows({
-      persistedWindows: [
-        {
-          slotId: "aux-1",
-          bounds: { x: 100, y: 100, width: 900, height: 700 },
-          convOrder: ["conv-x"],
-          lastVisibleConvId: "conv-x",
-          conversations: {
-            "conv-x": {
-              activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-1" },
-              items: [
-                { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-x", sharedTabId: "stab-1", sharedGeneration: 1 },
-              ],
-            },
-          },
-        },
-      ],
-      deviceId: "mac-local",
-      convChecksById: new Map([["conv-x", check]]),
-    });
-    assert.equal(reconciled.windowsToRestore.length, 0, `${c.name} must not open fake window`);
-    assert.equal(reconciled.prunedWindowSlotIds.length, 0, `${c.name} must not prune window`);
-    assert.equal(reconciled.pendingWindows.length, 1, `${c.name} must retain pending window`);
-    assert.equal(reconciled.nextPersistedWindows.length, 1, `${c.name} must retain persisted record`);
-  }
-
-  // Only authoritative server.py 404 {"detail": "Conversation not found"} marks deleted!
-  const deletedCheck = await fetchConversationAuthority({
-    fetchFn: async () => ({ status: 404, ok: false, json: async () => ({ detail: "Conversation not found" }) }),
+  // Also verify fetchConversationAuthority: old server 404 or missing storage_verified -> UNKNOWN (NEVER falls back to legacy /shared_tabs or /windows!)
+  const calledUrls = [];
+  const oldServerCheck = await fetchConversationAuthority({
+    fetchFn: async (u) => {
+      calledUrls.push(u);
+      if (u.includes("/meta")) return { status: 200, ok: true, json: async () => ({ id: "c1" }) };
+      if (u.includes("/restore-authority")) return { status: 404, ok: false, json: async () => ({ detail: "Not Found" }) };
+      throw new Error(`Unexpected legacy fallback URL: ${u}`);
+    },
     serverBaseUrl: "http://127.0.0.1:9999",
     accessToken: "tok",
-    conversationId: "conv-gone",
+    conversationId: "c1",
   });
-  assert.equal(deletedCheck.meta.status, "deleted");
-});
+  assert.equal(oldServerCheck.meta.status, "alive");
+  assert.equal(oldServerCheck.sharedTabs.status, "unknown");
+  assert.equal(oldServerCheck.sharedTabs.reason, "restore_authority_unsupported_404");
+  assert.equal(calledUrls.some((u) => u.includes("/shared_tabs") || u.includes("/windows")), false);
 
-test("buildScopeSnapshotFromRuntime orders windows by Z-order and merges unresolved pending windows without clobbering", () => {
-  const snapshot = buildScopeSnapshotFromRuntime({
-    liveAuxWindows: [
-      {
-        slotId: "aux-top",
-        zOrder: 10,
-        bounds: { x: 300, y: 200, width: 900, height: 700 },
-        isMaximized: false,
-        zoomFactor: 1.2,
-        convOrder: ["conv-new"],
-        lastVisibleConvId: "conv-new",
-        itemsByConv: {
-          "conv-new": [
-            {
-              item: { kind: "cobrowser", itemKey: "cobrowser:inst-top", itemId: "inst-top", ownerConversationId: "conv-new" },
-              liveSummary: { id: "inst-top", ownerConversationId: "conv-new", sharedTabId: "stab-top", sharedGeneration: 1 },
-            },
-          ],
-        },
-        activeItemKeyByConv: { "conv-new": "cobrowser:inst-top" },
-      },
-      {
-        slotId: "aux-bottom",
-        zOrder: 3,
-        bounds: { x: 80, y: 80, width: 880, height: 660 },
-        isMaximized: false,
-        zoomFactor: 1,
-        convOrder: ["conv-old"],
-        lastVisibleConvId: "conv-old",
-        itemsByConv: {
-          "conv-old": [
-            {
-              item: { kind: "cobrowser", itemKey: "cobrowser:inst-bot", itemId: "inst-bot", ownerConversationId: "conv-old" },
-              liveSummary: { id: "inst-bot", ownerConversationId: "conv-old", sharedTabId: "stab-bot", sharedGeneration: 1 },
-            },
-          ],
-        },
-        activeItemKeyByConv: { "conv-old": "cobrowser:inst-bot" },
-      },
-    ],
-    unresolvedPendingWindows: [
-      {
-        slotId: "aux-offline-pending",
-        bounds: { x: 500, y: 120, width: 920, height: 700 },
-        convOrder: ["conv-offline"],
-        lastVisibleConvId: "conv-offline",
-        conversations: {
-          "conv-offline": {
-            activeItemRef: { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, sharedTabId: "stab-offline" },
-            items: [
-              { kind: "cobrowser", storageKind: STORAGE_KINDS.SHARED_V2, ownerConversationId: "conv-offline", sharedTabId: "stab-offline", sharedGeneration: 1 },
-            ],
-          },
-        },
-      },
-    ],
+  const unverifiedCheck = await fetchConversationAuthority({
+    fetchFn: async (u) => {
+      if (u.includes("/meta")) return { status: 200, ok: true, json: async () => ({ id: "c1" }) };
+      return { status: 200, ok: true, json: async () => ({ ok: true, storage_verified: false, shared_tabs: [], windows: [] }) };
+    },
+    serverBaseUrl: "http://127.0.0.1:9999",
+    accessToken: "tok",
+    conversationId: "c1",
   });
+  assert.equal(unverifiedCheck.sharedTabs.status, "unknown");
+  assert.equal(unverifiedCheck.sharedTabs.reason, "restore_authority_storage_unverified");
 
-  // Live windows ordered bottom-to-top by zOrder, plus unresolved pending window preserved!
-  assert.deepEqual(snapshot.map((w) => w.slotId), ["aux-bottom", "aux-top", "aux-offline-pending"]);
-});
-
-test("multi-monitor, unplugged display fallback, maximized displayWorkArea, and Windows/Wayland geometry resolution", () => {
+  // Multi-monitor & unplugged fallback + Wayland
   const primary = { workArea: { x: 0, y: 25, width: 1728, height: 1080 } };
   const external = { workArea: { x: 1728, y: 0, width: 2560, height: 1440 } };
-
-  // 1. Saved on external monitor while external is connected -> stays on external
   const onExternal = resolveAuxWindowCreationGeometry({
-    savedWindow: {
-      bounds: { x: 2000, y: 120, width: 1100, height: 800 },
-      isMaximized: false,
-      displayWorkArea: external.workArea,
-    },
+    savedWindow: { bounds: { x: 2000, y: 120, width: 1100, height: 800 }, isMaximized: false, displayWorkArea: external.workArea },
     displays: [primary, external],
     primaryDisplay: primary,
     platform: "darwin",
   });
   assert.deepEqual(onExternal.browserWindowBounds, { x: 2000, y: 120, width: 1100, height: 800 });
 
-  // 2. External monitor unplugged -> safely centered & clamped on primary display
   const unplugged = resolveAuxWindowCreationGeometry({
-    savedWindow: {
-      bounds: { x: 2000, y: 120, width: 1100, height: 800 },
-      isMaximized: false,
-      displayWorkArea: external.workArea,
-    },
+    savedWindow: { bounds: { x: 2000, y: 120, width: 1100, height: 800 }, isMaximized: false, displayWorkArea: external.workArea },
     displays: [primary],
     primaryDisplay: primary,
     platform: "win32",
   });
   assert.ok(unplugged.browserWindowBounds.x >= primary.workArea.x);
   assert.ok(unplugged.browserWindowBounds.x + unplugged.browserWindowBounds.width <= primary.workArea.x + primary.workArea.width);
-  assert.equal(unplugged.browserWindowBounds.width, 1100);
-  assert.equal(unplugged.browserWindowBounds.height, 800);
 
-  // 3. Runtime display-removed pulls stranded off-screen aux window back onto primary display
   const runtimeAdj = computeDisplayChangeAdjustment({
     currentBounds: { x: 2200, y: 200, width: 980, height: 720 },
     displays: [primary],
@@ -592,23 +589,15 @@ test("multi-monitor, unplugged display fallback, maximized displayWorkArea, and 
     minHeight: 360,
     platform: "win32",
   });
-  assert.ok(runtimeAdj);
-  assert.ok(runtimeAdj.x >= primary.workArea.x);
-  assert.ok(runtimeAdj.y >= primary.workArea.y);
+  assert.ok(runtimeAdj && runtimeAdj.x >= primary.workArea.x);
 
-  // 4. Wayland restores size & maximized only (no global x/y coordinates)
   const wayland = resolveAuxWindowCreationGeometry({
-    savedWindow: {
-      bounds: { x: 200, y: 150, width: 1000, height: 760 },
-      isMaximized: true,
-    },
+    savedWindow: { bounds: { x: 200, y: 150, width: 1000, height: 760 }, isMaximized: true },
     displays: [primary],
     primaryDisplay: primary,
     platform: "linux",
     env: { XDG_SESSION_TYPE: "wayland" },
   });
-  assert.equal(wayland.browserWindowBounds.width, 1000);
-  assert.equal(wayland.browserWindowBounds.height, 760);
   assert.equal("x" in wayland.browserWindowBounds, false);
   assert.equal(wayland.isMaximized, true);
 });

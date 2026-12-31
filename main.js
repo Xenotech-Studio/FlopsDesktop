@@ -329,6 +329,7 @@ ipcMain.handle("app:warmMacosFilesystemPrivacyProbes", () => warmupMacosFilesyst
  */
 async function runQuitAndInstallUpdate() {
   flushMainWindowState();
+  auxWorkspace.beginAppQuit("quit-and-install");
   isForceQuitRequested = true;
   try {
     await runtime.stopCoreServiceFromUi();
@@ -361,6 +362,7 @@ async function runQuitAndInstallUpdate() {
  */
 async function relaunchApp({ coreAlreadyStopped = false } = {}) {
   flushMainWindowState();
+  auxWorkspace.beginAppQuit("relaunch");
   isForceQuitRequested = true;
   if (!coreAlreadyStopped) {
     try { await runtime.stopCoreServiceFromUi(); } catch (_e) {}
@@ -1067,6 +1069,7 @@ function rebuildTrayMenu(isRuntimeRunning) {
         },
         quitApp: async () => {
           flushMainWindowState();
+          auxWorkspace.beginAppQuit("tray-quit");
           isForceQuitRequested = true;
           isQuitting = true;
           await runtime.stopCoreServiceFromUi();
@@ -1182,6 +1185,7 @@ async function refreshRuntimeIndicator() {
   runtimeDownConsecutiveCount += 1;
   if (runtimeDownConsecutiveCount >= RUNTIME_DOWN_QUIT_THRESHOLD) {
     ensureTrayVisible(false, { coreReachable: false });
+    auxWorkspace.beginAppQuit("runtime-down-quit");
     isForceQuitRequested = true;
     app.quit();
     return;
@@ -1451,8 +1455,14 @@ function setupSystemResumeBroadcast() {
       } catch (_e) {}
     });
   };
-  powerMonitor.on("resume", () => broadcast("system-resume"));
-  powerMonitor.on("unlock-screen", () => broadcast("unlock-screen"));
+  powerMonitor.on("resume", () => {
+    broadcast("system-resume");
+    void auxWorkspace.retryPendingRestore("system-resume");
+  });
+  powerMonitor.on("unlock-screen", () => {
+    broadcast("unlock-screen");
+    void auxWorkspace.retryPendingRestore("unlock-screen");
+  });
 }
 
 app.whenReady().then(async () => {
@@ -1487,6 +1497,8 @@ app.whenReady().then(async () => {
     appRoot: __dirname,
     getSelectedIconPath,
     effectiveAppearanceIsDark,
+    isAppQuitting: () => Boolean(isQuitting || isForceQuitRequested),
+    isNetworkBlocked: () => businessNetwork.status().gui_effective === null,
   });
   await browserView.startBridgeServer();
   computerUse = createComputerUseController({
@@ -1694,6 +1706,7 @@ app.on("before-quit", (event) => {
   if (!isForceQuitRequested) {
     event.preventDefault();
     isQuitting = false;
+    auxWorkspace.flushPersistedState("before-quit-hide");
     if (macosYarnDevAcceptanceHost) {
       macosYarnDevAcceptanceHost.handleAppHide();
     }
@@ -1704,6 +1717,7 @@ app.on("before-quit", (event) => {
     return;
   }
   isQuitting = true;
+  auxWorkspace.beginAppQuit("before-quit");
   macosComputerUsePermissions?.destroy();
   computerUse?.destroy();
   floatBall.destroyFloatBallWindow();
@@ -1715,11 +1729,17 @@ if (IS_SUPERVISED_DEV) {
   // Ctrl+C 关闭启动脚本的管道，走完整的桌面退出流程，保留独立运行的 Core。
   process.stdin.once("end", () => {
     if (isForceQuitRequested) return;
+    auxWorkspace.beginAppQuit("supervised-dev-exit");
     isForceQuitRequested = true;
     app.quit();
   });
   process.stdin.resume();
 }
+
+app.on("session-end", () => {
+  flushMainWindowState();
+  auxWorkspace.beginAppQuit("session-end");
+});
 
 app.on("window-all-closed", () => {
   if (process.platform === "darwin" && !isQuitting) {

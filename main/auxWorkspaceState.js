@@ -674,6 +674,41 @@ function createAuxWorkspaceState() {
     };
   }
 
+  function getAuxWindowFullLayout(auxWindowId) {
+    const aux = auxWindows.get(cleanId(auxWindowId));
+    if (!aux) return null;
+    const convOrder = aux.convOrder.slice();
+    const itemsByConv = {};
+    const activeItemKeyByConv = {};
+    for (const cid of convOrder) {
+      const keys = aux.itemsByConv.get(cid) || [];
+      itemsByConv[cid] = keys
+        .map((k) => items.get(k))
+        .filter(Boolean)
+        .map((r) => ({
+          itemKey: r.itemKey,
+          kind: r.kind,
+          itemId: r.itemId,
+          ownerConversationId: r.ownerConversationId,
+          title: r.title,
+          url: r.url,
+          meta: { ...r.meta },
+        }));
+      activeItemKeyByConv[cid] = aux.activeItemByConv.get(cid) || keys[0] || "";
+    }
+    const lastVisibleConvId =
+      aux.lastVisibleConvId && aux.itemsByConv.has(aux.lastVisibleConvId)
+        ? aux.lastVisibleConvId
+        : (convOrder[0] || "");
+    return {
+      auxWindowId: aux.id,
+      convOrder,
+      lastVisibleConvId,
+      itemsByConv,
+      activeItemKeyByConv,
+    };
+  }
+
   function getGlobalSnapshot() {
     const auxList = [];
     for (const auxId of auxWindows.keys()) {
@@ -763,6 +798,7 @@ function createAuxWorkspaceState() {
     updateItemMetadata,
     getItemPlacement,
     getAuxWindowSnapshot,
+    getAuxWindowFullLayout,
     getGlobalSnapshot,
     startDragSession,
     getDragSession,

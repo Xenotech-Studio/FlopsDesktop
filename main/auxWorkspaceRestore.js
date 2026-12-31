@@ -3,6 +3,9 @@
 const {
   STORAGE_KINDS,
   buildAuxScopeKey,
+  itemAllMatchKeys,
+  sanitizePersistedWindow,
+  classifyRuntimeItemForPersistence,
   readAuxScopeWindows,
   writeAuxScopeWindows,
   buildScopeSnapshotFromRuntime,
@@ -25,21 +28,30 @@ function isAbortLikeError(err) {
 /**
  * Strictly read-only conversation & tab authority fetcher against Flops server.
  *
- * Verified against `server.py`:
- *  - `GET /api/conversations/{cid}/meta`: pure read (does NOT clear unread or mutate state);
- *    returns HTTP 404 + JSON `{"detail": "Conversation not found"}` ONLY when conversation is
- *    truly absent/deleted for this user. Any proxy/gateway 404 (HTML or `"Not Found"`),
- *    401/403, 429, 5xx, or network error is strictly `status: "unknown"` (NEVER treated as closed!).
- *  - `GET /api/cobrowser/shared_tabs?conversation_id={cid}`: returns 200 + `{ ok: true, shared_tabs: [...] }`.
- *  - `GET /api/cobrowser/windows?conversation_id={cid}`: returns 200 + `{ ok: true, windows: [...] }`.
+ * Uses ONLY the dedicated authenticated read-only endpoint:
+ *   `GET /api/cobrowser/restore-authority?conversation_id={cid}`
+ * Expected success payload (HTTP 200):
+ *   `{ ok: true, storage_verified: true, shared_tabs: [...], windows: [...] }`
+ *
+ * Fail-closed invariants:
+ *  - NEVER falls back to legacy `GET /api/cobrowser/shared_tabs` or `GET /api/cobrowser/windows`
+ *    (those endpoints swallow Redis errors into HTTP 200 `[]` and legacy `list_shared_tabs`
+ *    can even call `srem` on stale keys when a read fails!).
+ *  - Old servers returning HTTP 404 on `/api/cobrowser/restore-authority` are treated strictly
+ *    as `status: "unknown"` (`restore_authority_unsupported_404`) -> persisted records are
+ *    retained intact, never pruned as closed.
+ *  - Any non-2xx, missing `storage_verified === true`, malformed JSON, timeout, or network
+ *    error is strictly `status: "unknown"` (`UNKNOWN_RETRYABLE`).
+ *  - Honest boundary: `storage_verified: true` proves no Redis read error was swallowed during
+ *    that request; it does NOT claim detectability of catastrophic Redis data wipes, and
+ *    per-conversation GETs are NOT an atomic cross-request snapshot.
  */
 async function fetchConversationAuthority({
   fetchFn,
   serverBaseUrl,
   accessToken,
   conversationId,
-  needsSharedTabs = true,
-  needsLegacyWindows = false,
+  needsRestoreAuthority = true,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   parentSignal = null,
 } = {}) {
@@ -49,8 +61,8 @@ async function fetchConversationAuthority({
   if (typeof fetchFn !== "function" || !base || !token || !cid) {
     return {
       meta: { status: "unknown", reason: "missing_credentials" },
-      sharedTabs: { status: "unknown", reason: "missing_credentials" },
-      windows: { status: "unknown", reason: "missing_credentials" },
+      sharedTabs: { status: "unknown", reason: "missing_credentials", authoritative: false },
+      windows: { status: "unknown", reason: "missing_credentials", authoritative: false },
     };
   }
 
@@ -124,69 +136,96 @@ async function fetchConversationAuthority({
   if (meta.status !== "alive") {
     return {
       meta,
-      sharedTabs: { status: "unknown", reason: "skipped_on_meta" },
-      windows: { status: "unknown", reason: "skipped_on_meta" },
+      sharedTabs: { status: "unknown", reason: "skipped_on_meta", authoritative: false },
+      windows: { status: "unknown", reason: "skipped_on_meta", authoritative: false },
     };
   }
 
-  // 2. Fetch shared_tabs and/or legacy windows in parallel (read-only GETs)
-  const [sharedRes, winRes] = await Promise.all([
-    needsSharedTabs
-      ? safeJsonGet(`/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`)
-      : Promise.resolve(null),
-    needsLegacyWindows
-      ? safeJsonGet(`/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`)
-      : Promise.resolve(null),
-  ]);
-
-  let sharedTabs = { status: "unknown", reason: "not_requested" };
-  if (sharedRes) {
-    if (
-      sharedRes.ok &&
-      sharedRes.resOk &&
-      sharedRes.httpStatus === 200 &&
-      sharedRes.body &&
-      sharedRes.body.ok !== false &&
-      Array.isArray(sharedRes.body.shared_tabs)
-    ) {
-      sharedTabs = { status: "ok", rows: sharedRes.body.shared_tabs };
-    } else {
-      sharedTabs = {
-        status: "unknown",
-        reason: sharedRes.ok ? `shared_tabs_http_${sharedRes.httpStatus || "malformed"}` : (sharedRes.error || "shared_tabs_network_error"),
-      };
-    }
+  if (!needsRestoreAuthority) {
+    return {
+      meta,
+      sharedTabs: { status: "unknown", reason: "not_requested", authoritative: false },
+      windows: { status: "unknown", reason: "not_requested", authoritative: false },
+    };
   }
 
-  let windows = { status: "unknown", reason: "not_requested" };
-  if (winRes) {
-    if (
-      winRes.ok &&
-      winRes.resOk &&
-      winRes.httpStatus === 200 &&
-      winRes.body &&
-      winRes.body.ok !== false &&
-      Array.isArray(winRes.body.windows)
-    ) {
-      windows = { status: "ok", rows: winRes.body.windows };
-    } else {
-      windows = {
-        status: "unknown",
-        reason: winRes.ok ? `windows_http_${winRes.httpStatus || "malformed"}` : (winRes.error || "windows_network_error"),
-      };
-    }
+  // 2. Dedicated authenticated read-only authority check (NEVER falls back to legacy list endpoints!)
+  const authRes = await safeJsonGet(`/api/cobrowser/restore-authority?conversation_id=${encodeURIComponent(cid)}`);
+  if (
+    authRes.ok &&
+    authRes.resOk &&
+    authRes.httpStatus === 200 &&
+    authRes.body &&
+    authRes.body.ok === true &&
+    authRes.body.storage_verified === true &&
+    Array.isArray(authRes.body.shared_tabs) &&
+    Array.isArray(authRes.body.windows)
+  ) {
+    return {
+      meta,
+      sharedTabs: {
+        status: "ok",
+        rows: authRes.body.shared_tabs,
+        authoritative: true,
+      },
+      windows: {
+        status: "ok",
+        rows: authRes.body.windows,
+        authoritative: true,
+      },
+    };
   }
 
-  return { meta, sharedTabs, windows };
+  const failReason = !authRes.ok
+    ? (authRes.error || "restore_authority_network_error")
+    : authRes.httpStatus === 404
+      ? "restore_authority_unsupported_404"
+      : authRes.httpStatus !== 200
+        ? `restore_authority_http_${authRes.httpStatus || "error"}`
+        : "restore_authority_storage_unverified";
+
+  return {
+    meta,
+    sharedTabs: { status: "unknown", reason: failReason, authoritative: false },
+    windows: { status: "unknown", reason: failReason, authoritative: false },
+  };
+}
+
+function mergePendingWindowLists(basePending, extraPending) {
+  const merged = [];
+  const bySlot = new Map();
+  for (const raw of [...(Array.isArray(basePending) ? basePending : []), ...(Array.isArray(extraPending) ? extraPending : [])]) {
+    const clean = sanitizePersistedWindow(raw);
+    if (!clean) continue;
+    const existing = bySlot.get(clean.slotId);
+    if (!existing) {
+      bySlot.set(clean.slotId, clean);
+      merged.push(clean);
+      continue;
+    }
+    for (const cid of clean.convOrder) {
+      if (!existing.convOrder.includes(cid)) {
+        existing.convOrder.push(cid);
+        existing.conversations[cid] = clean.conversations[cid];
+      } else {
+        const dest = existing.conversations[cid];
+        const seen = new Set((dest.items || []).map((i) => JSON.stringify([i.storageKind, i.sharedTabId || "", i.itemId || ""])));
+        for (const it of clean.conversations[cid]?.items || []) {
+          const k = JSON.stringify([it.storageKind, it.sharedTabId || "", it.itemId || ""]);
+          if (!seen.has(k)) {
+            seen.add(k);
+            dest.items.push(it);
+          }
+        }
+      }
+    }
+  }
+  return merged;
 }
 
 /**
  * Self-contained persistence + quit-freeze + account-scoped restore coordinator
- * for Auxiliary Workspace Windows.
- *
- * Designed with clean dependency injection so it can be:
- *  1) Verified end-to-end in isolated Electron 45 tests without touching live user files;
- *  2) Wired into `auxWorkspaceManager.js` + `browserView.js` + `main.js` with minimal diff.
+ * for Auxiliary Workspace Windows (hardened against audit items B1–B4, N1–N5).
  */
 function createAuxWorkspaceSessionController({
   getStateFilePath,
@@ -195,10 +234,11 @@ function createAuxWorkspaceSessionController({
   platform = process.platform,
   env = process.env,
   getLiveRuntimeWindows = () => [],
+  getLiveHostedItemKeys = () => new Set(),
   getConsumedNewtabIds = () => new Set(),
   getLocallyClosedSharedTabs = () => new Map(),
   isNetworkBlocked = () => false,
-  materializeAndDockWindow = async () => ({ ok: false }),
+  materializeAndDockWindow = async () => ({ ok: false, retryable: true }),
   onPersisted = null,
   onRestoreSettled = null,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
@@ -216,11 +256,15 @@ function createAuxWorkspaceSessionController({
   let restoreEpoch = 0;
   let inFlightEpoch = 0;
   let activeFetchController = null;
+  let pendingRerunReason = "";
   let retryAttempt = 0;
   let retryTimer = null;
   let debounceSaveTimer = null;
-  let pendingWindows = []; // unresolved windows for activeIdentity.scopeKey
-  let restoredScopeKeys = new Set(); // scopes whose initial disk load already happened in this session
+  let pendingWindows = [];
+  let cancelledSlots = new Set(); // N3: slots manually closed by user while partially restored
+  let restoredScopeKeys = new Set();
+  let lastUnverifiedAbsenceCount = 0;
+  let unsupportedAuthorityEndpoint = false;
 
   function abortActiveFetches() {
     if (activeFetchController) {
@@ -251,11 +295,31 @@ function createAuxWorkspaceSessionController({
     return appQuitting || accountTransitioning;
   }
 
+  function collectAlreadyLiveKeys(deviceId) {
+    const keys = new Set();
+    const extra = typeof getLiveHostedItemKeys === "function" ? getLiveHostedItemKeys() : null;
+    if (extra instanceof Set || Array.isArray(extra)) {
+      for (const k of extra) if (k) keys.add(String(k));
+    }
+    const liveWindows = typeof getLiveRuntimeWindows === "function" ? getLiveRuntimeWindows() : [];
+    for (const w of Array.isArray(liveWindows) ? liveWindows : []) {
+      for (const cid of w?.convOrder || []) {
+        for (const pair of w?.itemsByConv?.[cid] || []) {
+          const classified = classifyRuntimeItemForPersistence(pair?.item || pair, pair?.liveSummary || null);
+          if (!classified) continue;
+          for (const k of itemAllMatchKeys(classified, deviceId)) keys.add(k);
+        }
+      }
+    }
+    return keys;
+  }
+
   function captureCurrentScopeWindows() {
     const live = typeof getLiveRuntimeWindows === "function" ? getLiveRuntimeWindows() : [];
     return buildScopeSnapshotFromRuntime({
       liveAuxWindows: live,
       unresolvedPendingWindows: pendingWindows,
+      deviceId: activeIdentity.deviceId,
     });
   }
 
@@ -285,14 +349,27 @@ function createAuxWorkspaceSessionController({
   }
 
   /**
-   * MUST be called at the very start of real app quit (before Electron closes
-   * BrowserWindows and fires `bw.on("close")`). Flushes final live geometry and
-   * freezes all subsequent teardown mutations from erasing the saved session!
+   * N3: When user manually closes a partially restored aux window, cancel any pending
+   * unresolved conversations for that `slotId` so it NEVER pops back up when the server recovers!
    */
+  function cancelPendingSlot(slotId, reason = "manual-aux-close") {
+    const sid = cleanStr(slotId);
+    if (!sid || isWriteFrozen()) return false;
+    cancelledSlots.add(sid);
+    const before = pendingWindows.length;
+    pendingWindows = pendingWindows.filter((w) => w && w.slotId !== sid);
+    if (pendingWindows.length !== before) {
+      persistNow(`cancel-pending:${reason}`);
+      return true;
+    }
+    return false;
+  }
+
   function beginAppQuit(reason = "app-quit") {
     if (appQuitting) return { ok: true, alreadyQuitting: true };
     clearRetryTimer();
     clearDebounceSaveTimer();
+    pendingRerunReason = "";
     restoreEpoch += 1;
     abortActiveFetches();
     let flushed = { ok: false };
@@ -303,26 +380,21 @@ function createAuxWorkspaceSessionController({
     return { ok: true, frozen: true, flushed };
   }
 
-  /**
-   * Flush current state without freezing (e.g. macOS Cmd+Q hide-to-tray).
-   */
   function flushPersistedState(reason = "flush") {
     if (isWriteFrozen()) return { ok: false, frozen: true };
     return persistNow(reason);
   }
 
   /**
-   * Guarded account logout / account switch transition:
-   *  1) Immediately invalidates any in-flight restore (`restoreEpoch++`) and aborts fetches.
-   *  2) Flushes old scope ONCE before caller reclaims/closes old account's aux windows,
-   *     then freezes writes during teardown so reclaiming old account's windows does NOT
-   *     treat logout as user manually closing every aux window.
-   *  3) Clears in-memory identity & pending queue and releases `restoredScopeKeys` for the
-   *     outgoing scope so switching A -> B -> A cleanly restores A again without leaking to B.
+   * W2: MUST be called BEFORE `browserView` marks `w._iconScopeRevoked = true`, so the
+   * outgoing account's live aux windows are flushed cleanly before revocation/reclaim!
+   * Idempotent if called twice during the same logout/account-switch transition.
    */
   function beginAccountScopeTransition(reason = "account-change") {
+    if (accountTransitioning) return;
     clearRetryTimer();
     clearDebounceSaveTimer();
+    pendingRerunReason = "";
     restoreEpoch += 1;
     abortActiveFetches();
     const outgoingScopeKey = activeIdentity.scopeKey;
@@ -334,6 +406,9 @@ function createAuxWorkspaceSessionController({
     }
     accountTransitioning = true;
     pendingWindows = [];
+    cancelledSlots = new Set();
+    lastUnverifiedAbsenceCount = 0;
+    unsupportedAuthorityEndpoint = false;
     retryAttempt = 0;
     activeIdentity = {
       serverBaseUrl: "",
@@ -373,8 +448,10 @@ function createAuxWorkspaceSessionController({
       return { ok: false, skipped: true, reason: "unauthenticated" };
     }
     const capturedEpoch = restoreEpoch;
+    // B1: Never silently swallow a retry trigger while a request is in-flight — queue rerun!
     if (inFlightEpoch === capturedEpoch) {
-      return { ok: false, skipped: true, reason: "in_flight" };
+      pendingRerunReason = trigger || "queued-retry";
+      return { ok: false, skipped: true, queuedRerun: true, reason: "in_flight" };
     }
     if (pendingWindows.length === 0) {
       return { ok: true, restoredCount: 0, pendingCount: 0 };
@@ -388,39 +465,40 @@ function createAuxWorkspaceSessionController({
     }
 
     inFlightEpoch = capturedEpoch;
+    pendingRerunReason = "";
     abortActiveFetches();
     const fetchController = typeof AbortController === "function" ? new AbortController() : null;
     activeFetchController = fetchController;
     clearRetryTimer();
     try {
-      // Collect distinct conversations and what endpoints each needs.
-      const convNeeds = new Map(); // cid -> { needsSharedTabs, needsLegacyWindows }
-      for (const win of pendingWindows) {
+      const snapshotPending = pendingWindows.filter((w) => w && !cancelledSlots.has(w.slotId));
+      const convNeeds = new Map();
+      for (const win of snapshotPending) {
         for (const cid of win.convOrder || []) {
           const items = win.conversations?.[cid]?.items || [];
-          const need = convNeeds.get(cid) || { needsSharedTabs: false, needsLegacyWindows: false };
+          let needsAuthority = convNeeds.get(cid) || false;
           for (const it of items) {
-            if (it.storageKind === STORAGE_KINDS.SHARED_V2) {
-              need.needsSharedTabs = true;
-            } else if (it.storageKind === STORAGE_KINDS.LEGACY_V1) {
-              need.needsLegacyWindows = true;
-              need.needsSharedTabs = true; // check deterministic v1 -> v2 migration
+            if (
+              it.storageKind === STORAGE_KINDS.SHARED_V2 ||
+              it.storageKind === STORAGE_KINDS.LEGACY_V1 ||
+              it.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE
+            ) {
+              needsAuthority = true;
             }
           }
-          convNeeds.set(cid, need);
+          convNeeds.set(cid, needsAuthority);
         }
       }
 
       const convChecksById = new Map();
       await Promise.all(
-        Array.from(convNeeds.entries()).map(async ([cid, need]) => {
+        Array.from(convNeeds.entries()).map(async ([cid, needsAuthority]) => {
           const check = await fetchConversationAuthority({
             fetchFn,
             serverBaseUrl: capturedIdentity.serverBaseUrl,
             accessToken: capturedIdentity.accessToken,
             conversationId: cid,
-            needsSharedTabs: need.needsSharedTabs,
-            needsLegacyWindows: need.needsLegacyWindows,
+            needsRestoreAuthority: needsAuthority,
             timeoutMs: fetchTimeoutMs,
             parentSignal: fetchController?.signal || null,
           });
@@ -428,20 +506,39 @@ function createAuxWorkspaceSessionController({
         }),
       );
 
+      let anyAuthorityQueried = false;
+      let allAuthorityUnsupported404 = true;
+      for (const [cid, needsAuthority] of convNeeds.entries()) {
+        if (!needsAuthority) continue;
+        const c = convChecksById.get(cid);
+        if (c?.meta?.status === "alive") {
+          anyAuthorityQueried = true;
+          if (c?.sharedTabs?.reason !== "restore_authority_unsupported_404") {
+            allAuthorityUnsupported404 = false;
+          }
+        }
+      }
+      unsupportedAuthorityEndpoint = Boolean(anyAuthorityQueried && allAuthorityUnsupported404);
+
       if (appQuitting || accountTransitioning || capturedEpoch !== restoreEpoch) {
         return { ok: false, aborted: true, reason: "epoch_changed" };
       }
 
+      // B3: Filter against ALL currently live items right before reconciling so delayed retry
+      //     NEVER duplicates or steals a tab the user already opened/moved!
+      const alreadyLiveItemKeys = collectAlreadyLiveKeys(capturedIdentity.deviceId);
+      const activeSnapshotPending = snapshotPending.filter((w) => !cancelledSlots.has(w.slotId));
+
       const reconciled = reconcilePersistedAuxWindows({
-        persistedWindows: pendingWindows,
+        persistedWindows: activeSnapshotPending,
         deviceId: capturedIdentity.deviceId,
         convChecksById,
         consumedNewtabIds: typeof getConsumedNewtabIds === "function" ? getConsumedNewtabIds() : new Set(),
         locallyClosedSharedTabs: typeof getLocallyClosedSharedTabs === "function" ? getLocallyClosedSharedTabs() : new Map(),
+        alreadyLiveItemKeys,
       });
 
-      // Keep unresolved items intact in `pendingWindows` (NEVER deleted on unknown/error!).
-      pendingWindows = reconciled.pendingWindows;
+      lastUnverifiedAbsenceCount = reconciled.summary.unverifiedAbsenceCount || 0;
 
       const screenApi = typeof getScreen === "function" ? getScreen() : getScreen;
       let displays = [];
@@ -451,11 +548,21 @@ function createAuxWorkspaceSessionController({
         primaryDisplay = screenApi?.getPrimaryDisplay?.() || null;
       } catch (_e) {}
 
-      // Restore windows in Z-order ascending (bottom-to-top) using resolved multi-monitor geometry.
+      // B2: NEVER clear `pendingWindows` before materialization succeeds!
+      // Track `failedToMaterialize` AND any unattempted windows on exception/abort so nothing is ever lost.
       let restoredCount = 0;
       const failedToMaterialize = [];
-      for (const winSpec of reconciled.windowsToRestore) {
+      const toRestore = reconciled.windowsToRestore.slice();
+
+      for (let idx = 0; idx < toRestore.length; idx += 1) {
+        const winSpec = toRestore[idx];
+        if (cancelledSlots.has(winSpec.slotId)) continue;
         if (appQuitting || accountTransitioning || capturedEpoch !== restoreEpoch) {
+          // Retain unattempted windows in pendingWindows before exiting (never drop!)
+          if (!appQuitting && !accountTransitioning) {
+            const unattempted = toRestore.slice(idx);
+            pendingWindows = mergePendingWindowLists(reconciled.pendingWindows, [...failedToMaterialize, ...unattempted]);
+          }
           return { ok: false, aborted: true, reason: "epoch_changed" };
         }
         const resolvedGeometry = resolveAuxWindowCreationGeometry({
@@ -465,35 +572,47 @@ function createAuxWorkspaceSessionController({
           platform,
           env,
         });
-        const res = await materializeAndDockWindow({
-          winSpec,
-          resolvedGeometry,
-          scopeKey: capturedIdentity.scopeKey,
-          deviceId: capturedIdentity.deviceId,
-        });
+        let res = null;
+        try {
+          res = await materializeAndDockWindow({
+            winSpec,
+            resolvedGeometry,
+            scopeKey: capturedIdentity.scopeKey,
+            deviceId: capturedIdentity.deviceId,
+          });
+        } catch (err) {
+          res = { ok: false, retryable: true, error: cleanStr(err?.message || "materialize_threw") };
+        }
         if (res && res.ok) {
           restoredCount += 1;
-        } else if (res && res.retryable) {
+        } else if (res?.permanent !== true) {
+          // Default to retryable on failure/throw unless explicitly permanent!
           failedToMaterialize.push(winSpec);
         }
-      }
-
-      if (failedToMaterialize.length > 0) {
-        pendingWindows = [...pendingWindows, ...failedToMaterialize];
       }
 
       if (appQuitting || accountTransitioning || capturedEpoch !== restoreEpoch) {
         return { ok: false, aborted: true, reason: "epoch_changed" };
       }
 
-      // Persist updated state (prunes ONLY confirmed-closed items/windows; merges live + pending!).
-      if (reconciled.summary.closedItemCount > 0 || reconciled.prunedWindowSlotIds.length > 0 || restoredCount > 0) {
+      // Atomically commit remaining pending windows ONLY after materialization loop finishes!
+      pendingWindows = mergePendingWindowLists(
+        reconciled.pendingWindows.filter((w) => !cancelledSlots.has(w.slotId)),
+        failedToMaterialize.filter((w) => !cancelledSlots.has(w.slotId)),
+      );
+
+      if (
+        reconciled.summary.closedItemCount > 0 ||
+        reconciled.prunedWindowSlotIds.length > 0 ||
+        reconciled.summary.deduplicatedItemCount > 0 ||
+        restoredCount > 0
+      ) {
         persistNow(`reconcile:${trigger}`);
       }
 
-      if (pendingWindows.length > 0) {
+      if (pendingWindows.length > 0 && !unsupportedAuthorityEndpoint) {
         scheduleNextRetry(capturedEpoch);
-      } else {
+      } else if (pendingWindows.length === 0) {
         retryAttempt = 0;
       }
 
@@ -516,14 +635,22 @@ function createAuxWorkspaceSessionController({
       if (inFlightEpoch === capturedEpoch) {
         inFlightEpoch = 0;
       }
+      // B1: Immediately execute any queued rerun trigger (e.g. network online arrived mid-flight!)
+      if (
+        pendingRerunReason &&
+        !appQuitting &&
+        !accountTransitioning &&
+        inFlightEpoch === 0 &&
+        capturedEpoch === restoreEpoch &&
+        pendingWindows.length > 0
+      ) {
+        const nextReason = pendingRerunReason;
+        pendingRerunReason = "";
+        void runReconcileAndRestore(nextReason);
+      }
     }
   }
 
-  /**
-   * Called whenever `env.identify` supplies or refreshes credentials.
-   * Safe against repeated calls with identical scope (token refresh retries pending queue
-   * without re-reading disk and resurrecting windows the user already closed in this session!).
-   */
   async function onIdentityReady({ serverBaseUrl = "", userId = "", deviceId = "", accessToken = "" } = {}) {
     if (appQuitting) return { ok: false, skipped: true, reason: "quitting" };
     accountTransitioning = false;
@@ -538,7 +665,18 @@ function createAuxWorkspaceSessionController({
       return { ok: false, skipped: true, reason: "incomplete_identity" };
     }
 
-    const scopeChanged = nextScopeKey !== activeIdentity.scopeKey;
+    const prevScopeKey = activeIdentity.scopeKey;
+    const prevToken = activeIdentity.accessToken;
+    const scopeChanged = nextScopeKey !== prevScopeKey;
+    const tokenChanged = !scopeChanged && tok !== prevToken;
+
+    // N4: If caller switched accounts directly without calling beginAccountScopeTransition(),
+    // flush outgoing scope first so Account A's open windows are preserved cleanly.
+    if (scopeChanged && prevScopeKey) {
+      persistNow("implicit-account-switch");
+      restoredScopeKeys.delete(prevScopeKey);
+    }
+
     activeIdentity = {
       serverBaseUrl: base,
       userId: uid,
@@ -549,21 +687,35 @@ function createAuxWorkspaceSessionController({
 
     if (scopeChanged) {
       clearRetryTimer();
+      pendingRerunReason = "";
       restoreEpoch += 1;
       abortActiveFetches();
       retryAttempt = 0;
       pendingWindows = [];
+      cancelledSlots = new Set();
+      lastUnverifiedAbsenceCount = 0;
+      unsupportedAuthorityEndpoint = false;
       if (!restoredScopeKeys.has(nextScopeKey)) {
         restoredScopeKeys.add(nextScopeKey);
         const filePath = resolveFilePath();
         const savedWindows = readAuxScopeWindows(filePath, nextScopeKey);
         pendingWindows = savedWindows;
       }
+    } else if (tokenChanged) {
+      // B1: New token arrived while an old-token request may be in-flight!
+      // Immediately advance epoch + abort stale fetches so new token runs RIGHT NOW!
+      clearRetryTimer();
+      pendingRerunReason = "";
+      restoreEpoch += 1;
+      abortActiveFetches();
+      retryAttempt = 0;
     }
 
     if (pendingWindows.length > 0) {
       retryAttempt = 0;
-      return runReconcileAndRestore(scopeChanged ? "identity-init" : "identity-refresh");
+      return runReconcileAndRestore(
+        scopeChanged ? "identity-init" : (tokenChanged ? "token-refresh" : "identity-refresh"),
+      );
     }
     return { ok: true, restoredCount: 0, pendingCount: 0 };
   }
@@ -585,12 +737,15 @@ function createAuxWorkspaceSessionController({
       restoreInFlight: inFlightEpoch !== 0 && inFlightEpoch === restoreEpoch,
       pendingWindowCount: pendingWindows.length,
       pendingSlotIds: pendingWindows.map((w) => w.slotId),
+      lastUnverifiedAbsenceCount,
+      unsupportedAuthorityEndpoint,
     };
   }
 
   function dispose() {
     clearRetryTimer();
     clearDebounceSaveTimer();
+    pendingRerunReason = "";
     restoreEpoch += 1;
     abortActiveFetches();
   }
@@ -598,6 +753,7 @@ function createAuxWorkspaceSessionController({
   return {
     onIdentityReady,
     retryPendingRestore,
+    cancelPendingSlot,
     persistNow,
     schedulePersist,
     flushPersistedState,

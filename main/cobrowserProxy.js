@@ -1636,7 +1636,16 @@ function registerIpcHandlers(ipcMain) {
   });
   ipcMain.handle("cobrowserProxy:currentPac", () => ({ pac: applied.pac || "" }));
 
-  ipcMain.handle("cobrowserProxy:setAuth", (_e, payload) => setAuth(payload || {}));
+  ipcMain.handle("cobrowserProxy:setAuth", (_e, payload) => {
+    const p = payload || {};
+    const res = setAuth(p);
+    if (typeof deps.onRendererAuth === "function") {
+      try {
+        deps.onRendererAuth(p);
+      } catch (_err) {}
+    }
+    return res;
+  });
   ipcMain.handle("cobrowserProxy:sync", (_e, payload) => syncOnline(payload || {}));
   ipcMain.handle("cobrowserProxy:createPreference", (_e, payload) => createPreference(payload || {}));
   ipcMain.handle("cobrowserProxy:updatePreference", (_e, payload) =>

@@ -1,9 +1,16 @@
 "use strict";
 
+const crypto = require("node:crypto");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { createAuxWorkspaceState, MAIN_HOST_ID } = require("./auxWorkspaceState");
+const {
+  AUX_WORKSPACE_STATE_FILENAME,
+  attachAuxWindowGeometryTracker,
+  itemMatchesRef,
+} = require("./auxWorkspaceStateStore");
+const { createAuxWorkspaceSessionController } = require("./auxWorkspaceRestore");
 const { ZOOM_DEFAULT, normalizeZoom } = require("./cobrowserZoom");
 const {
   DRAG_PHASES,
@@ -86,6 +93,7 @@ function createAuxWorkspaceManager() {
   let mainZOrder = 1;
   const observedMainWindows = new WeakSet();
   let deps = null;
+  let sessionCtrl = null;
   let ipcRegistered = false;
   let shuttingDown = false;
   let nativeThemeHooked = false;
@@ -812,18 +820,25 @@ function createAuxWorkspaceManager() {
   function handleAccountScopeChanged({ authenticated = false, reason = "account-change" } = {}) {
     cancelAllDragsForSystemEvent(`account:${reason}`);
     mainChatSurface = null;
-    // Reclaim and close all authenticated conversation items from auxiliary windows so
-    // old-account pages never remain visible in detached aux windows after logout/switch.
-    const snap = state.getGlobalSnapshot();
-    const accountPlacements = Object.values(snap.placements || {}).filter(
-      (p) => p && p.ownerConversationId && p.ownerConversationId !== "__global__",
-    );
-    for (const p of accountPlacements) {
-      try {
-        reclaimItemToMain({ itemKey: p.itemKey, activateInMain: false });
-      } catch (_e) {}
+    // Flush & freeze outgoing scope before reclaiming old-account aux windows so
+    // logout/account-switch never deletes the old user's isolated bucket and never leaks to next user.
+    sessionCtrl?.beginAccountScopeTransition?.(reason);
+    try {
+      // Reclaim and close all authenticated conversation items from auxiliary windows so
+      // old-account pages never remain visible in detached aux windows after logout/switch.
+      const snap = state.getGlobalSnapshot();
+      const accountPlacements = Object.values(snap.placements || {}).filter(
+        (p) => p && p.ownerConversationId && p.ownerConversationId !== "__global__",
+      );
+      for (const p of accountPlacements) {
+        try {
+          reclaimItemToMain({ itemKey: p.itemKey, activateInMain: false });
+        } catch (_e) {}
+      }
+      return { ok: true, authenticated: Boolean(authenticated), reclaimedCount: accountPlacements.length };
+    } finally {
+      sessionCtrl?.endAccountScopeTransition?.();
     }
-    return { ok: true, authenticated: Boolean(authenticated), reclaimedCount: accountPlacements.length };
   }
 
   function armPtrDragTimeout(dragId) {
@@ -1741,6 +1756,7 @@ function createAuxWorkspaceManager() {
     }
     rec.closing = true;
     rec.visible = false;
+    try { rec.geometryTracker?.detach?.(); } catch (_e) {}
     hostWindows.delete(auxId);
     const bw = rec.bw;
     if (bw && !bw.isDestroyed()) {
@@ -1776,9 +1792,11 @@ function createAuxWorkspaceManager() {
     if (rec?.bw && !rec.bw.isDestroyed()) {
       detachAllChildViewsFrom(rec.bw);
     }
+    const closedSlotId = rec?.slotId || auxId;
+    try { rec?.geometryTracker?.detach?.(); } catch (_e) {}
     const res = state.reclaimAuxWindow(auxId);
     hostWindows.delete(auxId);
-    if ((res.reclaimed || []).length > 0 && !getMainWindow()) {
+    if ((res.reclaimed || []).length > 0 && !getMainWindow() && !sessionCtrl?.isAppQuitting?.() && !deps?.isAppQuitting?.()) {
       ensureMainWindowAvailable();
     }
     for (const item of res.reclaimed || []) {
@@ -1791,6 +1809,11 @@ function createAuxWorkspaceManager() {
       reclaimedItems: res.reclaimed || [],
       reclaimReason: reason,
     });
+    // N3: Manual close of a partially restored window cancels any remaining pending convs for that slotId.
+    if (!sessionCtrl?.isWriteFrozen?.()) {
+      sessionCtrl?.cancelPendingSlot?.(closedSlotId, reason);
+    }
+    sessionCtrl?.persistNow?.(reason);
     syncMacDockAfterAuxClose();
     return res;
   }
@@ -1814,7 +1837,18 @@ function createAuxWorkspaceManager() {
 
   function createAuxBrowserWindow(
     auxId,
-    { dropPoint = null, targetBounds = null, activate = true, tearOffHandoff = null, prevPlacement = null, sourceHostId = MAIN_HOST_ID } = {},
+    {
+      slotId = "",
+      dropPoint = null,
+      targetBounds = null,
+      initialGeometry = null,
+      restoreMaximized = false,
+      initialZoomFactor = null,
+      activate = true,
+      tearOffHandoff = null,
+      prevPlacement = null,
+      sourceHostId = MAIN_HOST_ID,
+    } = {},
   ) {
     const existing = hostWindows.get(auxId);
     if (existing && existing.bw && !existing.bw.isDestroyed()) {
@@ -1885,10 +1919,18 @@ function createAuxWorkspaceManager() {
       } catch (_e) {}
     });
 
-    const inheritedZoom = resolveInheritedZoomForNewAux(sourceHostId);
+    const inheritedZoom =
+      Number.isFinite(Number(initialZoomFactor)) && Number(initialZoomFactor) > 0
+        ? normalizeZoom(initialZoomFactor)
+        : resolveInheritedZoomForNewAux(sourceHostId);
     const rec = {
       id: auxId,
+      // W5: Unique random slotId for newly created runtime aux windows so a window created
+      // before `env.identify` never collides with a historical `aux-1` slotId from disk!
+      slotId: String(slotId || "").trim() || `slot-${crypto.randomBytes(6).toString("hex")}`,
       bw,
+      geometryTracker: null,
+      restoreMaximized: Boolean(restoreMaximized),
       viewportBounds: null,
       ready: false,
       visible: false,
@@ -1900,6 +1942,16 @@ function createAuxWorkspaceManager() {
       handoff: null,
       _opacityTimers: [],
     };
+    rec.geometryTracker = attachAuxWindowGeometryTracker(bw, {
+      initialGeometry: initialGeometry || { normalBounds: bounds, isMaximized: Boolean(restoreMaximized) },
+      screen: deps.screen,
+      isSuppressed: () => Boolean(rec.closing || shuttingDown || rec.handoff || sessionCtrl?.isWriteFrozen?.()),
+      onGeometryChanged: () => sessionCtrl?.schedulePersist?.("geometry", 350),
+      deferInitialMaximize: Boolean(restoreMaximized),
+      minWidth: MIN_AUX_WIDTH,
+      minHeight: MIN_AUX_HEIGHT,
+      platform: deps?.platform || process.platform,
+    });
     if (tearOffHandoff && tearOffHandoff.dragId) {
       rec.handoff = {
         ...tearOffHandoff,
@@ -1961,6 +2013,7 @@ function createAuxWorkspaceManager() {
 
     bw.on("focus", () => {
       rec.zOrder = ++zOrderCounter;
+      sessionCtrl?.schedulePersist?.("zorder", 350);
     });
     bw.on("blur", () => {
       if (activePtrDrag && activePtrDrag.sourceWindowId === auxId) {
@@ -2010,15 +2063,18 @@ function createAuxWorkspaceManager() {
     }
 
     // Safe temporary default: closing an aux window NEVER destroys live pages.
+    // During real app quit (`sessionCtrl.isAppQuitting()`), skip manual-close reclaim so
+    // the persisted aux session is NEVER erased when Electron closes windows before will-quit!
     bw.on("close", () => {
-      if (rec.closing || shuttingDown) return;
+      if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) return;
       rec.closing = true;
       rec.visible = false;
       reclaimWholeAuxSafely(auxId, "aux-window-closed");
     });
 
     bw.on("closed", () => {
-      if (!rec.closing && !shuttingDown) {
+      try { rec.geometryTracker?.detach?.(); } catch (_e) {}
+      if (!rec.closing && !shuttingDown && !sessionCtrl?.isAppQuitting?.() && !deps?.isAppQuitting?.()) {
         rec.closing = true;
         rec.visible = false;
         reclaimWholeAuxSafely(auxId, "aux-window-closed");
@@ -2035,11 +2091,18 @@ function createAuxWorkspaceManager() {
         maybeAdvanceHandoff(auxId);
         return;
       }
+      if (rec.restoreMaximized) {
+        try { bw.maximize(); } catch (_e) {}
+        rec.geometryTracker?.markInitialMaximizeApplied?.();
+      }
       rec.visible = true;
       if (rec.activateOnReady) {
         try { bw.show(); } catch (_e) {}
       } else {
         try { bw.showInactive(); } catch (_e) {}
+      }
+      if (rec.restoreMaximized && process.platform === "win32" && !bw.isDestroyed()) {
+        try { bw.webContents.send("app:window-maximized-state", { isMaximized: bw.isMaximized() }); } catch (_e) {}
       }
       if (previewHandoffAuxId === auxId) {
         const expectedId = previewHandoffDragId;
@@ -2268,6 +2331,7 @@ function createAuxWorkspaceManager() {
     deps?.browserView?.applyBounds?.();
     broadcastAllAuxSnapshots();
     broadcastGlobalStateToMain();
+    sessionCtrl?.persistNow?.("detach-or-move");
 
     if (activateWindow && !placed.isNewWindow && auxRec.bw && !auxRec.bw.isDestroyed()) {
       try {
@@ -2332,6 +2396,7 @@ function createAuxWorkspaceManager() {
         if (hostWindows.has(auxId)) sendAuxSnapshot(auxId);
         deps?.browserView?.applyBounds?.();
         broadcastGlobalStateToMain();
+        sessionCtrl?.persistNow?.("close-item");
       }
       return {
         ok: true,
@@ -2433,20 +2498,21 @@ function createAuxWorkspaceManager() {
     }
     deps?.browserView?.applyBounds?.();
     broadcastAllAuxSnapshots();
-    broadcastGlobalStateToMain({
-      reclaimedItems: [
-        {
-          itemKey: res.itemKey,
-          kind: res.kind,
-          itemId: res.itemId,
-          ownerConversationId: res.ownerConversationId,
-        },
-      ],
-      activateInMain: Boolean(activateInMain),
-      reclaimReason: "user-reclaim",
-    });
+      broadcastGlobalStateToMain({
+        reclaimedItems: [
+          {
+            itemKey: res.itemKey,
+            kind: res.kind,
+            itemId: res.itemId,
+            ownerConversationId: res.ownerConversationId,
+          },
+        ],
+        activateInMain: Boolean(activateInMain),
+        reclaimReason: "user-reclaim",
+      });
+      sessionCtrl?.persistNow?.("reclaim-item");
 
-    return { ok: true, ...res };
+      return { ok: true, ...res };
   }
 
   function reclaimConversationToMain({ auxWindowId, conversationId, activateInMain = true } = {}) {
@@ -2503,6 +2569,7 @@ function createAuxWorkspaceManager() {
         activateInMain: Boolean(activateInMain),
         reclaimReason: "user-reclaim-conversation",
       });
+      sessionCtrl?.persistNow?.("reclaim-conversation");
     }
 
     return res;
@@ -2538,6 +2605,7 @@ function createAuxWorkspaceManager() {
     }
     broadcastGlobalStateToMain();
     deps?.browserView?.applyBounds?.();
+    sessionCtrl?.schedulePersist?.("sync-active-conv", 200);
     return res;
   }
 
@@ -2836,6 +2904,7 @@ function createAuxWorkspaceManager() {
   }
 
   function hideAllForBackground() {
+    sessionCtrl?.flushPersistedState?.("hide-to-background");
     if (activePtrDrag) {
       cancelPointerDrag(activePtrDrag.dragId, "background-hide");
     } else {
@@ -2957,6 +3026,7 @@ function createAuxWorkspaceManager() {
       const rec = hostWindows.get(String(auxId || "").trim());
       if (!rec) return null;
       rec.zoomFactor = normalizeZoom(zoom);
+      sessionCtrl?.persistNow?.("zoom");
       return rec.zoomFactor;
     },
     onHostZoomChanged(auxId, zoom) {
@@ -3006,6 +3076,7 @@ function createAuxWorkspaceManager() {
       deps?.browserView?.applyBounds?.();
       sendAuxSnapshot(targetAuxId);
       broadcastGlobalStateToMain();
+      sessionCtrl?.persistNow?.("dock-created-tab");
       return { ok: true, auxWindowId: targetAuxId, itemId: wid, itemKey: placed.itemKey, ownerConversationId: placed.ownerConversationId };
     },
     onShowDocumentAborted(wid, ownerConversationId, requestId) {
@@ -3049,6 +3120,11 @@ function createAuxWorkspaceManager() {
     },
     onWindowStateChanged(wid, summary) {
       if (!summary) return;
+      const prevPlacement = state.getItemPlacement("cobrowser", wid);
+      const prevSharedId = String(prevPlacement?.meta?.sharedTabId || "");
+      const prevSyncedAt = Number(prevPlacement?.meta?.metaSyncedAt || 0);
+      const nextSharedId = String(summary.sharedTabId || "");
+      const nextSyncedAt = Number(summary.metaSyncedAt || 0);
       const changed = state.updateItemMetadata({
         kind: "cobrowser",
         itemId: wid,
@@ -3066,13 +3142,23 @@ function createAuxWorkspaceManager() {
             pendingShowDocument: summary.pendingShowDocument || null,
             navigationError: summary.navigationError || null,
             devtoolsOpen: summary.devtoolsOpen,
+            sharedTabId: nextSharedId,
+            sharedGeneration: Number(summary.sharedGeneration || 0),
+            instanceId: String(summary.instanceId || ""),
+            metaSyncedAt: nextSyncedAt,
+            special: String(summary.special || ""),
             live: true,
           },
         },
       });
       if (changed) {
         const p = state.getItemPlacement("cobrowser", wid);
-        if (p) sendAuxSnapshot(p.hostWindowId);
+        if (p) {
+          sendAuxSnapshot(p.hostWindowId);
+          if (nextSharedId !== prevSharedId || (prevSyncedAt <= 0 && nextSyncedAt > 0)) {
+            sessionCtrl?.schedulePersist?.("item-identity-upgraded", 350);
+          }
+        }
       }
     },
     onDialogChanged(wid, pendingDialog) {
@@ -3098,14 +3184,230 @@ function createAuxWorkspaceManager() {
         sendAuxSnapshot(removed.previousHostId);
       }
       broadcastGlobalStateToMain();
+      sessionCtrl?.persistNow?.("window-destroyed");
+    },
+    onBeforeAccountScopeChanged(info) {
+      sessionCtrl?.beginAccountScopeTransition?.(String(info?.reason || "account-change"));
     },
     onAccountScopeChanged(info) {
       handleAccountScopeChanged(info || {});
     },
+    onIdentityReady(identity) {
+      if (sessionCtrl && identity) {
+        void sessionCtrl.onIdentityReady(identity);
+      }
+    },
   };
+
+  function collectLiveRuntimeWindowsForStore() {
+    const out = [];
+    for (const [auxId, rec] of hostWindows.entries()) {
+      if (!rec || rec.closing || !rec.bw || rec.bw.isDestroyed()) continue;
+      const layout = state.getAuxWindowFullLayout(auxId);
+      if (!layout || layout.convOrder.length === 0) continue;
+      const geom = rec.geometryTracker?.captureNow?.() || {
+        bounds: rec.bw.getBounds(),
+        isMaximized: Boolean(rec.bw.isMaximized?.()),
+      };
+      const itemsByConv = {};
+      for (const cid of layout.convOrder) {
+        const list = layout.itemsByConv[cid] || [];
+        itemsByConv[cid] = list.map((item) => ({
+          item,
+          liveSummary: item.kind === "cobrowser"
+            ? deps?.browserView?.getAuxWindowSummary?.(item.itemId) || null
+            : null,
+        }));
+      }
+      out.push({
+        slotId: rec.slotId || auxId,
+        auxWindowId: auxId,
+        zOrder: rec.zOrder,
+        bounds: geom.bounds,
+        isMaximized: Boolean(geom.isMaximized),
+        displayWorkArea: geom.displayWorkArea || null,
+        zoomFactor: rec.zoomFactor,
+        convOrder: layout.convOrder,
+        lastVisibleConvId: layout.lastVisibleConvId,
+        itemsByConv,
+        activeItemKeyByConv: layout.activeItemKeyByConv,
+      });
+    }
+    return out;
+  }
+
+  async function restoreVerifiedAuxWindow({ winSpec, resolvedGeometry }) {
+    if (!winSpec || !Array.isArray(winSpec.convOrder) || winSpec.convOrder.length === 0) {
+      return { ok: false, reason: "empty_window" };
+    }
+    if (typeof deps?.browserView?.materializeRestoredAuxTab !== "function") {
+      return { ok: false, reason: "browser_view_unavailable", retryable: true };
+    }
+
+    // Reuse existing aux window if same slotId already exists (late partial-503 multi-conv merge).
+    let targetAuxId = "";
+    for (const [aid, rec] of hostWindows.entries()) {
+      if (rec && rec.slotId === winSpec.slotId && !rec.closing && rec.bw && !rec.bw.isDestroyed()) {
+        targetAuxId = aid;
+        break;
+      }
+    }
+
+    let placedCount = 0;
+    const placedByConv = new Map();
+    for (const cid of winSpec.convOrder) {
+      const bucket = winSpec.conversations?.[cid];
+      const items = Array.isArray(bucket?.items) ? bucket.items : [];
+      const convPlaced = [];
+      for (const resolvedItem of items) {
+        const mat = deps.browserView.materializeRestoredAuxTab(resolvedItem, {
+          initialZoomFactor: winSpec.zoomFactor,
+        });
+        if (!mat || !mat.ok || !mat.itemId) continue;
+        // Skip if user already moved this item into a different aux window while restore was pending.
+        const existingPlacement = state.getItemPlacement("cobrowser", mat.itemId);
+        if (existingPlacement && existingPlacement.hostWindowId && existingPlacement.hostWindowId !== targetAuxId) {
+          continue;
+        }
+        const summary = mat.summary || deps.browserView.getAuxWindowSummary?.(mat.itemId) || null;
+        const placed = state.placeItemInAux({
+          kind: "cobrowser",
+          itemId: mat.itemId,
+          ownerConversationId: summary?.ownerConversationId || resolvedItem.ownerConversationId,
+          targetAuxWindowId: targetAuxId,
+          title: summary?.title || resolvedItem.title || "",
+          url: summary?.url || resolvedItem.url || "",
+          meta: summary
+            ? {
+                loading: summary.loading,
+                canGoBack: summary.canGoBack,
+                canGoForward: summary.canGoForward,
+                faviconUrls: summary.faviconUrls,
+                iconScopeEpoch: summary.iconScopeEpoch,
+                iconDocSeq: summary.iconDocSeq,
+                devtoolsOpen: summary.devtoolsOpen,
+                sharedTabId: summary.sharedTabId,
+                sharedGeneration: summary.sharedGeneration,
+                instanceId: summary.instanceId,
+                metaSyncedAt: summary.metaSyncedAt,
+                special: summary.special,
+                live: true,
+              }
+            : { live: true },
+          canLosslessTransfer: true,
+          activateInAux: false,
+        });
+        if (!placed.ok) continue;
+        if (!targetAuxId) targetAuxId = placed.targetAuxWindowId;
+        placedCount += 1;
+        convPlaced.push({ resolvedItem, itemId: mat.itemId, itemKey: placed.itemKey });
+      }
+      if (convPlaced.length > 0) {
+        placedByConv.set(cid, { bucket, convPlaced });
+      }
+    }
+
+    if (placedCount === 0 || !targetAuxId) {
+      return { ok: false, reason: "no_items_materialized" };
+    }
+
+    // Restore per-conversation active tab selection.
+    for (const [, entry] of placedByConv.entries()) {
+      const { bucket, convPlaced } = entry;
+      const activeMatch =
+        convPlaced.find((p) => itemMatchesRef(p.resolvedItem, bucket?.activeItemRef)) ||
+        convPlaced[0];
+      if (activeMatch) {
+        state.selectInnerTabInAux(targetAuxId, activeMatch.itemKey);
+      }
+    }
+
+    // Restore window-level displayed conversation (without stealing main window focus/conversation).
+    const preferredConv =
+      placedByConv.has(winSpec.lastVisibleConvId)
+        ? winSpec.lastVisibleConvId
+        : Array.from(placedByConv.keys())[0];
+    if (preferredConv && placedByConv.has(preferredConv)) {
+      const { bucket, convPlaced } = placedByConv.get(preferredConv);
+      const activeMatch =
+        convPlaced.find((p) => itemMatchesRef(p.resolvedItem, bucket?.activeItemRef)) ||
+        convPlaced[0];
+      if (activeMatch) {
+        state.selectInnerTabInAux(targetAuxId, activeMatch.itemKey);
+      }
+    }
+
+    const isExistingHost = hostWindows.has(targetAuxId);
+    if (!isExistingHost) {
+      const targetBounds = resolvedGeometry?.browserWindowBounds || resolvedGeometry?.normalBounds || winSpec.bounds;
+      createAuxBrowserWindow(targetAuxId, {
+        slotId: winSpec.slotId,
+        targetBounds,
+        initialGeometry: {
+          normalBounds: resolvedGeometry?.normalBounds || targetBounds,
+          isMaximized: Boolean(resolvedGeometry?.isMaximized),
+          displayWorkArea: resolvedGeometry?.displayWorkArea || winSpec.displayWorkArea || null,
+        },
+        restoreMaximized: Boolean(resolvedGeometry?.isMaximized),
+        initialZoomFactor: winSpec.zoomFactor,
+        activate: false,
+      });
+    }
+
+    for (const [, entry] of placedByConv.entries()) {
+      for (const p of entry.convPlaced) {
+        try { deps?.browserView?.syncWindowZoom?.(p.itemId); } catch (_e) {}
+      }
+    }
+    deps?.browserView?.applyBounds?.();
+    broadcastAllAuxSnapshots();
+    broadcastGlobalStateToMain();
+    return { ok: true, auxWindowId: targetAuxId, placedCount };
+  }
+
+  function ensureSessionController() {
+    if (sessionCtrl) {
+      try { sessionCtrl.dispose(); } catch (_e) {}
+      sessionCtrl = null;
+    }
+    const resolveStateFilePath = () => {
+      if (typeof deps?.stateFilePath === "string" && deps.stateFilePath.trim()) return deps.stateFilePath.trim();
+      if (deps?.app && typeof deps.app.getPath === "function") {
+        try {
+          return path.join(deps.app.getPath("userData"), AUX_WORKSPACE_STATE_FILENAME);
+        } catch (_e) {}
+      }
+      return "";
+    };
+    sessionCtrl = createAuxWorkspaceSessionController({
+      getStateFilePath: resolveStateFilePath,
+      fetchFn: deps?.fetchFn || deps?.browserView?.fetchBusiness || (typeof fetch === "function" ? fetch : null),
+      getScreen: () => deps?.screen || null,
+      platform: deps?.platform || process.platform,
+      getLiveRuntimeWindows: collectLiveRuntimeWindowsForStore,
+      getLiveHostedItemKeys: () => {
+        const out = new Set();
+        const snap = state.getGlobalSnapshot();
+        for (const p of Object.values(snap.placements || {})) {
+          if (!p || !p.itemId) continue;
+          out.add(`item_id:${p.itemId}`);
+          const live = p.kind === "cobrowser" ? deps?.browserView?.getAuxWindowSummary?.(p.itemId) : null;
+          if (live?.sharedTabId) out.add(`shared_v2:${live.sharedTabId}`);
+        }
+        return out;
+      },
+      getConsumedNewtabIds: () => deps?.browserView?.getConsumedNewtabIds?.() || new Set(),
+      getLocallyClosedSharedTabs: () => deps?.browserView?.getLocallyClosedSharedTabs?.() || new Map(),
+      isNetworkBlocked: () => Boolean(deps?.isNetworkBlocked?.()),
+      materializeAndDockWindow: restoreVerifiedAuxWindow,
+      ...(Array.isArray(deps?.restoreRetryDelaysMs) ? { retryDelaysMs: deps.restoreRetryDelaysMs } : {}),
+      ...(Number.isFinite(Number(deps?.restoreFetchTimeoutMs)) ? { fetchTimeoutMs: Number(deps.restoreFetchTimeoutMs) } : {}),
+    });
+  }
 
   function configure(options) {
     deps = { ...(deps || {}), ...(options || {}) };
+    ensureSessionController();
     if (deps.browserView?.setAuxHostBridge) {
       deps.browserView.setAuxHostBridge(browserViewBridge);
     }
@@ -3369,6 +3671,7 @@ function createAuxWorkspaceManager() {
         sendAuxSnapshot(targetAuxId);
         deps?.browserView?.applyBounds?.();
         broadcastGlobalStateToMain();
+        sessionCtrl?.persistNow?.("select-inner-tab");
       }
       return res;
     });
@@ -3382,7 +3685,10 @@ function createAuxWorkspaceManager() {
         payload?.itemKey,
         payload?.toIndex,
       );
-      if (res.ok) sendAuxSnapshot(auxId);
+      if (res.ok) {
+        sendAuxSnapshot(auxId);
+        sessionCtrl?.persistNow?.("reorder-inner-tab");
+      }
       return res;
     });
 
@@ -3947,8 +4253,22 @@ function createAuxWorkspaceManager() {
     });
   }
 
-  function destroyAll() {
+  function beginAppQuit(reason = "app-quit") {
     shuttingDown = true;
+    return sessionCtrl ? sessionCtrl.beginAppQuit(reason) : { ok: true, frozen: true };
+  }
+
+  function flushPersistedState(reason = "flush") {
+    return sessionCtrl ? sessionCtrl.flushPersistedState(reason) : { ok: false };
+  }
+
+  function retryPendingRestore(reason = "external-retry") {
+    return sessionCtrl ? sessionCtrl.retryPendingRestore(reason) : Promise.resolve({ ok: true, skipped: true });
+  }
+
+  function destroyAll() {
+    beginAppQuit("destroy-all");
+    sessionCtrl?.dispose?.();
     clearDragTimeout();
     clearPtrDragTimeout();
     activePtrDrag = null;
@@ -4037,6 +4357,10 @@ function createAuxWorkspaceManager() {
     getAuxWindowSnapshot: (auxId) => state.getAuxWindowSnapshot(auxId),
     getHostBrowserWindow: (auxId) => hostWindows.get(auxId)?.bw || null,
     getHostZoom: (auxId) => hostWindows.get(auxId)?.zoomFactor ?? null,
+    beginAppQuit,
+    flushPersistedState,
+    retryPendingRestore,
+    getPersistenceStatus: () => sessionCtrl?.getStatus?.() || null,
     destroyAll,
     __state: state,
   };

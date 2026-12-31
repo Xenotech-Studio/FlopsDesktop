@@ -1438,6 +1438,13 @@ function getAuxWindowSummary(rawWid) {
     globalId: globalWindowId(win.id),
     ownerConversationId: groupKeyOf(win.ownerConversationId),
     sharedTabId: win.sharedTabId || "",
+    sharedGeneration: Number(win.sharedGeneration || 0),
+    instanceId: win.instanceId || "",
+    executorId: win.executorId || selfExecutorId || "",
+    metaSyncedAt: Number(win._syncedAt || 0),
+    awaitingSharedClaim: Boolean(win._awaitingSharedClaim),
+    iconScopeRevoked: Boolean(win._iconScopeRevoked),
+    isPrivate: false,
     special: win.special || "",
     localOnly: Boolean(win._localOnly),
     title: liveTitle,
@@ -1480,6 +1487,164 @@ function isWindowAuxEligible(rawWid) {
     };
   }
   return { ok: true, summary: getAuxWindowSummary(wid) };
+}
+
+/**
+ * Strictly local materialization for a verified aux tab during restart restoration.
+ * NEVER calls `/shared_tabs/open`, `/shared_tabs/instances/open`, `/shared_tabs/select`,
+ * `/windows/open`, or `/windows/sync`; reuses any already-live WebContentsView 1:1.
+ */
+function materializeRestoredAuxTab(resolvedItem, { initialZoomFactor = null } = {}) {
+  if (!resolvedItem || typeof resolvedItem !== "object") {
+    return { ok: false, reason: "invalid_item" };
+  }
+  const ownerConvId = groupKeyOf(resolvedItem.ownerConversationId);
+  if (!ownerConvId || ownerConvId === GLOBAL_GROUP) {
+    return { ok: false, reason: "invalid_owner_conversation" };
+  }
+  const storageKind = String(resolvedItem.storageKind || "").trim();
+  const zoom = Number.isFinite(Number(initialZoomFactor)) && Number(initialZoomFactor) > 0
+    ? settings.normalizeCobrowserZoom(initialZoomFactor)
+    : null;
+
+  let win = null;
+  if (storageKind === "shared_v2") {
+    const tabId = String(resolvedItem.sharedTabId || "").trim();
+    const generation = Math.floor(Number(resolvedItem.sharedGeneration) || 0);
+    const canonicalRevision = Math.floor(Number(resolvedItem.sharedCanonicalRevision) || 0);
+    const instanceId = String(resolvedItem.instanceId || "").trim();
+    const targetUrl = String(resolvedItem.url || HOME_URL).trim() || HOME_URL;
+    if (!tabId) return { ok: false, reason: "missing_shared_identity" };
+
+    // 1:1 reuse if already materialized AND not revoked by a prior account switch (`_iconScopeRevoked`).
+    // If a revoked prior-account view still occupies this id/sharedTabId, retire it first!
+    const existingByShared = [...windows.values()].find(
+      (w) => w && w.sharedTabId === tabId && !w.view?.webContents?.isDestroyed?.(),
+    ) || null;
+    if (existingByShared && existingByShared._iconScopeRevoked) {
+      destroyWindow(existingByShared.id, { forget: false });
+    } else if (existingByShared) {
+      win = existingByShared;
+    }
+    if (!win && instanceId) {
+      const byInst = getWindow(normalizeObjectId(instanceId));
+      if (byInst && !byInst.view?.webContents?.isDestroyed?.()) {
+        if (byInst._iconScopeRevoked) destroyWindow(byInst.id, { forget: false });
+        else win = byInst;
+      }
+    }
+
+    if (!win) {
+      if (resolvedItem.isNewtab || normalizeUrl(targetUrl) === homePageUrl()) {
+        const presetId = isNewtabId(resolvedItem.itemId)
+          ? resolvedItem.itemId
+          : `newtab-${crypto.randomBytes(8).toString("hex")}`;
+        win = createWindow({
+          ownerConvId,
+          url: HOME_URL,
+          passive: false,
+          id: presetId,
+          suppressLegacySync: true,
+          initialZoomFactor: zoom,
+        });
+        win._syncedAt = 0;
+        win.sharedTabId = tabId;
+        win.sharedGeneration = generation;
+        win.sharedCanonicalRevision = canonicalRevision;
+        win.sharedCanonicalUrl = HOME_URL;
+      } else {
+        const objId = normalizeObjectId(instanceId || resolvedItem.itemId);
+        if (!objId || isLegacyWindowId(objId)) return { ok: false, reason: "invalid_shared_instance_id" };
+        win = ensureSession(objId, {
+          ownerConvId,
+          url: targetUrl,
+          title: String(resolvedItem.title || ""),
+          sharedTabId: tabId,
+          sharedGeneration: generation,
+          sharedCanonicalRevision: canonicalRevision,
+          sharedCanonicalUrl: targetUrl,
+          instanceId,
+          initialZoomFactor: zoom,
+        });
+      }
+    }
+    attachWindowToConv(ownerConvId, win.id, { active: false, origin: "user" });
+    syncDirty.delete(win.id);
+    broadcastConvState(ownerConvId);
+    return { ok: true, itemId: win.id, summary: getAuxWindowSummary(win.id) };
+  }
+
+  if (storageKind === "legacy_v1") {
+    const rawId = String(resolvedItem.windowId || resolvedItem.itemId || "").trim();
+    const objId = normalizeObjectId(rawId);
+    if (!objId || isLegacyWindowId(objId)) return { ok: false, reason: "invalid_legacy_id" };
+    const existingV1 = getWindow(objId);
+    if (existingV1 && existingV1._iconScopeRevoked) {
+      destroyWindow(existingV1.id, { forget: false });
+    }
+    const targetUrl = String(resolvedItem.url || HOME_URL).trim() || HOME_URL;
+    win = ensureSession(objId, {
+      ownerConvId,
+      url: targetUrl,
+      title: String(resolvedItem.title || ""),
+      initialZoomFactor: zoom,
+    });
+    if (!win._syncedAt) win._syncedAt = nowMs();
+    attachWindowToConv(ownerConvId, win.id, { active: false, origin: "user" });
+    syncDirty.delete(win.id);
+    broadcastConvState(ownerConvId);
+    return { ok: true, itemId: win.id, summary: getAuxWindowSummary(win.id) };
+  }
+
+  if (storageKind === "local_newtab") {
+    const presetId = isNewtabId(resolvedItem.itemId)
+      ? resolvedItem.itemId
+      : `newtab-${crypto.randomBytes(8).toString("hex")}`;
+    win = getWindow(presetId);
+    if (win && win._iconScopeRevoked) {
+      destroyWindow(win.id, { forget: false });
+      win = null;
+    }
+    if (!win) {
+      win = createWindow({
+        ownerConvId,
+        url: HOME_URL,
+        passive: false,
+        id: presetId,
+        suppressLegacySync: true,
+        initialZoomFactor: zoom,
+      });
+      win._syncedAt = 0;
+    }
+    attachWindowToConv(ownerConvId, win.id, { active: false, origin: "user" });
+    syncDirty.delete(win.id);
+    broadcastConvState(ownerConvId);
+    return { ok: true, itemId: win.id, summary: getAuxWindowSummary(win.id) };
+  }
+
+  if (storageKind === "unsynced_local_page") {
+    const objId = normalizeObjectId(resolvedItem.itemId);
+    const targetUrl = String(resolvedItem.url || resolvedItem.localUrl || "").trim();
+    if (!objId || isLegacyWindowId(objId) || !/^https?:\/\//i.test(targetUrl)) {
+      return { ok: false, reason: "invalid_unsynced_local_page" };
+    }
+    const existingUnsynced = getWindow(objId);
+    if (existingUnsynced && existingUnsynced._iconScopeRevoked) {
+      destroyWindow(existingUnsynced.id, { forget: false });
+    }
+    win = ensureSession(objId, {
+      ownerConvId,
+      url: targetUrl,
+      title: "",
+      initialZoomFactor: zoom,
+    });
+    attachWindowToConv(ownerConvId, win.id, { active: false, origin: "user" });
+    syncDirty.delete(win.id);
+    broadcastConvState(ownerConvId);
+    return { ok: true, itemId: win.id, summary: getAuxWindowSummary(win.id) };
+  }
+
+  return { ok: false, reason: "unsupported_storage_kind" };
 }
 async function captureAuxPreviewSnapshot(rawWid, timeoutMs = 180) {
   const wid = normalizeObjectId(rawWid);
@@ -2067,6 +2232,21 @@ function configure(options) {
     captureRefresh: () => proxyRefresh.capture(),
     onApplied: context => proxyRefresh.applied(context),
     onSettled: () => proxyRefresh.settled(),
+    onRendererAuth: (p) => {
+      const dev = String(p?.deviceId || "").trim();
+      const tok = String(p?.accessToken || "").trim();
+      if (!dev && tok) return;
+      void execCommand(
+        "env.identify",
+        {
+          executorId: dev,
+          serverBaseUrl: String(p?.serverBaseUrl || "").trim(),
+          accessToken: tok,
+          userId: String(p?.userId || "").trim(),
+        },
+        { origin: "user" },
+      ).catch(() => {});
+    },
     onChange: (st) => {
       applyBounds(); // Failure entry can change the proxy menu height.
       sendChromePresent(); // 代理下拉里那组要跟着高亮
@@ -13312,6 +13492,14 @@ async function runCommand(command, a, gkey, ctx) {
         authenticated: !tokenCleared,
       });
       if (iconScope.changed) {
+        // W2: Flush & freeze outgoing account's aux workspace snapshot BEFORE revoking
+        // `_iconScopeRevoked` on live windows, so account switch/logout never wipes old scope!
+        try {
+          auxHostBridge?.onBeforeAccountScopeChanged?.({
+            authenticated: !tokenCleared,
+            reason: tokenCleared ? "logout" : "account-switch",
+          });
+        } catch (_e) {}
         // Revoke icon eligibility on currently loaded documents AND clear any
         // in-flight navigation scope so neither an un-navigated old WebContents
         // nor a slow navigation started under the old account can acquire the
@@ -13369,6 +13557,16 @@ async function runCommand(command, a, gkey, ctx) {
         scheduleSync();
       }
       for (const cid of convs.keys()) broadcastConvState(cid);
+      if (syncEnabled() && waitUserId) {
+        try {
+          auxHostBridge?.onIdentityReady?.({
+            serverBaseUrl: serverSync.baseUrl,
+            userId: waitUserId,
+            deviceId: selfExecutorId,
+            accessToken: serverSync.token,
+          });
+        } catch (_e) {}
+      }
       return { ok: true, executorId: selfExecutorId, sync: syncEnabled() };
     }
 
@@ -14485,6 +14683,11 @@ module.exports = {
   },
   getAuxWindowSummary,
   isWindowAuxEligible,
+  materializeRestoredAuxTab,
+  getConsumedNewtabIds: () => new Set(consumedNewtabs(selfExecutorId)),
+  getLocallyClosedSharedTabs: () => new Map(locallyClosedSharedTabs),
+  flushPendingSync: () => flushSync(),
+  fetchBusiness: businessFetch,
   captureAuxPreviewSnapshot,
   resolveAuxPreviewFavicon,
   operateAuxWindow,

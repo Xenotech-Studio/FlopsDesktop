@@ -20,7 +20,12 @@ const AUX_WORKSPACE_STATE_FILENAME = "aux-workspace-state.json";
 const AUX_STATE_VERSION = 1;
 const MAX_SCOPES = 5;
 const MAX_WINDOWS_PER_SCOPE = 24;
+const MAX_CONVS_PER_WINDOW = 32;
 const MAX_ITEMS_PER_CONVERSATION = 64;
+const MAX_ID_LENGTH = 256;
+const MAX_URL_LENGTH = 2048;
+const MAX_STORE_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB upper bound against corrupt/oversized disk files
+const STORE_FILE_MODE = 0o600;
 
 const DEFAULT_AUX_WIDTH = 980;
 const DEFAULT_AUX_HEIGHT = 720;
@@ -32,6 +37,7 @@ const STORAGE_KINDS = Object.freeze({
   SHARED_V2: "shared_v2",
   LEGACY_V1: "legacy_v1",
   LOCAL_NEWTAB: "local_newtab",
+  UNSYNCED_LOCAL_PAGE: "unsynced_local_page",
 });
 const VALID_STORAGE_KINDS = new Set(Object.values(STORAGE_KINDS));
 
@@ -41,16 +47,18 @@ const ITEM_VERDICT = Object.freeze({
   UNKNOWN_RETRYABLE: "unknown_retryable",
 });
 
-function cleanStr(raw) {
-  return String(raw == null ? "" : raw).trim();
+function cleanStr(raw, maxLen = MAX_ID_LENGTH) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return "";
+  return maxLen > 0 && s.length > maxLen ? s.slice(0, maxLen) : s;
 }
 
 function normalizeServerBaseUrl(raw) {
-  return cleanStr(raw).replace(/\/+$/, "");
+  return cleanStr(raw, MAX_URL_LENGTH).replace(/\/+$/, "");
 }
 
 function isNewtabUrl(raw) {
-  const s = cleanStr(raw).toLowerCase().replace(/\/+$/, "");
+  const s = cleanStr(raw, MAX_URL_LENGTH).toLowerCase().replace(/\/+$/, "");
   return s === HOME_URL || s === "about:blank";
 }
 
@@ -100,6 +108,47 @@ function buildAuxScopeKey({ serverBaseUrl = "", userId = "", deviceId = "" } = {
   return JSON.stringify([base, uid, did]);
 }
 
+/**
+ * Privacy-safe http(s) URL sanitizer used ONLY for `unsynced_local_page`
+ * (ordinary webpages not yet ACKed by server before quit).
+ * Rejects non-http(s) schemes, embedded credentials, and sensitive OAuth/token callback URLs.
+ */
+function sanitizeUnsyncedLocalHttpUrl(raw) {
+  const s = cleanStr(raw, MAX_URL_LENGTH);
+  if (!s) return "";
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_e) {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  if (parsed.username || parsed.password) return "";
+  // Reject OAuth / token callback URLs to avoid writing transient auth secrets to disk.
+  const sensitiveParamNames = new Set([
+    "code",
+    "token",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "session_token",
+    "auth_token",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "ticket",
+    "samlresponse",
+  ]);
+  for (const [k] of parsed.searchParams.entries()) {
+    if (sensitiveParamNames.has(String(k || "").toLowerCase())) {
+      return "";
+    }
+  }
+  return parsed.toString();
+}
+
 function normalizeItemRef(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const kind = cleanStr(raw.kind).toLowerCase();
@@ -111,6 +160,7 @@ function normalizeItemRef(raw) {
   if (storageKind === STORAGE_KINDS.SHARED_V2 && !sharedTabId) return null;
   if (storageKind === STORAGE_KINDS.LEGACY_V1 && (!itemId || isLegacySequentialWindowId(itemId))) return null;
   if (storageKind === STORAGE_KINDS.LOCAL_NEWTAB && !itemId) return null;
+  if (storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && (!itemId || isLegacySequentialWindowId(itemId))) return null;
   return {
     kind: "cobrowser",
     storageKind,
@@ -131,12 +181,37 @@ function itemIdentityKey(item) {
   if (item.storageKind === STORAGE_KINDS.LOCAL_NEWTAB && id) {
     return `local_newtab:${id}`;
   }
+  if (item.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE && id) {
+    return `unsynced_local_page:${id}`;
+  }
   return "";
+}
+
+/**
+ * All canonical identity keys an item could match across storage-kind upgrades
+ * (e.g. unsynced_local_page/legacy_v1 -> shared_v2 or itemId match).
+ */
+function itemAllMatchKeys(item, deviceId = "") {
+  const keys = new Set();
+  const primary = itemIdentityKey(item);
+  if (primary) keys.add(primary);
+  const sharedId = cleanStr(item?.sharedTabId);
+  if (sharedId) keys.add(`shared_v2:${sharedId}`);
+  const id = normalizeObjectId(item?.itemId);
+  if (id) {
+    keys.add(`item_id:${id}`);
+    if (deviceId && !isNewtabId(id)) {
+      const migrated = deriveMigratedLegacySharedTabId(id, deviceId);
+      if (migrated) keys.add(`shared_v2:${migrated}`);
+    }
+  }
+  const instId = normalizeObjectId(item?.instanceId);
+  if (instId) keys.add(`item_id:${instId}`);
+  return keys;
 }
 
 function itemMatchesRef(item, ref) {
   if (!item || !ref) return false;
-  if (ref.storageKind && item.storageKind !== ref.storageKind) return false;
   if (ref.sharedTabId && item.sharedTabId) {
     return ref.sharedTabId === item.sharedTabId;
   }
@@ -148,13 +223,17 @@ function itemMatchesRef(item, ref) {
 
 /**
  * Privacy-minimizing item sanitizer:
- * Only keeps opaque structural identifiers (no URLs, titles, tokens, cookies,
- * DOM snapshots, drafts, private tabs, management tabs, or unsupported kinds).
+ * - For server-backed tabs (`shared_v2` / `legacy_v1`): ONLY opaque structural IDs
+ *   (ZERO URLs, titles, tokens, cookies, DOM snapshots, drafts, private/management tabs).
+ * - For `local_newtab`: ONLY opaque `itemId` + `ownerConversationId`.
+ * - For `unsynced_local_page` (ordinary http(s) webpage not yet ACKed by server before quit):
+ *   ONLY sanitized credential-free, non-OAuth `localUrl` inside `0o600` account-scoped file.
+ * - Preserves `sharedGeneration: 0` when unknown (NEVER fabricates `1`, preventing false
+ *   stale-generation eviction on `generation >= 2` tabs!).
  */
 function sanitizePersistedItem(raw, expectedOwnerConvId = "") {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const kind = cleanStr(raw.kind).toLowerCase();
-  // Currently only ordinary CoBrowser tabs have a verified lossless aux path.
   if (kind !== "cobrowser") return null;
 
   const ownerConversationId = cleanStr(raw.ownerConversationId || expectedOwnerConvId);
@@ -166,11 +245,12 @@ function sanitizePersistedItem(raw, expectedOwnerConvId = "") {
 
   const itemId = normalizeObjectId(raw.itemId);
   const sharedTabId = cleanStr(raw.sharedTabId);
-  const sharedGeneration = Math.floor(Number(raw.sharedGeneration) || 0);
+  const rawGen = Math.floor(Number(raw.sharedGeneration) || 0);
+  const sharedGeneration = rawGen > 0 ? rawGen : 0; // 0 = unknown, never forge 1
   const instanceId = cleanStr(raw.instanceId);
 
   if (storageKind === STORAGE_KINDS.SHARED_V2) {
-    if (!sharedTabId || sharedGeneration <= 0) return null;
+    if (!sharedTabId) return null;
     return {
       kind: "cobrowser",
       storageKind: STORAGE_KINDS.SHARED_V2,
@@ -194,18 +274,32 @@ function sanitizePersistedItem(raw, expectedOwnerConvId = "") {
     };
   }
 
-  // STORAGE_KINDS.LOCAL_NEWTAB: pure local ordinary blank tab created in aux window.
-  if (!itemId) return null;
+  if (storageKind === STORAGE_KINDS.LOCAL_NEWTAB) {
+    if (!itemId) return null;
+    return {
+      kind: "cobrowser",
+      storageKind: STORAGE_KINDS.LOCAL_NEWTAB,
+      ownerConversationId,
+      itemId,
+      isNewtab: true,
+    };
+  }
+
+  // STORAGE_KINDS.UNSYNCED_LOCAL_PAGE
+  if (!itemId || isLegacySequentialWindowId(itemId)) return null;
+  const localUrl = sanitizeUnsyncedLocalHttpUrl(raw.localUrl || raw.url);
+  if (!localUrl) return null;
   return {
     kind: "cobrowser",
-    storageKind: STORAGE_KINDS.LOCAL_NEWTAB,
+    storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
     ownerConversationId,
     itemId,
-    isNewtab: true,
+    localUrl,
+    isNewtab: false,
   };
 }
 
-function sanitizePersistedWindow(raw, fallbackIdx = 0) {
+function sanitizePersistedWindow(raw, fallbackIdx = 0, crossWindowSeenKeys = null) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const bounds = sanitizeRect(raw.bounds);
   if (!bounds) return null;
@@ -221,6 +315,7 @@ function sanitizePersistedWindow(raw, fallbackIdx = 0) {
   const seenConvs = new Set();
 
   for (const rawCid of rawConvOrder) {
+    if (convOrder.length >= MAX_CONVS_PER_WINDOW) break;
     const cid = cleanStr(rawCid);
     if (!cid || cid === "__global__" || seenConvs.has(cid)) continue;
     const bucket = rawConvMap[cid];
@@ -233,6 +328,18 @@ function sanitizePersistedWindow(raw, fallbackIdx = 0) {
       if (!clean) continue;
       const key = itemIdentityKey(clean);
       if (!key || seenKeys.has(key)) continue;
+      if (crossWindowSeenKeys instanceof Set) {
+        const allKeys = itemAllMatchKeys(clean);
+        let duplicateAcrossWindows = false;
+        for (const k of allKeys) {
+          if (crossWindowSeenKeys.has(k)) {
+            duplicateAcrossWindows = true;
+            break;
+          }
+        }
+        if (duplicateAcrossWindows) continue;
+        for (const k of allKeys) crossWindowSeenKeys.add(k);
+      }
       seenKeys.add(key);
       items.push(clean);
     }
@@ -276,7 +383,6 @@ function parseAuxWorkspaceStore(raw) {
   const version = Number(raw.version);
   if (!Number.isInteger(version) || version < 1) return null;
   if (version > AUX_STATE_VERSION) {
-    // Unknown future schema: preserve intact on disk rather than blindly wiping.
     return {
       version,
       unsupportedFutureVersion: true,
@@ -288,14 +394,15 @@ function parseAuxWorkspaceStore(raw) {
     : {};
   const scopes = {};
   for (const [scopeKey, entry] of Object.entries(rawScopes)) {
-    const key = cleanStr(scopeKey);
+    const key = cleanStr(scopeKey, MAX_URL_LENGTH);
     if (!key || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const rawWindows = Array.isArray(entry.windows) ? entry.windows : [];
     const windows = [];
     const seenSlots = new Set();
+    const crossWindowSeenKeys = new Set();
     for (let i = 0; i < rawWindows.length; i += 1) {
       if (windows.length >= MAX_WINDOWS_PER_SCOPE) break;
-      const win = sanitizePersistedWindow(rawWindows[i], i);
+      const win = sanitizePersistedWindow(rawWindows[i], i, crossWindowSeenKeys);
       if (!win) continue;
       if (seenSlots.has(win.slotId)) {
         win.slotId = `${win.slotId}-${windows.length + 1}`;
@@ -332,6 +439,10 @@ function readAuxWorkspaceStore(filePath) {
     if (!fs.existsSync(filePath)) {
       return { version: AUX_STATE_VERSION, unsupportedFutureVersion: false, scopes: {} };
     }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > MAX_STORE_FILE_BYTES) {
+      return { version: AUX_STATE_VERSION, unsupportedFutureVersion: false, scopes: {}, corrupted: true };
+    }
     const rawText = fs.readFileSync(filePath, "utf8");
     const parsed = parseAuxWorkspaceStore(JSON.parse(rawText));
     if (!parsed) {
@@ -344,7 +455,7 @@ function readAuxWorkspaceStore(filePath) {
 }
 
 function readAuxScopeWindows(filePath, scopeKey) {
-  const key = cleanStr(scopeKey);
+  const key = cleanStr(scopeKey, MAX_URL_LENGTH);
   if (!key) return [];
   const store = readAuxWorkspaceStore(filePath);
   if (store.unsupportedFutureVersion) return [];
@@ -352,13 +463,24 @@ function readAuxScopeWindows(filePath, scopeKey) {
   return entry && Array.isArray(entry.windows) ? entry.windows : [];
 }
 
+function writeTextDurable0600(targetPath, payload) {
+  const fd = fs.openSync(targetPath, "w", STORE_FILE_MODE);
+  try {
+    fs.writeSync(fd, payload, 0, "utf8");
+    try { fs.fsyncSync(fd); } catch (_fsyncErr) {}
+  } finally {
+    fs.closeSync(fd);
+  }
+  try { fs.chmodSync(targetPath, STORE_FILE_MODE); } catch (_chmodErr) {}
+}
+
 /**
- * Atomic write without any file-deletion syscalls (`renameSync` replaces in-place;
- * Windows AV-lock fallback writes directly to `filePath`).
+ * Durable atomic write (`0o600` + `fsync` + `renameSync`) with ZERO file-deletion syscalls.
+ * Falls back cleanly on transient Windows AV/file-lock `renameSync` errors.
  */
 function writeAuxScopeWindows(filePath, scopeKey, windows, { now = Date.now() } = {}) {
   if (!filePath || typeof filePath !== "string") return false;
-  const key = cleanStr(scopeKey);
+  const key = cleanStr(scopeKey, MAX_URL_LENGTH);
   if (!key) return false;
 
   const existing = readAuxWorkspaceStore(filePath);
@@ -368,10 +490,11 @@ function writeAuxScopeWindows(filePath, scopeKey, windows, { now = Date.now() } 
 
   const sanitizedWindows = [];
   const seenSlots = new Set();
+  const crossWindowSeenKeys = new Set();
   const list = Array.isArray(windows) ? windows : [];
   for (let i = 0; i < list.length; i += 1) {
     if (sanitizedWindows.length >= MAX_WINDOWS_PER_SCOPE) break;
-    const w = sanitizePersistedWindow(list[i], i);
+    const w = sanitizePersistedWindow(list[i], i, crossWindowSeenKeys);
     if (!w) continue;
     if (seenSlots.has(w.slotId)) {
       w.slotId = `${w.slotId}-${sanitizedWindows.length + 1}`;
@@ -399,12 +522,13 @@ function writeAuxScopeWindows(filePath, scopeKey, windows, { now = Date.now() } 
   const tmpPath = `${filePath}.tmp`;
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tmpPath, payload, "utf8");
+    writeTextDurable0600(tmpPath, payload);
     try {
       fs.renameSync(tmpPath, filePath);
+      try { fs.chmodSync(filePath, STORE_FILE_MODE); } catch (_chmodErr) {}
     } catch (_renameErr) {
       // Fallback for Windows AV/file-lock transient rename failures.
-      fs.writeFileSync(filePath, payload, "utf8");
+      writeTextDurable0600(filePath, payload);
     }
     return true;
   } catch (_e) {
@@ -413,17 +537,19 @@ function writeAuxScopeWindows(filePath, scopeKey, windows, { now = Date.now() } 
 }
 
 /**
- * Classify a live runtime item from `auxWorkspaceState` + `browserView.getAuxWindowSummary`
- * into its explicit storage kind, or `null` if ineligible for persistence.
+ * Classify a live runtime item into its explicit storage kind, or `null` if ineligible.
  *
  * Explicitly separates:
- *   - `shared_v2` (server-backed v2 shared tab)
- *   - `legacy_v1` (server-backed v1 window record)
+ *   - `shared_v2` (server-backed v2 shared tab; `sharedGeneration: 0` if unknown — NEVER forged to 1!)
+ *   - `legacy_v1` (server-ACKed v1 window record: `metaSyncedAt > 0`)
  *   - `local_newtab` (ordinary non-private local blank tab created inside an aux window)
+ *   - `unsynced_local_page` (ordinary non-private http(s) webpage not yet ACKed by server:
+ *     `!sharedTabId && metaSyncedAt <= 0 && !isDefaultBlank && !localOnly`, preventing false
+ *     "confirmed closed" deletion while honoring privacy boundaries)
  * Rejects:
  *   - private/incognito, internal management pages, non-cobrowser kinds,
  *     `__global__`, revoked-account tabs, `win-N` legacy sequential IDs,
- *     and unsynced local-only arbitrary website pages (would require persisting URLs).
+ *     and explicit `localOnly` non-blank tabs.
  */
 function classifyRuntimeItemForPersistence(item, liveSummary) {
   if (!item || typeof item !== "object") return null;
@@ -436,14 +562,15 @@ function classifyRuntimeItemForPersistence(item, liveSummary) {
   if (liveSummary?.private === true || liveSummary?.isPrivate === true || liveSummary?.iconScopeRevoked === true) {
     return null;
   }
-  const url = cleanStr(liveSummary?.url || item.url);
+  const url = cleanStr(liveSummary?.url || item.url, MAX_URL_LENGTH);
   if (/^flops:\/\/(passwords|settings|data|history|permissions)(?:[/?#]|$)/i.test(url)) {
     return null;
   }
 
   const itemId = normalizeObjectId(liveSummary?.id || item.itemId);
   const sharedTabId = cleanStr(liveSummary?.sharedTabId || item.meta?.sharedTabId);
-  const sharedGeneration = Math.floor(Number(liveSummary?.sharedGeneration ?? item.meta?.sharedGeneration) || 0);
+  const rawGen = Math.floor(Number(liveSummary?.sharedGeneration ?? item.meta?.sharedGeneration) || 0);
+  const sharedGeneration = rawGen > 0 ? rawGen : 0; // N2: NEVER forge 1 when generation is unknown!
   const instanceId = cleanStr(liveSummary?.instanceId || item.meta?.instanceId);
   const special = cleanStr(liveSummary?.special || item.meta?.special);
   const localOnly = Boolean(liveSummary?.localOnly || item.meta?.localOnly);
@@ -452,13 +579,12 @@ function classifyRuntimeItemForPersistence(item, liveSummary) {
 
   // 1. Server-backed shared_tabs v2
   if (sharedTabId) {
-    const gen = sharedGeneration > 0 ? sharedGeneration : 1;
     return sanitizePersistedItem({
       kind: "cobrowser",
       storageKind: STORAGE_KINDS.SHARED_V2,
       ownerConversationId,
       sharedTabId,
-      sharedGeneration: gen,
+      sharedGeneration,
       itemId,
       instanceId,
       isNewtab: isDefaultBlank,
@@ -477,23 +603,37 @@ function classifyRuntimeItemForPersistence(item, liveSummary) {
     }, ownerConversationId);
   }
 
-  // 3. Pure local-only non-blank tabs are never server-backed and we never persist private URLs.
+  // 3. Explicit localOnly non-blank tabs are never server-backed or persisted.
   if (localOnly) return null;
 
-  // 4. Server-backed legacy v1 window (including published server newtab)
   if (!itemId || isLegacySequentialWindowId(itemId)) return null;
-  if (metaSyncedAt <= 0 && !isDefaultBlank) {
-    // Still in-flight initial sync or awaiting shared claim — only persist once server-backed
-    // or if explicitly marked synced, except published/newtab handled above.
-    if (liveSummary?.awaitingSharedClaim) return null;
+
+  // 4. Server-ACKed legacy v1 window (including published server newtab)
+  if (metaSyncedAt > 0) {
+    return sanitizePersistedItem({
+      kind: "cobrowser",
+      storageKind: STORAGE_KINDS.LEGACY_V1,
+      ownerConversationId,
+      itemId,
+      isNewtab: isDefaultBlank,
+    }, ownerConversationId);
   }
-  return sanitizePersistedItem({
-    kind: "cobrowser",
-    storageKind: STORAGE_KINDS.LEGACY_V1,
-    ownerConversationId,
-    itemId,
-    isNewtab: isDefaultBlank,
-  }, ownerConversationId);
+
+  // 5. B4: Ordinary http(s) webpage not yet ACKed by server (e.g. quit within 800ms debounce,
+  //    offline navigation, or in-flight shared popup claim). Classify as `unsynced_local_page`
+  //    so it is NEVER misclassified as `legacy_v1` and falsely deleted as "closed on server"!
+  if (!isDefaultBlank) {
+    return sanitizePersistedItem({
+      kind: "cobrowser",
+      storageKind: STORAGE_KINDS.UNSYNCED_LOCAL_PAGE,
+      ownerConversationId,
+      itemId,
+      localUrl: url,
+      isNewtab: false,
+    }, ownerConversationId);
+  }
+
+  return null;
 }
 
 /**
@@ -504,13 +644,27 @@ function classifyRuntimeItemForPersistence(item, liveSummary) {
 function buildScopeSnapshotFromRuntime({
   liveAuxWindows = [],
   unresolvedPendingWindows = [],
+  deviceId = "",
 } = {}) {
   const sortedLive = [...(Array.isArray(liveAuxWindows) ? liveAuxWindows : [])]
     .sort((a, b) => (Number(a?.zOrder) || 0) - (Number(b?.zOrder) || 0));
 
   const out = [];
   const usedSlots = new Set();
-  const claimedItemKeys = new Set();
+  const claimedKeys = new Set();
+
+  function hasAnyClaimedKey(item) {
+    for (const k of itemAllMatchKeys(item, deviceId)) {
+      if (claimedKeys.has(k)) return true;
+    }
+    return false;
+  }
+
+  function claimItemKeys(item) {
+    for (const k of itemAllMatchKeys(item, deviceId)) {
+      claimedKeys.add(k);
+    }
+  }
 
   for (const entry of sortedLive) {
     if (!entry || !entry.bounds) continue;
@@ -519,16 +673,17 @@ function buildScopeSnapshotFromRuntime({
     const rawConvs = Array.isArray(entry.convOrder) ? entry.convOrder : [];
 
     for (const rawCid of rawConvs) {
+      if (convOrder.length >= MAX_CONVS_PER_WINDOW) break;
       const cid = cleanStr(rawCid);
       if (!cid || cid === "__global__") continue;
       const rawItems = Array.isArray(entry.itemsByConv?.[cid]) ? entry.itemsByConv[cid] : [];
       const persistedItems = [];
       for (const pair of rawItems) {
+        if (persistedItems.length >= MAX_ITEMS_PER_CONVERSATION) break;
         const classified = classifyRuntimeItemForPersistence(pair?.item || pair, pair?.liveSummary || null);
         if (!classified) continue;
-        const key = itemIdentityKey(classified);
-        if (!key || claimedItemKeys.has(key)) continue;
-        claimedItemKeys.add(key);
+        if (hasAnyClaimedKey(classified)) continue;
+        claimItemKeys(classified);
         persistedItems.push(classified);
       }
       if (persistedItems.length === 0) continue;
@@ -580,17 +735,17 @@ function buildScopeSnapshotFromRuntime({
     }
   }
 
-  // Merge unresolved pending windows (from offline/transient startup errors) without clobbering them.
+  // Merge unresolved pending windows without clobbering them or duplicating already-live items.
   for (const rawPending of Array.isArray(unresolvedPendingWindows) ? unresolvedPendingWindows : []) {
     const clean = sanitizePersistedWindow(rawPending, out.length);
     if (!clean) continue;
-    // Strip any items that were already materialized/moved into a live aux window.
     const filteredConvOrder = [];
     const filteredConvs = {};
     for (const cid of clean.convOrder) {
       const bucket = clean.conversations[cid];
-      const remaining = (bucket?.items || []).filter((it) => !claimedItemKeys.has(itemIdentityKey(it)));
+      const remaining = (bucket?.items || []).filter((it) => !hasAnyClaimedKey(it));
       if (remaining.length === 0) continue;
+      for (const it of remaining) claimItemKeys(it);
       filteredConvOrder.push(cid);
       const activeMatch = remaining.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || remaining[0];
       filteredConvs[cid] = {
@@ -604,8 +759,6 @@ function buildScopeSnapshotFromRuntime({
       };
     }
     if (filteredConvOrder.length === 0) continue;
-    // If the exact slotId is already live (partial restore + partial unknown in same multi-conv window),
-    // merge the unresolved conversations into that live window entry on disk!
     if (usedSlots.has(clean.slotId)) {
       const target = out.find((w) => w.slotId === clean.slotId);
       if (target) {
@@ -644,25 +797,27 @@ function buildScopeSnapshotFromRuntime({
 /**
  * Pure server-authority evaluator for a single persisted item against verified server responses.
  *
- * Verified against Flops server (`server.py` + `backend/agent/tools/cobrowser_store.py`):
+ * Key server invariants (verified against `server.py` + `cobrowser_store.py`):
  *  - `GET /api/conversations/{cid}/meta`:
  *      * 200 -> `meta.status === "alive"`
  *      * 404 with JSON `detail === "Conversation not found"` -> `meta.status === "deleted"`
- *      * Anything else (proxy/HTML 404, 401, 403, 429, 5xx, timeout, network) -> `meta.status === "unknown"`
- *  - `GET /api/cobrowser/shared_tabs?conversation_id={cid}`:
- *      * 200 + `ok: true` + `Array.isArray(shared_tabs)` -> `sharedTabs.status === "ok"`
- *      * Anything else -> `sharedTabs.status === "unknown"`
- *  - `GET /api/cobrowser/windows?conversation_id={cid}`:
- *      * 200 + `ok: true` + `Array.isArray(windows)` -> `windows.status === "ok"`
- *      * Anything else -> `windows.status === "unknown"`
- *  - `generation` invariant: every server mutation requires exact `int(tab.generation) == int(generation)`.
- *  - `instances` invariant:
- *      * Website shared tab: `instances` must contain `device_id === deviceId` (otherwise this device's
- *        replica was closed via `/instances/close` and MUST NOT be resurrected).
- *      * Shared default newtab (`flops://newtab`): server deliberately stores `instances: []` until navigated.
- *  - `local_newtab` invariant:
- *      * Pure local blank tab has NO server record by design; judged solely by conversation liveness,
- *        NEVER penalized for absence in `shared_tabs` or `windows`!
+ *      * Anything else -> `meta.status === "unknown"` (`UNKNOWN_RETRYABLE`)
+ *  - N5 fail-closed empty-list safety:
+ *      * Unpatched `list_shared_tabs` / `list_conversation_windows` swallow Redis errors into
+ *        HTTP 200 `[]`. Therefore an ABSENT row is treated as `CONFIRMED_CLOSED` ONLY when the
+ *        endpoint explicitly attests `authoritative === true` (strict Redis error propagation).
+ *      * When `authoritative !== true`:
+ *          - Present row with matching generation & local instance -> `CONFIRMED_ALIVE`
+ *          - Present row with stale generation or missing local instance -> `CONFIRMED_CLOSED`
+ *            (the row itself was read from Redis!)
+ *          - Absent row (including `[]`) -> `UNKNOWN_RETRYABLE` (`unverified_absence_non_authoritative_server`)
+ *            so persisted records are NEVER deleted on an unverified empty response!
+ *  - B4:
+ *      * `local_newtab` checks `consumedNewtabIds` before restoring!
+ *      * `unsynced_local_page` checks if it upgraded on server; otherwise restores honestly
+ *        as a local ordinary webpage (never falsely closed for lacking a server record!).
+ *  - N2:
+ *      * `sharedGeneration === 0` (unknown) does NOT trigger false stale-generation eviction.
  */
 function evaluatePersistedItemAuthority(
   item,
@@ -681,8 +836,7 @@ function evaluatePersistedItemAuthority(
     return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: "conv_check_missing" };
   }
 
-  // Step 1: Authoritative conversation check first (handles deleted conversations even when
-  // Redis `shared_tabs` was not cleaned by `clear_conversation`, and governs `local_newtab`).
+  // Step 1: Authoritative conversation check first.
   const metaStatus = convCheck.meta?.status || "unknown";
   if (metaStatus === "deleted") {
     return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "conversation_deleted" };
@@ -691,8 +845,20 @@ function evaluatePersistedItemAuthority(
     return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: convCheck.meta?.reason || "meta_unknown" };
   }
 
-  // Step 2: Pure local blank tab (`local_newtab`) — separate judgment from synced tabs!
+  const gid = item.itemId ? formatGlobalWindowId(item.itemId, did) : "";
+  const isConsumedNewtab = Boolean(
+    item.itemId &&
+      isNewtabId(item.itemId) &&
+      consumedNewtabIds instanceof Set &&
+      (consumedNewtabIds.has(item.itemId) || (gid && consumedNewtabIds.has(gid))),
+  );
+
+  // Step 2: Pure local blank tab (`local_newtab`) — separate judgment from synced tabs,
+  //         WITH B4 consumedNewtabIds check so consumed default pages NEVER resurrect!
   if (item.storageKind === STORAGE_KINDS.LOCAL_NEWTAB) {
+    if (isConsumedNewtab) {
+      return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "local_newtab_consumed" };
+    }
     return {
       verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
       reason: "local_newtab_alive",
@@ -708,27 +874,98 @@ function evaluatePersistedItemAuthority(
   const sharedCheck = convCheck.sharedTabs || { status: "unknown" };
   const windowsCheck = convCheck.windows || { status: "unknown" };
 
-  // Step 3: Synced shared_tabs v2
+  // Step 3: Unsynced ordinary webpage (`unsynced_local_page`) — B4!
+  // Check if it actually landed on server before quit (upgrade cleanly); otherwise restore
+  // using its sanitized `localUrl` without treating absence on server as "closed".
+  if (item.storageKind === STORAGE_KINDS.UNSYNCED_LOCAL_PAGE) {
+    const migratedTabId = deriveMigratedLegacySharedTabId(item.itemId, did);
+    if (sharedCheck.status === "ok" && Array.isArray(sharedCheck.rows)) {
+      const matchedShared = sharedCheck.rows.find((r) => {
+        if (!r || typeof r !== "object") return false;
+        if (migratedTabId && cleanStr(r.shared_tab_id) === migratedTabId) return true;
+        const insts = Array.isArray(r.instances) ? r.instances : [];
+        return insts.some((inst) => inst && cleanStr(inst.device_id) === did && normalizeObjectId(inst.instance_id) === item.itemId);
+      });
+      if (matchedShared) {
+        return evaluatePersistedItemAuthority(
+          {
+            kind: "cobrowser",
+            storageKind: STORAGE_KINDS.SHARED_V2,
+            ownerConversationId: item.ownerConversationId,
+            sharedTabId: cleanStr(matchedShared.shared_tab_id),
+            sharedGeneration: Math.floor(Number(matchedShared.generation) || 0),
+            itemId: item.itemId,
+            isNewtab: isNewtabUrl(matchedShared.canonical_url),
+          },
+          { deviceId: did, convCheck, consumedNewtabIds, locallyClosedSharedTabs },
+        );
+      }
+    }
+    if (windowsCheck.status === "ok" && Array.isArray(windowsCheck.rows)) {
+      const matchedWin = windowsCheck.rows.find(
+        (r) => r && normalizeObjectId(r.window_id) === item.itemId && cleanStr(r.executor_id) === did,
+      );
+      if (matchedWin) {
+        const recUrl = cleanStr(matchedWin.url, MAX_URL_LENGTH) || item.localUrl;
+        return {
+          verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+          reason: "unsynced_upgraded_to_legacy_v1",
+          resolvedItem: {
+            kind: "cobrowser",
+            storageKind: STORAGE_KINDS.LEGACY_V1,
+            ownerConversationId: cleanStr(matchedWin.owner_conversation_id || item.ownerConversationId),
+            itemId: item.itemId,
+            windowId: cleanStr(matchedWin.window_id || gid),
+            url: recUrl,
+            title: cleanStr(matchedWin.title),
+            isNewtab: matchedWin.special === "newtab" || isNewtabUrl(recUrl),
+          },
+        };
+      }
+    }
+    return {
+      verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
+      reason: "unsynced_local_page_alive",
+      resolvedItem: {
+        ...item,
+        url: item.localUrl,
+        title: "",
+        isNewtab: false,
+      },
+    };
+  }
+
+  // Step 4: Synced shared_tabs v2
   if (item.storageKind === STORAGE_KINDS.SHARED_V2) {
     if (sharedCheck.status !== "ok" || !Array.isArray(sharedCheck.rows)) {
       return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: sharedCheck.reason || "shared_tabs_unknown" };
     }
     const row = sharedCheck.rows.find((r) => r && cleanStr(r.shared_tab_id) === item.sharedTabId);
     if (!row) {
+      // N5 fail-closed: only treat absence as CONFIRMED_CLOSED when server explicitly attests
+      // strict Redis error propagation (`authoritative === true`)!
+      if (sharedCheck.authoritative !== true) {
+        return {
+          verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE,
+          reason: "unverified_absence_non_authoritative_server",
+        };
+      }
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "shared_tab_deleted" };
     }
     const serverGen = Math.floor(Number(row.generation) || 0);
+    // N2: Only reject on generation mismatch when saved generation was actually known (> 0).
     if (item.sharedGeneration > 0 && serverGen > 0 && serverGen !== item.sharedGeneration) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "shared_tab_stale_generation" };
     }
-    const canonicalUrl = cleanStr(row.canonical_url);
+    const canonicalUrl = cleanStr(row.canonical_url, MAX_URL_LENGTH);
     const canonicalRevision = Math.floor(Number(row.canonical_revision) || 0);
     const title = cleanStr(row.title);
     const isSharedNewtab = isNewtabUrl(canonicalUrl);
 
     if (locallyClosedSharedTabs instanceof Map) {
       const closedGen = Math.floor(Number(locallyClosedSharedTabs.get(item.sharedTabId)) || 0);
-      if (closedGen > 0 && closedGen === (serverGen || item.sharedGeneration)) {
+      const effectiveGen = serverGen || item.sharedGeneration;
+      if (closedGen > 0 && effectiveGen > 0 && closedGen === effectiveGen) {
         return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "shared_tab_locally_closed" };
       }
     }
@@ -738,8 +975,7 @@ function evaluatePersistedItemAuthority(
 
     if (!isSharedNewtab) {
       if (!localInst) {
-        // Explicit `/instances/close` on this device (or another device never opened it here):
-        // DO NOT resurrect or auto-open a new device instance!
+        // Row was read from Redis and explicitly lacks this device's instance -> closed via /instances/close!
         return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "shared_tab_instance_closed_on_device" };
       }
       const resolvedInstanceId = cleanStr(localInst.instance_id || item.instanceId);
@@ -784,20 +1020,19 @@ function evaluatePersistedItemAuthority(
     };
   }
 
-  // Step 4: Synced legacy v1 window (with deterministic v1 -> v2 migration upgrade check)
+  // Step 5: Synced legacy v1 window (with deterministic v1 -> v2 migration upgrade check)
   if (item.storageKind === STORAGE_KINDS.LEGACY_V1) {
     const migratedTabId = deriveMigratedLegacySharedTabId(item.itemId, did);
     if (migratedTabId && sharedCheck.status === "ok" && Array.isArray(sharedCheck.rows)) {
       const migratedRow = sharedCheck.rows.find((r) => r && cleanStr(r.shared_tab_id) === migratedTabId);
       if (migratedRow) {
-        // Upgraded to v2 while offline — re-evaluate under strict v2 authority rules!
         return evaluatePersistedItemAuthority(
           {
             kind: "cobrowser",
             storageKind: STORAGE_KINDS.SHARED_V2,
             ownerConversationId: item.ownerConversationId,
             sharedTabId: migratedTabId,
-            sharedGeneration: Math.floor(Number(migratedRow.generation) || 1),
+            sharedGeneration: Math.floor(Number(migratedRow.generation) || 0),
             itemId: item.itemId,
             isNewtab: isNewtabUrl(migratedRow.canonical_url),
           },
@@ -806,8 +1041,6 @@ function evaluatePersistedItemAuthority(
       }
     }
 
-    // Must have authoritative 200 on BOTH windows (and shared_tabs when migration check applies)
-    // before declaring a legacy v1 tab confirmed closed.
     if (windowsCheck.status !== "ok" || !Array.isArray(windowsCheck.rows)) {
       return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: windowsCheck.reason || "windows_unknown" };
     }
@@ -815,8 +1048,7 @@ function evaluatePersistedItemAuthority(
       return { verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE, reason: sharedCheck.reason || "shared_tabs_unknown_for_v1" };
     }
 
-    const gid = formatGlobalWindowId(item.itemId, did);
-    if (isNewtabId(item.itemId) && consumedNewtabIds instanceof Set && (consumedNewtabIds.has(item.itemId) || consumedNewtabIds.has(gid))) {
+    if (isConsumedNewtab) {
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "legacy_newtab_consumed" };
     }
 
@@ -826,9 +1058,17 @@ function evaluatePersistedItemAuthority(
       return r.special === "newtab" || cleanStr(r.executor_id) === did;
     });
     if (!rec) {
+      // N5 fail-closed: only declare legacy v1 tab CONFIRMED_CLOSED when BOTH windows & shared_tabs
+      // endpoints explicitly attest strict Redis error propagation (`authoritative === true`)!
+      if (windowsCheck.authoritative !== true || (migratedTabId && sharedCheck.authoritative !== true)) {
+        return {
+          verdict: ITEM_VERDICT.UNKNOWN_RETRYABLE,
+          reason: "unverified_absence_non_authoritative_server",
+        };
+      }
       return { verdict: ITEM_VERDICT.CONFIRMED_CLOSED, reason: "legacy_v1_deleted" };
     }
-    const recUrl = cleanStr(rec.url) || (rec.special === "newtab" ? HOME_URL : "");
+    const recUrl = cleanStr(rec.url, MAX_URL_LENGTH) || (rec.special === "newtab" ? HOME_URL : "");
     return {
       verdict: ITEM_VERDICT.CONFIRMED_ALIVE,
       reason: "legacy_v1_alive",
@@ -849,12 +1089,13 @@ function evaluatePersistedItemAuthority(
 
 /**
  * Pure window-level reconciliation across all persisted aux windows for one scope:
- *  - Window with ALL items CONFIRMED_CLOSED -> NOT restored, pruned from disk.
- *  - Window with SOME items CONFIRMED_CLOSED + SOME CONFIRMED_ALIVE -> restored with
- *    remaining valid items in original order & ownership, active item falls back to
- *    left-neighbor / first surviving item; closed items pruned from disk.
- *  - Window with UNKNOWN_RETRYABLE items -> those items are NEVER deleted from disk;
- *    retained in `pendingWindows` and `nextPersistedWindows` until server confirms.
+ *  - B3: Deduplicates items BOTH across windows AND against `alreadyLiveItemKeys`
+ *    (so delayed retries NEVER duplicate or steal tabs already hosted in live windows!).
+ *  - N3: Conversation-atomic deferral — if ANY item inside a `(window, conv)` bucket is
+ *    `UNKNOWN_RETRYABLE`, defers that whole conversation bucket atomically (preserving exact
+ *    tab order & active selection!) instead of splitting `[shared_v2, local_newtab]`.
+ *  - N5: Non-authoritative empty responses yield `UNKNOWN_RETRYABLE` and increment
+ *    `summary.unverifiedAbsenceCount` so callers never falsely claim full-close confirmation.
  */
 function reconcilePersistedAuxWindows({
   persistedWindows = [],
@@ -862,6 +1103,7 @@ function reconcilePersistedAuxWindows({
   convChecksById = {},
   consumedNewtabIds = null,
   locallyClosedSharedTabs = null,
+  alreadyLiveItemKeys = null,
 } = {}) {
   const windowsToRestore = [];
   const pendingWindows = [];
@@ -869,10 +1111,28 @@ function reconcilePersistedAuxWindows({
   const prunedWindowSlotIds = [];
   let closedItemCount = 0;
   let unknownItemCount = 0;
+  let unverifiedAbsenceCount = 0;
+  let deduplicatedItemCount = 0;
   let aliveItemCount = 0;
 
+  const claimedKeys = new Set(alreadyLiveItemKeys instanceof Set ? alreadyLiveItemKeys : (Array.isArray(alreadyLiveItemKeys) ? alreadyLiveItemKeys : []));
+  const crossWindowSanitizeSeen = new Set();
+
+  function isAlreadyClaimed(item) {
+    for (const k of itemAllMatchKeys(item, deviceId)) {
+      if (claimedKeys.has(k)) return true;
+    }
+    return false;
+  }
+
+  function markClaimed(item) {
+    for (const k of itemAllMatchKeys(item, deviceId)) {
+      claimedKeys.add(k);
+    }
+  }
+
   for (const rawWin of Array.isArray(persistedWindows) ? persistedWindows : []) {
-    const win = sanitizePersistedWindow(rawWin);
+    const win = sanitizePersistedWindow(rawWin, 0, crossWindowSanitizeSeen);
     if (!win) continue;
 
     const restoreConvOrder = [];
@@ -890,12 +1150,15 @@ function reconcilePersistedAuxWindows({
       const origItems = bucket.items;
       const origActiveIdx = origItems.findIndex((it) => itemMatchesRef(it, bucket.activeItemRef));
 
-      const aliveIndexed = [];
-      const unknownItems = [];
-      const persistedRemaining = [];
-
+      const evalList = [];
+      let convHasUnknown = false;
       for (let idx = 0; idx < origItems.length; idx += 1) {
         const it = origItems[idx];
+        // B3: If item is ALREADY live in runtime or claimed by an earlier window, skip it!
+        if (isAlreadyClaimed(it)) {
+          deduplicatedItemCount += 1;
+          continue;
+        }
         const evalRes = evaluatePersistedItemAuthority(it, {
           deviceId,
           convCheck,
@@ -903,21 +1166,85 @@ function reconcilePersistedAuxWindows({
           locallyClosedSharedTabs,
         });
         if (evalRes.verdict === ITEM_VERDICT.CONFIRMED_ALIVE && evalRes.resolvedItem) {
-          aliveItemCount += 1;
-          aliveIndexed.push({ origIdx: idx, item: evalRes.resolvedItem });
-          persistedRemaining.push(sanitizePersistedItem(evalRes.resolvedItem, cid) || it);
-        } else if (evalRes.verdict === ITEM_VERDICT.CONFIRMED_CLOSED) {
-          closedItemCount += 1;
-        } else {
+          if (isAlreadyClaimed(evalRes.resolvedItem)) {
+            deduplicatedItemCount += 1;
+            continue;
+          }
+        }
+        if (evalRes.verdict === ITEM_VERDICT.UNKNOWN_RETRYABLE) {
+          convHasUnknown = true;
+          if (evalRes.reason === "unverified_absence_non_authoritative_server") {
+            unverifiedAbsenceCount += 1;
+          }
+        }
+        evalList.push({ origIdx: idx, rawItem: it, evalRes });
+      }
+
+      if (convHasUnknown) {
+        // N3: Conversation-atomic deferral! Keep all non-closed items in exact original order
+        // (dropping only items that were authoritatively CONFIRMED_CLOSED) so mixed buckets like
+        // [shared_v2, local_newtab] never scramble order or active focus while waiting on 503!
+        const deferredItems = [];
+        for (const entry of evalList) {
+          if (entry.evalRes.verdict === ITEM_VERDICT.CONFIRMED_CLOSED) {
+            closedItemCount += 1;
+            continue;
+          }
           unknownItemCount += 1;
-          unknownItems.push(it);
-          persistedRemaining.push(it);
+          const keepItem =
+            entry.evalRes.verdict === ITEM_VERDICT.CONFIRMED_ALIVE && entry.evalRes.resolvedItem
+              ? (sanitizePersistedItem(entry.evalRes.resolvedItem, cid) || entry.rawItem)
+              : entry.rawItem;
+          deferredItems.push({ origIdx: entry.origIdx, item: keepItem });
+          markClaimed(keepItem);
+        }
+        if (deferredItems.length > 0) {
+          let chosenDeferred = deferredItems[0].item;
+          if (origActiveIdx >= 0) {
+            const exact = deferredItems.find((e) => e.origIdx === origActiveIdx);
+            if (exact) {
+              chosenDeferred = exact.item;
+            } else {
+              let leftNeighbor = null;
+              for (const e of deferredItems) {
+                if (e.origIdx < origActiveIdx) leftNeighbor = e.item;
+              }
+              chosenDeferred = leftNeighbor || deferredItems[0].item;
+            }
+          }
+          const activeRef = {
+            kind: "cobrowser",
+            storageKind: chosenDeferred.storageKind,
+            ...(chosenDeferred.sharedTabId ? { sharedTabId: chosenDeferred.sharedTabId } : {}),
+            ...(chosenDeferred.itemId ? { itemId: chosenDeferred.itemId } : {}),
+          };
+          const itemsArr = deferredItems.map((e) => e.item);
+          pendingConvOrder.push(cid);
+          pendingConvs[cid] = { activeItemRef: activeRef, items: itemsArr };
+          persistedConvOrder.push(cid);
+          persistedConvs[cid] = { activeItemRef: activeRef, items: itemsArr };
+        }
+        continue;
+      }
+
+      // All items in this conversation settled definitively (CONFIRMED_ALIVE or CONFIRMED_CLOSED).
+      const aliveIndexed = [];
+      const persistedRemaining = [];
+      for (const entry of evalList) {
+        if (entry.evalRes.verdict === ITEM_VERDICT.CONFIRMED_ALIVE && entry.evalRes.resolvedItem) {
+          aliveItemCount += 1;
+          aliveIndexed.push({ origIdx: entry.origIdx, item: entry.evalRes.resolvedItem });
+          const cleanPersisted = sanitizePersistedItem(entry.evalRes.resolvedItem, cid) || entry.rawItem;
+          persistedRemaining.push(cleanPersisted);
+          markClaimed(entry.rawItem);
+          markClaimed(entry.evalRes.resolvedItem);
+        } else if (entry.evalRes.verdict === ITEM_VERDICT.CONFIRMED_CLOSED) {
+          closedItemCount += 1;
         }
       }
 
       if (aliveIndexed.length > 0) {
         restoreConvOrder.push(cid);
-        // Preserve original active tab if still alive; otherwise left-neighbor fallback!
         let chosenAlive = aliveIndexed[0].item;
         if (origActiveIdx >= 0) {
           const exact = aliveIndexed.find((e) => e.origIdx === origActiveIdx);
@@ -931,41 +1258,19 @@ function reconcilePersistedAuxWindows({
             chosenAlive = leftNeighbor || aliveIndexed[0].item;
           }
         }
+        const activeRef = {
+          kind: "cobrowser",
+          storageKind: chosenAlive.storageKind,
+          ...(chosenAlive.sharedTabId ? { sharedTabId: chosenAlive.sharedTabId } : {}),
+          ...(chosenAlive.itemId ? { itemId: chosenAlive.itemId } : {}),
+        };
         restoreConvs[cid] = {
-          activeItemRef: {
-            kind: "cobrowser",
-            storageKind: chosenAlive.storageKind,
-            ...(chosenAlive.sharedTabId ? { sharedTabId: chosenAlive.sharedTabId } : {}),
-            ...(chosenAlive.itemId ? { itemId: chosenAlive.itemId } : {}),
-          },
+          activeItemRef: activeRef,
           items: aliveIndexed.map((e) => e.item),
         };
-      }
-
-      if (unknownItems.length > 0) {
-        pendingConvOrder.push(cid);
-        const activeUnknown = unknownItems.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || unknownItems[0];
-        pendingConvs[cid] = {
-          activeItemRef: {
-            kind: "cobrowser",
-            storageKind: activeUnknown.storageKind,
-            ...(activeUnknown.sharedTabId ? { sharedTabId: activeUnknown.sharedTabId } : {}),
-            ...(activeUnknown.itemId ? { itemId: activeUnknown.itemId } : {}),
-          },
-          items: unknownItems,
-        };
-      }
-
-      if (persistedRemaining.length > 0) {
         persistedConvOrder.push(cid);
-        const activePersisted = persistedRemaining.find((it) => itemMatchesRef(it, bucket.activeItemRef)) || persistedRemaining[0];
         persistedConvs[cid] = {
-          activeItemRef: {
-            kind: "cobrowser",
-            storageKind: activePersisted.storageKind,
-            ...(activePersisted.sharedTabId ? { sharedTabId: activePersisted.sharedTabId } : {}),
-            ...(activePersisted.itemId ? { itemId: activePersisted.itemId } : {}),
-          },
+          activeItemRef: activeRef,
           items: persistedRemaining,
         };
       }
@@ -1028,15 +1333,12 @@ function reconcilePersistedAuxWindows({
       aliveItemCount,
       closedItemCount,
       unknownItemCount,
+      unverifiedAbsenceCount,
+      deduplicatedItemCount,
     },
   };
 }
 
-/**
- * Resolve restored BrowserWindow creation geometry for an aux window by reusing
- * `mainWindowState.resolveInitialWindowState` (handles multi-monitor overlap,
- * disconnected external monitors, maximized + `displayWorkArea`, and Wayland).
- */
 function resolveAuxWindowCreationGeometry({
   savedWindow,
   displays,
@@ -1097,12 +1399,6 @@ function getWorkAreaForRect(screenApi, rect) {
   return sanitizeRect(primaryDisplay?.workArea) || sanitizeRect(primaryDisplay?.bounds);
 }
 
-/**
- * Per-aux-window geometry & display-change tracker modeled directly on
- * `mainWindowState.attachMainWindowState` (including macOS Electron 45 Zoom/
- * Maximize `lastNormalBounds` protection, 350ms resize/move debounce, fullscreen
- * ignore, and runtime `display-removed` / `display-metrics-changed` adjustment).
- */
 function attachAuxWindowGeometryTracker(
   win,
   {
@@ -1327,6 +1623,11 @@ module.exports = {
   AUX_WORKSPACE_STATE_FILENAME,
   AUX_STATE_VERSION,
   MAX_SCOPES,
+  MAX_WINDOWS_PER_SCOPE,
+  MAX_CONVS_PER_WINDOW,
+  MAX_ITEMS_PER_CONVERSATION,
+  MAX_STORE_FILE_BYTES,
+  STORE_FILE_MODE,
   DEFAULT_AUX_WIDTH,
   DEFAULT_AUX_HEIGHT,
   MIN_AUX_WIDTH,
@@ -1341,7 +1642,9 @@ module.exports = {
   formatGlobalWindowId,
   deriveMigratedLegacySharedTabId,
   buildAuxScopeKey,
+  sanitizeUnsyncedLocalHttpUrl,
   itemIdentityKey,
+  itemAllMatchKeys,
   itemMatchesRef,
   sanitizePersistedItem,
   sanitizePersistedWindow,
@@ -1355,7 +1658,6 @@ module.exports = {
   reconcilePersistedAuxWindows,
   resolveAuxWindowCreationGeometry,
   attachAuxWindowGeometryTracker,
-  // Re-export geometry utilities used by callers/tests
   isWaylandSession,
   sanitizeRect,
   rectsEqual,
