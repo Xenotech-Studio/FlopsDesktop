@@ -2163,6 +2163,12 @@ for (const platform of ["darwin", "win32"]) {
         if (mode === "throw-a") {
           pendingCaps[0].rejectErr();
           await assert.rejects(oldShot, /synthetic_capture_throw/);
+        } else if (mode === "revoke") {
+          pendingCaps[0].resolveOk();
+          const rOld = await oldShot;
+          assert.equal(rOld.ok, false, "revoked screenshot must NOT return pixels after setEnabled(false)");
+          assert.equal(rOld.errorCode, "computer_use_not_enabled");
+          assert.equal(rOld.base64, undefined);
         } else {
           pendingCaps[0].resolveOk();
           const rOld = await oldShot;

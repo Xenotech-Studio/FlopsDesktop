@@ -5876,6 +5876,569 @@ test("First-principles non-blocking /health & action prechecks: zero sync TCC on
   }
 });
 
+test("Review 83ad714d blockers: shared-hardware await-precheck abort, screenshot preCapStatus/captureDisplay revocation, ABI v2 fail-closed, and fresh getStateSnapshotAsync", async () => {
+  const { EventEmitter } = require("node:events");
+  const { createMacosComputerUseBackend } = require("../main/computerUseMacos");
+
+  // Helper: wait for a condition across microtasks/macrotasks
+  const waitUntil = async (fn, maxTicks = 50) => {
+    for (let i = 0; i < maxTicks; i += 1) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    return Boolean(fn());
+  };
+
+  // ==========================================================================
+  // BLOCKER 1 (P0): Shared-hardware 6 inputs MUST NEVER dispatch native addon
+  // if disabled, /cancel, lock-screen, or user_preempted arrives during await requireInputReadyAsync()!
+  // ==========================================================================
+  {
+    const runSharedAwaitAbortCase = async (cmd, args, triggerKind) => {
+      let enabled = true;
+      let statusAsyncQueue = [];
+      let holdNextStatusAsync = false;
+      let nativeDispatches = 0;
+      let nativeCancelCalls = 0;
+      let nativeEventCb = null;
+      const fakePower = new EventEmitter();
+
+      const macBackend = createMacosComputerUseBackend({
+        loadAddon: () => ({
+          abiVersion: 3,
+          setEventCallback: (cb) => {
+            nativeEventCb = cb;
+            return { ok: true };
+          },
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: () => {
+            throw new Error("sync getStatus must NOT be called during async shared-hardware input");
+          },
+          getStatusAsync: () => {
+            const okPayload = {
+              ok: true,
+              abiVersion: 3,
+              accessibilityGranted: true,
+              screenRecordingGranted: true,
+              listenerHealthy: true,
+              faultListenerLost: false,
+              secureInputActive: false,
+              sessionLocked: false,
+              controlEpoch: 1,
+              cooldownRemainingMs: 0,
+            };
+            if (!holdNextStatusAsync) {
+              return Promise.resolve(okPayload);
+            }
+            holdNextStatusAsync = false;
+            return new Promise((resolve) => {
+              statusAsyncQueue.push(() => resolve(okPayload));
+            });
+          },
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+          cancelActive: () => {
+            nativeCancelCalls += 1;
+            return { ok: true, cancelSignaled: true, releasedInputs: [] };
+          },
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+          getForegroundWindow: () => ({ ok: true, foregroundWindow: { pid: 99, title: "App" } }),
+          moveMouse: () => { nativeDispatches += 1; return { ok: true }; },
+          clickMouse: () => { nativeDispatches += 1; return { ok: true }; },
+          dragMouse: () => { nativeDispatches += 1; return { ok: true }; },
+          scrollMouse: () => { nativeDispatches += 1; return { ok: true }; },
+          typeText: () => { nativeDispatches += 1; return { ok: true }; },
+          pressKey: () => { nativeDispatches += 1; return { ok: true }; },
+        }),
+      });
+
+      // Intercept controller's enforcePreInputGates vs backend's requireInputReadyAsync:
+      // Let enforcePreInputGates complete first, then hold ONLY the backend input method's own getStatusAsync!
+      const origMethod = macBackend[
+        cmd === "mouse_move" ? "moveMouse"
+          : cmd === "mouse_click" ? "clickMouse"
+            : cmd === "mouse_drag" ? "dragMouse"
+              : cmd === "mouse_scroll" ? "scrollMouse"
+                : cmd === "type" ? "typeText"
+                  : "pressKey"
+      ];
+      const methodName = cmd === "mouse_move" ? "moveMouse"
+        : cmd === "mouse_click" ? "clickMouse"
+          : cmd === "mouse_drag" ? "dragMouse"
+            : cmd === "mouse_scroll" ? "scrollMouse"
+              : cmd === "type" ? "typeText"
+                : "pressKey";
+      const wrappedBackend = {
+        ...macBackend,
+        [methodName]: (...callArgs) => {
+          holdNextStatusAsync = true;
+          return origMethod(...callArgs);
+        },
+      };
+
+      const ctrl = createComputerUseController({
+        platform: "darwin",
+        screen: makeFakeScreen(),
+        powerMonitor: fakePower,
+        settings: {
+          readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+          writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+        },
+        backendOverride: wrappedBackend,
+      });
+
+      try {
+        const execPromise = ctrl.execCommand(
+          cmd,
+          { control_mode: "shared_hardware", ...args },
+          { taskId: "task_repro_shared" },
+        );
+        const suspended = await waitUntil(() => statusAsyncQueue.length === 1);
+        assert.equal(suspended, true, `${cmd}/${triggerKind}: must suspend inside backend requireInputReadyAsync`);
+
+        if (triggerKind === "emergency_stop") {
+          ctrl.setEnabled(false);
+        } else if (triggerKind === "task_cancel") {
+          await ctrl.cancelActiveInput("task_repro_shared", "user_cancel");
+        } else if (triggerKind === "lock_screen") {
+          fakePower.emit("lock-screen");
+        } else if (triggerKind === "user_preempted") {
+          nativeEventCb({ event: "user_preempted", preemptKind: "mouse_move", retryAfterMs: 2000 });
+        }
+
+        // Now wake the held requireInputReadyAsync status probe
+        statusAsyncQueue.shift()();
+        const res = await execPromise;
+        assert.equal(res.ok, false, `${cmd}/${triggerKind}: must refuse after mid-await abort`);
+        assert.equal(nativeDispatches, 0, `${cmd}/${triggerKind}: MUST NOT dispatch native addon input after abort`);
+        if (triggerKind === "emergency_stop") {
+          assert.equal(res.errorCode, "computer_use_not_enabled");
+          assert.ok(nativeCancelCalls >= 1);
+        } else if (triggerKind === "task_cancel") {
+          assert.equal(res.errorCode, "cancelled");
+          assert.ok(nativeCancelCalls >= 1);
+        } else if (triggerKind === "lock_screen") {
+          assert.equal(res.errorCode, "session_locked");
+        }
+      } finally {
+        ctrl.destroy();
+      }
+    };
+
+    // Reproduce exact 3 triggers from 83ad714d + user_preempted on clickMouse
+    await runSharedAwaitAbortCase("mouse_click", { x: 40, y: 40 }, "emergency_stop");
+    await runSharedAwaitAbortCase("mouse_click", { x: 40, y: 40 }, "task_cancel");
+    await runSharedAwaitAbortCase("mouse_click", { x: 40, y: 40 }, "lock_screen");
+    await runSharedAwaitAbortCase("mouse_click", { x: 40, y: 40 }, "user_preempted");
+
+    // Verify ALL remaining 5 shared-hardware input commands under mid-await cancel
+    await runSharedAwaitAbortCase("mouse_move", { x: 20, y: 20 }, "task_cancel");
+    await runSharedAwaitAbortCase("mouse_drag", { from_x: 10, from_y: 10, to_x: 50, to_y: 50 }, "emergency_stop");
+    await runSharedAwaitAbortCase("mouse_scroll", { x: 20, y: 20, delta_y: -120 }, "lock_screen");
+    await runSharedAwaitAbortCase("type", { text: "abc" }, "emergency_stop");
+    await runSharedAwaitAbortCase("press_key", { key: "Enter" }, "task_cancel");
+
+    // Direct backend call (without controller shouldAbort): cancelActive() during await readPermissionsAsync MUST also abort!
+    let resolveDirectProbe = null;
+    let directNativeClick = 0;
+    const directBackend = createMacosComputerUseBackend({
+      loadAddon: () => ({
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        getStatusAsync: () => new Promise((resolve) => {
+          resolveDirectProbe = () => resolve({
+            ok: true,
+            abiVersion: 3,
+            accessibilityGranted: true,
+            screenRecordingGranted: true,
+            listenerHealthy: true,
+            faultListenerLost: false,
+            secureInputActive: false,
+            sessionLocked: false,
+          });
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
+        clickMouse: () => { directNativeClick += 1; return { ok: true }; },
+      }),
+    });
+    try {
+      const directClickPromise = directBackend.clickMouse({ globalLogicalX: 10, globalLogicalY: 10 }, { buttonIndex: 0, clickCount: 1, modifierMask: 0 });
+      assert.equal(await waitUntil(() => typeof resolveDirectProbe === "function"), true);
+      directBackend.cancelActive("direct_abort");
+      resolveDirectProbe();
+      const directRes = await directClickPromise;
+      assert.equal(directRes.ok, false);
+      assert.equal(directRes.errorCode, "cancelled");
+      assert.equal(directNativeClick, 0, "Direct backend cancelActive() during requireInputReadyAsync MUST block native clickMouse");
+    } finally {
+      directBackend.destroy();
+    }
+  }
+
+  // ==========================================================================
+  // BLOCKER 2 (P1): Fullscreen screenshot MUST NOT call desktopCapturer.getSources()
+  // or return base64 pixels if disabled, cancelled, or sessionLocked during preCapStatus
+  // or captureDisplay await!
+  // ==========================================================================
+  {
+    const runScreenshotRaceCase = async (scenario) => {
+      let enabled = true;
+      let desktopCapturerCalls = 0;
+      let captureDisplayEntered = 0;
+      let statusAsyncCount = 0;
+      let holdNextStatusAsync = false;
+      let holdStatusIndex = -1;
+      let heldStatusResolve = null;
+      let heldGetSourcesResolve = null;
+
+      class MinimalHudWindow {
+        constructor() {
+          this._visible = false;
+          this._destroyed = false;
+          this.webContents = {
+            send: () => {},
+            once: (_ev, cb) => { setImmediate(cb); },
+            isDestroyed: () => this._destroyed,
+            isLoading: () => false,
+          };
+        }
+        loadFile() { return Promise.resolve(); }
+        setIgnoreMouseEvents() {}
+        setAlwaysOnTop() {}
+        setVisibleOnAllWorkspaces() {}
+        setBounds() {}
+        showInactive() { this._visible = true; }
+        hide() { this._visible = false; }
+        isVisible() { return this._visible; }
+        isDestroyed() { return this._destroyed; }
+        destroy() { this._destroyed = true; this._visible = false; }
+        on() {}
+      }
+
+      const macBackend = createMacosComputerUseBackend({
+        desktopCapturer: {
+          getSources: () => {
+            desktopCapturerCalls += 1;
+            const fakeSources = [{
+              display_id: "1",
+              thumbnail: {
+                isEmpty: () => false,
+                getSize: () => ({ width: 1440, height: 900 }),
+                toPNG: () => Buffer.from("SECRET_PIXELS"),
+              },
+            }];
+            if (scenario === "disable_during_getSources") {
+              return new Promise((resolve) => {
+                heldGetSourcesResolve = () => resolve(fakeSources);
+              });
+            }
+            return Promise.resolve(fakeSources);
+          },
+        },
+        loadAddon: () => ({
+          abiVersion: 3,
+          setEventCallback: () => ({ ok: true }),
+          getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+          getStatus: () => ({
+            ok: true,
+            abiVersion: 3,
+            accessibilityGranted: true,
+            screenRecordingGranted: true,
+            listenerHealthy: true,
+            faultListenerLost: false,
+            secureInputActive: false,
+            sessionLocked: false,
+          }),
+          getStatusAsync: () => {
+            statusAsyncCount += 1;
+            const okPayload = {
+              ok: true,
+              abiVersion: 3,
+              accessibilityGranted: true,
+              screenRecordingGranted: true,
+              listenerHealthy: true,
+              faultListenerLost: false,
+              secureInputActive: false,
+              sessionLocked: false,
+            };
+            if (holdNextStatusAsync || statusAsyncCount === holdStatusIndex) {
+              holdNextStatusAsync = false;
+              return new Promise((resolve) => {
+                heldStatusResolve = (override = {}) => resolve({ ...okPayload, ...override });
+              });
+            }
+            return Promise.resolve(okPayload);
+          },
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          stopMonitor: async () => ({ ok: true }),
+          cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
+          emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+          getForegroundWindow: () => ({ ok: true, foregroundWindow: { pid: 1, title: "App" } }),
+          clickMouse: () => ({ ok: true }),
+        }),
+      });
+
+      const origCaptureDisplay = macBackend.captureDisplay;
+      const wrappedBackend = {
+        ...macBackend,
+        captureDisplay: (...callArgs) => {
+          captureDisplayEntered += 1;
+          if (scenario === "disable_during_captureDisplay_perm") {
+            holdNextStatusAsync = true;
+          }
+          return origCaptureDisplay(...callArgs);
+        },
+      };
+
+      const ctrl = createComputerUseController({
+        BrowserWindow: MinimalHudWindow,
+        platform: "darwin",
+        screen: makeFakeScreen(),
+        screenshotComposeDelayMs: 5,
+        hudAutoHideMs: 500,
+        settings: {
+          readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+          writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+        },
+        backendOverride: wrappedBackend,
+      });
+
+      try {
+        // Prime HUD visible so screenshot enters hadOverlayVisible=true + screenshotComposeDelayMs > 0 -> preCapStatus await
+        const primeClick = await ctrl.execCommand("mouse_click", { control_mode: "shared_hardware", x: 10, y: 10 });
+        assert.equal(primeClick.ok, true);
+        assert.equal(ctrl.getHudObservationInternal().hud_mode, "active", `${scenario}: HUD must be active before screenshot`);
+
+        // Flush any async broadcastState probes before counting screenshot's own status probes
+        await new Promise((r) => setTimeout(r, 15));
+        statusAsyncCount = 0;
+
+        // Inside screenshot (hadOverlayVisible=true, composeDelay=5ms):
+        //   probe #1 = preInitialStatus (computerUse.js)
+        //   probe #2 = preCapStatus (computerUse.js, right after composeDelay, BEFORE captureDisplay!)
+        if (scenario === "disable_during_preCapStatus" || scenario === "lock_during_preCapStatus" || scenario === "cancel_during_preCapStatus") {
+          holdStatusIndex = 2;
+        }
+
+        const shotPromise = ctrl.execCommand("screenshot", { display_id: "1" }, { taskId: "shot_task_1" });
+
+        if (scenario === "disable_during_getSources") {
+          assert.equal(await waitUntil(() => typeof heldGetSourcesResolve === "function"), true);
+          ctrl.setEnabled(false);
+          heldGetSourcesResolve();
+        } else {
+          assert.equal(await waitUntil(() => typeof heldStatusResolve === "function"), true, `${scenario}: should hit held status probe`);
+          if (scenario === "disable_during_preCapStatus" || scenario === "lock_during_preCapStatus" || scenario === "cancel_during_preCapStatus") {
+            assert.equal(captureDisplayEntered, 0, `${scenario}: must suspend in preCapStatus BEFORE entering captureDisplay`);
+          } else if (scenario === "disable_during_captureDisplay_perm") {
+            assert.equal(captureDisplayEntered, 1, `${scenario}: must suspend inside captureDisplay readPermissionsAsync`);
+          }
+          if (scenario === "disable_during_preCapStatus" || scenario === "disable_during_captureDisplay_perm") {
+            ctrl.setEnabled(false);
+            heldStatusResolve();
+          } else if (scenario === "lock_during_preCapStatus") {
+            heldStatusResolve({ sessionLocked: true });
+          } else if (scenario === "cancel_during_preCapStatus") {
+            await ctrl.cancelActiveInput("shot_task_1", "user_cancel");
+            heldStatusResolve();
+          }
+        }
+
+        const res = await shotPromise;
+        assert.equal(res.ok, false, `${scenario}: screenshot must fail closed`);
+        assert.equal(res.base64, undefined, `${scenario}: MUST NEVER return base64 pixels`);
+        if (scenario === "disable_during_getSources") {
+          assert.equal(res.errorCode, "computer_use_not_enabled");
+        } else {
+          assert.equal(desktopCapturerCalls, 0, `${scenario}: MUST NOT call desktopCapturer.getSources()`);
+          if (scenario === "lock_during_preCapStatus") {
+            assert.equal(res.errorCode, "session_locked");
+          } else if (scenario === "cancel_during_preCapStatus") {
+            assert.equal(res.errorCode, "cancelled");
+          } else {
+            assert.equal(res.errorCode, "computer_use_not_enabled");
+          }
+        }
+      } finally {
+        ctrl.destroy();
+      }
+    };
+
+    await runScreenshotRaceCase("disable_during_preCapStatus");
+    await runScreenshotRaceCase("lock_during_preCapStatus");
+    await runScreenshotRaceCase("cancel_during_preCapStatus");
+    await runScreenshotRaceCase("disable_during_captureDisplay_perm");
+    await runScreenshotRaceCase("disable_during_getSources");
+  }
+
+  // ==========================================================================
+  // BLOCKER 3 (P1): Outdated ABI v2 (and ABI v1 missing abiVersion) binary MUST
+  // fail closed everywhere (captureDisplay, ready_for_screenshot, getStatus, getStatusAsync)
+  // with ZERO calls to systemPreferences or legacy sync getStatus()!
+  // ==========================================================================
+  {
+    for (const legacyMode of ["v2_with_session_locked", "v1_missing_abi_version"]) {
+      let syncAxCalls = 0;
+      let syncMediaCalls = 0;
+      let legacySyncGetStatusCalls = 0;
+      let desktopCapturerCalls = 0;
+
+      const legacyBackend = createMacosComputerUseBackend({
+        systemPreferences: {
+          isTrustedAccessibilityClient: () => {
+            syncAxCalls += 1;
+            return true;
+          },
+          getMediaAccessStatus: () => {
+            syncMediaCalls += 1;
+            return "granted";
+          },
+        },
+        desktopCapturer: {
+          getSources: async () => {
+            desktopCapturerCalls += 1;
+            return [{
+              display_id: "1",
+              thumbnail: {
+                isEmpty: () => false,
+                getSize: () => ({ width: 1440, height: 900 }),
+                toPNG: () => Buffer.from("SHOULD_NEVER_CAPTURE"),
+              },
+            }];
+          },
+        },
+        loadAddon: () => ({
+          ...(legacyMode === "v2_with_session_locked" ? { abiVersion: 2 } : {}),
+          setEventCallback: () => ({ ok: true }),
+          startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+          getStatus: () => {
+            legacySyncGetStatusCalls += 1;
+            return {
+              ok: true,
+              abiVersion: 2,
+              accessibilityGranted: true,
+              screenRecordingGranted: true,
+              listenerHealthy: true,
+              sessionLocked: true,
+            };
+          },
+        }),
+      });
+
+      let enabled = true;
+      const ctrl = createComputerUseController({
+        platform: "darwin",
+        screen: makeFakeScreen(),
+        settings: {
+          readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+          writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+        },
+        backendOverride: legacyBackend,
+      });
+
+      try {
+        const asyncStatus = await legacyBackend.getStatusAsync();
+        assert.equal(asyncStatus.abiMismatch, true, `${legacyMode}: abiMismatch must be true`);
+        assert.equal(asyncStatus.accessibility.granted, false, `${legacyMode}: accessibility must fail closed`);
+        assert.equal(asyncStatus.accessibility.status, "abi_mismatch");
+        assert.equal(asyncStatus.screenRecording.granted, false, `${legacyMode}: screenRecording must fail closed`);
+        assert.equal(asyncStatus.screenRecording.status, "abi_mismatch");
+        assert.equal(asyncStatus.listenerHealthy, false);
+        assert.equal(asyncStatus.faultListenerLost, true);
+
+        const syncStatus = legacyBackend.getStatus();
+        assert.equal(syncStatus.abiMismatch, true);
+        assert.equal(syncStatus.screenRecording.granted, false);
+        assert.equal(syncStatus.accessibility.granted, false);
+
+        const directCap = await legacyBackend.captureDisplay({
+          display_id: "1",
+          logical_width: 1440,
+          logical_height: 900,
+          scale_factor: 2,
+          origin_x: 0,
+          origin_y: 0,
+          is_primary: true,
+        });
+        assert.equal(directCap.ok, false, `${legacyMode}: captureDisplay must fail closed on outdated ABI`);
+        assert.equal(directCap.errorCode, "native_abi_mismatch");
+
+        const snap = await ctrl.execCommand("screen_info", {});
+        assert.equal(snap.ready, false);
+        assert.equal(snap.ready_for_screenshot, false, `${legacyMode}: ready_for_screenshot must be false on ABI mismatch`);
+        assert.equal(snap.ready_for_input, false);
+
+        const ctrlShot = await ctrl.execCommand("screenshot", { display_id: "1" });
+        assert.equal(ctrlShot.ok, false);
+        assert.equal(ctrlShot.errorCode, "native_abi_mismatch");
+        assert.equal(ctrlShot.base64, undefined);
+
+        assert.equal(syncAxCalls, 0, `${legacyMode}: ZERO sync systemPreferences.isTrustedAccessibilityClient calls allowed`);
+        assert.equal(syncMediaCalls, 0, `${legacyMode}: ZERO sync systemPreferences.getMediaAccessStatus calls allowed`);
+        assert.equal(legacySyncGetStatusCalls, 0, `${legacyMode}: ZERO legacy sync addon.getStatus calls allowed`);
+        assert.equal(desktopCapturerCalls, 0, `${legacyMode}: ZERO desktopCapturer.getSources calls allowed`);
+      } finally {
+        ctrl.destroy();
+      }
+    }
+  }
+
+  // ==========================================================================
+  // MINOR POLISH: getStateSnapshotAsync re-reads enabled AFTER await getBackendStatusAsync
+  // ==========================================================================
+  {
+    let enabled = true;
+    let resolveSnapProbe = null;
+    const backend = createMacosComputerUseBackend({
+      loadAddon: () => ({
+        abiVersion: 3,
+        setEventCallback: () => ({ ok: true }),
+        getProcessIdentity: () => ({ ok: true, abiVersion: 3, pid: 1, responsiblePid: 1 }),
+        getStatusAsync: () => new Promise((resolve) => {
+          resolveSnapProbe = () => resolve({
+            ok: true,
+            abiVersion: 3,
+            accessibilityGranted: true,
+            screenRecordingGranted: true,
+            listenerHealthy: true,
+            faultListenerLost: false,
+            secureInputActive: false,
+            sessionLocked: false,
+          });
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        cancelActive: () => ({ ok: true, cancelSignaled: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      }),
+    });
+    const ctrl = createComputerUseController({
+      platform: "darwin",
+      screen: makeFakeScreen(),
+      settings: {
+        readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+        writeWindowCloseSetting: (p) => { enabled = Boolean(p.computerUseEnabled); },
+      },
+      backendOverride: backend,
+    });
+    try {
+      const snapPromise = ctrl.execCommand("screen_info", {});
+      assert.equal(await waitUntil(() => typeof resolveSnapProbe === "function"), true);
+      enabled = false;
+      resolveSnapProbe();
+      const snap = await snapPromise;
+      assert.equal(snap.enabled, false, "getStateSnapshotAsync (via screen_info) must read latest enabled AFTER await");
+      assert.equal(snap.control_state, "disabled");
+      assert.equal(snap.ready, false);
+    } finally {
+      ctrl.destroy();
+    }
+  }
+});
+
 
 
 

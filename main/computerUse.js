@@ -1378,9 +1378,15 @@ function createComputerUseController(deps = {}) {
     let readyForInput = false;
     if (supported && enabled) {
       if (platform === "darwin") {
-        readyForScreenshot = Boolean(backendStatus?.screenRecording?.granted && !backendStatus?.sessionLocked);
+        readyForScreenshot = Boolean(
+          backendStatus?.nativeAvailable &&
+          !backendStatus?.abiMismatch &&
+          backendStatus?.screenRecording?.granted &&
+          !backendStatus?.sessionLocked,
+        );
         readyForInput = Boolean(
           backendStatus?.nativeAvailable &&
+          !backendStatus?.abiMismatch &&
           backendStatus?.accessibility?.granted &&
           !backendStatus?.sessionLocked &&
           !backendStatus?.secureInputActive &&
@@ -1480,8 +1486,8 @@ function createComputerUseController(deps = {}) {
   }
 
   async function getStateSnapshotAsync(options = {}) {
-    const enabled = readEnabledSetting();
     const backendStatus = await getBackendStatusAsync(options);
+    const enabled = readEnabledSetting();
     return buildStateSnapshot({ enabled, backendStatus });
   }
 
@@ -1997,6 +2003,7 @@ function createComputerUseController(deps = {}) {
       cancelReason: "",
       visualHoldKey: visualHold ? visualHold.key : null,
     };
+    const startToggleGen = toggleGen;
     const startGlobalCancelEpoch = globalCancelEpoch;
     invalidatePendingScreenshotRestore();
     activeInputTask = myTask;
@@ -2005,7 +2012,7 @@ function createComputerUseController(deps = {}) {
       const gate = await requireInputSafetyGates(args);
       if (!gate.ok) {
         if (gate.errorCode === "stale_frame_generation") {
-          if (!readEnabledSetting()) {
+          if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
             return {
               ok: false,
               errorCode: "computer_use_not_enabled",
@@ -2014,7 +2021,9 @@ function createComputerUseController(deps = {}) {
             };
           }
           if (myTask.cancelled || globalCancelEpoch !== startGlobalCancelEpoch || (tid && cancelledTaskIds.has(tid))) {
-            const cancelCode = myTask.cancelReason === "session_locked" ? "session_locked" : "cancelled";
+            const cancelCode = myTask.cancelReason === "session_locked"
+              ? "session_locked"
+              : (myTask.cancelReason === "user_preempted" ? "user_preempted" : "cancelled");
             return {
               ok: false,
               errorCode: cancelCode,
@@ -2027,26 +2036,43 @@ function createComputerUseController(deps = {}) {
       }
 
       // Re-check enabled state & global/per-task cancellation that may have arrived while awaiting safety gates (P0-A)
-      if (!readEnabledSetting()) {
+      const dispatchFrameSeq = frameSeq;
+      const shouldAbortInput = () => {
+        if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
+          return {
+            errorCode: "computer_use_not_enabled",
+            error: "目标桌面端已关闭「桌面控制（Computer Use）」开关，已拦截本次输入。",
+          };
+        }
+        if (myTask.cancelled || globalCancelEpoch !== startGlobalCancelEpoch || (tid && cancelledTaskIds.has(tid))) {
+          const cancelCode = myTask.cancelReason === "session_locked"
+            ? "session_locked"
+            : (myTask.cancelReason === "user_preempted" ? "user_preempted" : "cancelled");
+          return {
+            errorCode: cancelCode,
+            error: `Desktop control task was aborted (${myTask.cancelReason || "cancelled"}) before native dispatch.`,
+          };
+        }
+        if (frameSeq !== dispatchFrameSeq) {
+          return {
+            errorCode: "cancelled",
+            error: "Desktop control topology or preemption fence advanced before native dispatch.",
+          };
+        }
+        return false;
+      };
+      const preDispatchAbort = shouldAbortInput();
+      if (preDispatchAbort) {
         return {
           ok: false,
-          errorCode: "computer_use_not_enabled",
-          error: "目标桌面端已在等待安全门禁期间关闭「桌面控制（Computer Use）」开关，已拦截本次输入。",
-          frame_generation: getFrameGeneration(),
-        };
-      }
-      if (myTask.cancelled || globalCancelEpoch !== startGlobalCancelEpoch || (tid && cancelledTaskIds.has(tid))) {
-        const cancelCode = myTask.cancelReason === "session_locked" ? "session_locked" : "cancelled";
-        return {
-          ok: false,
-          errorCode: cancelCode,
-          error: `Desktop control task was aborted (${myTask.cancelReason || "cancelled"}) while awaiting safety gates.`,
+          errorCode: preDispatchAbort.errorCode,
+          error: preDispatchAbort.error,
           frame_generation: getFrameGeneration(),
         };
       }
 
       const startVisualEpoch = visualEpoch;
-      const raw = await execFn();
+      const raw = await execFn({ shouldAbort: shouldAbortInput });
       const normalized = normalizeNativeOutcome(raw, command, targetDisplay);
       if (
         normalized.ok &&
@@ -2467,13 +2493,38 @@ function createComputerUseController(deps = {}) {
       const dispRes = resolveDisplay(screen, args.display_id);
       if (!dispRes.ok) return dispRes;
 
+      const tid = String(taskId || "").trim();
+      const startToggleGen = toggleGen;
+      const startGlobalCancelEpoch = globalCancelEpoch;
+
       // Absorb any pre-existing native epoch/topology changes BEFORE snapshotting our screenshot baselines
       const preInitialStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
-      if (destroyed || !readEnabledSetting()) {
+      if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
         return {
           ok: false,
           errorCode: "computer_use_not_enabled",
           error: "目标桌面端已关闭「桌面控制（Computer Use）」授权开关，已中止本次截屏。",
+        };
+      }
+      if (tid && cancelledTaskIds.has(tid)) {
+        return {
+          ok: false,
+          errorCode: "cancelled",
+          error: "截屏任务在启动前已被取消，已中止本次截屏。",
+        };
+      }
+      if (preInitialStatus?.abiMismatch) {
+        return {
+          ok: false,
+          errorCode: "native_abi_mismatch",
+          error: preInitialStatus.nativeError || "Loaded macOS computer_use.node ABI is outdated; rebuild native addon.",
+        };
+      }
+      if (preInitialStatus?.sessionLocked) {
+        return {
+          ok: false,
+          errorCode: "session_locked",
+          error: "桌面会话当前处于锁屏或非活动状态，无法截屏。",
         };
       }
       if (
@@ -2491,9 +2542,6 @@ function createComputerUseController(deps = {}) {
       }
       refreshTopologyFence();
 
-      const tid = String(taskId || "").trim();
-      const startToggleGen = toggleGen;
-      const startGlobalCancelEpoch = globalCancelEpoch;
       const startFrameSeq = frameSeq;
       const startVisualEpoch = visualEpoch;
       const myScreenshotSeq = ++latestScreenshotSeq;
@@ -2632,6 +2680,47 @@ function createComputerUseController(deps = {}) {
         const preCapStatus = (hadOverlayVisible && screenshotComposeDelayMs > 0)
           ? await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false })
           : preInitialStatus;
+        if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
+          return {
+            ok: false,
+            errorCode: "computer_use_not_enabled",
+            error: "目标桌面端已关闭「桌面控制（Computer Use）」授权开关，已中止本次截屏。",
+          };
+        }
+        if (tid && cancelledTaskIds.has(tid)) {
+          return {
+            ok: false,
+            errorCode: "cancelled",
+            error: "截屏任务在捕获前已被取消，已中止本次截屏。",
+          };
+        }
+        if (
+          activeInputTask ||
+          (typeof backend?.isDirectUiBusy === "function" && backend.isDirectUiBusy()) ||
+          Boolean(directUiSessions?.hasActiveOps?.()) ||
+          hud.getMode() === "preempt_grace"
+        ) {
+          return {
+            ok: false,
+            errorCode: "control_busy",
+            error: "截屏状态探测期间已有新操作或抢占宽限生效，已中止本次截屏。",
+            frame_generation: getFrameGeneration(),
+          };
+        }
+        if (preCapStatus?.abiMismatch) {
+          return {
+            ok: false,
+            errorCode: "native_abi_mismatch",
+            error: preCapStatus.nativeError || "Loaded macOS computer_use.node ABI is outdated; rebuild native addon.",
+          };
+        }
+        if (preCapStatus?.sessionLocked) {
+          return {
+            ok: false,
+            errorCode: "session_locked",
+            error: "桌面会话当前处于锁屏或非活动状态，已中止本次截屏。",
+          };
+        }
         const { topologyHash } = refreshTopologyFence();
         const capturedFrameGeneration = getFrameGeneration();
         const capFrameSeq = frameSeq;
@@ -2643,6 +2732,22 @@ function createComputerUseController(deps = {}) {
           preCapStatus?.faultListenerLost ||
           preCapStatus?.sessionLocked,
         );
+
+        const shouldAbortScreenshot = () => {
+          if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
+            return {
+              errorCode: "computer_use_not_enabled",
+              error: "目标桌面端已关闭「桌面控制（Computer Use）」授权开关，已中止本次截屏。",
+            };
+          }
+          if (tid && cancelledTaskIds.has(tid)) {
+            return {
+              errorCode: "cancelled",
+              error: "截屏任务已被取消，已中止本次截屏。",
+            };
+          }
+          return false;
+        };
 
         const isThisShotValid = (postStatus) => Boolean(
           !destroyed &&
@@ -2664,7 +2769,7 @@ function createComputerUseController(deps = {}) {
 
         let cap;
         try {
-          cap = await backend.captureDisplay(dispRes.display);
+          cap = await backend.captureDisplay(dispRes.display, { shouldAbort: shouldAbortScreenshot });
         } catch (err) {
           const postErrStatus = await getBackendStatusAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
           refreshTopologyFence();
@@ -2713,6 +2818,28 @@ function createComputerUseController(deps = {}) {
           finalizeSuppressionWaveExit(postCapStatus);
         }
 
+        if (destroyed || !readEnabledSetting() || toggleGen !== startToggleGen) {
+          return {
+            ok: false,
+            errorCode: "computer_use_not_enabled",
+            error: "截屏期间已关闭「桌面控制（Computer Use）」授权开关，已丢弃本次画面。",
+          };
+        }
+        if (tid && cancelledTaskIds.has(tid)) {
+          return {
+            ok: false,
+            errorCode: "cancelled",
+            error: "截屏任务已取消，已丢弃本次画面。",
+          };
+        }
+        if (postCapStatus?.sessionLocked) {
+          return {
+            ok: false,
+            errorCode: "session_locked",
+            error: "截屏期间桌面会话已锁屏，已丢弃本次画面。",
+          };
+        }
+
         if (!cap?.ok) {
           return cap;
         }
@@ -2745,10 +2872,10 @@ function createComputerUseController(deps = {}) {
         platform,
       });
       if (!pt.ok) return pt;
-      return runGuardedInput("mouse_move", args, pt.display, taskId, async () => {
+      return runGuardedInput("mouse_move", args, pt.display, taskId, async ({ shouldAbort }) => {
         showAiCursor(pt.display, { x: pt.localX, y: pt.localY, badge: "AI" });
         recordActivity("mouse_move", args, pt.display);
-        const res = await backend.moveMouse(pt);
+        const res = await backend.moveMouse(pt, { shouldAbort });
         if (!res?.ok) return res;
         return {
           ok: true,
@@ -2777,7 +2904,7 @@ function createComputerUseController(deps = {}) {
       if (!mods.ok) return mods;
       const restoreCursor = Boolean(args.restore_cursor);
 
-      return runGuardedInput("mouse_click", args, pt.display, taskId, async () => {
+      return runGuardedInput("mouse_click", args, pt.display, taskId, async ({ shouldAbort }) => {
         showAiCursor(pt.display, {
           x: pt.localX,
           y: pt.localY,
@@ -2790,6 +2917,7 @@ function createComputerUseController(deps = {}) {
           clickCount: cnt.clickCount,
           modifierMask: mods.mask,
           restoreCursor,
+          shouldAbort,
         });
         if (!res?.ok) return res;
         return {
@@ -2831,7 +2959,7 @@ function createComputerUseController(deps = {}) {
       if (!mods.ok) return mods;
       const restoreCursor = Boolean(args.restore_cursor);
 
-      return runGuardedInput("mouse_drag", args, fromPt.display, taskId, async () => {
+      return runGuardedInput("mouse_drag", args, fromPt.display, taskId, async ({ shouldAbort }) => {
         // Show AI drag path from start -> target
         showAiCursor(fromPt.display, {
           x: fromPt.localX,
@@ -2852,6 +2980,7 @@ function createComputerUseController(deps = {}) {
           durationMs: dur.durationMs,
           modifierMask: mods.mask,
           restoreCursor,
+          shouldAbort,
         });
         if (!res?.ok) return res;
         showAiCursor(fromPt.display, {
@@ -2889,13 +3018,14 @@ function createComputerUseController(deps = {}) {
       if (!deltas.ok) return deltas;
       const restoreCursor = Boolean(args.restore_cursor);
 
-      return runGuardedInput("mouse_scroll", args, pt.display, taskId, async () => {
+      return runGuardedInput("mouse_scroll", args, pt.display, taskId, async ({ shouldAbort }) => {
         showAiCursor(pt.display, { x: pt.localX, y: pt.localY, badge: "AI 滚动" });
         recordActivity("mouse_scroll", args, pt.display);
         const res = await backend.scrollMouse(pt, {
           deltaX: deltas.deltaX,
           deltaY: deltas.deltaY,
           restoreCursor,
+          shouldAbort,
         });
         if (!res?.ok) return res;
         return {
@@ -2916,9 +3046,9 @@ function createComputerUseController(deps = {}) {
       if (!textRes.ok) return textRes;
       const primary = resolveDisplay(screen, null);
       const disp = primary.ok ? primary.display : null;
-      return runGuardedInput("type", args, disp, taskId, async () => {
+      return runGuardedInput("type", args, disp, taskId, async ({ shouldAbort }) => {
         recordActivity("type", args, disp);
-        const res = await backend.typeText(textRes.text);
+        const res = await backend.typeText(textRes.text, { shouldAbort });
         if (!res?.ok) return res;
         return {
           ok: true,
@@ -2934,9 +3064,9 @@ function createComputerUseController(deps = {}) {
       if (!mods.ok) return mods;
       const primary = resolveDisplay(screen, null);
       const disp = primary.ok ? primary.display : null;
-      return runGuardedInput("press_key", args, disp, taskId, async () => {
+      return runGuardedInput("press_key", args, disp, taskId, async ({ shouldAbort }) => {
         recordActivity("press_key", { key: keyRes.key, modifiers: mods.modifiers }, disp);
-        const res = await backend.pressKey({ keyCode: keyRes.keyCode, modifierMask: mods.mask });
+        const res = await backend.pressKey({ keyCode: keyRes.keyCode, modifierMask: mods.mask, shouldAbort });
         if (!res?.ok) return res;
         return {
           ok: true,

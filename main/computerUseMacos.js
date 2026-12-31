@@ -54,10 +54,18 @@ function createMacosComputerUseBackend(deps = {}) {
     }
   }
   let listenerFaultSeq = 0;
+  let inputAbortSeq = 0;
   let pendingStart = null; // { seq, explicitReset, faultSeq, started, promise }
   let monitorOpChain = Promise.resolve();
 
+  function bumpInputAbortSeq() {
+    inputAbortSeq += 1;
+  }
+
   function handleNativeEvent(ev) {
+    if (ev && (ev.event === "listener_fault" || ev.event === "user_preempted" || ev.event === "session_locked")) {
+      bumpInputAbortSeq();
+    }
     if (ev && ev.event === "listener_fault") {
       listenerFaultSeq += 1;
       pendingStart = null;
@@ -96,12 +104,7 @@ function createMacosComputerUseBackend(deps = {}) {
 
   function hasStaticRequiredAbi(loaded) {
     if (!loaded || !loaded.ok || !loaded.addon) return false;
-    const rawAbi = loaded.addon.abiVersion;
-    if (rawAbi === undefined || rawAbi === null) {
-      // Fallback for legacy/minimal mocks that only expose abiVersion inside getStatus().
-      return !readPermissionsReadOnly({ includeForegroundWindow: false, includeCursor: false }).abiMismatch;
-    }
-    const addonAbiVersion = Number.isFinite(Number(rawAbi)) ? Number(rawAbi) : 0;
+    const addonAbiVersion = Number.isFinite(Number(loaded.addon.abiVersion)) ? Number(loaded.addon.abiVersion) : 0;
     return Boolean(
       addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
       typeof loaded.addon.startMonitor === "function" &&
@@ -112,26 +115,60 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function buildPermissionsFromNativeStatus(loaded, nativeStatus, statusError) {
+    // Strict fail-closed ABI check FIRST: reject outdated binaries (including v1/v2 addons lacking async
+    // getStatusAsync / getProcessIdentity) so old binaries NEVER fall back to main-thread sync TCC or
+    // allow captureDisplay() with stale sessionLocked=false!
+    const addonAbiVersion = loaded.ok
+      ? (Number.isFinite(Number(loaded.addon.abiVersion))
+          ? Number(loaded.addon.abiVersion)
+          : (Number.isFinite(Number(nativeStatus?.abiVersion)) ? Number(nativeStatus.abiVersion) : 0))
+      : 0;
+    const hasRequiredAbi = Boolean(
+      loaded.ok &&
+      addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
+      typeof loaded.addon.startMonitor === "function" &&
+      typeof loaded.addon.setEventCallback === "function" &&
+      typeof loaded.addon.getStatusAsync === "function" &&
+      typeof loaded.addon.getProcessIdentity === "function",
+    );
+    const abiMismatch = Boolean(loaded.ok && !hasRequiredAbi);
+    const abiError = abiMismatch
+      ? `Loaded macOS computer_use.node ABI version (${addonAbiVersion}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION} with async getStatusAsync & getProcessIdentity); rebuild with 'node scripts/build-computer-use.cjs'.`
+      : null;
+
     const statusFailed = Boolean(nativeStatus && nativeStatus.ok === false);
-    const effectiveStatusError = statusError || (statusFailed
+    const effectiveStatusError = abiError || statusError || (statusFailed
       ? String(nativeStatus.error || nativeStatus.errorCode || "Native macOS status probe returned ok=false.")
       : null);
-    const validNativeStatus = nativeStatus && !statusFailed ? nativeStatus : null;
+    const validNativeStatus = (!abiMismatch && nativeStatus && !statusFailed) ? nativeStatus : null;
 
     let accessibilityGranted = Boolean(validNativeStatus?.accessibilityGranted);
-    if (!validNativeStatus && !effectiveStatusError && typeof systemPreferences?.isTrustedAccessibilityClient === "function") {
+    let accessibilityStatus = accessibilityGranted ? "granted" : "not-granted";
+    if (abiMismatch) {
+      accessibilityGranted = false;
+      accessibilityStatus = "abi_mismatch";
+    } else if (
+      !validNativeStatus &&
+      !effectiveStatusError &&
+      typeof systemPreferences?.isTrustedAccessibilityClient === "function"
+    ) {
       try {
         accessibilityGranted = Boolean(systemPreferences.isTrustedAccessibilityClient(false));
+        accessibilityStatus = accessibilityGranted ? "granted" : "not-granted";
       } catch (_e) {
         accessibilityGranted = false;
+        accessibilityStatus = "not-granted";
       }
     }
 
     let screenStatus = "unknown";
     let screenRecordingGranted = Boolean(validNativeStatus?.screenRecordingGranted);
     // Avoid a redundant synchronous main-thread TCC XPC call via systemPreferences.getMediaAccessStatus("screen")
-    // when the native addon already queried CGPreflightScreenCaptureAccess() (same kTCCServiceScreenCapture gate).
-    if (effectiveStatusError) {
+    // when the native addon already queried CGPreflightScreenCaptureAccess(), failed, or has an ABI mismatch.
+    if (abiMismatch) {
+      screenRecordingGranted = false;
+      screenStatus = "abi_mismatch";
+    } else if (effectiveStatusError) {
       screenRecordingGranted = false;
       screenStatus = "error";
     } else if (validNativeStatus && typeof validNativeStatus.screenRecordingGranted === "boolean") {
@@ -151,24 +188,6 @@ function createMacosComputerUseBackend(deps = {}) {
       screenStatus = screenRecordingGranted ? "granted" : "not-granted";
     }
 
-    // Strict fail-closed ABI check: reject outdated binaries (including v1/v2 addons lacking async
-    // getStatusAsync / getProcessIdentity so old binaries NEVER silently fall back to main-thread sync TCC).
-    const addonAbiVersion = loaded.ok
-      ? (Number.isFinite(Number(loaded.addon.abiVersion))
-          ? Number(loaded.addon.abiVersion)
-          : (Number.isFinite(Number(validNativeStatus?.abiVersion)) ? Number(validNativeStatus.abiVersion) : 0))
-      : 0;
-    const hasRequiredAbi = Boolean(
-      loaded.ok &&
-      addonAbiVersion >= REQUIRED_MACOS_NATIVE_ABI_VERSION &&
-      typeof loaded.addon.startMonitor === "function" &&
-      typeof loaded.addon.setEventCallback === "function" &&
-      typeof loaded.addon.getStatusAsync === "function" &&
-      typeof loaded.addon.getProcessIdentity === "function",
-    );
-    const abiError = loaded.ok && !hasRequiredAbi
-      ? `Loaded macOS computer_use.node ABI version (${addonAbiVersion}) is outdated (requires >= ${REQUIRED_MACOS_NATIVE_ABI_VERSION} with async getStatusAsync & getProcessIdentity); rebuild with 'node scripts/build-computer-use.cjs'.`
-      : null;
     const listenerHealthy = Boolean(
       loaded.ok &&
       hasRequiredAbi &&
@@ -190,11 +209,11 @@ function createMacosComputerUseBackend(deps = {}) {
     return {
       nativeAvailable: loaded.ok,
       nativeAbiVersion: addonAbiVersion,
-      abiMismatch: Boolean(loaded.ok && !hasRequiredAbi),
+      abiMismatch,
       nativeError: loaded.ok ? (abiError || effectiveStatusError) : loaded.error,
       accessibility: {
         granted: accessibilityGranted,
-        status: accessibilityGranted ? "granted" : "not-granted",
+        status: accessibilityStatus,
       },
       screenRecording: {
         granted: screenRecordingGranted,
@@ -241,6 +260,10 @@ function createMacosComputerUseBackend(deps = {}) {
 
   function readPermissionsReadOnly(options = {}) {
     const loaded = ensureAddon();
+    if (loaded.ok && !hasStaticRequiredAbi(loaded)) {
+      // Fail closed immediately on outdated ABI (< v3) without calling legacy sync getStatus() or systemPreferences.
+      return buildPermissionsFromNativeStatus(loaded, null, null);
+    }
     let nativeStatus = null;
     let statusError = null;
     const includeForegroundWindow = options?.includeForegroundWindow !== false;
@@ -419,6 +442,7 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function stopMonitor() {
+    bumpInputAbortSeq();
     pendingStart = null;
     if (!addon || typeof addon.stopMonitor !== "function") {
       ++monitorOpSeq;
@@ -457,6 +481,7 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function cancelActive(reason = "cancelled") {
+    bumpInputAbortSeq();
     if (!addon || typeof addon.cancelActive !== "function") {
       return { ok: true, cancelSignaled: true, releaseDeferred: false, releasedInputs: [], reason };
     }
@@ -469,6 +494,7 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   async function emergencyRelease(reason = "emergency_stop") {
+    bumpInputAbortSeq();
     if (!addon || typeof addon.emergencyRelease !== "function") {
       return { ok: true, releasedInputs: [], reason };
     }
@@ -480,13 +506,51 @@ function createMacosComputerUseBackend(deps = {}) {
     }
   }
 
-  async function captureDisplay(display) {
-    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
-    if (!perms.screenRecording.granted) {
+  function evaluateShouldAbort(shouldAbort, fallbackMessage) {
+    if (typeof shouldAbort !== "function") return null;
+    const aborted = shouldAbort();
+    if (!aborted) return null;
+    if (typeof aborted === "object" && aborted.errorCode) {
       return {
         ok: false,
-        errorCode: "screen_recording_denied",
-        error: "macOS 屏幕录制权限未授予当前进程责任实体。请在 FlopsDesktop 设置 → 权限引导中完成「屏幕录制」授权后重启应用。",
+        errorCode: String(aborted.errorCode),
+        error: String(aborted.error || fallbackMessage || "Desktop control operation was aborted."),
+      };
+    }
+    return {
+      ok: false,
+      errorCode: "cancelled",
+      error: fallbackMessage || "Desktop control operation was aborted.",
+    };
+  }
+
+  async function captureDisplay(display, options = {}) {
+    if (destroyed) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+      };
+    }
+    const preAbort = evaluateShouldAbort(options?.shouldAbort, "Desktop screenshot was aborted before permission check.");
+    if (preAbort) return preAbort;
+
+    const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
+    if (destroyed) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+      };
+    }
+    const postPermAbort = evaluateShouldAbort(options?.shouldAbort, "Desktop screenshot was aborted during permission check.");
+    if (postPermAbort) return postPermAbort;
+
+    if (perms.abiMismatch) {
+      return {
+        ok: false,
+        errorCode: "native_abi_mismatch",
+        error: perms.nativeError || "Loaded macOS computer_use.node ABI is outdated; rebuild native addon.",
         permissions: perms,
       };
     }
@@ -495,6 +559,14 @@ function createMacosComputerUseBackend(deps = {}) {
         ok: false,
         errorCode: "session_locked",
         error: "macOS 当前处于锁屏或非活动控制台会话，无法截屏。",
+        permissions: perms,
+      };
+    }
+    if (!perms.screenRecording.granted) {
+      return {
+        ok: false,
+        errorCode: "screen_recording_denied",
+        error: "macOS 屏幕录制权限未授予当前进程责任实体。请在 FlopsDesktop 设置 → 权限引导中完成「屏幕录制」授权后重启应用。",
         permissions: perms,
       };
     }
@@ -513,6 +585,15 @@ function createMacosComputerUseBackend(deps = {}) {
       thumbnailSize: { width: targetWidth, height: targetHeight },
       fetchWindowIcons: false,
     });
+    if (destroyed) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "macOS Computer Use backend has been destroyed.",
+      };
+    }
+    const postCaptureAbort = evaluateShouldAbort(options?.shouldAbort, "Desktop screenshot was aborted while capturing screen.");
+    if (postCaptureAbort) return postCaptureAbort;
     if (!Array.isArray(sources) || sources.length === 0) {
       return {
         ok: false,
@@ -580,7 +661,7 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  async function requireInputReadyAsync() {
+  async function requireInputReadyAsync(options = {}) {
     if (destroyed) {
       return {
         ok: false,
@@ -588,6 +669,8 @@ function createMacosComputerUseBackend(deps = {}) {
         error: "macOS Computer Use backend has been destroyed.",
       };
     }
+    const preAbort = evaluateShouldAbort(options?.shouldAbort, "Desktop control input was aborted before preflight check.");
+    if (preAbort) return preAbort;
     if (activeCheckboxToken !== null || activeScopedOps.size > 0) {
       return {
         ok: false,
@@ -597,12 +680,22 @@ function createMacosComputerUseBackend(deps = {}) {
     }
     const loaded = ensureAddon();
     if (!loaded.ok) return loaded;
+    const startAbortSeq = inputAbortSeq;
     const perms = await readPermissionsAsync({ includeForegroundWindow: false, includeCursor: false, coalesce: false });
     if (destroyed) {
       return {
         ok: false,
         errorCode: "cancelled",
         error: "macOS Computer Use backend has been destroyed.",
+      };
+    }
+    const postAbort = evaluateShouldAbort(options?.shouldAbort, "Desktop control input was aborted during preflight status check.");
+    if (postAbort) return postAbort;
+    if (inputAbortSeq !== startAbortSeq) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "Desktop control input was aborted during preflight status check.",
       };
     }
     if (activeCheckboxToken !== null || activeScopedOps.size > 0) {
@@ -645,14 +738,14 @@ function createMacosComputerUseBackend(deps = {}) {
     return { ok: true, addon: loaded.addon };
   }
 
-  async function moveMouse(point) {
-    const ready = await requireInputReadyAsync();
+  async function moveMouse(point, options = {}) {
+    const ready = await requireInputReadyAsync(options);
     if (!ready.ok) return ready;
     return ready.addon.moveMouse(point.globalLogicalX, point.globalLogicalY);
   }
 
-  async function clickMouse(point, { buttonIndex, clickCount, modifierMask, restoreCursor = false }) {
-    const ready = await requireInputReadyAsync();
+  async function clickMouse(point, { buttonIndex, clickCount, modifierMask, restoreCursor = false, shouldAbort } = {}) {
+    const ready = await requireInputReadyAsync({ shouldAbort });
     if (!ready.ok) return ready;
     return ready.addon.clickMouse(
       point.globalLogicalX,
@@ -664,8 +757,8 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  async function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask, restoreCursor = false }) {
-    const ready = await requireInputReadyAsync();
+  async function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask, restoreCursor = false, shouldAbort } = {}) {
+    const ready = await requireInputReadyAsync({ shouldAbort });
     if (!ready.ok) return ready;
     if (typeof ready.addon.dragMouse !== "function") {
       return {
@@ -686,8 +779,8 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  async function scrollMouse(point, { deltaX, deltaY, restoreCursor = false }) {
-    const ready = await requireInputReadyAsync();
+  async function scrollMouse(point, { deltaX, deltaY, restoreCursor = false, shouldAbort } = {}) {
+    const ready = await requireInputReadyAsync({ shouldAbort });
     if (!ready.ok) return ready;
     return ready.addon.scrollMouse(
       point.globalLogicalX,
@@ -698,14 +791,14 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  async function typeText(text) {
-    const ready = await requireInputReadyAsync();
+  async function typeText(text, options = {}) {
+    const ready = await requireInputReadyAsync(options);
     if (!ready.ok) return ready;
     return ready.addon.typeText(text);
   }
 
-  async function pressKey({ keyCode, modifierMask }) {
-    const ready = await requireInputReadyAsync();
+  async function pressKey({ keyCode, modifierMask, shouldAbort } = {}) {
+    const ready = await requireInputReadyAsync({ shouldAbort });
     if (!ready.ok) return ready;
     return ready.addon.pressKey(keyCode, modifierMask);
   }
@@ -2262,6 +2355,7 @@ function createMacosComputerUseBackend(deps = {}) {
 
   function destroy() {
     destroyed = true;
+    bumpInputAbortSeq();
     pendingStart = null;
     ++monitorOpSeq;
     if (addon && typeof addon.setEventCallback === "function") {
