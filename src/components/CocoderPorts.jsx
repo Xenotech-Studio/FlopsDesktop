@@ -1,11 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowRight, Cable, ChevronRight, Plus, RefreshCw, Search, Square, X } from "lucide-react";
+import { ArrowRight, Cable, ChevronRight, Pin, Plus, RefreshCw, Search, Square, X } from "lucide-react";
 import { backdropDismiss } from "../cocoder-ui-core/lib/backdropDismiss.js";
 import { useEscClaim } from "../cocoder-ui-core/lib/escClaim.js";
 import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { isMissingIpcHandlerError } from "../lib/auxIpcError.mjs";
+import {
+  moveVisiblePinnedDevice,
+  readPinnedDeviceIds,
+  reorderVisiblePinnedDevices,
+  sameDeviceIdList,
+  sortPortForwardDevices,
+  subscribePinnedDeviceIds,
+  togglePinnedDevice,
+  writePinnedDeviceIds,
+} from "../lib/portForwardDeviceOrder.js";
 import UsageHoverTooltip from "../flops-chat-ui/UsageHoverTooltip.jsx";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
 import "./CocoderPorts.css";
@@ -164,6 +174,8 @@ export default function PortForwardDialogHost({
   const [open, setOpen] = useState(false), [showAll, setShowAll] = useState(false);
   const [initialIds, setInitialIds] = useState([]), [selected, setSelected] = useState("");
   const [deviceQuery, setDeviceQuery] = useState("");
+  const [pinnedDeviceIds, setPinnedDeviceIds] = useState(() => readPinnedDeviceIds());
+  const [dragState, setDragState] = useState(null);
   const [adding, setAdding] = useState(false), [sourcePort, setSourcePort] = useState(""), [targetPort, setTargetPort] = useState("");
   const [suggestedPort, setSuggestedPort] = useState(""), [formError, setFormError] = useState("");
   const suggestionRequest = useRef(0);
@@ -172,6 +184,13 @@ export default function PortForwardDialogHost({
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const tabsRef = useRef(null);
+  const pinItemRefs = useRef(new Map());
+  const dragSessionRef = useRef(null);
+  const dragCleanupRef = useRef(null);
+  const suppressTabClickRef = useRef(false);
+  const suppressClickTimerRef = useRef(null);
+  const pinnedIdsRef = useRef(pinnedDeviceIds);
+  pinnedIdsRef.current = pinnedDeviceIds;
   const [busy, setBusy] = useState(false);
   const hasSession = Boolean(
     session && String(session.server_base_url || "").trim() && String(session.access_token || "").trim(),
@@ -285,16 +304,6 @@ export default function PortForwardDialogHost({
   const rootIds = useMemo(() => unique(roots.map(deviceIdOf)).filter((id) => id !== localDeviceId), [roots, localDeviceId]);
   const primaryIds = initialIds.length ? initialIds : rootIds;
   const shown = useMemo(() => (showAll || !primaryIds.length ? allDevices : allDevices.filter((d) => primaryIds.includes(d.id))), [showAll, primaryIds, allDevices]);
-  const normalizedQuery = deviceQuery.trim().toLowerCase();
-  const filteredShown = useMemo(
-    () => (normalizedQuery ? shown.filter((d) => d.name.toLowerCase().includes(normalizedQuery)) : shown),
-    [shown, normalizedQuery],
-  );
-  const hasMore = !showAll && allDevices.some((d) => !shown.some((s) => s.id === d.id));
-  const selectedDevice = useMemo(
-    () => shown.find((d) => d.id === selected) || allDevices.find((d) => d.id === selected) || null,
-    [shown, allDevices, selected],
-  );
   const cachedRemoteCounts = useMemo(() => {
     if (!state.remoteKnown) return null;
     const counts = new Map();
@@ -304,6 +313,173 @@ export default function PortForwardDialogHost({
     });
     return counts;
   }, [state.remote, state.remoteKnown]);
+  const getDeviceForwardCount = useCallback((deviceId) => {
+    if (remoteState.deviceId === deviceId && remoteState.status) {
+      return remoteState.status.exports?.length || 0;
+    }
+    return cachedRemoteCounts?.get(deviceId) ?? 0;
+  }, [remoteState.deviceId, remoteState.status, cachedRemoteCounts]);
+  const orderedShown = useMemo(
+    () => sortPortForwardDevices(shown, pinnedDeviceIds, getDeviceForwardCount),
+    [shown, pinnedDeviceIds, getDeviceForwardCount],
+  );
+  const normalizedQuery = deviceQuery.trim().toLowerCase();
+  const filteredShown = useMemo(
+    () => (normalizedQuery ? orderedShown.filter((d) => d.name.toLowerCase().includes(normalizedQuery)) : orderedShown),
+    [orderedShown, normalizedQuery],
+  );
+  const pinnedSet = useMemo(() => new Set(pinnedDeviceIds), [pinnedDeviceIds]);
+  const visiblePinnedIds = useMemo(
+    () => filteredShown.filter((d) => pinnedSet.has(d.id)).map((d) => d.id),
+    [filteredShown, pinnedSet],
+  );
+  const visiblePinnedIdsRef = useRef(visiblePinnedIds);
+  visiblePinnedIdsRef.current = visiblePinnedIds;
+  const lastVisiblePinnedId = visiblePinnedIds.length ? visiblePinnedIds[visiblePinnedIds.length - 1] : "";
+  const hasVisibleUnpinned = useMemo(
+    () => filteredShown.some((d) => !pinnedSet.has(d.id)),
+    [filteredShown, pinnedSet],
+  );
+  const hasMore = !showAll && allDevices.some((d) => !shown.some((s) => s.id === d.id));
+  const selectedDevice = useMemo(
+    () => shown.find((d) => d.id === selected) || allDevices.find((d) => d.id === selected) || null,
+    [shown, allDevices, selected],
+  );
+  useEffect(() => subscribePinnedDeviceIds((next) => {
+    setPinnedDeviceIds((current) => (sameDeviceIdList(current, next) ? current : next));
+  }), []);
+  useEffect(() => {
+    if (!open) {
+      dragCleanupRef.current?.();
+      return;
+    }
+    const latest = readPinnedDeviceIds();
+    setPinnedDeviceIds((current) => (sameDeviceIdList(current, latest) ? current : latest));
+  }, [open]);
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+    if (suppressClickTimerRef.current != null) {
+      clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+  }, []);
+  const handleTogglePin = useCallback((deviceId) => {
+    const next = togglePinnedDevice(pinnedIdsRef.current, deviceId);
+    if (sameDeviceIdList(next, pinnedIdsRef.current)) return;
+    setPinnedDeviceIds(writePinnedDeviceIds(next));
+  }, []);
+  const handleMovePinned = useCallback((deviceId, delta) => {
+    const next = moveVisiblePinnedDevice(pinnedIdsRef.current, visiblePinnedIdsRef.current, deviceId, delta);
+    if (sameDeviceIdList(next, pinnedIdsRef.current)) return;
+    setPinnedDeviceIds(writePinnedDeviceIds(next));
+  }, []);
+  const beginPinDrag = useCallback((event, deviceId) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (event.target?.closest?.(".port-forward-pin-btn")) return;
+    if (visiblePinnedIdsRef.current.length < 2) return;
+    dragCleanupRef.current?.();
+
+    const session = {
+      id: deviceId,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+      targetId: "",
+      position: "before",
+    };
+    dragSessionRef.current = session;
+    const prevUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
+
+    const computeDropTarget = (clientY) => {
+      const others = visiblePinnedIdsRef.current.filter((id) => id !== session.id);
+      if (!others.length) return { targetId: "", position: "before" };
+      for (const otherId of others) {
+        const el = pinItemRefs.current.get(otherId);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) {
+          return { targetId: otherId, position: "before" };
+        }
+      }
+      return { targetId: others[others.length - 1], position: "after" };
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onPointerMove, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("pointercancel", onPointerCancel, true);
+      if (typeof document !== "undefined") {
+        document.body.style.userSelect = prevUserSelect;
+      }
+      if (dragSessionRef.current === session) dragSessionRef.current = null;
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+      setDragState(null);
+    };
+
+    const markSuppressClick = () => {
+      suppressTabClickRef.current = true;
+      if (suppressClickTimerRef.current != null) clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = setTimeout(() => {
+        suppressTabClickRef.current = false;
+        suppressClickTimerRef.current = null;
+      }, 0);
+    };
+
+    const onPointerMove = (moveEvent) => {
+      if (session.pointerId != null && moveEvent.pointerId != null && moveEvent.pointerId !== session.pointerId) return;
+      if (!session.active) {
+        const dist = Math.hypot(moveEvent.clientX - session.startX, moveEvent.clientY - session.startY);
+        if (dist < 5) return;
+        session.active = true;
+        if (typeof document !== "undefined") {
+          document.body.style.userSelect = "none";
+        }
+      }
+      moveEvent.preventDefault();
+      const { targetId, position } = computeDropTarget(moveEvent.clientY);
+      if (session.targetId !== targetId || session.position !== position) {
+        session.targetId = targetId;
+        session.position = position;
+        setDragState({ draggedId: session.id, targetId, position });
+      } else {
+        setDragState((current) => (current ? current : { draggedId: session.id, targetId, position }));
+      }
+    };
+
+    const onPointerUp = (upEvent) => {
+      if (session.pointerId != null && upEvent.pointerId != null && upEvent.pointerId !== session.pointerId) return;
+      const wasActive = session.active;
+      const { targetId, position } = session;
+      cleanup();
+      if (!wasActive) return;
+      markSuppressClick();
+      if (targetId) {
+        const next = reorderVisiblePinnedDevices(
+          pinnedIdsRef.current,
+          visiblePinnedIdsRef.current,
+          session.id,
+          targetId,
+          position,
+        );
+        if (!sameDeviceIdList(next, pinnedIdsRef.current)) {
+          setPinnedDeviceIds(writePinnedDeviceIds(next));
+        }
+      }
+    };
+
+    const onPointerCancel = (cancelEvent) => {
+      if (session.pointerId != null && cancelEvent.pointerId != null && cancelEvent.pointerId !== session.pointerId) return;
+      const wasActive = session.active;
+      cleanup();
+      if (wasActive) markSuppressClick();
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onPointerCancel, true);
+  }, []);
   const onTabsWheel = useCallback((event) => {
     const tabs = tabsRef.current;
     if (!tabs || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
@@ -344,11 +520,18 @@ export default function PortForwardDialogHost({
         try { onBeforeOpen(); } catch (_e) {}
       }
       const ids = unique(event.detail?.initialDeviceIds || []).filter((id) => id !== localDeviceId);
-      setInitialIds(ids); setShowAll(Boolean(event.detail?.showAllDevices));
-      setSelected(ids[0] || rootIds[0] || allDevices[0]?.id || ""); setDeviceQuery(""); setAdding(false); setOpen(true);
+      const nextShowAll = Boolean(event.detail?.showAllDevices);
+      const nextPrimary = ids.length ? ids : rootIds;
+      const nextVisible = nextShowAll || !nextPrimary.length
+        ? allDevices
+        : allDevices.filter((d) => nextPrimary.includes(d.id));
+      const nextOrdered = sortPortForwardDevices(nextVisible, readPinnedDeviceIds(), getDeviceForwardCount);
+      setInitialIds(ids); setShowAll(nextShowAll);
+      setSelected(ids[0] || (!nextShowAll ? rootIds[0] : "") || nextOrdered[0]?.id || allDevices[0]?.id || "");
+      setDeviceQuery(""); setAdding(false); setOpen(true);
     };
     window.addEventListener(OPEN_EVENT, handler); return () => window.removeEventListener(OPEN_EVENT, handler);
-  }, [visible, fallbackOnly, onBeforeOpen, rootIds, localDeviceId, allDevices]);
+  }, [visible, fallbackOnly, onBeforeOpen, rootIds, localDeviceId, allDevices, getDeviceForwardCount]);
   useEffect(() => {
     if (!visible) return undefined;
     return api()?.onOpenRequested?.(() => {
@@ -358,15 +541,23 @@ export default function PortForwardDialogHost({
   }, [visible, fallbackOnly]);
   useEffect(() => {
     if (!visible || !open) return undefined;
-    const closeOnEscape = (event) => { if (event.key === "Escape") setOpen(false); };
+    const closeOnEscape = (event) => {
+      if (event.key !== "Escape") return;
+      if (dragSessionRef.current?.active) {
+        event.preventDefault();
+        dragCleanupRef.current?.();
+        return;
+      }
+      setOpen(false);
+    };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [visible, open]);
   useEffect(() => {
     if (!open || shown.some((d) => d.id === selected)) return;
     const preferred = primaryIds.find((id) => shown.some((d) => d.id === id));
-    setSelected(preferred || shown[0]?.id || "");
-  }, [open, shown, selected, primaryIds]);
+    setSelected(preferred || orderedShown[0]?.id || "");
+  }, [open, shown, orderedShown, selected, primaryIds]);
   useEffect(() => {
     setAdding(false); setSourcePort(""); setTargetPort(""); setSuggestedPort(""); setFormError("");
     suggestionRequest.current += 1;
@@ -493,12 +684,94 @@ export default function PortForwardDialogHost({
           </div> : null}
           <div className="port-forward-tabs" role="tablist" aria-label="设备列表" ref={tabsRef}>
             {filteredShown.map((d) => {
-              const selectedCount = remoteState.deviceId === d.id && remoteState.status ? (remoteState.status.exports?.length || 0) : null;
-              const count = selectedCount ?? cachedRemoteCounts?.get(d.id) ?? 0;
-              return <button key={d.id} type="button" role="tab" aria-selected={selected === d.id} title={d.name} className={selected === d.id ? "is-active" : ""} onClick={() => setSelected(d.id)}>
-                <span className="port-forward-tab-name">{d.name}</span>
-                {count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={11} aria-hidden="true"/><b>{count}</b></span> : null}
-              </button>;
+              const count = getDeviceForwardCount(d.id);
+              const isActive = selected === d.id;
+              const isPinned = pinnedSet.has(d.id);
+              const canDragPin = isPinned && visiblePinnedIds.length > 1;
+              const isDragging = dragState?.draggedId === d.id;
+              const isDropBefore = Boolean(dragState && dragState.targetId === d.id && dragState.position === "before");
+              const isDropAfter = Boolean(dragState && dragState.targetId === d.id && dragState.position === "after");
+              const showPinDivider = isPinned && hasVisibleUnpinned && d.id === lastVisiblePinnedId;
+              const pinTooltip = isPinned ? (canDragPin ? "取消置顶（拖拽可排序）" : "取消置顶") : "置顶设备";
+              const onPinReorderKeyDown = (event) => {
+                if (!canDragPin || !event.altKey) return;
+                if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  handleMovePinned(d.id, -1);
+                } else if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  handleMovePinned(d.id, 1);
+                }
+              };
+              return <React.Fragment key={d.id}>
+                <div
+                  ref={(node) => {
+                    if (node) pinItemRefs.current.set(d.id, node);
+                    else pinItemRefs.current.delete(d.id);
+                  }}
+                  data-device-id={d.id}
+                  data-pinned={isPinned ? "true" : undefined}
+                  className={[
+                    "port-forward-device-item",
+                    isActive ? "is-active" : "",
+                    isPinned ? "is-pinned" : "",
+                    canDragPin ? "is-draggable" : "",
+                    isDragging ? "is-dragging" : "",
+                    isDropBefore ? "is-drop-before" : "",
+                    isDropAfter ? "is-drop-after" : "",
+                  ].filter(Boolean).join(" ")}
+                  onPointerDown={canDragPin ? (event) => beginPinDrag(event, d.id) : undefined}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    title={d.name}
+                    className={`port-forward-device-main${isActive ? " is-active" : ""}`}
+                    onClick={() => {
+                      if (suppressTabClickRef.current) {
+                        suppressTabClickRef.current = false;
+                        return;
+                      }
+                      setSelected(d.id);
+                    }}
+                    onKeyDown={onPinReorderKeyDown}
+                  >
+                    <span className="port-forward-tab-name">{d.name}</span>
+                    {count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={11} aria-hidden="true"/><b>{count}</b></span> : null}
+                  </button>
+                  <UsageHoverTooltip
+                    content={pinTooltip}
+                    placement="above"
+                    align="end"
+                    showDelayMs={0}
+                    hideDelayMs={0}
+                    viewportAware
+                    openOnFocus
+                    focusableChild
+                    className="port-forward-pin-tooltip-trigger"
+                    panelClassName="port-forward-stop-tooltip"
+                  >
+                    {({ describedBy }) => (
+                      <button
+                        type="button"
+                        className={`port-forward-pin-btn${isPinned ? " is-pinned" : ""}`}
+                        aria-label={isPinned ? `取消置顶 ${d.name}` : `置顶 ${d.name}`}
+                        aria-pressed={isPinned}
+                        aria-describedby={describedBy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          handleTogglePin(d.id);
+                        }}
+                        onKeyDown={onPinReorderKeyDown}
+                      >
+                        <Pin size={12} aria-hidden="true"/>
+                      </button>
+                    )}
+                  </UsageHoverTooltip>
+                </div>
+                {showPinDivider ? <div className="port-forward-pin-divider" aria-hidden="true"/> : null}
+              </React.Fragment>;
             })}
             {normalizedQuery && !filteredShown.length ? <div className="port-forward-device-empty">
               <span>未找到匹配设备</span>

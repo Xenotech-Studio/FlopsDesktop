@@ -38,7 +38,7 @@
 
 /* 外壳复用 Cocoder「打开工作区」弹窗的 backdrop / modal / header / close classes。 */
 .port-forward-dialog.cocoder-add-modal {
-  width: min(680px, 100%);
+  width: min(700px, 100%);
   max-width: none;
   min-height: 0;
   max-height: min(560px, calc(100vh - 32px));
@@ -78,7 +78,7 @@
 /* ── 主内容双栏：左侧设备列表 + 右侧当前设备端口转发 ── */
 .port-forward-layout {
   display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
+  grid-template-columns: 222px minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 184px;
   overflow: hidden;
@@ -168,41 +168,31 @@
   display: none;
 }
 
-.port-forward-tabs > button[role="tab"] {
+.port-forward-device-item {
   position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 2px;
   width: 100%;
   min-height: 31px;
-  padding: 5px 8px 5px 12px;
+  padding-right: 4px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
   color: var(--color-text-muted, #525252);
-  font-size: 12.5px;
-  font-weight: 450;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
-.port-forward-tabs > button[role="tab"]:hover:not(:disabled):not(.is-active) {
+.port-forward-device-item:hover:not(.is-active) {
   background: color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
   color: var(--color-text, #111111);
 }
-.port-forward-tabs > button[role="tab"]:focus-visible {
-  outline: 2px solid var(--color-accent, #2563eb);
-  outline-offset: -2px;
-}
-.port-forward-tabs > button[role="tab"].is-active {
+.port-forward-device-item.is-active {
   background: var(--color-bg, #ffffff);
   border-color: var(--color-border, #e5e5e5);
   color: var(--color-text-strong, #171717);
-  font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
-.port-forward-tabs > button[role="tab"].is-active::before {
+.port-forward-device-item.is-active::before {
   content: "";
   position: absolute;
   left: 4px;
@@ -212,9 +202,111 @@
   border-radius: 999px;
   background: var(--color-text-strong, #171717);
 }
-.port-forward-tabs > button:disabled {
+.port-forward-device-item.is-draggable {
+  cursor: grab;
+  touch-action: none;
+}
+.port-forward-device-item.is-dragging {
+  opacity: 0.42;
+  cursor: grabbing;
+}
+.port-forward-device-item.is-drop-before::after,
+.port-forward-device-item.is-drop-after::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--color-accent, #2563eb);
+  pointer-events: none;
+}
+.port-forward-device-item.is-drop-before::after {
+  top: -2px;
+}
+.port-forward-device-item.is-drop-after::after {
+  bottom: -2px;
+}
+
+.port-forward-device-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 29px;
+  padding: 4px 4px 4px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 450;
+  text-align: left;
+  cursor: inherit;
+}
+.port-forward-device-item.is-active .port-forward-device-main {
+  font-weight: 600;
+}
+.port-forward-device-main:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: -2px;
+}
+.port-forward-device-main:disabled {
   opacity: 0.48;
   cursor: default;
+}
+
+.port-forward-pin-tooltip-trigger {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.port-forward-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-subtle, #737373);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.port-forward-device-item.is-active .port-forward-pin-btn {
+  opacity: 0.45;
+}
+.port-forward-device-item:hover .port-forward-pin-btn,
+.port-forward-device-item:focus-within .port-forward-pin-btn,
+.port-forward-pin-btn:focus-visible,
+.port-forward-pin-btn.is-pinned {
+  opacity: 1;
+}
+.port-forward-pin-btn:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+  color: var(--color-text-strong, #171717);
+}
+.port-forward-pin-btn:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 0;
+}
+.port-forward-pin-btn.is-pinned {
+  color: var(--color-text-strong, #171717);
+}
+.port-forward-pin-btn.is-pinned svg {
+  fill: currentColor;
+}
+
+.port-forward-pin-divider {
+  flex: 0 0 auto;
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--color-border, #e5e5e5);
 }
 
 .port-forward-tab-name {
@@ -752,17 +844,31 @@ html[data-theme="dark"] .port-forward-device-search {
 html[data-theme="dark"] .port-forward-device-search:focus-within {
   border-color: rgba(255, 255, 255, 0.28);
 }
-html[data-theme="dark"] .port-forward-tabs > button[role="tab"]:hover:not(:disabled):not(.is-active) {
+html[data-theme="dark"] .port-forward-device-item:hover:not(.is-active) {
   background: rgba(255, 255, 255, 0.06);
 }
-html[data-theme="dark"] .port-forward-tabs > button[role="tab"].is-active {
+html[data-theme="dark"] .port-forward-device-item.is-active {
   background: var(--dt-hover, #303030);
   border-color: rgba(255, 255, 255, 0.08);
   color: var(--color-text, #ededed);
   box-shadow: none;
 }
-html[data-theme="dark"] .port-forward-tabs > button[role="tab"].is-active::before {
+html[data-theme="dark"] .port-forward-device-item.is-active::before {
   background: var(--color-text, #ededed);
+}
+html[data-theme="dark"] .port-forward-device-item.is-drop-before::after,
+html[data-theme="dark"] .port-forward-device-item.is-drop-after::after {
+  background: #60a5fa;
+}
+html[data-theme="dark"] .port-forward-pin-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--color-text, #ededed);
+}
+html[data-theme="dark"] .port-forward-pin-btn.is-pinned {
+  color: var(--color-text, #ededed);
+}
+html[data-theme="dark"] .port-forward-pin-divider {
+  background: rgba(255, 255, 255, 0.1);
 }
 html[data-theme="dark"] .port-forward-tab-count {
   background: rgba(74, 222, 128, 0.16);
@@ -850,8 +956,17 @@ html[data-theme="dark"] .port-forward-refresh-btn:hover:not(:disabled) {
   border-color: rgba(255, 255, 255, 0.18);
 }
 
+@media (hover: none) {
+  .port-forward-pin-btn {
+    opacity: 0.55;
+  }
+}
+
 /* ── 窄窗口响应式适配 ── */
 @media (max-width: 560px) {
+  .port-forward-pin-btn {
+    opacity: 0.55;
+  }
   .port-forward-backdrop {
     padding: 10px;
   }
