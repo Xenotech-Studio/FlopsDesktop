@@ -5146,7 +5146,25 @@ test("Clickable paused window border bar: non-focus-stealing, strict IPC sender,
     assert.equal(allowRes.collaboration_active, true);
     assert.equal(allowRes.resumed, true);
     assert.equal(serverCalls.length - callsBefore, 1, "Single-flight lock must issue only ONE server call");
+    // Contract verification: controller emits canonical snake_case keys matching python_core /core/chat/computer_use/collaboration_decision!
+    const lastAllowReq = serverCalls[serverCalls.length - 1];
+    assert.equal(lastAllowReq.conversation_id, "conv_bar_a");
+    assert.equal(lastAllowReq.account_id, "acct_bar");
+    assert.equal(lastAllowReq.binding_id, bA.binding_id);
+    assert.equal(lastAllowReq.decision, "allow_for_binding");
+    assert.equal(lastAllowReq.source, "window_overlay");
     assert.equal(ctrl.getPausedBarSnapshotInternal().length, 0, "Paused bar must close after entering collaborating");
+
+    // Resume safety: stale pre-pause frame generation MUST be rejected after overlay resume, forcing fresh window_observe!
+    const staleAfterResume = await ctrl.execCommand("window_action", {
+      binding_id: bA.binding_id,
+      expected_session_frame_generation: obsAfterOffline.session_frame_generation,
+      element_ref: "btn_ok",
+      action: "press",
+    }, { sessionOwner: ownerA });
+    assert.equal(staleAfterResume.ok, false);
+    assert.equal(staleAfterResume.errorCode, "stale_frame_generation");
+    assert.equal(staleAfterResume.dispatched, false);
 
     // Pause B and click Stop while server is OFFLINE -> MUST immediately unbind B locally without affecting A!
     nextSigSeq += 1;

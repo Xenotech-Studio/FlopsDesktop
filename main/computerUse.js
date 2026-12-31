@@ -3695,11 +3695,11 @@ function createComputerUseController(deps = {}) {
         if (typeof onWindowCollaborationDecision === "function" && owner?.conversation_id) {
           try {
             serverSync = await onWindowCollaborationDecision({
-              conversationId: owner.conversation_id,
-              accountId: owner.account_id || "",
-              bindingId: bid,
+              conversation_id: owner.conversation_id,
+              account_id: owner.account_id || "",
+              binding_id: bid,
               decision: "stop_unbind",
-              interruptedDispatched: interruptedDisp,
+              interrupted_dispatched: interruptedDisp,
               source: "window_overlay",
             });
           } catch (err) {
@@ -3720,11 +3720,11 @@ function createComputerUseController(deps = {}) {
         if (typeof onWindowCollaborationDecision === "function" && owner?.conversation_id) {
           try {
             serverSync = await onWindowCollaborationDecision({
-              conversationId: owner.conversation_id,
-              accountId: owner.account_id || "",
-              bindingId: bid,
+              conversation_id: owner.conversation_id,
+              account_id: owner.account_id || "",
+              binding_id: bid,
               decision: "keep_paused",
-              interruptedDispatched: interruptedDisp,
+              interrupted_dispatched: interruptedDisp,
               source: "window_overlay",
             });
           } catch (err) {
@@ -3769,11 +3769,11 @@ function createComputerUseController(deps = {}) {
       let serverSync;
       try {
         serverSync = await onWindowCollaborationDecision({
-          conversationId: owner.conversation_id,
-          accountId: owner.account_id || "",
-          bindingId: bid,
+          conversation_id: owner.conversation_id,
+          account_id: owner.account_id || "",
+          binding_id: bid,
           decision: "allow_for_binding",
-          interruptedDispatched: interruptedDisp,
+          interrupted_dispatched: interruptedDisp,
           source: "window_overlay",
         });
       } catch (err) {

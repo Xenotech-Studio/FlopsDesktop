@@ -4091,11 +4091,16 @@ class RuntimeService:
         """
         session = self._load_session_or_raise()
         p = payload if isinstance(payload, dict) else {}
-        conversation_id = str(p.get("conversation_id") or "").strip()
-        binding_id = str(p.get("binding_id") or "").strip()
+        conversation_id = str(p.get("conversation_id") or p.get("conversationId") or "").strip()
+        binding_id = str(p.get("binding_id") or p.get("bindingId") or "").strip()
         decision = str(p.get("decision") or "").strip()
-        account_id = str(p.get("account_id") or "").strip()
-        interrupted_dispatched = bool(p.get("interrupted_dispatched"))
+        account_id = str(p.get("account_id") or p.get("accountId") or "").strip()
+        raw_interrupted = (
+            p.get("interrupted_dispatched")
+            if "interrupted_dispatched" in p
+            else p.get("interruptedDispatched")
+        )
+        interrupted_dispatched = bool(raw_interrupted)
         source = str(p.get("source") or "window_overlay").strip() or "window_overlay"
 
         if not conversation_id or not binding_id:
@@ -11117,26 +11122,30 @@ class RuntimeService:
                     return res
                 shot = res.get("screenshot")
                 if isinstance(shot, dict) and shot.get("ok") and shot.get("base64"):
-                    if tid and self._is_task_cancelled(tid):
-                        safe_res = {k: v for k, v in res.items() if k != "screenshot"}
-                        po = dict(safe_res.get("post_observe") or {}) if isinstance(safe_res.get("post_observe"), dict) else {}
-                        po.update({
-                            "ok": False,
-                            "status": "interrupted",
-                            "error_code": "cancelled",
-                            "error": "Post-action observation cancelled before screenshot upload; action was already dispatched.",
-                            "action_already_dispatched": bool(safe_res.get("dispatched")),
-                        })
-                        safe_res["post_observe"] = po
-                        safe_res["screenshot"] = {"ok": False, "error_code": "cancelled", "error": po["error"]}
-                        if safe_res.get("dispatched"):
-                            safe_res["retry_safe"] = False
-                        return safe_res
                     import inspect
                     import tempfile
 
                     tmp_path = None
                     try:
+                        is_cancelled = False
+                        if tid:
+                            with self._active_process_lock:
+                                is_cancelled = tid in self._cancelled_tool_task_ids
+                        if is_cancelled:
+                            safe_res = {k: v for k, v in res.items() if k != "screenshot"}
+                            po = dict(safe_res.get("post_observe") or {}) if isinstance(safe_res.get("post_observe"), dict) else {}
+                            po.update({
+                                "ok": False,
+                                "status": "interrupted",
+                                "error_code": "cancelled",
+                                "error": "Post-action observation cancelled before screenshot upload; action was already dispatched.",
+                                "action_already_dispatched": bool(safe_res.get("dispatched")),
+                            })
+                            safe_res["post_observe"] = po
+                            safe_res["screenshot"] = {"ok": False, "error_code": "cancelled", "error": po["error"]}
+                            if safe_res.get("dispatched"):
+                                safe_res["retry_safe"] = False
+                            return safe_res
                         data = base64.b64decode(shot["base64"])
                         fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-window-act-shot-")
                         with os.fdopen(fd, "wb") as fh:

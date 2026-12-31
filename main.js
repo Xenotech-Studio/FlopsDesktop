@@ -1492,14 +1492,27 @@ app.whenReady().then(async () => {
     getMainWindow,
     effectiveAppearanceIsDark,
     appRoot: __dirname,
-    onWindowCollaborationDecision: async (payload) => runtime.requestRuntimeWithAutoStart(
-      "/core/chat/computer_use/collaboration_decision",
-      {
-        method: "POST",
-        body: JSON.stringify(payload || {}),
-        timeoutMs: 15000,
-      },
-    ),
+    onWindowCollaborationDecision: async (payload) => {
+      const p = payload && typeof payload === "object" ? payload : {};
+      const bodyPayload = {
+        conversation_id: p.conversation_id || p.conversationId || "",
+        account_id: p.account_id || p.accountId || "",
+        binding_id: p.binding_id || p.bindingId || "",
+        decision: p.decision || "",
+        interrupted_dispatched: Boolean(
+          p.interrupted_dispatched !== undefined ? p.interrupted_dispatched : p.interruptedDispatched,
+        ),
+        source: p.source || "window_overlay",
+      };
+      return runtime.requestRuntimeWithAutoStart(
+        "/core/chat/computer_use/collaboration_decision",
+        {
+          method: "POST",
+          body: JSON.stringify(bodyPayload),
+          timeoutMs: 15000,
+        },
+      );
+    },
     ...(getMacosYarnDevAcceptanceHost()
       ? {
           experimentalDirectUiEnabled: true,

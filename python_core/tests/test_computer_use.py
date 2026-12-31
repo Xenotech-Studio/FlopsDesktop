@@ -902,6 +902,7 @@ def test_window_action_post_observe_passthrough_timeout_and_vision_upload():
     fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\npostact").decode("ascii")
     uploaded_paths: List[Path] = []
     fail_upload = {"flag": False}
+    cancel_during_call = {"task_id": ""}
 
     def fake_call(
         command: str,
@@ -914,6 +915,8 @@ def test_window_action_post_observe_passthrough_timeout_and_vision_upload():
         computer_use_visual_id: str = "",
     ) -> Dict[str, Any]:
         seen_calls.append({"command": command, "args": dict(args), "timeout": timeout})
+        if cancel_during_call["task_id"] and cancel_during_call["task_id"] == task_id:
+            svc._cancelled_tool_task_ids.add(task_id)
         return {
             "ok": True,
             "dispatched": True,
@@ -934,14 +937,12 @@ def test_window_action_post_observe_passthrough_timeout_and_vision_upload():
         }
 
     class FakeService:
+        """Intentionally mirrors real RuntimeService attributes (NO fake _is_task_cancelled!)."""
         def __init__(self) -> None:
             self._active_process_lock = threading.Lock()
             self._cancelled_tool_task_ids: set[str] = set()
             self._active_computer_use_task_ids: set[str] = set()
             self._active_computer_use_task_owners: Dict[str, Any] = {}
-
-        def _is_task_cancelled(self, tid: str) -> bool:
-            return tid in self._cancelled_tool_task_ids
 
         def _read_image_for_agent_vision(
             self,
@@ -952,6 +953,8 @@ def test_window_action_post_observe_passthrough_timeout_and_vision_upload():
         ) -> Dict[str, Any]:
             uploaded_paths.append(target_path)
             assert target_path.exists()
+            if fail_upload["flag"] == "raise":
+                raise RuntimeError("simulated upload crash")
             if fail_upload["flag"]:
                 return {"ok": False, "error": "cos upload timeout", "error_code": "upload_timeout"}
             return {
@@ -1025,6 +1028,113 @@ def test_window_action_post_observe_passthrough_timeout_and_vision_upload():
     assert res_fail["post_observe"]["action_already_dispatched"] is True
     assert "base64" not in res_fail["screenshot"]
 
+    # 3. Unexpected exception during post-observe upload MUST NOT escape or flip ok=False after dispatch!
+    fail_upload["flag"] = "raise"
+    calls_before_crash = len(seen_calls)
+    res_crash = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b_act_1",
+            "expected_session_frame_generation": "s1:b1:6",
+            "action": "click",
+            "x": 115,
+            "y": 135,
+            "observe_after_ms": 500,
+        },
+        task_id="t-act-3",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert len(seen_calls) == calls_before_crash + 1, "Must NEVER replay already-dispatched action"
+    assert res_crash["ok"] is True
+    assert res_crash["dispatched"] is True
+    assert res_crash["retry_safe"] is False
+    assert res_crash["post_observe"]["ok"] is False
+    assert res_crash["post_observe"]["status"] == "upload_failed"
+    assert res_crash["post_observe"]["action_already_dispatched"] is True
+    assert "base64" not in res_crash["screenshot"]
+
+    # 4a. Pre-dispatch cancellation refuses cleanly with zero bridge dispatch
+    fail_upload["flag"] = False
+    calls_before_pre_cancel = len(seen_calls)
+    svc._cancelled_tool_task_ids.add("t-act-pre-cancel")
+    res_pre_cancel = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b_act_1",
+            "expected_session_frame_generation": "s1:b1:7",
+            "action": "click",
+            "x": 120,
+            "y": 140,
+            "observe_after_ms": 500,
+        },
+        task_id="t-act-pre-cancel",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    assert len(seen_calls) == calls_before_pre_cancel
+    assert res_pre_cancel["ok"] is False
+    assert res_pre_cancel["cancelled"] is True
+    assert res_pre_cancel["error_code"] == "cancelled"
+
+    # 4b. Mid-flight cancellation (after dispatch, before post-observe upload) uses real _cancelled_tool_task_ids
+    #     (NO AttributeError!) and preserves ok=True, dispatched=True, retry_safe=False without replaying!
+    cancel_during_call["task_id"] = "t-act-cancel"
+    calls_before_mid_cancel = len(seen_calls)
+    res_cancel = methods["_run_local_computer_tool"](
+        svc,
+        "local_computer_window_action",
+        {
+            "binding_id": "b_act_1",
+            "expected_session_frame_generation": "s1:b1:7",
+            "action": "click",
+            "x": 120,
+            "y": 140,
+            "observe_after_ms": 500,
+        },
+        task_id="t-act-cancel",
+        conversation_id="c1",
+        user_id="u1",
+    )
+    cancel_during_call["task_id"] = ""
+    assert len(seen_calls) == calls_before_mid_cancel + 1
+    assert res_cancel["ok"] is True
+    assert res_cancel["dispatched"] is True
+    assert res_cancel["retry_safe"] is False
+    assert res_cancel["post_observe"]["ok"] is False
+    assert res_cancel["post_observe"]["status"] == "interrupted"
+    assert res_cancel["post_observe"]["error_code"] == "cancelled"
+    assert res_cancel["post_observe"]["action_already_dispatched"] is True
+    assert "base64" not in res_cancel["screenshot"]
+
+
+def test_real_runtime_service_has_every_self_attribute_used_by_computer_use_methods():
+    """Guard against real-machine AttributeError (e.g. missing _is_task_cancelled on RuntimeService)."""
+    import ast
+
+    src_path = Path(__file__).resolve().parents[1] / "shared" / "service" / "runtime_service.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RuntimeService")
+    defined_methods = {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    init_attrs: set[str] = set()
+    for n in cls.body:
+        if isinstance(n, ast.FunctionDef) and n.name == "__init__":
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+                    init_attrs.add(sub.attr)
+    known = defined_methods | init_attrs
+    for fn_name in ("_run_local_computer_tool", "submit_computer_use_collaboration_decision"):
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == fn_name)
+        used = {
+            sub.attr
+            for sub in ast.walk(fn)
+            if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self"
+        }
+        missing = sorted(used - known)
+        assert missing == [], f"RuntimeService.{fn_name} references undefined self attributes: {missing}"
+
 
 def test_submit_computer_use_collaboration_decision_cross_device_kconv_and_account_check():
     remote_calls: List[Dict[str, Any]] = []
@@ -1090,3 +1200,27 @@ def test_submit_computer_use_collaboration_decision_cross_device_kconv_and_accou
     assert remote_calls[0]["interrupted_dispatched"] is True
     assert remote_calls[0]["k_conv_bytes"] == b"k_conv_32_bytes_0000000000000000"
     assert remote_calls[0]["k_agent_bytes"] == b"k_agent_32_bytes_000000000000000"
+
+    # Backward-compatible camelCase payload (e.g. older Electron main.js) MUST also succeed!
+    camel_res = methods["submit_computer_use_collaboration_decision"](
+        svc,
+        {
+            "conversationId": "conv_web_99",
+            "accountId": "acct_1",
+            "bindingId": "b_camel_2",
+            "decision": "allow_for_binding",
+            "interruptedDispatched": True,
+            "source": "window_overlay",
+        },
+    )
+    assert camel_res["ok"] is True
+    assert len(remote_calls) == 2
+    assert remote_calls[1]["conversation_id"] == "conv_web_99"
+    assert remote_calls[1]["binding_id"] == "b_camel_2"
+    assert remote_calls[1]["interrupted_dispatched"] is True
+
+    # Real main.js wiring contract: emits canonical snake_case keys to /core/chat/computer_use/collaboration_decision
+    main_js_src = (Path(__file__).resolve().parents[2] / "main.js").read_text(encoding="utf-8")
+    assert "/core/chat/computer_use/collaboration_decision" in main_js_src
+    assert "conversation_id: p.conversation_id || p.conversationId" in main_js_src
+    assert "binding_id: p.binding_id || p.bindingId" in main_js_src
