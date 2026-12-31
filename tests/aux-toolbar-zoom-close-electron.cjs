@@ -287,9 +287,11 @@ app.whenReady().then(async () => {
     await mainWin.loadURL(`${srv.baseUrl}/page?tag=main-shell`);
 
     const mainZoomEvents = [];
+    const mainPortOpenEvents = [];
     const origSend = mainWin.webContents.send.bind(mainWin.webContents);
     mainWin.webContents.send = (ch, payload) => {
       if (ch === "browser:zoom") mainZoomEvents.push(payload);
+      if (ch === "core:ports:open") mainPortOpenEvents.push(payload);
       return origSend(ch, payload);
     };
 
@@ -309,6 +311,7 @@ app.whenReady().then(async () => {
       userId: "test-user",
     }, { origin: "user", conversationId: "conv-A" });
 
+    let syntheticPortStatus = { ok: true, result: { exports: [], imports: [] } };
     auxWorkspace.configure({
       app,
       BrowserWindow: SilentAuxWindow,
@@ -318,6 +321,7 @@ app.whenReady().then(async () => {
       devServerOrigin: srv.baseUrl,
       getMainWindow: () => mainWin,
       browserView,
+      getPortForwardStatus: async () => syntheticPortStatus,
       effectiveAppearanceIsDark: () => false,
     });
     auxWorkspace.registerIpcHandlers(ipcMain);
@@ -624,7 +628,64 @@ app.whenReady().then(async () => {
     assert.equal(wAuxC1.view.webContents.isDestroyed(), false, "reclaimed conv-C page stayed alive");
     assert.equal(wAuxC1.view.webContents.id, wcIdC1Before, "EXACT same WebContents id after Layer-1 conv reclaim");
 
-    console.log("PASS: aux-toolbar-zoom-close isolated real Electron E2E (5/5 full parity, zoom, new-tab, bookmarks & two-layer close/reclaim suites)");
+    // -------------------------------------------------------------------------
+    // TEST 6: Shared CobrowserAddressBarControls + conditional CocoderPortIndicator
+    //         (hidden at 0, appears with badge on active forwards, multi-window,
+    //          click opens real main-window port-forward dialog via core:ports:open)
+    // -------------------------------------------------------------------------
+    assert.equal(
+      await aux1Bw.webContents.executeJavaScript(`document.querySelector('.port-forward-indicator') === null`),
+      true,
+      "port-forward indicator hidden when 0 forwards",
+    );
+    syntheticPortStatus = {
+      ok: true,
+      result: {
+        exports: [{ export: "exp-1", port: 5173 }],
+        imports: [{ import: "imp-1", local_port: 15173 }],
+      },
+    };
+    await aux1Bw.webContents.executeJavaScript(`window.dispatchEvent(new Event("focus"));`);
+    await until(
+      () => aux1Bw.webContents.executeJavaScript(`document.querySelector('.port-forward-indicator__badge')?.textContent === "2"`).catch(() => false),
+      5000,
+      "Aux-1 port-forward indicator appeared with badge 2",
+    );
+    // Verify exact order matches main window (port-forward before passwords, bookmarks, more)
+    const pfOrder = await aux1Bw.webContents.executeJavaScript(`
+      Array.from(document.querySelectorAll('#browser-toolbar > button.port-forward-indicator, #browser-toolbar > button[aria-label="密码与通行密钥管理"], #browser-toolbar > button[aria-label="收藏夹"], #browser-toolbar > button.cobrowser-more-btn'))
+        .map((b) => b.getAttribute("aria-label"))
+    `);
+    assert.deepEqual(pfOrder, ["端口转发，2 项", "密码与通行密钥管理", "收藏夹", "更多"]);
+
+    // Click indicator in Aux-1 -> dispatches core:ports:open to mainWindow!
+    const portOpensBefore = mainPortOpenEvents.length;
+    await aux1Bw.webContents.executeJavaScript(`document.querySelector('.port-forward-indicator').click();`);
+    await until(() => mainPortOpenEvents.length === portOpensBefore + 1, 4000, "Aux-1 port-forward click opened real main-window dialog");
+
+    // Multi-window parity: create fresh Aux-P2 and confirm it also shows badge 2, then hides when forwards drop to 0
+    const detP2 = auxWorkspace.detachOrMoveItem({ kind: "cobrowser", itemId: tAuxA2.id, ownerConversationId: "conv-A" });
+    const auxP2Bw = auxWorkspace.getHostBrowserWindow(detP2.auxWindowId);
+    await until(
+      () => auxP2Bw.webContents.executeJavaScript(`document.querySelector('.port-forward-indicator__badge')?.textContent === "2"`).catch(() => false),
+      8000,
+      "fresh Aux-P2 also displays port-forward indicator with badge 2",
+    );
+    syntheticPortStatus = { ok: true, result: { exports: [], imports: [] } };
+    await aux1Bw.webContents.executeJavaScript(`window.dispatchEvent(new Event("focus"));`);
+    await auxP2Bw.webContents.executeJavaScript(`window.dispatchEvent(new Event("focus"));`);
+    await until(
+      () => aux1Bw.webContents.executeJavaScript(`document.querySelector('.port-forward-indicator') === null`).catch(() => false),
+      5000,
+      "Aux-1 indicator hides again when forwards drop to 0",
+    );
+    await until(
+      () => auxP2Bw.webContents.executeJavaScript(`document.querySelector('.port-forward-indicator') === null`).catch(() => false),
+      5000,
+      "Aux-P2 indicator hides again when forwards drop to 0",
+    );
+
+    console.log("PASS: aux-toolbar-zoom-close isolated real Electron E2E (6/6 full parity, port-forward indicator, zoom, new-tab, bookmarks & two-layer close/reclaim suites)");
     clearTimeout(hardTimeout);
     auxWorkspace.destroyAll();
     browserView.destroyAll();

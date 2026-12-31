@@ -69,6 +69,7 @@ function loadCobrowserPane(domWindow) {
       || rel === "src/components/CobrowserRelayStats.jsx"
       || rel === "src/components/LeftPaneLeadControls.jsx"
       || rel === "src/components/CobrowserDialog.jsx"
+      || rel === "src/components/CobrowserAddressBarControls.jsx"
       || rel === "src/components/CocoderPorts.jsx"
     ) {
       return {
@@ -80,6 +81,8 @@ function loadCobrowserPane(domWindow) {
         recordRelayFrame: () => {},
         measureRelayRequest: async (_u, fn) => ({ result: await fn(), timing: {} }),
         CocoderPortIndicator: noopComponent,
+        CobrowserBookmarkStarButton: noopComponent,
+        CobrowserAddressTrailingControls: noopComponent,
         openPortForwardDialog: () => {},
       };
     }

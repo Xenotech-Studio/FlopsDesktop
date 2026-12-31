@@ -3489,6 +3489,42 @@ function createAuxWorkspaceManager() {
       return { ok: true, state: stateVal };
     });
 
+    ipcMain.handle("aux:get-ports-status", async (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      if (typeof deps?.getPortForwardStatus !== "function") {
+        return { ok: false, error: "unavailable", message: "此版本 Desktop 不支持端口转发" };
+      }
+      try {
+        const res = await deps.getPortForwardStatus();
+        return res && typeof res === "object"
+          ? res
+          : { ok: false, error: "unavailable", message: "无法读取端口转发状态" };
+      } catch (err) {
+        return { ok: false, error: "port_status_failed", message: String(err?.message || err) };
+      }
+    });
+
+    ipcMain.handle("aux:open-port-forward", (event) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return { ok: false, error: "forbidden" };
+      try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-open-port-forward"); } catch (_e) {}
+      if (typeof deps?.openPortForwardDialog === "function") {
+        return deps.openPortForwardDialog({ fromAuxId: auxId });
+      }
+      const mw = ensureMainWindowAvailable();
+      if (!mw || mw.isDestroyed() || mw.webContents?.isDestroyed?.()) {
+        return { ok: false, error: "main_window_unavailable" };
+      }
+      try {
+        mw.webContents.send("core:ports:open");
+        if (mw.isMinimized?.()) mw.restore();
+        mw.show?.();
+        mw.focus?.();
+      } catch (_e) {}
+      return { ok: true };
+    });
+
     ipcMain.handle("aux:open-management-tab", (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };

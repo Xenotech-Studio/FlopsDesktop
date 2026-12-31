@@ -48,7 +48,8 @@ import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPa
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, resolveEffectivePresentation, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { decideEmptyMainPaneAfterAuxMove, filterMainVisibleCobrowserTabs, pickMainFallbackAfterAuxMove } from "./auxTabDisplayFilter.mjs";
-import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
+import { openPortForwardDialog } from "./CocoderPorts.jsx";
+import { CobrowserAddressTrailingControls, CobrowserBookmarkStarButton } from "./CobrowserAddressBarControls.jsx";
 import {
   TAB_DRAG_MIMES,
   applyTabReorder,
@@ -5943,88 +5944,66 @@ function OrdinaryCobrowserPane({
         onAddressBlur={addressInput.blur}
         onAddressSubmit={() => go(addressInput.submit())}
         addressSuffix={
-          <button ref={bookmarkBtnRef} type="button"
-            className={`browser-nav-btn browser-address-star${bookmarked ? " is-bookmarked" : ""}`}
-            aria-label={bookmarked ? "编辑收藏" : "添加收藏"} aria-pressed={bookmarked} aria-haspopup="dialog"
+          <CobrowserBookmarkStarButton
+            buttonRef={bookmarkBtnRef}
+            bookmarked={bookmarked}
+            disabled={!!activeInternalTab || !activeTab?.url || activeTab.url === "flops://newtab"}
             title={activeInternalTab ? "内部管理页不能收藏" : activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
-            onMouseDown={(e) => e.preventDefault()}
-            disabled={!!activeInternalTab || !activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
-            <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
-          </button>
+            onClick={() => void onBookmarkClick()}
+          />
         }
         trailingControls={
-          <>
-            {forwardedDevPage ? <button type="button" className="cobrowser-control-btn" disabled={forwardOpenBusy}
-              onClick={() => void openThroughForward()} title="仅在点击后按源设备与已授权导出匹配并建立连接">
-              <Cable size={13}/><span>{forwardOpenBusy ? '正在连接…' : '通过转发打开'}</span>
-            </button> : null}
-            <button
-              type="button"
-              className={`cobrowser-control-btn ${followAgent ? "cobrowser-control-btn--follow-on" : "cobrowser-control-btn--follow-off"}`}
-              onClick={onToggleFollow}
-              aria-pressed={followAgent}
-              title={
-                followAgent
-                  ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这一列就跟着切过去。\n点一下改为静默浏览：你看你的，它在后台标签页里做它的。"
-                  : "静默浏览中：你浏览自己的页面，Agent 在后台标签页里做它的事（它新开的标签不会打断你，只在标签条上点一个小点）。\n点一下改为跟随它。"
-              }
-            >
-              {followAgent ? (
-                <LocateFixed size={13} strokeWidth={2} aria-hidden />
-              ) : (
-                <LocateOff size={13} strokeWidth={2} aria-hidden />
-              )}
-              <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
-            </button>
-            <CocoderPortIndicator visible={paneActive} className="cobrowser-port-forward-indicator" showAllDevices />
-            {!isCross && proxyState.buttonEnabled ? (
-              <button
-                ref={proxyBtnRef}
-                type="button"
-                className="browser-nav-btn"
-                aria-label="代理"
-                aria-haspopup="menu"
-                title={`代理：${proxyModeLabel}`}
-                onClick={() => void onProxyClick()}
-                style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
-              >
-                <Network size={16} />
-                {proxyOn ? (
-                  <span
-                    aria-hidden
-                    style={{
-                      position: "absolute",
-                      right: 4,
-                      bottom: 4,
-                      width: 6,
-                      height: 6,
-                      borderRadius: 999,
-                      background: "#1a73e8",
-                    }}
-                  />
+          <CobrowserAddressTrailingControls
+            leadingSlot={
+              <>
+                {forwardedDevPage ? (
+                  <button
+                    type="button"
+                    className="cobrowser-control-btn"
+                    disabled={forwardOpenBusy}
+                    onClick={() => void openThroughForward()}
+                    title="仅在点击后按源设备与已授权导出匹配并建立连接"
+                  >
+                    <Cable size={13} />
+                    <span>{forwardOpenBusy ? "正在连接…" : "通过转发打开"}</span>
+                  </button>
                 ) : null}
-              </button>
-            ) : null}
-            <button type="button" className="browser-nav-btn" aria-label="密码与通行密钥管理"
-              aria-pressed={activeInternalTab?.kind === "passwords"}
-              title={isCross && !activeInternalTab ? "请在页面所在设备打开密码与通行密钥库" : "密码与通行密钥管理"}
-              disabled={(isCross && !activeInternalTab) || !managementBridge}
-              onClick={() => openInternalTab({ kind: "passwords", ...(!activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}) })}><KeyRound size={16} /></button>
-            <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
-              onClick={() => void onBookmarkListClick()}><LibraryBig size={16} /></button>
-            <button
-              ref={moreBtnRef}
-              type="button"
-              className="browser-nav-btn cobrowser-more-btn"
-              aria-label="更多"
-              aria-haspopup="menu"
-              aria-expanded={!!moreMenu}
-              title="更多"
-              onClick={() => void onMoreClick()}
-            >
-              <MoreVertical size={16} />
-            </button>
-          </>
+                <button
+                  type="button"
+                  className={`cobrowser-control-btn ${followAgent ? "cobrowser-control-btn--follow-on" : "cobrowser-control-btn--follow-off"}`}
+                  onClick={onToggleFollow}
+                  aria-pressed={followAgent}
+                  title={
+                    followAgent
+                      ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这一列就跟着切过去。\n点一下改为静默浏览：你看你的，它在后台标签页里做它的。"
+                      : "静默浏览中：你浏览自己的页面，Agent 在后台标签页里做它的事（它新开的标签不会打断你，只在标签条上点一个小点）。\n点一下改为跟随它。"
+                  }
+                >
+                  {followAgent ? (
+                    <LocateFixed size={13} strokeWidth={2} aria-hidden />
+                  ) : (
+                    <LocateOff size={13} strokeWidth={2} aria-hidden />
+                  )}
+                  <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
+                </button>
+              </>
+            }
+            portForwardVisible={paneActive}
+            showProxy={!isCross && proxyState.buttonEnabled}
+            proxyBtnRef={proxyBtnRef}
+            proxyModeLabel={proxyModeLabel}
+            proxyOn={proxyOn}
+            onProxyClick={() => void onProxyClick()}
+            passwordsActive={activeInternalTab?.kind === "passwords"}
+            passwordsTitle={isCross && !activeInternalTab ? "请在页面所在设备打开密码与通行密钥库" : "密码与通行密钥管理"}
+            passwordsDisabled={(isCross && !activeInternalTab) || !managementBridge}
+            onPasswordsClick={() => openInternalTab({ kind: "passwords", ...(!activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}) })}
+            bookmarkListBtnRef={bookmarkListBtnRef}
+            onBookmarkListClick={() => void onBookmarkListClick()}
+            moreBtnRef={moreBtnRef}
+            moreExpanded={!!moreMenu}
+            onMoreClick={() => void onMoreClick()}
+          />
         }
       />
       ) : null}

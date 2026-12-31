@@ -36,6 +36,7 @@ const settings = require("./main/settings");
 const mainWindowState = require("./main/mainWindowState");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
+const portForwardControl = require("./main/portForwardControl");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
 const conversationAudioRegistry = require("./main/conversationAudioRegistry");
 const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrlGuard");
@@ -1475,6 +1476,7 @@ app.whenReady().then(async () => {
       return mainWindow;
     },
     browserView,
+    getPortForwardStatus: () => portForwardControl.request({ op: "status" }, 20000, runtime.getRuntimeLaunchTarget()),
     appRoot: __dirname,
     getSelectedIconPath,
     effectiveAppearanceIsDark,

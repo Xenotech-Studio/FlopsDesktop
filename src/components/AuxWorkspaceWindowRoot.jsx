@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, KeyRound, LibraryBig, MoreVertical, Network, Plus, Star, X } from "lucide-react";
+import { ArrowDownToLine, Plus, X } from "lucide-react";
 import { CobrowserAddressBar, CobrowserTabItem } from "./CobrowserChromeShared.jsx";
+import { CobrowserAddressTrailingControls, CobrowserBookmarkStarButton } from "./CobrowserAddressBarControls.jsx";
 import CobrowserDialog from "./CobrowserDialog.jsx";
 import ExternalReferenceCard from "./ExternalReferenceCard.jsx";
 import ExternalWaitCard from "./ExternalWaitCard.jsx";
@@ -81,13 +82,30 @@ export default function AuxWorkspaceWindowRoot() {
   const [showDocCard, setShowDocCard] = useState(null);
   const showDocHandledRef = useRef("");
 
+  const auxPortsBridge = useMemo(() => {
+    if (!aux || typeof aux.getPortsStatus !== "function") return null;
+    return { status: () => aux.getPortsStatus() };
+  }, [aux]);
   const auxWebApiBrowser = useMemo(() => {
     if (!aux) return null;
+    const hasRefs = typeof aux.externalReferenceAction === "function" && typeof aux.onExternalReferences === "function";
+    const hasWaits = typeof aux.externalWaitAction === "function" && typeof aux.onExternalWaits === "function";
+    if (!hasRefs && !hasWaits) return null;
     return {
-      externalReferenceAction: (payload) => aux.externalReferenceAction?.(payload),
-      onExternalReferences: (cb) => aux.onExternalReferences?.(cb),
-      externalWaitAction: (payload) => aux.externalWaitAction?.(payload),
-      onExternalWaits: (cb) => aux.onExternalWaits?.(cb),
+      ...(hasRefs
+        ? {
+            externalReferenceAction: (payload) =>
+              Promise.resolve().then(() => aux.externalReferenceAction(payload)).catch(() => null),
+            onExternalReferences: (cb) => aux.onExternalReferences(cb),
+          }
+        : {}),
+      ...(hasWaits
+        ? {
+            externalWaitAction: (payload) =>
+              Promise.resolve().then(() => aux.externalWaitAction(payload)).catch(() => null),
+            onExternalWaits: (cb) => aux.onExternalWaits(cb),
+          }
+        : {}),
     };
   }, [aux]);
 
@@ -155,6 +173,13 @@ export default function AuxWorkspaceWindowRoot() {
       setNavNotice("");
     }, 3600);
   }, []);
+
+  const handleOpenPortForward = useCallback(() => {
+    if (!aux?.openPortForward) return;
+    void Promise.resolve().then(() => aux.openPortForward()).catch(() => {
+      showNavNotice("当前运行的主进程版本较旧，重启应用后即可打开端口转发");
+    });
+  }, [aux, showNavNotice]);
 
   // Theme sync with main window (drives html[data-theme="dark"] rules in app.css/theme-desktop.css)
   useEffect(() => {
@@ -503,22 +528,22 @@ export default function AuxWorkspaceWindowRoot() {
       !tabContextMenu,
     );
     if (!hasNativePage) {
-      void aux.setViewportBounds?.(null);
+      void Promise.resolve().then(() => aux.setViewportBounds?.(null)).catch(() => {});
       return;
     }
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      void aux.setViewportBounds?.(null);
+      void Promise.resolve().then(() => aux.setViewportBounds?.(null)).catch(() => {});
       return;
     }
-    void aux.setViewportBounds?.({
+    void Promise.resolve().then(() => aux.setViewportBounds?.({
       x: Math.round(rect.left),
       y: Math.round(rect.top),
       width: Math.round(rect.width),
       height: Math.round(rect.height),
-    });
+    })).catch(() => {});
   }, [aux, auxState, activeItem, activeDialog, activeNavError, externalRefBusy, externalWaitBusy, showDocCard, tabContextMenu, addressBarHidden]);
 
   useLayoutEffect(() => {
@@ -771,8 +796,12 @@ export default function AuxWorkspaceWindowRoot() {
   const handleCloseInnerItem = useCallback(
     async (itemKey) => {
       if (!aux || !itemKey) return;
-      const res = await aux.closeItem?.(itemKey);
-      if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+      try {
+        const res = await aux.closeItem?.(itemKey);
+        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+      } catch (_e) {
+        showNavNotice("当前运行的主进程版本较旧，重启应用后即可关闭标签页");
+      }
     },
     [aux, showNavNotice],
   );
@@ -780,8 +809,12 @@ export default function AuxWorkspaceWindowRoot() {
   const handleCloseConversationTabs = useCallback(
     async (conversationId) => {
       if (!aux || !conversationId) return;
-      const res = await aux.closeConversation?.(conversationId);
-      if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+      try {
+        const res = await aux.closeConversation?.(conversationId);
+        if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+      } catch (_e) {
+        showNavNotice("当前运行的主进程版本较旧，重启应用后即可关闭该对话标签");
+      }
     },
     [aux, showNavNotice],
   );
@@ -794,7 +827,7 @@ export default function AuxWorkspaceWindowRoot() {
       if (proxyBtnRef.current?.contains(ev.target)) return;
       if (bookmarkBtnRef.current?.contains(ev.target)) return;
       if (bookmarkListBtnRef.current?.contains(ev.target)) return;
-      void aux?.dismissChrome?.();
+      void Promise.resolve().then(() => aux?.dismissChrome?.()).catch(() => {});
       setChromeMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
@@ -1355,13 +1388,10 @@ export default function AuxWorkspaceWindowRoot() {
             }}
             onAddressSubmit={handleAddressSubmit}
             addressSuffix={
-              <button
-                ref={bookmarkBtnRef}
-                type="button"
-                className={`browser-nav-btn browser-address-star${bookmarked ? " is-bookmarked" : ""}`}
-                aria-label={bookmarked ? "编辑收藏" : "添加收藏"}
-                aria-pressed={bookmarked}
-                aria-haspopup="dialog"
+              <CobrowserBookmarkStarButton
+                buttonRef={bookmarkBtnRef}
+                bookmarked={bookmarked}
+                disabled={!canBookmarkActive}
                 title={
                   !canBookmarkActive
                     ? "默认页不能收藏"
@@ -1369,81 +1399,36 @@ export default function AuxWorkspaceWindowRoot() {
                       ? "编辑收藏"
                       : "添加收藏"
                 }
-                onMouseDown={(e) => e.preventDefault()}
-                disabled={!canBookmarkActive}
                 onClick={() =>
                   void toggleAuxChromeMode("bookmark", bookmarkBtnRef, {
                     url: activeUrl,
                     title: activeItem?.title || activeUrl,
                   })
                 }
-              >
-                <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
-              </button>
+              />
             }
             trailingControls={
-              <>
-                {proxyState?.buttonEnabled ? (
-                  <button
-                    ref={proxyBtnRef}
-                    type="button"
-                    className="browser-nav-btn"
-                    aria-label="代理"
-                    aria-haspopup="menu"
-                    title={`代理：${proxyModeLabel}`}
-                    onClick={() => void toggleAuxChromeMode("proxy", proxyBtnRef)}
-                    style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
-                  >
-                    <Network size={16} />
-                    {proxyOn ? (
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          position: "absolute",
-                          right: 4,
-                          bottom: 4,
-                          width: 6,
-                          height: 6,
-                          borderRadius: 999,
-                          background: "#1a73e8",
-                        }}
-                      />
-                    ) : null}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="browser-nav-btn"
-                  aria-label="密码与通行密钥管理"
-                  title="密码与通行密钥管理"
-                  onClick={() => void aux?.openManagementTab?.({ kind: "passwords" })}
-                >
-                  <KeyRound size={16} />
-                </button>
-                <button
-                  ref={bookmarkListBtnRef}
-                  type="button"
-                  className="browser-nav-btn"
-                  aria-label="收藏夹"
-                  aria-haspopup="dialog"
-                  title="收藏夹"
-                  onClick={() => void toggleAuxChromeMode("bookmarks", bookmarkListBtnRef)}
-                >
-                  <LibraryBig size={16} />
-                </button>
-                <button
-                  ref={moreBtnRef}
-                  type="button"
-                  className="browser-nav-btn cobrowser-more-btn"
-                  aria-label="更多"
-                  aria-haspopup="menu"
-                  aria-expanded={chromeMenuOpen}
-                  title="更多"
-                  onClick={() => void toggleAuxChromeMode("menu", moreBtnRef)}
-                >
-                  <MoreVertical size={16} />
-                </button>
-              </>
+              <CobrowserAddressTrailingControls
+                portForwardVisible={showToolbar && Boolean(auxPortsBridge)}
+                portsBridge={auxPortsBridge}
+                onOpenPortForward={handleOpenPortForward}
+                showProxy={Boolean(proxyState?.buttonEnabled)}
+                proxyBtnRef={proxyBtnRef}
+                proxyModeLabel={proxyModeLabel}
+                proxyOn={proxyOn}
+                onProxyClick={() => void toggleAuxChromeMode("proxy", proxyBtnRef)}
+                passwordsDisabled={!aux?.openManagementTab}
+                onPasswordsClick={() =>
+                  void Promise.resolve().then(() => aux?.openManagementTab?.({ kind: "passwords" })).catch(() => {
+                    showNavNotice("当前运行的主进程版本较旧，重启应用后即可打开密码管理");
+                  })
+                }
+                bookmarkListBtnRef={bookmarkListBtnRef}
+                onBookmarkListClick={() => void toggleAuxChromeMode("bookmarks", bookmarkListBtnRef)}
+                moreBtnRef={moreBtnRef}
+                moreExpanded={chromeMenuOpen}
+                onMoreClick={() => void toggleAuxChromeMode("menu", moreBtnRef)}
+              />
             }
           />
         ) : null}

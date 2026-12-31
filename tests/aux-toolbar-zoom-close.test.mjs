@@ -65,6 +65,7 @@ async function withDom(fn) {
     MouseEvent: global.MouseEvent,
     KeyboardEvent: global.KeyboardEvent,
     Event: global.Event,
+    CustomEvent: global.CustomEvent,
     navigator: global.navigator,
     requestAnimationFrame: global.requestAnimationFrame,
     cancelAnimationFrame: global.cancelAnimationFrame,
@@ -78,6 +79,7 @@ async function withDom(fn) {
   global.MouseEvent = win.MouseEvent;
   global.KeyboardEvent = win.KeyboardEvent;
   global.Event = win.Event;
+  global.CustomEvent = win.CustomEvent;
   win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   global.matchMedia = win.matchMedia;
   Object.defineProperty(global, "navigator", { value: win.navigator, configurable: true });
@@ -102,6 +104,7 @@ async function withDom(fn) {
     global.MouseEvent = prev.MouseEvent;
     global.KeyboardEvent = prev.KeyboardEvent;
     global.Event = prev.Event;
+    global.CustomEvent = prev.CustomEvent;
     Object.defineProperty(global, "navigator", { value: prev.navigator, configurable: true });
     global.requestAnimationFrame = prev.requestAnimationFrame;
     global.cancelAnimationFrame = prev.cancelAnimationFrame;
@@ -127,7 +130,9 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
       reclaimItem: [],
       reclaimConversation: [],
       viewportBounds: [],
+      openPortForward: 0,
     };
+    let portStatusPayload = { ok: true, result: { exports: [], imports: [] } };
     let stateCb = null;
     let bookmarksCb = null;
     let chromeVisCb = null;
@@ -178,6 +183,8 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
       updateDropSurfaces: async () => ({ ok: true }),
       listBookmarks: async () => ({ ok: true, bookmarks: [{ id: "bm-1", url: "https://docs.example.test/", title: "Docs" }] }),
       getProxyState: async () => ({ ok: true, state: { mode: "proxy", buttonEnabled: true } }),
+      getPortsStatus: async () => portStatusPayload,
+      openPortForward: async () => { calls.openPortForward += 1; return { ok: true }; },
       getZoom: async () => ({ ok: true, zoom: 1.1 }),
       newTab: async () => { calls.newTab += 1; return { ok: true }; },
       toggleChrome: async (p) => { calls.toggleChrome.push(p); return { ok: true, visible: true }; },
@@ -199,6 +206,7 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
     };
 
     const root = createRoot(doc.getElementById("root"));
+    try {
     await act(async () => {
       root.render(React.createElement(AuxWorkspaceWindowRoot));
     });
@@ -244,6 +252,30 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
     assert.equal(moreBtn.getAttribute("aria-label"), "更多");
     await act(async () => { moreBtn.click(); });
     assert.equal(calls.toggleChrome.at(-1).mode, "menu");
+
+    // 2b. Conditional CocoderPortIndicator parity: hidden when 0 forwards, shown with badge when >0, clicks open real main dialog!
+    assert.equal(doc.querySelector(".port-forward-indicator"), null, "port-forward indicator hidden when 0 forwards");
+    portStatusPayload = { ok: true, result: { exports: [{ export: "ex-1", port: 3000 }], imports: [{ import: "im-1", local_port: 3001 }] } };
+    await act(async () => { win.dispatchEvent(new win.Event("focus")); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const pfBtn = doc.querySelector("button.port-forward-indicator.cobrowser-port-forward-indicator");
+    assert.ok(pfBtn, "port-forward indicator appears when active forwards exist");
+    assert.equal(pfBtn.getAttribute("aria-label"), "端口转发，2 项");
+    assert.equal(pfBtn.querySelector(".port-forward-indicator__badge")?.textContent, "2");
+    await act(async () => { pfBtn.click(); });
+    assert.equal(calls.openPortForward, 1, "clicking port-forward indicator invokes aux.openPortForward");
+    // Order matches main window: port-forward indicator before proxy, passwords, bookmarks, more
+    const trailingButtons = Array.from(doc.querySelectorAll("#browser-toolbar > button.port-forward-indicator, #browser-toolbar > button.browser-nav-btn[aria-label='代理'], #browser-toolbar > button[aria-label='密码与通行密钥管理'], #browser-toolbar > button[aria-label='收藏夹'], #browser-toolbar > button.cobrowser-more-btn"));
+    assert.deepEqual(
+      trailingButtons.map((b) => b.getAttribute("aria-label")),
+      ["端口转发，2 项", "代理", "密码与通行密钥管理", "收藏夹", "更多"],
+      "trailing control order matches main window exactly",
+    );
+    // Returning to 0 forwards hides indicator again
+    portStatusPayload = { ok: true, result: { exports: [], imports: [] } };
+    await act(async () => { win.dispatchEvent(new win.Event("focus")); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    assert.equal(doc.querySelector(".port-forward-indicator"), null, "port-forward indicator hides again when forwards drop to 0");
 
     // Clicking outside toolbar dismisses open chrome menu
     await act(async () => { chromeVisCb?.({ visible: true }); });
@@ -314,8 +346,9 @@ test("AuxWorkspaceWindowRoot: main-window toolbar parity (star, proxy, passwords
       stateCb?.({ ...baseState, activeItemKey: "cobrowser:w2" });
     });
     assert.equal(doc.querySelector("button.browser-address-star").disabled, true);
-
-    await act(async () => { root.unmount(); });
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
   });
 });
 
@@ -363,6 +396,10 @@ test("auxWorkspaceManager: per-host ephemeral zoom inheritance/isolation/migrati
 
   let mainZoom = 1.25;
   let mainZoomPersistedCalls = 0;
+  let portStatusCalls = 0;
+  let portStatusMock = { ok: true, result: { exports: [{ export: "ex-1", port: 4000 }], imports: [] } };
+  const mainSent = [];
+  let mainFocusCalls = 0;
   const syncZoomCalls = [];
   const closedTabs = [];
   const dirtyTabs = new Set(["w-dirty"]);
@@ -380,9 +417,12 @@ test("auxWorkspaceManager: per-host ephemeral zoom inheritance/isolation/migrati
     isVisible: () => true,
     isMinimized: () => false,
     isFocused: () => true,
+    focus() { mainFocusCalls += 1; },
+    show() {},
+    restore() {},
     getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
     getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
-    webContents: { isDestroyed: () => false, mainFrame: {}, send() {}, getZoomFactor: () => 1, on() {} },
+    webContents: { isDestroyed: () => false, mainFrame: {}, send(ch, payload) { mainSent.push({ ch, payload }); }, getZoomFactor: () => 1, on() {} },
     on() {},
   };
 
@@ -398,6 +438,7 @@ test("auxWorkspaceManager: per-host ephemeral zoom inheritance/isolation/migrati
     },
     appRoot: ROOT,
     getMainWindow: () => mainWin,
+    getPortForwardStatus: async () => { portStatusCalls += 1; return portStatusMock; },
     browserView: {
       setAuxHostBridge(b) { bridge = b; },
       applyBounds() {},
@@ -528,7 +569,23 @@ test("auxWorkspaceManager: per-host ephemeral zoom inheritance/isolation/migrati
   assert.equal(unsupportedClose.reason, "unsupported_close_kind");
   assert.ok(mgr.getGlobalSnapshot().placements["cowriter:doc-unsaved"], "unsupported kind stays preserved");
 
-  // 7. Pure nextZoom ladder check
+  // 7. Port-forward IPC security & behavior: aux-only, read-only status, open focuses main & sends core:ports:open
+  const mainEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
+  const iframeEv = { sender: aux1Ev.sender, senderFrame: {} };
+  assert.equal((await ipcHandlers.get("aux:get-ports-status")(mainEv)).error, "forbidden", "main rejected from aux:get-ports-status");
+  assert.equal((await ipcHandlers.get("aux:get-ports-status")(iframeEv)).error, "forbidden", "iframe rejected from aux:get-ports-status");
+  assert.equal((await ipcHandlers.get("aux:open-port-forward")(mainEv)).error, "forbidden", "main rejected from aux:open-port-forward");
+  assert.equal((await ipcHandlers.get("aux:open-port-forward")(iframeEv)).error, "forbidden", "iframe rejected from aux:open-port-forward");
+  assert.equal(portStatusCalls, 0, "unauthorized callers never reached port-forward status provider");
+  const pfStat = await ipcHandlers.get("aux:get-ports-status")(aux1Ev);
+  assert.deepEqual(pfStat, portStatusMock);
+  assert.equal(portStatusCalls, 1);
+  const pfOpen = await ipcHandlers.get("aux:open-port-forward")(aux1Ev);
+  assert.equal(pfOpen.ok, true);
+  assert.equal(mainSent.filter((e) => e.ch === "core:ports:open").length, 1);
+  assert.equal(mainFocusCalls >= 1, true);
+
+  // 8. Pure nextZoom ladder check
   assert.equal(nextZoom(ZOOM_DEFAULT, 1), 1.1);
   assert.equal(nextZoom(ZOOM_DEFAULT, -1), 0.9);
   assert.equal(nextZoom(ZOOM_LADDER[0], -1), ZOOM_LADDER[0]);

@@ -71,6 +71,9 @@ function loadComponentModule(absPath) {
           default: () => React.createElement("span", { className: "cobrowser-tab-site-icon", "data-testid": "tab-icon" }),
         };
       }
+      if (hit.endsWith("CocoderPorts.jsx")) {
+        return { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} };
+      }
       if (hit.endsWith("ExternalReferenceCard.jsx") || hit.endsWith("ExternalWaitCard.jsx")) {
         return { __esModule: true, default: () => null };
       }

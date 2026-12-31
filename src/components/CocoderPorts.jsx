@@ -11,50 +11,88 @@ const CHANGED_EVENT = "flops:port-forward:changed";
 const snapshot = { status: null, remote: [], remoteKnown: false, message: "", loading: false };
 let refreshFlight = null;
 const api = () => (typeof window !== "undefined" ? window.flopsCore?.ports : null);
-const emit = () => window.dispatchEvent(new CustomEvent(CHANGED_EVENT, { detail: { ...snapshot } }));
+const emit = () => {
+  const CE = (typeof window !== "undefined" && window.CustomEvent) || CustomEvent;
+  window.dispatchEvent(new CE(CHANGED_EVENT, { detail: { ...snapshot } }));
+};
 const sameValue = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
-async function refreshState() {
+const unsupportedOverrideBridges = new WeakSet();
+
+async function refreshState(bridgeOverride = null) {
+  if (bridgeOverride && unsupportedOverrideBridges.has(bridgeOverride)) return undefined;
   if (refreshFlight) return refreshFlight;
-  const bridge = api();
-  if (!bridge) {
+  const bridge = bridgeOverride || api();
+  if (!bridge || typeof bridge.status !== "function") {
     const next = { status: null, remote: [], remoteKnown: false, message: "此版本 Desktop 不支持端口转发", loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
     return undefined;
   }
   if (snapshot.status === null && !snapshot.loading) { snapshot.loading = true; emit(); }
-  refreshFlight = Promise.all([bridge.status(), bridge.remoteList()]).then(([status, remote]) => {
+  const statusPromise = Promise.resolve()
+    .then(() => bridge.status())
+    .catch((err) => {
+      const msg = String(err?.message || err || "");
+      if (bridgeOverride && msg.includes("No handler registered")) {
+        unsupportedOverrideBridges.add(bridgeOverride);
+      }
+      return { ok: false, error: "ipc_error", message: msg || "当前 Core 不支持端口转发" };
+    });
+  const remotePromise = typeof bridge.remoteList === "function"
+    ? Promise.resolve().then(() => bridge.remoteList()).catch(() => ({ ok: false, skipped: true }))
+    : Promise.resolve({ ok: false, skipped: true });
+  refreshFlight = Promise.all([statusPromise, remotePromise]).then(([status, remote]) => {
     const next = { status: status?.ok ? status.result : null,
-      remote: remote?.ok && Array.isArray(remote.result) ? remote.result : [],
-      remoteKnown: Boolean(remote?.ok && Array.isArray(remote.result)),
+      remote: remote?.ok && Array.isArray(remote.result) ? remote.result : (remote?.skipped ? snapshot.remote : []),
+      remoteKnown: Boolean(remote?.skipped ? snapshot.remoteKnown : (remote?.ok && Array.isArray(remote.result))),
       message: status?.ok ? "" : (status?.message || "当前 Core 不支持端口转发"), loading: false };
+    if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
+  }).catch((err) => {
+    const next = { ...snapshot, status: null, message: String(err?.message || "当前 Core 不支持端口转发"), loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
   }).finally(() => { refreshFlight = null; });
   return refreshFlight;
 }
 
 export function openPortForwardDialog(detail = {}) {
-  window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail }));
+  const CE = (typeof window !== "undefined" && window.CustomEvent) || CustomEvent;
+  window.dispatchEvent(new CE(OPEN_EVENT, { detail }));
 }
-export function usePortForwardState(enabled = true) {
+export function usePortForwardState(enabled = true, portsBridge = null) {
   const [state, setState] = useState({ ...snapshot });
   useEffect(() => {
     if (!enabled) return undefined;
     const changed = (event) => setState(event.detail);
-    window.addEventListener(CHANGED_EVENT, changed); void refreshState();
-    const timer = setInterval(refreshState, 5000);
-    return () => { window.removeEventListener(CHANGED_EVENT, changed); clearInterval(timer); };
-  }, [enabled]);
+    const refresh = () => { void refreshState(portsBridge); };
+    window.addEventListener(CHANGED_EVENT, changed);
+    window.addEventListener("focus", refresh);
+    refresh();
+    const timer = setInterval(refresh, 5000);
+    return () => {
+      window.removeEventListener(CHANGED_EVENT, changed);
+      window.removeEventListener("focus", refresh);
+      clearInterval(timer);
+    };
+  }, [enabled, portsBridge]);
   return state;
 }
 export const portForwardCount = (status) => (status?.exports?.length || 0) + (status?.imports?.length || 0);
 
-export function CocoderPortIndicator({ visible = true, className = "", showAllDevices = false }) {
-  const { status } = usePortForwardState(visible);
+export function CocoderPortIndicator({
+  visible = true,
+  className = "",
+  showAllDevices = false,
+  portsBridge = null,
+  onOpenDialog = null,
+}) {
+  const { status } = usePortForwardState(visible, portsBridge);
   const count = portForwardCount(status);
   if (!visible || !count) return null;
+  const handleClick = typeof onOpenDialog === "function"
+    ? () => onOpenDialog({ showAllDevices })
+    : () => openPortForwardDialog({ showAllDevices });
   return <button type="button" className={`port-forward-indicator ${className}`.trim()}
-    aria-label={`端口转发，${count} 项`} title={`端口转发 · ${count} 项`} onClick={() => openPortForwardDialog({ showAllDevices })}>
+    aria-label={`端口转发，${count} 项`} title={`端口转发 · ${count} 项`} onClick={handleClick}>
     <Cable size={15}/><span className="port-forward-indicator__badge">{count}</span>
   </button>;
 }

@@ -54,6 +54,8 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   getZoom: () => ipcRenderer.invoke("aux:get-zoom"),
   listBookmarks: () => ipcRenderer.invoke("aux:list-bookmarks"),
   getProxyState: () => ipcRenderer.invoke("aux:get-proxy-state"),
+  getPortsStatus: () => ipcRenderer.invoke("aux:get-ports-status"),
+  openPortForward: () => ipcRenderer.invoke("aux:open-port-forward"),
   openManagementTab: (payload) => ipcRenderer.invoke("aux:open-management-tab", payload || {}),
   onBookmarksChanged: (cb) => {
     if (typeof cb !== "function") return () => {};

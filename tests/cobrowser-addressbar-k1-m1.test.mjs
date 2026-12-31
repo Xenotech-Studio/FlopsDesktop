@@ -215,6 +215,7 @@ test("K1 + M1 (StrictMode): AuxWorkspaceWindowRoot Enter/Space toggles active ta
   const AuxWorkspaceWindowRoot = loadModule(
     path.join(ROOT, "src", "components", "AuxWorkspaceWindowRoot.jsx"),
     {
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
       "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
       "src/components/ExternalReferenceCard.jsx": { __esModule: true, default: () => null },
       "src/components/ExternalWaitCard.jsx": { __esModule: true, default: () => null },
@@ -368,6 +369,7 @@ test("K1 + M1 (StrictMode): CobrowserPane (webpage + internal tabs) Enter/Space 
         PrivateGroupToggle: () => null,
       },
       "src/components/CobrowserSettingsModal.jsx": { __esModule: true, default: () => null },
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
       "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
       "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
       "src/components/CobrowserDeviceBar.jsx": { __esModule: true, default: () => null },
@@ -907,6 +909,7 @@ test("K1 shared v2 sleeping/restoring/failed tab: Enter/Space preserves recovery
         PrivateGroupToggle: () => null,
       },
       "src/components/CobrowserSettingsModal.jsx": { __esModule: true, default: () => null },
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
       "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
       "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
       "src/components/CobrowserDeviceBar.jsx": { __esModule: true, default: () => null },
@@ -1174,6 +1177,7 @@ test("shared v2 authoritative gate: late failure after switch-to-remote or close
         PrivateGroupToggle: () => null,
       },
       "src/components/CobrowserSettingsModal.jsx": { __esModule: true, default: () => null },
+      "src/components/CocoderPorts.jsx": { __esModule: true, CocoderPortIndicator: () => null, openPortForwardDialog: () => {} },
       "src/components/CobrowserTabIcon.jsx": { __esModule: true, default: () => null },
       "src/components/CobrowserDialog.jsx": { __esModule: true, default: () => null },
       "src/components/CobrowserDeviceBar.jsx": { __esModule: true, default: () => null },

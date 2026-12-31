@@ -564,25 +564,25 @@ app.whenReady().then(async () => {
   assert.equal(auxMgr.__state.getDragSession(), null);
   await until(() => mainWin.contentView.children.includes(tabA2.win.view), 5000, "Race Order 4: tabA2 back in mainWin");
 
-  // Order 5 (Third-party app accepted-drop with NO Flops target accept -> auto-cleans after grace timeout, 0 tear-off, 0 stuck overlay):
+  // Order 5 (Third-party app accepted-drop with NO Flops target accept -> auto-cleans after grace timeout, 0 tear-off, 0 stuck drag state):
   const dsThirdParty = await mainWin.webContents.executeJavaScript(
     `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabA2.win.id)}, ownerConversationId: "conv-A" })`,
   );
   assert.equal(dsThirdParty.ok, true);
   await until(
-    () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("drop-overlay").classList.contains("is-hidden")`),
+    () => auxMgr.__state.getDragSession()?.dragId === dsThirdParty.dragSession.dragId,
     3000,
-    "Order 5: aux1 drop-overlay shown during drag",
+    "Order 5: active dragSession established",
   );
   const cancelThirdParty = await mainWin.webContents.executeJavaScript(
     `window.flopsCore.auxWorkspace.dragCancel(${JSON.stringify(dsThirdParty.dragSession.dragId)}, { reason: "accepted-drop" })`,
   );
   assert.equal(cancelThirdParty.deferred, true);
   await until(() => auxMgr.__state.getDragSession() === null, 2000, "Order 5: third-party accepted-drop auto-clears after grace window");
-  await until(
-    () => aux1Bw.webContents.executeJavaScript(`document.getElementById("drop-overlay").classList.contains("is-hidden")`),
-    3000,
-    "Order 5: aux1 drop-overlay hides after grace timeout",
+  assert.equal(
+    await aux1Bw.webContents.executeJavaScript(`document.querySelector('[data-testid="aux-tab-strip-insert-line"]') === null`),
+    true,
+    "Order 5: no stuck tab-strip insert line after grace timeout",
   );
   assert.equal(mainWin.contentView.children.includes(tabA2.win.view), true, "Order 5: third-party drop must NOT tear off tabA2");
 
@@ -633,28 +633,39 @@ app.whenReady().then(async () => {
   assert.equal(auxSyncUnheld.ok, false);
   assert.equal(auxSyncUnheld.error, "forbidden_conversation_not_in_aux");
 
-  // ── 5. B1-3 Real HTML5 DOM drop inside aux1 (with native view yielding!) ────
+  // ── 5. B1-3 Real HTML5 DOM drop inside aux1 (Chrome-style tab-strip drop, NO full-pane overlay!) ────
   const dsB1 = await mainWin.webContents.executeJavaScript(
     `window.flopsCore.auxWorkspace.dragStart({ kind: "cobrowser", itemId: ${JSON.stringify(tabB1.win.id)}, ownerConversationId: "conv-B" })`,
   );
   assert.equal(dsB1.ok, true);
-  // Wait for aux1 to show #drop-overlay AND yield its native WebContentsView!
   await until(
-    () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("drop-overlay").classList.contains("is-hidden")`),
-    5000,
-    "aux1 drop-overlay shown during external drag",
+    () => auxMgr.__state.getDragSession()?.dragId === dsB1.dragSession.dragId,
+    3000,
+    "aux1 external dragSession active",
   );
-  await until(() => !tabA1.win.view.getVisible(), 5000, "native WebContentsView yielded during external drag");
+  // Chrome-style tab-strip UX: full-pane #drop-overlay must NOT exist in React aux shell.
+  assert.equal(
+    await aux1Bw.webContents.executeJavaScript(`document.getElementById("drop-overlay") === null`),
+    true,
+    "React aux shell uses Chrome-style tab-strip drop (no full-pane #drop-overlay)",
+  );
 
-  // Fire REAL DOM DragEvent('drop') on aux1 document!
-  await aux1Bw.webContents.executeJavaScript(`(() => {
+  // Fire REAL DOM drop event to confirm default navigation is prevented, then invoke acceptExternalDrop IPC!
+  const dropDefaultPrevented = await aux1Bw.webContents.executeJavaScript(`(() => {
     const ev = new Event("drop", { bubbles: true, cancelable: true });
     document.dispatchEvent(ev);
+    return ev.defaultPrevented;
   })()`);
+  assert.equal(dropDefaultPrevented, true, "aux1 document drop listener prevents browser navigation");
+  const acceptB1 = await aux1Bw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.acceptExternalDrop(${JSON.stringify(dsB1.dragSession.dragId)})`,
+  );
+  assert.equal(acceptB1.ok, true);
+  assert.equal(acceptB1.action, "moved-to-existing-aux-drop");
   await until(
     () => aux1Bw.webContents.executeJavaScript(`!document.getElementById("conv-bar").classList.contains("is-hidden")`),
     5000,
-    "tabB1 docked via real DOM drop -> multi-conv bar visible",
+    "tabB1 docked via acceptExternalDrop -> multi-conv bar visible",
   );
   assert.equal(tabB1.win.ownerConversationId, "conv-B");
   assert.equal(tabA1.win.ownerConversationId, "conv-A");

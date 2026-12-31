@@ -478,6 +478,13 @@ test("Shared CobrowserChromeShared + AuxWorkspaceWindowRoot reuse exact .browser
       if (id === "react") return React;
       if (id === "lucide-react") return lucide;
       if (id.endsWith("CobrowserChromeShared.jsx")) return sharedMod.exports;
+      if (id.endsWith("CobrowserAddressBarControls.jsx")) {
+        return {
+          __esModule: true,
+          CobrowserBookmarkStarButton: () => null,
+          CobrowserAddressTrailingControls: () => null,
+        };
+      }
       if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("ExternalReferenceCard.jsx")) return { __esModule: true, default: () => null };
       if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: () => null };
@@ -5810,6 +5817,13 @@ test("REAL B1/M1/M2 + Legacy Main: 600ms debounce/blur/unmount conflict guard, e
       if (id === "react") return React;
       if (id === "lucide-react") return new Proxy({}, { get: () => StubComp });
       if (id.endsWith("CobrowserChromeShared.jsx")) return sharedChromeMod.exports;
+      if (id.endsWith("CobrowserAddressBarControls.jsx")) {
+        return {
+          __esModule: true,
+          CobrowserBookmarkStarButton: StubComp,
+          CobrowserAddressTrailingControls: StubComp,
+        };
+      }
       if (id.endsWith("CobrowserDialog.jsx")) return { __esModule: true, default: StubComp };
       if (id.endsWith("ExternalReferenceCard.jsx")) return { __esModule: true, default: StubComp };
       if (id.endsWith("ExternalWaitCard.jsx")) return { __esModule: true, default: StubComp };
@@ -7683,6 +7697,12 @@ test("REAL CobrowserPane: never prematurely collapses during remote shared-tab o
   const cobrowserNavProjection = loadRealModule("main/cobrowserNavigationProjection.js", () => ({}));
   const cobrowserTabOrder = loadRealModule("main/cobrowserTabOrder.js", () => ({}));
   const cobrowserSelectionRestore = loadRealModule("main/cobrowserSelectionRestore.js", () => ({}));
+  const cobrowserAddressBarControls = loadRealModule("src/components/CobrowserAddressBarControls.jsx", (id) => {
+    if (id === "react") return React;
+    if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
+    if (id.includes("CocoderPorts")) return { CocoderPortIndicator: StubComp, openPortForwardDialog: noop };
+    return {};
+  });
   const cobrowserChromeShared = loadRealModule("src/components/CobrowserChromeShared.jsx", (id) => {
     if (id === "react") return React;
     if (id === "lucide-react") return new Proxy({}, { get: () => IconComp });
@@ -7721,6 +7741,7 @@ test("REAL CobrowserPane: never prematurely collapses during remote shared-tab o
     if (id.includes("cobrowserTabOrder")) return cobrowserTabOrder;
     if (id.includes("cobrowserSelectionRestore")) return cobrowserSelectionRestore;
     if (id.includes("CobrowserChromeShared")) return cobrowserChromeShared;
+    if (id.includes("CobrowserAddressBarControls")) return cobrowserAddressBarControls;
     if (id.includes("CobrowserPrivatePane")) return cobrowserPrivateMod;
     if (id.includes("LeftPaneLeadControls")) return LeftPaneLeadControls;
     if (id.includes("useBrowserAddress")) return useBrowserAddress;
