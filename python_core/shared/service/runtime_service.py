@@ -3353,6 +3353,19 @@ class RuntimeService:
             mode=payload.get("mode"),
         )
 
+    def refresh_provider_models(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        provider = str(payload.get("provider") or "").strip()
+        if not provider:
+            raise RuntimeErrorResponse(400, "provider is required")
+        result = self.client_remote.refresh_provider_models(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            provider=provider,
+        )
+        return {"ok": True, **result}
+
     def set_specialist_config(self, payload):
         return self.client_remote.set_specialist_config(session=self._load_session_or_raise(), payload=payload)
 
