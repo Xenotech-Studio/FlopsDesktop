@@ -335,6 +335,25 @@
 .port-forward-tab-count b {
   font-weight: 600;
 }
+.port-forward-unknown-tooltip-trigger {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.port-forward-tab-unknown {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text, #111111) 7%, transparent);
+  color: var(--color-text-subtle, #737373);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+}
 
 .port-forward-device-empty {
   display: flex;
@@ -873,6 +892,10 @@ html[data-theme="dark"] .port-forward-pin-divider {
 html[data-theme="dark"] .port-forward-tab-count {
   background: rgba(74, 222, 128, 0.16);
   color: #4ade80;
+}
+html[data-theme="dark"] .port-forward-tab-unknown {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text-muted, #919191);
 }
 html[data-theme="dark"] .port-forward-more:hover {
   background: rgba(255, 255, 255, 0.06);

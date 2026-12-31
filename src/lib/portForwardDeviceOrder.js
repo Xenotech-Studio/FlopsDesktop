@@ -196,9 +196,10 @@ export function sortPortForwardDevices(devices, pinnedIds, getForwardCount) {
 
   for (const device of devices) {
     if (!device || !device.id) continue;
+    const count = getForwardCount?.(device.id, device);
     if (pinRank.has(device.id)) {
       pinned.push(device);
-    } else if (Number(getForwardCount?.(device.id, device) || 0) > 0) {
+    } else if (typeof count === "number" && Number.isFinite(count) && count > 0) {
       withForwards.push(device);
     } else {
       rest.push(device);

@@ -22,8 +22,9 @@ import "./CocoderPorts.css";
 
 const OPEN_EVENT = "flops:port-forward:open";
 const CHANGED_EVENT = "flops:port-forward:changed";
-const snapshot = { status: null, remote: [], remoteKnown: false, message: "", loading: false };
+const snapshot = { status: null, remote: [], remoteKnown: false, remoteError: "", message: "", loading: false };
 let refreshFlight = null;
+let refreshFlightHasRemote = false;
 const api = () => (typeof window !== "undefined" ? window.flopsCore?.ports : null);
 const emit = () => {
   const CE = (typeof window !== "undefined" && window.CustomEvent) || CustomEvent;
@@ -38,14 +39,23 @@ let primaryPortForwardHostCount = 0;
 
 async function refreshState(bridgeOverride = null) {
   if (bridgeOverride && unsupportedOverrideBridges.has(bridgeOverride)) return undefined;
-  if (refreshFlight) return refreshFlight;
   const bridge = bridgeOverride || api();
+  const wantsRemote = Boolean(bridge && typeof bridge.remoteList === "function");
+  if (!wantsRemote || refreshFlightHasRemote) {
+    if (refreshFlight) return refreshFlight;
+  } else if (refreshFlight) {
+    await refreshFlight.catch(() => undefined);
+    if (refreshFlightHasRemote && refreshFlight) return refreshFlight;
+  }
   if (!bridge || typeof bridge.status !== "function") {
-    const next = { status: null, remote: [], remoteKnown: false, message: "此版本 Desktop 不支持端口转发", loading: false };
+    const next = { status: null, remote: [], remoteKnown: false, remoteError: "", message: "此版本 Desktop 不支持端口转发", loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
     return undefined;
   }
-  if (snapshot.status === null && !snapshot.loading) { snapshot.loading = true; emit(); }
+  if ((snapshot.status === null || (wantsRemote && !snapshot.remoteKnown && !snapshot.remoteError)) && !snapshot.loading) {
+    snapshot.loading = true;
+    emit();
+  }
   const statusPromise = Promise.resolve()
     .then(() => bridge.status())
     .catch((err) => {
@@ -60,7 +70,7 @@ async function refreshState(bridgeOverride = null) {
       }
       return { ok: false, error: "ipc_error", message: msg || "读取端口转发状态失败" };
     });
-  const remotePromise = typeof bridge.remoteList === "function"
+  const remotePromise = wantsRemote
     ? Promise.resolve().then(() => bridge.remoteList()).catch((err) => {
         if (isMissingIpcHandlerError(err)) return { ok: false, skipped: true };
         const msg = String(err?.message || err || "");
@@ -71,6 +81,7 @@ async function refreshState(bridgeOverride = null) {
         return { ok: false, skipped: false, error: "ipc_error", message: msg };
       })
     : Promise.resolve({ ok: false, skipped: true });
+  refreshFlightHasRemote = wantsRemote;
   refreshFlight = Promise.all([statusPromise, remotePromise]).then(([status, remote]) => {
     if (status?.ok) {
       lastLoggedStatusError = "";
@@ -84,16 +95,26 @@ async function refreshState(bridgeOverride = null) {
     if (remote?.ok) {
       lastLoggedRemoteError = "";
     }
+    const remoteKnown = Boolean(remote?.skipped ? snapshot.remoteKnown : (remote?.ok && Array.isArray(remote.result)));
+    const remoteError = remote?.ok && Array.isArray(remote.result)
+      ? ""
+      : (remote?.skipped
+          ? (remoteKnown ? "" : (bridgeOverride ? snapshot.remoteError : (snapshot.remoteError || "unavailable")))
+          : readableRemoteError(remote));
     const next = { status: status?.ok ? status.result : null,
       remote: remote?.ok && Array.isArray(remote.result) ? remote.result : (remote?.skipped ? snapshot.remote : []),
-      remoteKnown: Boolean(remote?.skipped ? snapshot.remoteKnown : (remote?.ok && Array.isArray(remote.result))),
+      remoteKnown: Boolean(remoteKnown),
+      remoteError,
       message: status?.ok ? "" : (status?.message || "当前 Core 不支持端口转发"), loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
   }).catch((err) => {
     console.error("[CocoderPorts] refreshState unexpected error:", err);
     const next = { ...snapshot, status: null, message: String(err?.message || "当前 Core 不支持端口转发"), loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
-  }).finally(() => { refreshFlight = null; });
+  }).finally(() => {
+    refreshFlight = null;
+    refreshFlightHasRemote = false;
+  });
   return refreshFlight;
 }
 
@@ -104,11 +125,18 @@ export function openPortForwardDialog(detail = {}) {
   return Boolean(payload._handled);
 }
 export function usePortForwardState(enabled = true, portsBridge = null) {
-  const [state, setState] = useState({ ...snapshot });
+  const [state, setState] = useState(() => ({ ...snapshot }));
   useEffect(() => {
     if (!enabled) return undefined;
-    const changed = (event) => setState(event.detail);
+    const syncFromSnapshot = () => {
+      setState((current) => (sameValue(current, snapshot) ? current : { ...snapshot }));
+    };
+    const changed = (event) => {
+      const detail = event?.detail;
+      if (detail) setState((current) => (sameValue(current, detail) ? current : detail));
+    };
     const refresh = () => { void refreshState(portsBridge); };
+    syncFromSnapshot();
     window.addEventListener(CHANGED_EVENT, changed);
     window.addEventListener("focus", refresh);
     refresh();
@@ -147,6 +175,16 @@ const unique = (items) => [...new Set(items.map(String).map((v) => v.trim()).fil
 const emptyRemoteState = { deviceId: "", status: null, loading: false, error: "" };
 const emptyLiveDevicesState = { sessionKey: "", devices: null, loading: false, error: "" };
 const DEVICES_POLL_INTERVAL_MS = 5000;
+const FALLBACK_PROBE_CONCURRENCY = 2;
+const countRemoteListByDevice = (rows) => {
+  const counts = new Map();
+  if (!Array.isArray(rows)) return counts;
+  rows.forEach((row) => {
+    const id = String(row?.device_id || "").trim();
+    if (id) counts.set(id, (counts.get(id) || 0) + 1);
+  });
+  return counts;
+};
 const readableRemoteError = (result) => {
   const raw = result?.message ?? result?.error;
   const text = raw == null ? "" : String(raw).trim();
@@ -181,6 +219,12 @@ export default function PortForwardDialogHost({
   const suggestionRequest = useRef(0);
   const [remoteState, setRemoteState] = useState(emptyRemoteState);
   const remoteRequest = useRef(0);
+  const [probedCounts, setProbedCounts] = useState({});
+  const [probeEpoch, setProbeEpoch] = useState(0);
+  const probedCountsRef = useRef(probedCounts);
+  probedCountsRef.current = probedCounts;
+  const probeGenerationRef = useRef(0);
+  const probeActiveIdsRef = useRef(new Set());
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const tabsRef = useRef(null);
@@ -213,6 +257,9 @@ export default function PortForwardDialogHost({
       devicesAbortRef.current = null;
     }
     setLiveDevicesState(emptyLiveDevicesState);
+    probeGenerationRef.current += 1;
+    probeActiveIdsRef.current.clear();
+    setProbedCounts({});
   }, [sessionKey]);
   const refreshDevices = useCallback(async () => {
     const activeSession = sessionRef.current;
@@ -304,21 +351,35 @@ export default function PortForwardDialogHost({
   const rootIds = useMemo(() => unique(roots.map(deviceIdOf)).filter((id) => id !== localDeviceId), [roots, localDeviceId]);
   const primaryIds = initialIds.length ? initialIds : rootIds;
   const shown = useMemo(() => (showAll || !primaryIds.length ? allDevices : allDevices.filter((d) => primaryIds.includes(d.id))), [showAll, primaryIds, allDevices]);
-  const cachedRemoteCounts = useMemo(() => {
-    if (!state.remoteKnown) return null;
-    const counts = new Map();
-    state.remote.forEach((row) => {
-      const id = String(row?.device_id || "").trim();
-      if (id) counts.set(id, (counts.get(id) || 0) + 1);
-    });
-    return counts;
-  }, [state.remote, state.remoteKnown]);
-  const getDeviceForwardCount = useCallback((deviceId) => {
+  const cachedRemoteCounts = useMemo(
+    () => (state.remoteKnown ? countRemoteListByDevice(state.remote) : null),
+    [state.remote, state.remoteKnown],
+  );
+  const getDeviceForwardInfo = useCallback((deviceId) => {
     if (remoteState.deviceId === deviceId && remoteState.status) {
-      return remoteState.status.exports?.length || 0;
+      return { known: true, count: remoteState.status.exports?.length || 0, state: "known" };
     }
-    return cachedRemoteCounts?.get(deviceId) ?? 0;
-  }, [remoteState.deviceId, remoteState.status, cachedRemoteCounts]);
+    if (cachedRemoteCounts) {
+      return { known: true, count: cachedRemoteCounts.get(deviceId) || 0, state: "known" };
+    }
+    const probed = probedCounts[deviceId];
+    if (probed) {
+      if (probed.status === "known") return { known: true, count: probed.count, state: "known" };
+      if (probed.status === "loading") return { known: false, count: null, state: "loading" };
+      return { known: false, count: null, state: "unknown" };
+    }
+    if (remoteState.deviceId === deviceId && remoteState.loading) {
+      return { known: false, count: null, state: "loading" };
+    }
+    if (remoteState.deviceId === deviceId && remoteState.error) {
+      return { known: false, count: null, state: "unknown" };
+    }
+    return { known: false, count: null, state: state.loading ? "loading" : "unknown" };
+  }, [remoteState.deviceId, remoteState.status, remoteState.loading, remoteState.error, cachedRemoteCounts, probedCounts, state.loading]);
+  const getDeviceForwardCount = useCallback((deviceId) => {
+    const info = getDeviceForwardInfo(deviceId);
+    return info.known ? info.count : null;
+  }, [getDeviceForwardInfo]);
   const orderedShown = useMemo(
     () => sortPortForwardDevices(shown, pinnedDeviceIds, getDeviceForwardCount),
     [shown, pinnedDeviceIds, getDeviceForwardCount],
@@ -351,11 +412,88 @@ export default function PortForwardDialogHost({
   useEffect(() => {
     if (!open) {
       dragCleanupRef.current?.();
+      probeGenerationRef.current += 1;
+      probeActiveIdsRef.current.clear();
       return;
     }
     const latest = readPinnedDeviceIds();
     setPinnedDeviceIds((current) => (sameDeviceIdList(current, latest) ? current : latest));
   }, [open]);
+  // 当全局 remote_ls 不可用或失败时，按并发上限 2 分批探测可见在线设备（优先置顶项、跳过已选中项），
+  // 单设备慢或离线不阻塞其余设备，关闭弹窗或 remote_ls 恢复时立即取消后续队列。
+  const shownIdsKey = useMemo(() => shown.map((d) => d.id).join("\0"), [shown]);
+  useEffect(() => {
+    if (!visible || !open || state.remoteKnown || snapshot.remoteKnown || state.loading || snapshot.loading || !state.remoteError) {
+      if (state.remoteKnown || snapshot.remoteKnown) {
+        probeGenerationRef.current += 1;
+        probeActiveIdsRef.current.clear();
+      }
+      return undefined;
+    }
+    const bridge = api();
+    if (!bridge || typeof bridge.deviceStatus !== "function") return undefined;
+
+    const availableSlots = Math.max(0, FALLBACK_PROBE_CONCURRENCY - probeActiveIdsRef.current.size);
+    if (availableSlots <= 0) return undefined;
+
+    const pinnedOrder = new Map(pinnedIdsRef.current.map((id, idx) => [id, idx]));
+    const candidates = shown
+      .map((d) => d.id)
+      .filter((id) => id && id !== localDeviceId && id !== selectedRef.current)
+      .filter((id) => !probedCountsRef.current[id] && !probeActiveIdsRef.current.has(id));
+    if (!candidates.length) return undefined;
+
+    candidates.sort((left, right) => {
+      const lp = pinnedOrder.has(left) ? pinnedOrder.get(left) : Number.MAX_SAFE_INTEGER;
+      const rp = pinnedOrder.has(right) ? pinnedOrder.get(right) : Number.MAX_SAFE_INTEGER;
+      return lp - rp;
+    });
+
+    const generation = probeGenerationRef.current;
+    let cursor = 0;
+    const runWorker = async () => {
+      while (generation === probeGenerationRef.current) {
+        if (probeActiveIdsRef.current.size >= FALLBACK_PROBE_CONCURRENCY) break;
+        const deviceId = candidates[cursor];
+        cursor += 1;
+        if (!deviceId) break;
+        if (probeActiveIdsRef.current.has(deviceId) || probedCountsRef.current[deviceId]) continue;
+        probeActiveIdsRef.current.add(deviceId);
+        setProbedCounts((current) => (
+          current[deviceId] ? current : { ...current, [deviceId]: { status: "loading", count: null } }
+        ));
+        let result;
+        try {
+          result = await bridge.deviceStatus({ device_id: deviceId });
+        } catch (error) {
+          result = { ok: false, message: error?.message };
+        } finally {
+          probeActiveIdsRef.current.delete(deviceId);
+        }
+        if (generation !== probeGenerationRef.current) return;
+        if (result?.ok && result.result && typeof result.result === "object") {
+          const count = Array.isArray(result.result.exports) ? result.result.exports.length : 0;
+          setProbedCounts((current) => {
+            const prev = current[deviceId];
+            if (prev?.status === "known" && prev.count === count) return current;
+            return { ...current, [deviceId]: { status: "known", count } };
+          });
+        } else {
+          setProbedCounts((current) => {
+            const prev = current[deviceId];
+            if (prev?.status === "unknown") return current;
+            return { ...current, [deviceId]: { status: "unknown", count: null } };
+          });
+        }
+      }
+    };
+
+    const workerCount = Math.min(availableSlots, candidates.length);
+    for (let i = 0; i < workerCount; i += 1) {
+      void runWorker();
+    }
+    return undefined;
+  }, [visible, open, state.remoteKnown, state.loading, state.remoteError, shownIdsKey, localDeviceId, probeEpoch]);
   useEffect(() => () => {
     dragCleanupRef.current?.();
     if (suppressClickTimerRef.current != null) {
@@ -525,13 +663,23 @@ export default function PortForwardDialogHost({
       const nextVisible = nextShowAll || !nextPrimary.length
         ? allDevices
         : allDevices.filter((d) => nextPrimary.includes(d.id));
-      const nextOrdered = sortPortForwardDevices(nextVisible, readPinnedDeviceIds(), getDeviceForwardCount);
+      const snapCounts = snapshot.remoteKnown ? countRemoteListByDevice(snapshot.remote) : null;
+      const countForOpen = (deviceId) => {
+        if (snapCounts) return snapCounts.get(deviceId) || 0;
+        const probed = probedCountsRef.current[deviceId];
+        return probed?.status === "known" ? probed.count : null;
+      };
+      const nextOrdered = sortPortForwardDevices(nextVisible, readPinnedDeviceIds(), countForOpen);
+      probeGenerationRef.current += 1;
+      probeActiveIdsRef.current.clear();
+      setProbedCounts({});
+      setProbeEpoch((n) => n + 1);
       setInitialIds(ids); setShowAll(nextShowAll);
       setSelected(ids[0] || (!nextShowAll ? rootIds[0] : "") || nextOrdered[0]?.id || allDevices[0]?.id || "");
       setDeviceQuery(""); setAdding(false); setOpen(true);
     };
     window.addEventListener(OPEN_EVENT, handler); return () => window.removeEventListener(OPEN_EVENT, handler);
-  }, [visible, fallbackOnly, onBeforeOpen, rootIds, localDeviceId, allDevices, getDeviceForwardCount]);
+  }, [visible, fallbackOnly, onBeforeOpen, rootIds, localDeviceId, allDevices]);
   useEffect(() => {
     if (!visible) return undefined;
     return api()?.onOpenRequested?.(() => {
@@ -595,11 +743,22 @@ export default function PortForwardDialogHost({
     if (requestId !== remoteRequest.current) return;
     if (result?.ok) {
       const status = result.result && typeof result.result === "object" ? result.result : { exports: [], imports: [] };
+      const count = Array.isArray(status.exports) ? status.exports.length : 0;
+      setProbedCounts((current) => {
+        const prev = current[deviceId];
+        if (prev?.status === "known" && prev.count === count) return current;
+        return { ...current, [deviceId]: { status: "known", count } };
+      });
       setRemoteState((current) => {
         const next = { deviceId, status, loading: false, error: "" };
         return sameValue(current, next) ? current : next;
       });
     } else {
+      setProbedCounts((current) => {
+        const prev = current[deviceId];
+        if (prev?.status === "unknown") return current;
+        return { ...current, [deviceId]: { status: "unknown", count: null } };
+      });
       setRemoteState((current) => ({ deviceId, status: current.deviceId === deviceId ? current.status : null,
         loading: false, error: readableRemoteError(result) }));
     }
@@ -684,7 +843,13 @@ export default function PortForwardDialogHost({
           </div> : null}
           <div className="port-forward-tabs" role="tablist" aria-label="设备列表" ref={tabsRef}>
             {filteredShown.map((d) => {
-              const count = getDeviceForwardCount(d.id);
+              const forwardInfo = getDeviceForwardInfo(d.id);
+              const count = forwardInfo.known ? forwardInfo.count : 0;
+              const isCountUnknown = !forwardInfo.known && forwardInfo.state === "unknown" && (
+                Boolean(state.remoteError)
+                || probedCounts[d.id]?.status === "unknown"
+                || (remoteState.deviceId === d.id && Boolean(remoteState.error))
+              );
               const isActive = selected === d.id;
               const isPinned = pinnedSet.has(d.id);
               const canDragPin = isPinned && visiblePinnedIds.length > 1;
@@ -740,6 +905,19 @@ export default function PortForwardDialogHost({
                     <span className="port-forward-tab-name">{d.name}</span>
                     {count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={11} aria-hidden="true"/><b>{count}</b></span> : null}
                   </button>
+                  {isCountUnknown ? <UsageHoverTooltip
+                    content="暂无法确认转发数量"
+                    placement="above"
+                    align="end"
+                    showDelayMs={0}
+                    hideDelayMs={0}
+                    viewportAware
+                    openOnFocus
+                    className="port-forward-unknown-tooltip-trigger"
+                    panelClassName="port-forward-stop-tooltip"
+                  >
+                    <span className="port-forward-tab-unknown" aria-label="暂无法确认转发数量">?</span>
+                  </UsageHoverTooltip> : null}
                   <UsageHoverTooltip
                     content={pinTooltip}
                     placement="above"
@@ -904,7 +1082,15 @@ export default function PortForwardDialogHost({
       </div>
       <footer>
         <span className="port-forward-footer-meta">{footerSummary}</span>
-        <button type="button" className="port-forward-refresh-btn" disabled={isRefreshing} onClick={() => { void refreshState(); void refreshDevices(); if (!local && selected) void refreshRemote(selected); }}>
+        <button type="button" className="port-forward-refresh-btn" disabled={isRefreshing} onClick={() => {
+          probeGenerationRef.current += 1;
+          probeActiveIdsRef.current.clear();
+          setProbedCounts({});
+          setProbeEpoch((n) => n + 1);
+          void refreshState();
+          void refreshDevices();
+          if (!local && selected) void refreshRemote(selected);
+        }}>
           <RefreshCw size={13} className={isRefreshing ? "is-spinning" : ""}/>刷新
         </button>
       </footer>
