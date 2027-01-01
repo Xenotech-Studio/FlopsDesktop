@@ -1,12 +1,13 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import "./motion-preference.css";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
 import { installDesktopMotionRuntime, readInitialMotionMode } from "./lib/motionPreferenceRuntime.mjs";
 
 const chromeMotionRuntime = installDesktopMotionRuntime(window, readInitialMotionMode(window.flopsCore));
 window.flopsCore?.onMotionPreferenceChanged?.((payload) => {
   if (payload && typeof payload.motionPreference === "string") {
-    chromeMotionRuntime?.applyMode(payload.motionPreference);
+    chromeMotionRuntime?.applyRemoteMode(payload.motionPreference, { seq: payload.seq });
   }
 });
 

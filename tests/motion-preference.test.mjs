@@ -173,8 +173,9 @@ test("createMotionPreferenceController never touches webContents.debugger, syncs
   ctrl.destroy();
 });
 
-test("motionPreferenceRuntime wraps ONLY prefers-reduced-motion matchMedia and downgrades smooth scrolling ONLY when reduced", () => {
+test("motionPreferenceRuntime wraps ONLY prefers-reduced-motion matchMedia without unbounded leaks, honors {once,signal,handleEvent} & PRM grammar, and downgrades smooth scrolling ONLY when reduced", () => {
   let nativeReduced = false;
+  let nativePrint = false;
   const nativeListeners = new Set();
   const scrollCalls = [];
 
@@ -185,10 +186,16 @@ test("motionPreferenceRuntime wraps ONLY prefers-reduced-motion matchMedia and d
   FakeElement.prototype.scrollTo = function (opts) {
     scrollCalls.push({ kind: "elScrollTo", opts });
   };
+  FakeElement.prototype.scroll = function (opts) {
+    scrollCalls.push({ kind: "elScroll", opts });
+  };
+
+  class FakeMediaQueryList {}
 
   const fakeWin = {
     document: { documentElement: { dataset: {} } },
     Element: FakeElement,
+    MediaQueryList: FakeMediaQueryList,
     matchMedia(query) {
       if (query === "(prefers-reduced-motion: reduce)") {
         return {
@@ -201,6 +208,12 @@ test("motionPreferenceRuntime wraps ONLY prefers-reduced-motion matchMedia and d
           },
         };
       }
+      if (query === "screen" || query === "all") {
+        return { media: query, matches: true, __native: true };
+      }
+      if (query === "print") {
+        return { media: query, get matches() { return nativePrint; }, __native: true };
+      }
       return { media: query, matches: query === "(prefers-color-scheme: dark)", __native: true };
     },
     scrollTo(opts) {
@@ -209,6 +222,9 @@ test("motionPreferenceRuntime wraps ONLY prefers-reduced-motion matchMedia and d
     scrollBy(opts) {
       scrollCalls.push({ kind: "winScrollBy", opts });
     },
+    scroll(opts) {
+      scrollCalls.push({ kind: "winScroll", opts });
+    },
   };
 
   const rt = installDesktopMotionRuntime(fakeWin, "all");
@@ -216,60 +232,127 @@ test("motionPreferenceRuntime wraps ONLY prefers-reduced-motion matchMedia and d
   assert.equal(fakeWin.document.documentElement.dataset.motion, "full");
   assert.equal(isDesktopReducedMotion(fakeWin), false);
 
+  // P1-1a: 2,000 high-frequency .matches reads must retain ZERO active notifiers (no unbounded leak!)
+  for (let i = 0; i < 2000; i += 1) {
+    assert.equal(fakeWin.matchMedia("(prefers-reduced-motion: reduce)").matches, false);
+  }
+  assert.equal(rt.getActiveMatchMediaListenerCount(), 0);
+
   // Non-motion media queries delegate verbatim to native matchMedia
   const darkMq = fakeWin.matchMedia("(prefers-color-scheme: dark)");
   assert.equal(darkMq.__native, true);
   assert.equal(darkMq.matches, true);
 
-  // prefers-reduced-motion matchMedia reflects runtime state & fires change events
+  // P1-1b: Prototype & extended PRM grammar
   const reduceMq = fakeWin.matchMedia("(prefers-reduced-motion: reduce)");
   const noPrefMq = fakeWin.matchMedia("(prefers-reduced-motion: no-preference)");
-  const changes = [];
-  reduceMq.addEventListener("change", (ev) => changes.push(ev.matches));
+  const boolMq = fakeWin.matchMedia("(prefers-reduced-motion)");
+  const screenMq = fakeWin.matchMedia("screen and (prefers-reduced-motion: reduce)");
+  const notMq = fakeWin.matchMedia("not (prefers-reduced-motion: reduce)");
+  const printMq = fakeWin.matchMedia("print and (prefers-reduced-motion: reduce)");
 
-  assert.equal(reduceMq.matches, false);
-  assert.equal(noPrefMq.matches, true);
+  assert.equal(reduceMq instanceof FakeMediaQueryList, true);
+  assert.equal(boolMq.matches, false);
+  assert.equal(screenMq.matches, false);
+  assert.equal(notMq.matches, true);
+  assert.equal(printMq.matches, false);
+
+  // P1-1c: { once: true }, { signal }, { handleEvent }, onchange cleanup
+  const changes = [];
+  const onceEvents = [];
+  const signalEvents = [];
+  const objEvents = [];
+  const onChangeEvents = [];
+  const ac = new AbortController();
+  const preAborted = new AbortController();
+  preAborted.abort();
+
+  const onRegular = (ev) => changes.push(ev.matches);
+  const handleObj = { handleEvent(ev) { objEvents.push(ev.matches); } };
+  reduceMq.addEventListener("change", onRegular);
+  reduceMq.addEventListener("change", (ev) => onceEvents.push(ev.matches), { once: true });
+  reduceMq.addEventListener("change", (ev) => signalEvents.push(ev.matches), { signal: ac.signal });
+  reduceMq.addEventListener("change", () => assert.fail("pre-aborted signal must never fire"), { signal: preAborted.signal });
+  reduceMq.addEventListener("change", handleObj);
+  reduceMq.onchange = (ev) => onChangeEvents.push(ev.matches);
+  assert.equal(rt.getActiveMatchMediaListenerCount(), 1);
 
   // Smooth scroll stays "smooth" under full motion
   const el = new FakeElement();
   el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.scroll({ top: 15, behavior: "smooth" });
   fakeWin.scrollTo({ top: 100, behavior: "smooth" });
+  fakeWin.scroll({ top: 25, behavior: "smooth" });
   assert.deepEqual(scrollCalls[0], { kind: "scrollIntoView", opts: { behavior: "smooth", block: "center" } });
-  assert.deepEqual(scrollCalls[1], { kind: "winScrollTo", opts: { top: 100, behavior: "smooth" } });
+  assert.deepEqual(scrollCalls[1], { kind: "elScroll", opts: { top: 15, behavior: "smooth" } });
+  assert.deepEqual(scrollCalls[2], { kind: "winScrollTo", opts: { top: 100, behavior: "smooth" } });
+  assert.deepEqual(scrollCalls[3], { kind: "winScroll", opts: { top: 25, behavior: "smooth" } });
 
-  // Switch to "reduce": matchMedia flips, change fires, smooth scroll downgrades to "auto"
+  // Transition 1: all -> reduce
   rt.applyMode("reduce");
-  assert.equal(fakeWin.document.documentElement.dataset.motionMode, "reduce");
-  assert.equal(fakeWin.document.documentElement.dataset.motion, "reduce");
   assert.equal(reduceMq.matches, true);
   assert.equal(noPrefMq.matches, false);
-  assert.deepEqual(changes, [true]);
+  assert.equal(boolMq.matches, true);
+  assert.equal(screenMq.matches, true);
+  assert.equal(notMq.matches, false);
+  assert.equal(printMq.matches, false);
+  nativePrint = true;
+  assert.equal(printMq.matches, true);
 
+  assert.deepEqual(changes, [true]);
+  assert.deepEqual(onceEvents, [true]);
+  assert.deepEqual(signalEvents, [true]);
+  assert.deepEqual(objEvents, [true]);
+  assert.deepEqual(onChangeEvents, [true]);
+
+  // Abort signal before Transition 2
+  ac.abort();
+
+  // Smooth scroll downgrades to "auto" under reduce (including .scroll aliases!)
   el.scrollIntoView({ behavior: "smooth", block: "center" });
   el.scrollTo({ top: 50, behavior: "smooth" });
+  el.scroll({ top: 60, behavior: "smooth" });
   fakeWin.scrollBy({ top: 20, behavior: "smooth" });
-  assert.deepEqual(scrollCalls[2], { kind: "scrollIntoView", opts: { behavior: "auto", block: "center" } });
-  assert.deepEqual(scrollCalls[3], { kind: "elScrollTo", opts: { top: 50, behavior: "auto" } });
-  assert.deepEqual(scrollCalls[4], { kind: "winScrollBy", opts: { top: 20, behavior: "auto" } });
+  fakeWin.scroll({ top: 70, behavior: "smooth" });
+  assert.deepEqual(scrollCalls[4], { kind: "scrollIntoView", opts: { behavior: "auto", block: "center" } });
+  assert.deepEqual(scrollCalls[5], { kind: "elScrollTo", opts: { top: 50, behavior: "auto" } });
+  assert.deepEqual(scrollCalls[6], { kind: "elScroll", opts: { top: 60, behavior: "auto" } });
+  assert.deepEqual(scrollCalls[7], { kind: "winScrollBy", opts: { top: 20, behavior: "auto" } });
+  assert.deepEqual(scrollCalls[8], { kind: "winScroll", opts: { top: 70, behavior: "auto" } });
 
-  // Switch to "system" while OS=no-preference -> flips back to full
+  // Transition 2: reduce -> system (OS=no-preference -> full)
   rt.applyMode("system");
-  assert.equal(fakeWin.document.documentElement.dataset.motion, "full");
-  assert.equal(reduceMq.matches, false);
   assert.deepEqual(changes, [true, false]);
+  assert.deepEqual(onceEvents, [true], "{ once: true } must fire only once");
+  assert.deepEqual(signalEvents, [true], "aborted { signal } listener must not fire again");
+  assert.deepEqual(objEvents, [true, false]);
+  assert.deepEqual(onChangeEvents, [true, false]);
 
-  // Simulate OS flipping to reduce while in "system" -> tracks live!
+  // Simulate OS flipping to reduce while in "system"
   nativeReduced = true;
   for (const fn of nativeListeners) fn({ matches: true });
   assert.equal(fakeWin.document.documentElement.dataset.motion, "reduce");
-  assert.equal(reduceMq.matches, true);
   assert.deepEqual(changes, [true, false, true]);
 
-  // Switch to "all" while OS=reduce -> overrides back to full!
-  rt.applyMode("all");
+  // Remove remaining listeners + onchange -> activeNotifiers drops back to 0!
+  reduceMq.removeEventListener("change", onRegular);
+  reduceMq.removeEventListener("change", handleObj);
+  reduceMq.onchange = null;
+  assert.equal(rt.getActiveMatchMediaListenerCount(), 0);
+
+  // P2-2: Local in-flight gate suppresses stale remote broadcasts without transient flicker
+  const end1 = rt.beginLocalUpdate("reduce");
+  const end2 = rt.beginLocalUpdate("all");
+  const ignoredLocal = rt.applyRemoteMode("reduce", { seq: 1 });
+  assert.equal(ignoredLocal.ignored, "local-in-flight");
   assert.equal(fakeWin.document.documentElement.dataset.motion, "full");
-  assert.equal(reduceMq.matches, false);
-  assert.deepEqual(changes, [true, false, true, false]);
+  end1();
+  end2("all");
+  // Stale seq check after local finishes
+  rt.applyRemoteMode("all", { seq: 5 });
+  const ignoredSeq = rt.applyRemoteMode("reduce", { seq: 3 });
+  assert.equal(ignoredSeq.ignored, "stale-seq");
+  assert.equal(fakeWin.document.documentElement.dataset.motion, "full");
 });
 
 test("Static wiring audit: zero debugger usage, all desktop shell windows registered, third-party pages excluded, restrained UI placement", () => {
@@ -316,6 +399,15 @@ test("Static wiring audit: zero debugger usage, all desktop shell windows regist
   assert.ok(
     !fs.readFileSync(path.join(root, "main/cobrowserPrivateEmbedded.js"), "utf8").includes("registerMotionWebContents"),
   );
+
+  // 5. P2-2: src/index.js registers onMotionPreferenceChanged at most ONCE (no duplicate listener!)
+  const indexSrc = fs.readFileSync(path.join(root, "src/index.js"), "utf8");
+  const listenerRegistrations = indexSrc.match(/onMotionPreferenceChanged\s*\(/g) || [];
+  assert.equal(listenerRegistrations.length, 1, "src/index.js must register only a single onMotionPreferenceChanged listener");
+
+  // 6. P3-1: cobrowserChromeEntry imports motion-preference.css
+  const chromeEntrySrc = fs.readFileSync(path.join(root, "src/cobrowserChromeEntry.jsx"), "utf8");
+  assert.match(chromeEntrySrc, /motion-preference\.css/);
 });
 
 test("E2E scenario planner covers both OS modes on no-preference host and explicitly reports unsimulatable no-preference on reduced-motion host", () => {

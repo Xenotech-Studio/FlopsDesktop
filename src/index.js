@@ -501,8 +501,6 @@ function App() {
   const [motionMode, setMotionMode] = useState(() => readInitialMotionMode(coreApi));
   const [motionError, setMotionError] = useState("");
   const motionReqSeqRef = useRef(0);
-  const motionInFlightRef = useRef(0);
-  const motionBroadcastSeqRef = useRef(0);
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
@@ -3238,31 +3236,21 @@ function App() {
         if (res && typeof res.motionPreference === "string") {
           const next = normalizeMotionMode(res.motionPreference);
           setMotionMode(next);
-          installDesktopMotionRuntime(window, next);
+          installDesktopMotionRuntime(window, next)?.applyRemoteMode(next);
         }
       })
       .catch(() => {});
   }, [coreApi]);
 
+  // Single-source subscription: module boot registers the sole IPC onMotionPreferenceChanged
+  // listener into the runtime (which gates remote sync during local in-flight switches).
   useEffect(() => {
-    if (!coreApi || typeof coreApi.onMotionPreferenceChanged !== "function") return undefined;
-    return coreApi.onMotionPreferenceChanged((payload) => {
-      if (!payload || typeof payload.motionPreference !== "string") return;
-      const incomingSeq = Number(payload.seq);
-      if (Number.isFinite(incomingSeq) && incomingSeq > 0) {
-        if (incomingSeq < motionBroadcastSeqRef.current) return;
-        motionBroadcastSeqRef.current = incomingSeq;
-      }
-      if (motionInFlightRef.current > 0) return;
-      const next = normalizeMotionMode(payload.motionPreference);
-      setMotionMode(next);
-      installDesktopMotionRuntime(window, next);
+    const rt = installDesktopMotionRuntime(window, motionMode);
+    if (!rt || typeof rt.subscribe !== "function") return undefined;
+    return rt.subscribe(({ mode }) => {
+      setMotionMode(normalizeMotionMode(mode));
     });
-  }, [coreApi]);
-
-  useEffect(() => {
-    installDesktopMotionRuntime(window, motionMode);
-  }, [motionMode]);
+  }, []);
 
   useEffect(() => {
     const apply = (t) => {
@@ -3996,38 +3984,47 @@ function App() {
     const next = normalizeMotionMode(mode);
     const prev = normalizeMotionMode(motionMode);
     const reqSeq = ++motionReqSeqRef.current;
-    motionInFlightRef.current += 1;
+    const rt = installDesktopMotionRuntime(window, next);
+    const endLocal = rt ? rt.beginLocalUpdate(next) : () => {};
     setMotionError("");
     setMotionMode(next);
-    installDesktopMotionRuntime(window, next);
     if (!coreApi || typeof coreApi.setMotionPreference !== "function") {
-      motionInFlightRef.current = Math.max(0, motionInFlightRef.current - 1);
+      endLocal();
       return;
     }
     try {
       const res = await coreApi.setMotionPreference({ motionPreference: next });
-      if (reqSeq !== motionReqSeqRef.current) return;
-      if (res && res.stale) return;
+      if (reqSeq !== motionReqSeqRef.current) {
+        endLocal();
+        return;
+      }
+      if (res && res.stale) {
+        endLocal();
+        return;
+      }
       if (res && res.ok === false) {
         const fallback = normalizeMotionMode(res.motionPreference || prev);
         setMotionMode(fallback);
-        installDesktopMotionRuntime(window, fallback);
+        endLocal(fallback);
         setMotionError(res.error || "保存动画偏好设置失败");
         return;
       }
       if (res && typeof res.motionPreference === "string") {
         const confirmed = normalizeMotionMode(res.motionPreference);
         setMotionMode(confirmed);
-        installDesktopMotionRuntime(window, confirmed);
+        endLocal(confirmed);
+        return;
       }
+      endLocal();
     } catch (err) {
-      if (reqSeq !== motionReqSeqRef.current) return;
+      if (reqSeq !== motionReqSeqRef.current) {
+        endLocal();
+        return;
+      }
       const fallback = readInitialMotionMode(coreApi);
       setMotionMode(fallback);
-      installDesktopMotionRuntime(window, fallback);
+      endLocal(fallback);
       setMotionError(err && err.message ? err.message : "保存动画偏好设置失败");
-    } finally {
-      motionInFlightRef.current = Math.max(0, motionInFlightRef.current - 1);
     }
   }
 
@@ -5248,15 +5245,9 @@ const bootMotionRuntime =
     ? installDesktopMotionRuntime(window, readInitialMotionMode(initialMotionApi))
     : null;
 if (initialMotionApi && typeof initialMotionApi.onMotionPreferenceChanged === "function") {
-  let lastBootSeq = 0;
   initialMotionApi.onMotionPreferenceChanged((payload) => {
     if (!payload || typeof payload.motionPreference !== "string") return;
-    const seq = Number(payload.seq);
-    if (Number.isFinite(seq) && seq > 0) {
-      if (seq < lastBootSeq) return;
-      lastBootSeq = seq;
-    }
-    bootMotionRuntime?.applyMode(payload.motionPreference);
+    bootMotionRuntime?.applyRemoteMode(payload.motionPreference, { seq: payload.seq });
   });
 }
 

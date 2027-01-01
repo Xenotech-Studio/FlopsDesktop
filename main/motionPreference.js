@@ -78,32 +78,40 @@ function hasLoadedUrl(wc) {
  *   安装幂等的顶层 `data-motion-mode` / `data-motion` 与仅限 `prefers-reduced-motion` 的 `matchMedia` 封装，
  *   不干扰任何其他媒体查询，也不会波及跨源 iframe。
  */
-function buildDocumentMotionSyncScript(mode) {
+function buildDocumentMotionSyncScript(mode, seq = 0) {
   const safeMode = normalizeMotionMode(mode);
+  const safeSeq = Number.isFinite(Number(seq)) && Number(seq) > 0 ? Math.floor(Number(seq)) : 0;
   return `(() => {
     const mode = ${JSON.stringify(safeMode)};
+    const seq = ${JSON.stringify(safeSeq)};
     if (typeof window.__flopsApplyMotionPreference === "function") {
-      return window.__flopsApplyMotionPreference(mode);
+      return window.__flopsApplyMotionPreference(mode, { seq });
     }
     const root = document.documentElement;
     if (!root) return { ok: false, reason: "no-document-element" };
-    const PRM_RE = /^\\(\\s*prefers-reduced-motion\\s*:\\s*(reduce|no-preference)\\s*\\)$/i;
+    const PRM_RE = /^(?:(not|only)\\s+)?(?:(all|screen|print)\\s+and\\s+)?\\(\\s*prefers-reduced-motion(?:\\s*:\\s*(reduce|no-preference))?\\s*\\)$/i;
     if (!window.__flopsBridgeMotionState) {
       const origMM = typeof window.matchMedia === "function" ? window.matchMedia.bind(window) : null;
       const nativeReduceMq = origMM ? origMM("(prefers-reduced-motion: reduce)") : null;
-      const listeners = new Set();
+      const activeNotifiers = new Set();
       const st = {
         mode: "all",
         reduced: false,
+        lastSeq: 0,
         origMM,
         nativeReduceMq,
-        listeners,
+        activeNotifiers,
         notify() {
-          for (const fn of [...listeners]) {
+          for (const fn of [...activeNotifiers]) {
             try { fn(st.reduced, st.mode); } catch (_e) {}
           }
         },
-        apply(nextMode) {
+        apply(nextMode, meta) {
+          const s = Number(meta && meta.seq);
+          if (Number.isFinite(s) && s > 0) {
+            if (s < st.lastSeq) return { ok: true, ignored: "stale-seq", mode: st.mode, effectiveMotion: root.dataset.motion };
+            st.lastSeq = s;
+          }
           const m = nextMode === "all" || nextMode === "system" || nextMode === "reduce" ? nextMode : "all";
           const prevReduced = st.reduced;
           st.mode = m;
@@ -134,34 +142,109 @@ function buildDocumentMotionSyncScript(mode) {
         window.matchMedia = function flopsBridgeMatchMedia(query) {
           const match = typeof query === "string" ? query.trim().match(PRM_RE) : null;
           if (!match) return origMM(query);
-          const wantReduce = match[1].toLowerCase() === "reduce";
-          const ownListeners = new Set();
-          const mql = {
-            media: query,
-            get matches() { return wantReduce ? st.reduced : !st.reduced; },
-            onchange: null,
-            addEventListener(type, fn) { if (type === "change" && typeof fn === "function") ownListeners.add(fn); },
-            removeEventListener(type, fn) { if (type === "change") ownListeners.delete(fn); },
-            addListener(fn) { if (typeof fn === "function") ownListeners.add(fn); },
-            removeListener(fn) { ownListeners.delete(fn); },
-            dispatchEvent(ev) {
-              for (const fn of [...ownListeners]) { try { fn.call(mql, ev); } catch (_e) {} }
-              if (typeof mql.onchange === "function") { try { mql.onchange.call(mql, ev); } catch (_e) {} }
-              return true;
-            },
+          const negated = Boolean(match[1] && match[1].toLowerCase() === "not");
+          const mediaType = match[2] ? match[2].toLowerCase() : "";
+          const baseWantReduce = !match[3] || match[3].toLowerCase() !== "no-preference";
+          const typeMql = mediaType ? origMM(mediaType) : null;
+          const computeMatches = () => {
+            const fm = baseWantReduce ? st.reduced : !st.reduced;
+            const tm = typeMql ? Boolean(typeMql.matches) : true;
+            const c = tm && fm;
+            return negated ? !c : c;
           };
-          listeners.add(() => {
-            const ev = { type: "change", media: query, matches: mql.matches };
-            mql.dispatchEvent(ev);
+          const records = [];
+          let onchangeFn = null;
+          let lastMatches = computeMatches();
+          const proto = window.MediaQueryList && window.MediaQueryList.prototype ? window.MediaQueryList.prototype : Object.prototype;
+          const mql = Object.create(proto);
+          const syncActive = () => {
+            if (records.length > 0 || typeof onchangeFn === "function") {
+              lastMatches = computeMatches();
+              activeNotifiers.add(onNotify);
+            } else {
+              activeNotifiers.delete(onNotify);
+            }
+          };
+          const removeAt = (idx) => {
+            if (idx < 0 || idx >= records.length) return;
+            const [rec] = records.splice(idx, 1);
+            if (rec && rec.signal && rec.onAbort) {
+              try { rec.signal.removeEventListener("abort", rec.onAbort); } catch (_e) {}
+            }
+            syncActive();
+          };
+          const makeEv = (matches) => {
+            if (typeof window.MediaQueryListEvent === "function") {
+              try { return new window.MediaQueryListEvent("change", { media: String(query), matches }); } catch (_e) {}
+            }
+            return { type: "change", media: String(query), matches };
+          };
+          const dispatch = (ev) => {
+            for (const rec of records.slice()) {
+              const idx = records.indexOf(rec);
+              if (idx === -1) continue;
+              if (rec.once) removeAt(idx);
+              try {
+                if (typeof rec.listener === "function") rec.listener.call(mql, ev);
+                else if (rec.listener && typeof rec.listener.handleEvent === "function") rec.listener.handleEvent(ev);
+              } catch (_e) {}
+            }
+            if (typeof onchangeFn === "function") { try { onchangeFn.call(mql, ev); } catch (_e) {} }
+            return true;
+          };
+          const onNotify = () => {
+            const cur = computeMatches();
+            if (cur === lastMatches) return;
+            lastMatches = cur;
+            dispatch(makeEv(cur));
+          };
+          Object.defineProperties(mql, {
+            media: { enumerable: true, configurable: true, get() { return String(query); } },
+            matches: { enumerable: true, configurable: true, get() { return computeMatches(); } },
+            onchange: {
+              enumerable: true, configurable: true,
+              get() { return onchangeFn; },
+              set(fn) { onchangeFn = typeof fn === "function" ? fn : null; syncActive(); },
+            },
+            addEventListener: {
+              configurable: true,
+              value(type, listener, opts) {
+                if (type !== "change") return;
+                if (typeof listener !== "function" && !(listener && typeof listener.handleEvent === "function")) return;
+                const capture = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+                const once = Boolean(opts && typeof opts === "object" && opts.once);
+                const signal = opts && typeof opts === "object" ? opts.signal : null;
+                if (signal && signal.aborted) return;
+                if (records.some((r) => r.listener === listener && r.capture === capture)) return;
+                const rec = { listener, capture, once, signal, onAbort: null };
+                if (signal && typeof signal.addEventListener === "function") {
+                  rec.onAbort = () => removeAt(records.indexOf(rec));
+                  signal.addEventListener("abort", rec.onAbort, { once: true });
+                }
+                records.push(rec);
+                syncActive();
+              },
+            },
+            removeEventListener: {
+              configurable: true,
+              value(type, listener, opts) {
+                if (type !== "change") return;
+                const capture = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+                removeAt(records.findIndex((r) => r.listener === listener && r.capture === capture));
+              },
+            },
+            addListener: { configurable: true, value(fn) { mql.addEventListener("change", fn, false); } },
+            removeListener: { configurable: true, value(fn) { mql.removeEventListener("change", fn, false); } },
+            dispatchEvent: { configurable: true, value(ev) { return dispatch(ev || makeEv(computeMatches())); } },
           });
           return mql;
         };
       }
       window.__flopsBridgeMotionState = st;
-      window.__flopsApplyMotionPreference = (m) => st.apply(m);
+      window.__flopsApplyMotionPreference = (m, meta) => st.apply(m, meta);
       window.__flopsResetMotionPreference = () => st.reset();
     }
-    return window.__flopsApplyMotionPreference(mode);
+    return window.__flopsApplyMotionPreference(mode, { seq });
   })()`;
 }
 
@@ -250,7 +333,7 @@ function createMotionPreferenceController({
         if (entry.disposed || entry.gen !== gen || !isWebContentsAlive(wc)) {
           return { ok: true, stale: true };
         }
-        return wc.executeJavaScript(buildDocumentMotionSyncScript(modeSnapshot), false);
+        return wc.executeJavaScript(buildDocumentMotionSyncScript(modeSnapshot, seqSnapshot), false);
       })
       .then(
         (res) => {

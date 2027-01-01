@@ -368,13 +368,25 @@ html[data-theme="dark"] :is(
 @media (prefers-reduced-motion: reduce) {
   html:not([data-motion="full"]) [data-global-tab-nav-settle="true"],
   html:not([data-motion="full"]) .conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"],
-  html[data-theme="dark"]:not([data-motion="full"]) [data-global-tab-nav-settle="true"] {
+  html[data-theme="dark"]:not([data-motion="full"]) [data-global-tab-nav-settle="true"],
+  html[data-theme="dark"]:not([data-motion="full"]) :is(
+    .conversation-bar .conversation-tab.is-active,
+    .app-top-bar__center .main-mode-bar .tabs > .tab-button.is-active,
+    .app-top-bar__center .tabs--project .project-nav-tabs .tab-button.is-active,
+    .sidebar-mode-switcher .sidebar-mode-switcher__seg--active
+  )[data-global-tab-nav-settle="true"] {
     animation: none;
   }
 }
 html[data-motion="reduce"] [data-global-tab-nav-settle="true"],
 html[data-motion="reduce"] .conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"],
-html[data-theme="dark"][data-motion="reduce"] [data-global-tab-nav-settle="true"] {
+html[data-theme="dark"][data-motion="reduce"] [data-global-tab-nav-settle="true"],
+html[data-theme="dark"][data-motion="reduce"] :is(
+  .conversation-bar .conversation-tab.is-active,
+  .app-top-bar__center .main-mode-bar .tabs > .tab-button.is-active,
+  .app-top-bar__center .tabs--project .project-nav-tabs .tab-button.is-active,
+  .sidebar-mode-switcher .sidebar-mode-switcher__seg--active
+)[data-global-tab-nav-settle="true"] {
   animation: none;
 }
 

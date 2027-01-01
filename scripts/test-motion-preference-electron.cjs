@@ -124,13 +124,17 @@ import ${JSON.stringify(path.join(ROOT, "src/components/ChatSkeleton.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/DesktopUpdateCapsuleIndicator.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/ReplyRecommendations.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/shortcut-focus-cue.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/unified-nav-focus.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/ConfirmDialog.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/conversation-sidebar.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/ThinkingBlock.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/ComposerExecutorPill.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/userAuth/EditProfileModal.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/flops-chat-ui/chat-ui.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/flops-chat-ui/widgets/TopBarWidgets.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/flowdoc-editor-core/Editor/components/editorSkeleton.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/flowdoc-editor-core/PaperEditor.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/flowdoc-editor-core/VideoPreviewSourceHint.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/motion-preference.css"))};
 import {
   installDesktopMotionRuntime,
@@ -164,12 +168,26 @@ window.requestAnimationFrame = function (cb) {
 
 // Install motion runtime synchronously BEFORE initial React render
 const initialModeAtBoot = readInitialMotionMode(window.testApi);
-installDesktopMotionRuntime(window, initialModeAtBoot);
+const bootRuntime = installDesktopMotionRuntime(window, initialModeAtBoot);
+window.testApi.onMotionPreferenceChanged((payload) => {
+  if (payload && typeof payload.motionPreference === "string") {
+    bootRuntime?.applyRemoteMode(payload.motionPreference, { seq: payload.seq });
+  }
+});
 window.__firstFrameSnapshot = {
   initialModeAtBoot,
   motionModeAttr: document.documentElement.dataset.motionMode,
   motionAttr: document.documentElement.dataset.motion,
 };
+
+// Track every data-motion DOM mutation to detect any transient flicker during rapid switching
+window.__motionAttrMutations = [];
+new MutationObserver(() => {
+  window.__motionAttrMutations.push({
+    mode: document.documentElement.dataset.motionMode,
+    motion: document.documentElement.dataset.motion,
+  });
+}).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion", "data-motion-mode"] });
 
 const EMPTY_RUNTIME_SNAPSHOT = {};
 const RUNTIME_INFO_STORE = {
@@ -191,7 +209,6 @@ function Harness() {
   const [motionMode, setMotionMode] = useState(() => readInitialMotionMode(window.testApi));
   const [motionError, setMotionError] = useState("");
   const reqSeqRef = useRef(0);
-  const inFlightRef = useRef(0);
 
   if (!window.__firstReactRenderMotionMode) {
     window.__firstReactRenderMotionMode = motionMode;
@@ -204,12 +221,10 @@ function Harness() {
   }, []);
 
   useEffect(() => {
-    return window.testApi.onMotionPreferenceChanged((payload) => {
-      if (!payload || typeof payload.motionPreference !== "string") return;
-      if (inFlightRef.current > 0) return;
-      const next = normalizeMotionMode(payload.motionPreference);
-      setMotionMode(next);
-      installDesktopMotionRuntime(window, next);
+    const rt = installDesktopMotionRuntime(window, motionMode);
+    if (!rt) return undefined;
+    return rt.subscribe(({ mode }) => {
+      setMotionMode(normalizeMotionMode(mode));
     });
   }, []);
 
@@ -229,10 +244,6 @@ function Harness() {
     return undefined;
   }, [appearanceMode]);
 
-  useEffect(() => {
-    installDesktopMotionRuntime(window, motionMode);
-  }, [motionMode]);
-
   const onAppearanceModeChange = async (mode) => {
     setAppearanceMode(mode);
     const res = await window.testApi.setAppearance({ appearance: mode });
@@ -243,34 +254,34 @@ function Harness() {
     const next = normalizeMotionMode(mode);
     const prev = normalizeMotionMode(motionMode);
     const seq = ++reqSeqRef.current;
-    inFlightRef.current += 1;
+    const rt = installDesktopMotionRuntime(window, next);
+    const endLocal = rt ? rt.beginLocalUpdate(next) : () => {};
     setMotionError("");
     setMotionMode(next);
-    installDesktopMotionRuntime(window, next);
     try {
       const res = await window.testApi.setMotionPreference({ motionPreference: next });
-      if (seq !== reqSeqRef.current) return;
-      if (res && res.stale) return;
+      if (seq !== reqSeqRef.current) { endLocal(); return; }
+      if (res && res.stale) { endLocal(); return; }
       if (res && res.ok === false) {
         const fallback = normalizeMotionMode(res.motionPreference || prev);
         setMotionMode(fallback);
-        installDesktopMotionRuntime(window, fallback);
+        endLocal(fallback);
         setMotionError(res.error || "保存动画偏好设置失败");
         return;
       }
       if (res && typeof res.motionPreference === "string") {
         const confirmed = normalizeMotionMode(res.motionPreference);
         setMotionMode(confirmed);
-        installDesktopMotionRuntime(window, confirmed);
+        endLocal(confirmed);
+        return;
       }
+      endLocal();
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current) { endLocal(); return; }
       const fallback = readInitialMotionMode(window.testApi);
       setMotionMode(fallback);
-      installDesktopMotionRuntime(window, fallback);
+      endLocal(fallback);
       setMotionError(err?.message || "保存动画偏好设置失败");
-    } finally {
-      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
     }
   };
 
@@ -326,6 +337,15 @@ function Harness() {
           <span className="thinking-block-label" id="probe-thinking-label">Thinking</span>
         </div>
         <span className="composer-executor-pill-running-dot" id="probe-executor-dot" />
+        {/* P1-2 regression probes: EditProfileModal spinner, VideoPreviewSourceHint spinner, TopBarWidgets transitions, dark active focus settle */}
+        <span className="user-system-edit-profile-avatar-spinner" id="probe-avatar-spinner" />
+        <span className="attachment-preview-video-placeholder-spinner" id="probe-video-spinner" />
+        <div className="topbar-perf-pill" id="probe-topbar-pill">
+          <div className="topbar-perf-ring"><svg className="topbar-perf-ring__svg"><circle className="topbar-perf-ring__progress" id="probe-topbar-progress" /></svg></div>
+        </div>
+        <div className="conversation-bar">
+          <div className="conversation-tab is-active" data-global-tab-nav-settle="true" id="probe-dark-nav-settle">ActiveTab</div>
+        </div>
 
         {/* animationend-safe rules */}
         <div className="cobrowser-bar">
@@ -927,6 +947,11 @@ contextBridge.exposeInMainWorld("testApi", {
         sidebarSpinnerAnim: animName("#probe-sidebar-spinner"),
         thinkingDotAnim: thinkingDotStyle.animationName,
         executorDotAnim: animName("#probe-executor-dot"),
+        avatarSpinnerAnim: animName("#probe-avatar-spinner"),
+        videoSpinnerAnim: animName("#probe-video-spinner"),
+        topbarPillTransition: getComputedStyle(document.querySelector("#probe-topbar-pill")).transitionProperty,
+        topbarProgressTransition: getComputedStyle(document.querySelector("#probe-topbar-progress")).transitionProperty,
+        darkNavSettleAnim: animName("#probe-dark-nav-settle"),
         tabOpeningDuration: tabOpeningStyle.animationDuration,
         focusCueAnim: animName("#probe-focus-cue"),
         floatBallReducedAttr: document.querySelector("#probe-floatball-wrap .float-orb-stack")?.dataset?.reducedMotion,
@@ -1040,6 +1065,12 @@ contextBridge.exposeInMainWorld("testApi", {
       assert.equal(snap.main.sidebarSpinnerAnim, "none");
       assert.equal(snap.main.thinkingDotAnim, "none");
       assert.equal(snap.main.executorDotAnim, "none");
+      // P1-2 verified fixes
+      assert.equal(snap.main.avatarSpinnerAnim, "none", "EditProfileModal avatar spinner must stop under reduce");
+      assert.equal(snap.main.videoSpinnerAnim, "none", "VideoPreviewSourceHint spinner must stop under reduce");
+      assert.equal(snap.main.topbarPillTransition, "none");
+      assert.equal(snap.main.topbarProgressTransition, "none");
+      assert.equal(snap.main.darkNavSettleAnim, "none", "dark active nav focus settle must stop under reduce");
       // animationend-safe rules preserved!
       assert.equal(snap.main.tabOpeningDuration, "0.001s", "browser-tab--opening must keep 1ms for animationend");
       assert.equal(
@@ -1069,6 +1100,15 @@ contextBridge.exposeInMainWorld("testApi", {
       assert.equal(snap.main.sidebarSpinnerAnim, "conv-sidebar-status-spin");
       assert.equal(snap.main.thinkingDotAnim, "thinking-block-pulse");
       assert.equal(snap.main.executorDotAnim, "composer-executor-pulse");
+      // P1-2 verified fixes under full motion (including OS=reduce + desktop=all!)
+      assert.equal(snap.main.avatarSpinnerAnim, "user-system-edit-profile-spin");
+      assert.equal(snap.main.videoSpinnerAnim, "vpsh-spin");
+      assert.notEqual(snap.main.topbarPillTransition, "none", "TopBarWidgets pill transition must restore under OS=reduce + all");
+      assert.notEqual(snap.main.topbarProgressTransition, "none", "TopBarWidgets progress transition must restore under OS=reduce + all");
+      assert.equal(
+        snap.main.darkNavSettleAnim,
+        snap.main.themeAttr === "dark" ? "navFocusRingSettleActiveDark" : "navFocusRingSettleActiveDarkLight",
+      );
       assert.equal(snap.aux.reactTabTransition, "transform");
       assert.equal(snap.aux.bridgeTabTransition, "transform");
       assert.equal(snap.cursor.frameAnim, "frame-operating-pulse");
@@ -1095,6 +1135,30 @@ contextBridge.exposeInMainWorld("testApi", {
   // State 1: Initial default "all"
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
 
+  // P1-1 Real Chromium matchMedia verification: zero unbounded leak + instanceof MediaQueryList + {once,signal,handleEvent} + PRM grammar
+  const mmProof = await mainWin.webContents.executeJavaScript(`(() => {
+    const beforeReads = window.__flopsMotion.getActiveMatchMediaListenerCount();
+    for (let i = 0; i < 1000; i += 1) {
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    }
+    const afterReads = window.__flopsMotion.getActiveMatchMediaListenerCount();
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const isInstance = mq instanceof MediaQueryList;
+    const boolInitial = window.matchMedia("(prefers-reduced-motion)").matches;
+    const screenInitial = window.matchMedia("screen and (prefers-reduced-motion: reduce)").matches;
+
+    window.__mmVerify = { once: 0, sig: 0, obj: 0, ac: new AbortController(), mq };
+    mq.addEventListener("change", () => { window.__mmVerify.once += 1; }, { once: true });
+    mq.addEventListener("change", () => { window.__mmVerify.sig += 1; }, { signal: window.__mmVerify.ac.signal });
+    mq.addEventListener("change", { handleEvent() { window.__mmVerify.obj += 1; } });
+    window.__mmVerify.ac.abort();
+    return { beforeReads, afterReads, isInstance, boolInitial, screenInitial };
+  })()`);
+  assert.equal(mmProof.afterReads, mmProof.beforeReads, "1000 matchMedia reads must not leak any listeners");
+  assert.equal(mmProof.isInstance, true, "managed MQL must preserve instanceof MediaQueryList");
+  assert.equal(mmProof.boolInitial, false);
+  assert.equal(mmProof.screenInitial, false);
+
   // Verify FloatBallOrbVisual 60fps RAF loop ticks actively under "all"
   await waitForRafAdvance(2, 1500);
 
@@ -1116,6 +1180,20 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(rafAfterReduce.s, rafBeforeReduce.s, "FloatBallOrbVisual must not schedule new RAF frames under 'reduce'");
   assert.equal(rafAfterReduce.e, rafBeforeReduce.e, "FloatBallOrbVisual must not execute RAF frames under 'reduce'");
 
+  // Verify P1-1 real Chromium { once, signal, handleEvent } & extended PRM grammar after reduce
+  const mmAfterReduce = await mainWin.webContents.executeJavaScript(`({
+    once: window.__mmVerify.once,
+    sig: window.__mmVerify.sig,
+    obj: window.__mmVerify.obj,
+    boolMatches: window.matchMedia("(prefers-reduced-motion)").matches,
+    screenMatches: window.matchMedia("screen and (prefers-reduced-motion: reduce)").matches,
+  })`);
+  assert.equal(mmAfterReduce.once, 1, "{ once: true } must fire once");
+  assert.equal(mmAfterReduce.sig, 0, "aborted { signal } must fire 0 times");
+  assert.ok(mmAfterReduce.obj >= 1, "{ handleEvent } listener must fire");
+  assert.equal(mmAfterReduce.boolMatches, true, "(prefers-reduced-motion) must match under reduce");
+  assert.equal(mmAfterReduce.screenMatches, true, "screen and (prefers-reduced-motion: reduce) must match under reduce");
+
   // Finding #2 Proof: External debugger attach + Emulation.setEmulatedMedia (print + dark) + detach
   // MUST work with ZERO error and ZERO mutual clobbering across motion switches!
   mainWin.webContents.debugger.attach("1.3");
@@ -1134,8 +1212,13 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(extCheck1.motionAttr, "full");
   mainWin.webContents.debugger.detach();
   await wait(60);
-  // After external debugger detach, desktop motion preference MUST remain intact and FloatBall RAF MUST resume!
+  // After external debugger detach, desktop motion preference MUST remain intact, FloatBall RAF MUST resume,
+  // and { once: true } listener must STILL have fired only once across multiple transitions!
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
+  const mmAfterResume = await mainWin.webContents.executeJavaScript("({ once: window.__mmVerify.once, sig: window.__mmVerify.sig, obj: window.__mmVerify.obj })");
+  assert.equal(mmAfterResume.once, 1, "{ once: true } must remain 1 across multiple mode toggles");
+  assert.equal(mmAfterResume.sig, 0, "aborted { signal } must remain 0 across multiple mode toggles");
+  assert.ok(mmAfterResume.obj >= 2, "{ handleEvent } must fire on both reduce and all transitions");
   await waitForRafAdvance(2, 1500);
 
   // Light/Dark nativeTheme coexistence
@@ -1191,15 +1274,43 @@ contextBridge.exposeInMainWorld("testApi", {
       fs.writeFileSync(settingsFile, savedSettingsRaw, "utf8");
     }
   }
-  // Verify writes succeed again cleanly after clearing fault injection
+  // Verify writes succeed again cleanly after clearing fault injection, and no leftover temp files remain
   await clickMotionLabel("保留所有动画");
   assert.equal(settings.readWindowCloseSetting().motionPreference, "all");
+  const leftoverTmps = fs.readdirSync(userDataDir).filter((f) => f.includes(".tmp."));
+  assert.deepEqual(leftoverTmps, [], "Atomic settings write must leave no temp files behind");
 
-  // Finding #5.2 Rapid-Switch Race: slow first request ("reduce") + immediate second request ("all")
-  // MUST converge to "all" (never overwritten back to "reduce" by stale first IPC!)
+  // P2-1 Corrupt settings.json guard: MUST refuse overwrite and preserve original corrupt bytes intact!
+  const cleanBeforeCorrupt = fs.readFileSync(settingsFile, "utf8");
+  const corruptPayload = "{ \"appearance\": \"dark\", corrupt";
+  fs.writeFileSync(settingsFile, corruptPayload, "utf8");
+  try {
+    await clickMotionLabel("减少动画");
+    const snapCorrupt = await readProbeState();
+    assert.ok(snapCorrupt.main.motionErrorText.length > 0, "Corrupt settings.json must display inline error alert");
+    assert.equal(
+      fs.readFileSync(settingsFile, "utf8"),
+      corruptPayload,
+      "Corrupt settings.json must NEVER be silently wiped or overwritten",
+    );
+  } finally {
+    fs.writeFileSync(settingsFile, cleanBeforeCorrupt, "utf8");
+  }
+
+  // Finding #5.2 + P2-2 Rapid-Switch Race & ZERO transient flicker:
+  // Slow first request ("reduce") + immediate second request ("all") MUST converge to "all"
+  // AND must NEVER transiently flicker data-motion back to "reduce" after clicking "all"!
   artificialFirstDelayMs = 220;
   await clickMotionLabel("减少动画", 20);
+  await mainWin.webContents.executeJavaScript("window.__motionAttrMutations = [];");
   await clickMotionLabel("保留所有动画", 360);
+  const mutationsAfterAll = await mainWin.webContents.executeJavaScript("window.__motionAttrMutations.slice()");
+  const flickeredBackToReduce = mutationsAfterAll.some((m, idx) => idx > 0 && m.motion === "reduce");
+  assert.equal(
+    flickeredBackToReduce,
+    false,
+    `Rapid switch reduce->all must not transiently flicker back to reduce: ${JSON.stringify(mutationsAfterAll)}`,
+  );
   const snapAfterRace = await readProbeState();
   assert.equal(snapAfterRace.main.motionModeAttr, "all", "Rapid switch reduce->all must converge to 'all'");
   assert.equal(snapAfterRace.main.motionAttr, "full");

@@ -776,20 +776,92 @@ function readWindowCloseSetting() {
   }
 }
 
+function readRawSettingsObjectStrict(filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return {};
+    throw err;
+  }
+  if (!stat.isFile()) {
+    const err = new Error(`settings path is not a regular file: ${filePath}`);
+    err.code = "EISDIR";
+    throw err;
+  }
+  // Enforce write-permission check explicitly before atomic temp-file rename (POSIX rename only
+  // checks parent directory permissions and would otherwise overwrite a 0o444 read-only file).
+  fs.accessSync(filePath, fs.constants.W_OK);
+  const raw = fs.readFileSync(filePath, "utf8");
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const parseErr = new Error(`settings.json JSON 已损坏，拒绝覆盖写入：${err.message}`);
+    parseErr.code = "ECORRUPT";
+    throw parseErr;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const shapeErr = new Error("settings.json 根节点不是对象，拒绝覆盖写入");
+    shapeErr.code = "ECORRUPT";
+    throw shapeErr;
+  }
+  return parsed;
+}
+
 function writeWindowCloseSettingStrict(value) {
   const p = getSettingsPath();
-  const data = { ...readWindowCloseSetting(), ...value };
-  data.motionPreference = normalizeMotionMode(data.motionPreference);
-  data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
-  data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
+  const dir = path.dirname(p);
+  const existingRaw = readRawSettingsObjectStrict(p);
+  const data = { ...existingRaw, ...(value && typeof value === "object" ? value : {}) };
+  if (Object.prototype.hasOwnProperty.call(data, "motionPreference")) {
+    data.motionPreference = normalizeMotionMode(data.motionPreference);
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "cobrowserWebApiGrants")) {
+    data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "cobrowserMemorySaverTrustedOrigins")) {
+    data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
+  }
+  const serialized = JSON.stringify(data, null, 2);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(p)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`,
+  );
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, "wx", 0o600);
+    fs.writeFileSync(fd, serialized, "utf8");
+    try {
+      fs.fsyncSync(fd);
+    } catch (_e) {
+      // Some virtual filesystems do not support fsync; atomic rename still protects against partial writes.
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, p);
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (_e) {}
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (_e) {}
+    throw err;
+  }
   return data;
 }
 
 function writeWindowCloseSetting(value) {
   try {
-    writeWindowCloseSettingStrict(value);
+    const p = getSettingsPath();
+    const data = { ...readWindowCloseSetting(), ...value };
+    data.motionPreference = normalizeMotionMode(data.motionPreference);
+    data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
+    data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
   } catch (_error) {
     // ignore
   }

@@ -47,7 +47,7 @@ installDownloadInterceptor();
 const auxMotionRuntime = installDesktopMotionRuntime(window, readInitialMotionMode(window.flopsAuxWindow));
 window.flopsAuxWindow?.onMotionPreferenceChanged?.((payload) => {
   if (payload && typeof payload.motionPreference === "string") {
-    auxMotionRuntime?.applyMode(payload.motionPreference);
+    auxMotionRuntime?.applyRemoteMode(payload.motionPreference, { seq: payload.seq });
   }
 });
 

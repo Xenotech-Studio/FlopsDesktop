@@ -53,6 +53,56 @@
   html[data-motion="full"] .topbar-perf-bar.is-loading .topbar-perf-bar__track {
     animation: topbar-perf-skeleton-pulse 1.5s ease-in-out infinite;
   }
+
+  /* Restore all 14 TopBarWidgets transitions suppressed by submodule PRM block when OS=reduce + desktop=all */
+  html[data-motion="full"] .topbar-perf-pill {
+    transition:
+      background-color 0.22s cubic-bezier(0.22, 0.9, 0.32, 1),
+      padding 0.24s cubic-bezier(0.22, 0.9, 0.32, 1),
+      min-width 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-pill__name-zone {
+    transition: padding 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-ring {
+    transition: width 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-ring__svg {
+    transition:
+      width 0.24s cubic-bezier(0.22, 0.9, 0.32, 1),
+      height 0.24s cubic-bezier(0.22, 0.9, 0.32, 1),
+      opacity 0.2s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-ring__track,
+  html[data-motion="full"] .topbar-perf-ring__text-group,
+  html[data-motion="full"] .topbar-perf-bar__track-bg,
+  html[data-motion="full"] .topbar-perf-bar__fill {
+    transition: opacity 0.2s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-ring__progress {
+    transition:
+      stroke-dasharray 0.24s ease,
+      opacity 0.2s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-ring__icon-wrap {
+    transition: transform 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-bar {
+    transition: width 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-bar__inner {
+    transition: gap 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-bar__track {
+    transition:
+      width 0.24s cubic-bezier(0.22, 0.9, 0.32, 1),
+      height 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
+  html[data-motion="full"] .topbar-perf-bar__tag {
+    transition:
+      transform 0.22s cubic-bezier(0.22, 0.9, 0.32, 1),
+      opacity 0.16s cubic-bezier(0.22, 0.9, 0.32, 1);
+  }
 }
 
 /* ============================================================================
@@ -156,7 +206,7 @@ html[data-motion="reduce"] .new-conv-menu-spin,
 html[data-motion="reduce"] .project-chat-dock__tab-spinner,
 html[data-motion="reduce"] .projects-tab-icon-btn .is-spinning,
 html[data-motion="reduce"] .skills-hub-spin,
-html[data-motion="reduce"] .user-system-edit-profile-spin,
+html[data-motion="reduce"] .user-system-edit-profile-avatar-spinner,
 html[data-motion="reduce"] .cocoder-add-spin,
 html[data-motion="reduce"] .dl-spin,
 html[data-motion="reduce"] .branch-confirm-spinner,
@@ -165,7 +215,7 @@ html[data-motion="reduce"] .markdown-audio-btn__spinner,
 html[data-motion="reduce"] .rt-spin,
 html[data-motion="reduce"] .user-injection-recall-spinner,
 html[data-motion="reduce"] .paper-html-translate-spinner,
-html[data-motion="reduce"] .vpsh-spin,
+html[data-motion="reduce"] .attachment-preview-video-placeholder-spinner,
 html[data-motion="reduce"] .attachment-preview-spinner,
 html[data-motion="reduce"] .file-dl-ring--spin {
   animation: none;
