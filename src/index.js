@@ -164,6 +164,16 @@ import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { initComposerRendering } from "./lib/composerRendering.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 import { createRuntimeInfoStore } from "./lib/runtimeInfoStore.js";
+import GlobalErrorBanner from "./components/GlobalErrorBanner.jsx";
+import {
+  RETRYABLE_GLOBAL_ERROR_SOURCES,
+  clearGlobalErrorBySource,
+  createGlobalErrorEntry,
+  createIdempotentReadController,
+  dismissGlobalError,
+  getAuxPersistenceWarningKey,
+  isGlobalErrorRetryAvailable,
+} from "./lib/globalErrorBannerState.js";
 import { cobrowserProxyAuthPayload } from "./lib/cobrowserProxyAuthSync.mjs";
 import {
   applyInboxSnapshotToHold,
@@ -427,7 +437,38 @@ function App() {
   // not publish it as logout while the main process owns live CoBrowser tabs.
   const [sessionHydrated, setSessionHydrated] = useState(false);
   const [conversationId, setConversationId] = useState("");
-  const [error, setError] = useState("");
+  const [globalError, setGlobalError] = useState(null);
+  const globalErrorSeqRef = useRef(0);
+  const setError = useCallback((next) => {
+    if (!next) {
+      setGlobalError(null);
+      return;
+    }
+    const entry = createGlobalErrorEntry(next, ++globalErrorSeqRef.current);
+    setGlobalError(entry);
+  }, []);
+  const clearGlobalErrorSource = useCallback((source) => {
+    setGlobalError((prev) => clearGlobalErrorBySource(prev, source));
+  }, []);
+  const dismissGlobalErrorEntry = useCallback((targetId) => {
+    setGlobalError((prev) => dismissGlobalError(prev, targetId));
+  }, []);
+  const handlePanelError = useCallback((message) => {
+    if (!message) {
+      setGlobalError((prev) => clearGlobalErrorBySource(prev, "panel"));
+      return;
+    }
+    const entry = createGlobalErrorEntry(
+      { message, source: "panel" },
+      ++globalErrorSeqRef.current,
+    );
+    setGlobalError(entry);
+  }, []);
+  const [modelConfigReadController] = useState(createIdempotentReadController);
+  const [modelConfigRetrying, setModelConfigRetrying] = useState(false);
+  const [runtimeInfoReadController] = useState(createIdempotentReadController);
+  const [runtimeInfoBannerRetrying, setRuntimeInfoBannerRetrying] = useState(false);
+  const [dismissedAuxWarningKey, setDismissedAuxWarningKey] = useState("");
   const [loginDiagnostic, setLoginDiagnostic] = useState(null);
   const [loading, setLoading] = useState(false);
   const [runtimeInfoStore] = useState(createRuntimeInfoStore);
@@ -1226,58 +1267,89 @@ function App() {
     return () => cleanups.forEach(fn => fn());
   }, [activeTab, selectedProject, docsOpen, standaloneBrowserOpen]);
 
+  const sessionRefForModelConfig = useRef(session);
+  sessionRefForModelConfig.current = session;
+  const fallbackModelNameRef = useRef(fallbackModelName);
+  fallbackModelNameRef.current = fallbackModelName;
+
+  const applyModelConfigResponse = useCallback(
+    (targetSession, res) => {
+      setModelContextConfig({ session: targetSession, config: res });
+      setModelSpeedModesState({ session: targetSession, map: extractModelSpeedModes(res) });
+      const rawMap = res?.available_models;
+      const normalizedMap =
+        rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)
+          ? Object.fromEntries(
+              Object.entries(rawMap)
+                .filter(([label, modelId]) => typeof label === "string" && typeof modelId === "string")
+                .map(([label, modelId]) => [label.trim(), modelId.trim()])
+                .filter(([label, modelId]) => label && modelId && !modelId.split(":").pop().startsWith("xai/")),
+            )
+          : {};
+      const firstModel = Object.values(normalizedMap)[0] || fallbackModelNameRef.current;
+      setAvailableModels(normalizedMap);
+      setModelPriceReference(res?.model_price_reference && typeof res.model_price_reference === "object" ? res.model_price_reference : {});
+      setModelThinkingStrengths(
+        res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object" && !Array.isArray(res.model_thinking_strengths)
+          ? res.model_thinking_strengths
+          : {},
+      );
+      setModelCapabilities(
+        res?.model_capabilities && typeof res.model_capabilities === "object" && !Array.isArray(res.model_capabilities)
+          ? res.model_capabilities
+          : {},
+      );
+      setSelectedModel(
+        (typeof res?.selected_model === "string" && res.selected_model.trim()) ||
+          firstModel,
+      );
+      setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
+      clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG);
+    },
+    [clearGlobalErrorSource],
+  );
+
+  const loadModelConfig = useCallback(
+    (targetSession = sessionRefForModelConfig.current) => {
+      if (!targetSession || !coreApi || typeof coreApi.getModelConfig !== "function") {
+        return Promise.resolve({ status: "skipped" });
+      }
+      return modelConfigReadController.run({
+        scope: targetSession,
+        fetcher: () => coreApi.getModelConfig(),
+        onBusyChange: setModelConfigRetrying,
+        onSuccess: (res) => {
+          applyModelConfigResponse(targetSession, res);
+        },
+        onError: (e) => {
+          setError({
+            message: e?.message || String(e),
+            source: RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG,
+            retryActionId: RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG,
+          });
+        },
+      });
+    },
+    [coreApi, modelConfigReadController, applyModelConfigResponse, setError],
+  );
+
   useEffect(() => {
+    clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG);
     if (!session || !coreApi || typeof coreApi.getModelConfig !== "function") {
+      modelConfigReadController.invalidate(null);
       setAvailableModels({});
       setModelSpeedModesState(null);
       setSelectedModel("");
       setModelMenuOpen(false);
-      return;
+      return undefined;
     }
 
-    let active = true;
-    coreApi
-      .getModelConfig()
-      .then((res) => {
-        if (!active) return;
-        setModelContextConfig({ session, config: res });
-        setModelSpeedModesState({ session, map: extractModelSpeedModes(res) });
-        const rawMap = res?.available_models;
-        const normalizedMap =
-          rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)
-            ? Object.fromEntries(
-                Object.entries(rawMap)
-                  .filter(([label, modelId]) => typeof label === "string" && typeof modelId === "string")
-                  .map(([label, modelId]) => [label.trim(), modelId.trim()])
-                  .filter(([label, modelId]) => label && modelId && !modelId.split(":").pop().startsWith("xai/")),
-              )
-            : {};
-        const firstModel = Object.values(normalizedMap)[0] || fallbackModelName;
-        setAvailableModels(normalizedMap);
-        setModelPriceReference(res?.model_price_reference && typeof res.model_price_reference === "object" ? res.model_price_reference : {});
-        setModelThinkingStrengths(
-          res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object" && !Array.isArray(res.model_thinking_strengths)
-            ? res.model_thinking_strengths
-            : {},
-        );
-        setModelCapabilities(
-          res?.model_capabilities && typeof res.model_capabilities === "object" && !Array.isArray(res.model_capabilities)
-            ? res.model_capabilities
-            : {},
-        );
-        setSelectedModel(
-          (typeof res?.selected_model === "string" && res.selected_model.trim()) ||
-            firstModel,
-        );
-        setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
-      })
-      .catch((e) => {
-        if (active) setError(e.message || String(e));
-      });
+    modelConfigReadController.invalidate(session);
+    void loadModelConfig(session);
     return () => {
-      active = false;
+      modelConfigReadController.invalidate(null);
     };
-  }, [session, coreApi, fallbackModelName]);
+  }, [session, coreApi, modelConfigReadController, loadModelConfig, clearGlobalErrorSource]);
 
   /** 从主进程 settings.json 加载「是否在模型下拉框显示价格」 */
   useEffect(() => {
@@ -1424,9 +1496,12 @@ function App() {
     setAllowlistSaveError("");
     setDefaultModelLoading(true);
     setDefaultModelError("");
+    let active = true;
     coreApi
       .getModelConfig()
       .then((res) => {
+        if (!active) return;
+        clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG);
         refreshModelSwitcherFromAllowlistResponse(res);
         const allModels = res?.all_models && typeof res.all_models === "object" ? res.all_models : {};
         const ids = Array.isArray(res?.allowlist_ids) ? res.allowlist_ids : [];
@@ -1468,13 +1543,19 @@ function App() {
         setAllowlistSelectedIds(ids);
       })
       .catch((e) => {
+        if (!active) return;
         setModelConfigForSettings(null);
         setAllowlistSelectedIds([]);
         setAllowlistSaveError(e?.message || String(e));
         setDefaultModelError("模型列表加载失败，请重新进入设置页重试。");
       })
-      .finally(() => setDefaultModelLoading(false));
-  }, [activeTab, session, coreApi]);
+      .finally(() => {
+        if (active) setDefaultModelLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeTab, session, coreApi, clearGlobalErrorSource]);
 
   /** 把列表里的 cowriter_layout 合进 id→layout 映射（boot 骨架 + 历史下拉刷新共用） */
   const mergeCowriterLayoutMap = useCallback((list) => {
@@ -2966,6 +3047,27 @@ function App() {
     });
   }, []);
 
+  const retryRuntimeInfoFromBanner = useCallback(() => {
+    if (!coreApi || typeof coreApi.runtimeInfo !== "function") {
+      return Promise.resolve({ status: "skipped" });
+    }
+    return runtimeInfoReadController.run({
+      scope: coreApi,
+      fetcher: () => runtimeInfoStore.refresh(() => coreApi.runtimeInfo()),
+      onBusyChange: setRuntimeInfoBannerRetrying,
+      onSuccess: () => {
+        clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO);
+      },
+      onError: (e) => {
+        setError({
+          message: e?.message || String(e),
+          source: RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO,
+          retryActionId: RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO,
+        });
+      },
+    });
+  }, [coreApi, runtimeInfoReadController, runtimeInfoStore, clearGlobalErrorSource, setError]);
+
   useEffect(() => {
     if (!coreApi || typeof coreApi.session !== "function") {
       setError("Core bridge is not available. Please restart Electron app.");
@@ -2986,15 +3088,23 @@ function App() {
       .finally(() => setSessionHydrated(true));
 
     if (typeof coreApi.runtimeInfo === "function") {
-      runtimeInfoStore.refresh(() => coreApi.runtimeInfo())
-        .catch((e) => setError(e.message || String(e)));
+      runtimeInfoReadController.invalidate(coreApi);
+      void retryRuntimeInfoFromBanner();
       const timer = setInterval(() => {
-        runtimeInfoStore.refresh(() => coreApi.runtimeInfo()).catch(() => {});
+        runtimeInfoStore
+          .refresh(() => coreApi.runtimeInfo())
+          .then(() => {
+            clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO);
+          })
+          .catch(() => {});
       }, RUNTIME_INFO_POLL_INTERVAL_MS);
-      return () => clearInterval(timer);
+      return () => {
+        clearInterval(timer);
+        runtimeInfoReadController.invalidate(null);
+      };
     }
     return undefined;
-  }, [coreApi]);
+  }, [coreApi, runtimeInfoReadController, runtimeInfoStore, retryRuntimeInfoFromBanner, clearGlobalErrorSource, setError]);
 
   /** 欢迎页（无已打开 tab）：拉取逻辑 agent 列表与草稿展示名 */
   useEffect(() => {
@@ -3576,6 +3686,7 @@ function App() {
     if (trackLoading) setRuntimeInfoRefreshing(true);
     try {
       await runtimeInfoStore.refresh(() => coreApi.runtimeInfo());
+      clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO);
     } finally {
       if (trackLoading) setRuntimeInfoRefreshing(false);
     }
@@ -4018,6 +4129,7 @@ function App() {
     const res = configResponse?.specialist_configs ? configResponse : await coreApi.getModelConfig();
     if (modelCatalogueSessionRef.current !== current) return;
     if (!res?.all_models || res.ok === false) throw new Error("模型配置刷新失败");
+    clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG);
     setModelConfigForSettings(res);
     if (Array.isArray(res.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
     if (Array.isArray(res.allowlist_provider_keys)) setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
@@ -4039,6 +4151,7 @@ function App() {
       setBusy: setModelCatalogueRefreshing,
       setError: setModelCatalogueRefreshError,
       publish: (res) => {
+        clearGlobalErrorSource(RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG);
         setModelConfigForSettings(res);
         // Reflect the server's normal allowlist adoption, never auto-toggle models locally.
         if (Array.isArray(res.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
@@ -4328,6 +4441,35 @@ function App() {
       setError(e.message || String(e));
     }
   }, [effectiveSelectedModel, conversationId, conversationList, selectedModel, coreApi, setConversationList]);
+
+  const auxPersistenceWarningKey = getAuxPersistenceWarningKey(auxPersistenceWarning);
+  useEffect(() => {
+    if (!auxPersistenceWarningKey) {
+      setDismissedAuxWarningKey("");
+    }
+  }, [auxPersistenceWarningKey]);
+
+  const globalErrorRetryHandlers = useMemo(
+    () => ({
+      [RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG]: () => {
+        void loadModelConfig();
+      },
+      [RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO]: () => {
+        void retryRuntimeInfoFromBanner();
+      },
+    }),
+    [loadModelConfig, retryRuntimeInfoFromBanner],
+  );
+  const globalErrorCanRetry = isGlobalErrorRetryAvailable(globalError, globalErrorRetryHandlers);
+  const globalErrorRetrying =
+    globalError?.retryActionId === RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG
+      ? modelConfigRetrying
+      : globalError?.retryActionId === RETRYABLE_GLOBAL_ERROR_SOURCES.RUNTIME_INFO
+        ? runtimeInfoBannerRetrying
+        : false;
+  const showAuxPersistenceWarning = Boolean(
+    session && auxPersistenceWarningKey && dismissedAuxWarningKey !== auxPersistenceWarningKey,
+  );
 
   const [topBarWidgetPopoverOpen, setTopBarWidgetPopoverOpen] = useState(false);
   useEscClaim(topBarWidgetPopoverOpen);
@@ -4624,11 +4766,34 @@ function App() {
             </div>
           ) : null}
 
-          {session && error ? <p className="error-message">{error}</p> : null}
-          {session && auxPersistenceWarning?.message ? (
-            <p className="error-message" role="alert" data-aux-persistence-warning={auxPersistenceWarning.code || "error"}>
-              {auxPersistenceWarning.message}
-            </p>
+          {session && globalError ? (
+            <GlobalErrorBanner
+              message={globalError.message}
+              canRetry={globalErrorCanRetry}
+              retrying={globalErrorRetrying}
+              retryLabel={globalError.retryLabel || "重试"}
+              onRetry={
+                globalErrorCanRetry
+                  ? globalErrorRetryHandlers[globalError.retryActionId]
+                  : null
+              }
+              onDismiss={() => dismissGlobalErrorEntry(globalError.id)}
+              dismissLabel="关闭错误提示"
+              dataAttributes={{
+                "data-global-error-source": globalError.source,
+              }}
+            />
+          ) : null}
+          {showAuxPersistenceWarning ? (
+            <GlobalErrorBanner
+              message={auxPersistenceWarning.message}
+              canRetry={false}
+              onDismiss={() => setDismissedAuxWarningKey(auxPersistenceWarningKey)}
+              dismissLabel="关闭持久化告警"
+              dataAttributes={{
+                "data-aux-persistence-warning": auxPersistenceWarning.code || "error",
+              }}
+            />
           ) : null}
 
           {!session && !guestBrowserOpen ? (
@@ -4639,7 +4804,7 @@ function App() {
               onPasswordChange={setPassword}
               loading={loading}
               onSubmit={handleLogin}
-              loginError={error}
+              loginError={globalError?.message || ""}
               loginDiagnostic={loginDiagnostic}
             />
           ) : null}
@@ -4701,7 +4866,7 @@ function App() {
               clearPanelUnread={clearPanelUnread}
               onMarkConversationUnread={markConversationUnread}
               onPanelStreamingChange={onPanelStreamingChange}
-              onPanelError={setError}
+              onPanelError={handlePanelError}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}

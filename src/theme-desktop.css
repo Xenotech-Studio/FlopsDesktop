@@ -205,6 +205,27 @@ html[data-theme="dark"] .error-message {
   color: #ff9a8b;
 }
 
+html[data-theme="dark"] .app-global-error-banner__btn {
+  border-color: rgba(255, 154, 139, 0.32);
+  background: rgba(255, 59, 48, 0.14);
+  color: #ffb4a8;
+}
+
+html[data-theme="dark"] .app-global-error-banner__btn--close {
+  border-color: transparent;
+  background: transparent;
+}
+
+html[data-theme="dark"] .app-global-error-banner__btn:hover:not(:disabled) {
+  background: rgba(255, 59, 48, 0.24);
+  border-color: rgba(255, 154, 139, 0.5);
+  color: #ffd5ce;
+}
+
+html[data-theme="dark"] .app-global-error-banner__btn:active:not(:disabled) {
+  background: rgba(255, 59, 48, 0.32);
+}
+
 html[data-theme="dark"] .login-alert--error {
   color: #ff9a8b;
   background: rgba(255, 59, 48, 0.12);

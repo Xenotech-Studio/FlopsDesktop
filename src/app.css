@@ -11534,3 +11534,141 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
 .composer-draft-warning__btn{padding:3px 8px;border-radius:6px;border:1px solid var(--border-subtle,rgba(127,127,127,.28));background:transparent;color:var(--text-primary);font-size:12px;cursor:pointer}
 .composer-draft-warning__btn--primary{border-color:rgba(217,119,6,.55);background:rgba(245,158,11,.18);font-weight:500}
 .composer-draft-warning__btn:hover{filter:brightness(1.06)}
+
+/* 顶部全局错误/告警条：与下方 .conversation-bar 左右留白对齐，显式 no-drag，窄窗可折行且按钮不裁切 */
+.error-message.app-global-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  position: relative;
+  z-index: 2;
+  padding: 8px 10px 8px 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-app-region: no-drag;
+}
+
+.app-content > .error-message.app-global-error-banner {
+  margin-top: 0;
+  margin-bottom: 0;
+  margin-inline-start: var(--cowriter-conversation-bar-inline-start, 16px);
+  margin-inline-end: calc(var(--cowriter-conversation-bar-scroll-pad, 12px) + 9px);
+}
+
+.app-content > .app-global-error-banner ~ .settings-page {
+  margin-top: 0;
+}
+
+.app-global-error-banner__body {
+  flex: 1 1 200px;
+  min-width: 0;
+  max-height: 84px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.app-global-error-banner__text {
+  display: block;
+}
+
+.app-global-error-banner__actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  -webkit-app-region: no-drag;
+}
+
+.app-global-error-banner__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  border-radius: 7px;
+  border: 1px solid rgba(159, 18, 57, 0.24);
+  background: rgba(255, 255, 255, 0.68);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: no-drag;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.app-global-error-banner__btn--retry {
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+.app-global-error-banner__btn--close {
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+}
+
+.app-global-error-banner__btn:hover:not(:disabled) {
+  background: rgba(159, 18, 57, 0.1);
+  border-color: rgba(159, 18, 57, 0.36);
+}
+
+.app-global-error-banner__btn:active:not(:disabled) {
+  background: rgba(159, 18, 57, 0.16);
+}
+
+.app-global-error-banner__btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.app-global-error-banner__btn:disabled {
+  opacity: 0.62;
+  cursor: progress;
+}
+
+.app-global-error-banner__btn--retry.is-retrying .app-global-error-banner__icon {
+  animation: app-global-error-spin 0.85s linear infinite;
+}
+
+@keyframes app-global-error-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-global-error-banner__btn--retry.is-retrying .app-global-error-banner__icon {
+    animation: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .error-message.app-global-error-banner {
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .app-global-error-banner__body {
+    flex-basis: 100%;
+  }
+
+  .app-global-error-banner__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
