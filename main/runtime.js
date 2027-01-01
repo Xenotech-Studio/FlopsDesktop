@@ -186,6 +186,20 @@ async function isRuntimeReachable() {
   return Boolean(await fetchRuntimeHealth());
 }
 
+// 连接重置、超时以及无效响应都无法证明 Core 已退出。只有端口拒绝连接，
+// 且锁文件没有指向仍存活的同端口进程时，才能判定本地服务已离线。
+function isRuntimeOffline({ refused }) {
+  if (!refused) return false;
+  const lock = coreProcess.readCoreLockFile();
+  if (!lock || (lock.port != null && lock.port !== getRuntimePort())) return true;
+  try {
+    process.kill(lock.pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
 /**
  * 定位当前该被终结的 Core，按线索可靠性排序：
  * /health 自报 pid → 锁文件 → 按端口扫监听者。
@@ -379,12 +393,18 @@ async function startPythonRuntimeInner(options = {}) {
     }
   }
 
-  if (await isRuntimeReachable()) {
+  const probe = await probeRuntimeHealth();
+  if (probe.health) {
     const upgraded = await maybeUpgradeIdleStaleCore();
     if (!upgraded) {
       runtimeOwnedByElectron = false;
       return { ok: true, mode: "connected_existing" };
     }
+  } else if (!isRuntimeOffline(probe)) {
+    return { ok: false, mode: "runtime_unconfirmed" };
+  }
+  if (coreStoppedByUser && !forceRestart) {
+    return { ok: false, mode: "stopped_by_user" };
   }
 
   const launchTarget = getRuntimeLaunchTarget();
@@ -624,6 +644,14 @@ async function restartCoreServiceFromUi() {
   return { ...started, stopStage: stopped.mode, targets: stopped.targets };
 }
 
+// 并发请求共享一次恢复，避免重复拉起 Core 或重复推送 bridge 地址。
+let recoveryInFlight = null;
+
+async function recoverRuntime() {
+  const state = await ensureServiceProcess();
+  return state.ok && await waitForRuntimeReady(60, 200);
+}
+
 async function requestRuntimeWithAutoStart(pathname, init) {
   if (!pathname.startsWith('/core/runtime/') && !pathname.startsWith('/core/network/')) {
     require('./businessNetwork').requireReady();
@@ -644,12 +672,10 @@ async function requestRuntimeWithAutoStart(pathname, init) {
     if (coreStoppedByUser) {
       throw _error;
     }
-    const state = await ensureServiceProcess();
-    if (!state.ok) {
-      throw _error;
+    if (!recoveryInFlight) {
+      recoveryInFlight = recoverRuntime().finally(() => { recoveryInFlight = null; });
     }
-    const ready = await waitForRuntimeReady(60, 200);
-    if (!ready) {
+    if (!await recoveryInFlight) {
       throw _error;
     }
     init?.signal?.throwIfAborted();
@@ -666,22 +692,12 @@ async function requestRuntimeStatusOnly() {
   } catch {
     // A failed detail request says nothing about the local Core process.
   }
-  const { health, refused } = await probeRuntimeHealth();
-  if (health) {
+  const probe = await probeRuntimeHealth();
+  if (probe.health) {
     return { ok: false, runtime_up: true, details_state: "retrying" };
   }
-  if (refused) {
-    const lock = coreProcess.readCoreLockFile();
-    if (!lock || (lock.port != null && lock.port !== getRuntimePort())) {
-      return { ok: false, runtime_up: false, details_state: "offline" };
-    }
-    try {
-      process.kill(lock.pid, 0);
-    } catch (error) {
-      if (error?.code === "ESRCH") {
-        return { ok: false, runtime_up: false, details_state: "offline" };
-      }
-    }
+  if (isRuntimeOffline(probe)) {
+    return { ok: false, runtime_up: false, details_state: "offline" };
   }
   return { ok: false, runtime_up: null, details_state: "unknown" };
 }

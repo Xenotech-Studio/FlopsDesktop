@@ -60,19 +60,13 @@ function loadMainModule(relPath, electronStub, overrides = {}) {
   const m = new Module(abs, null);
   m.filename = abs;
   m.paths = Module._nodeModulePaths(path.dirname(abs));
-  const originalLoad = Module._load;
-  Module._load = function patched(request, parent, isMain) {
-    if (request === "electron") {
-      return electronStub;
-    }
-    if (parent === m && Object.hasOwn(overrides, request)) return overrides[request];
-    return originalLoad.call(this, request, parent, isMain);
+  const originalRequire = m.require.bind(m);
+  m.require = (request) => {
+    if (request === "electron") return electronStub;
+    if (Object.hasOwn(overrides, request)) return overrides[request];
+    return originalRequire(request);
   };
-  try {
-    m._compile(src, abs);
-  } finally {
-    Module._load = originalLoad;
-  }
+  m._compile(src, abs);
   return m.exports;
 }
 
@@ -338,7 +332,7 @@ test("terminateCoreProcess：非法 pid 直接拒绝（别把 0 / 负数送进 k
  * 顺手把它停掉。RUNTIME_BASE_URL 在 runtimeClient 模块加载时读一次 env，
  * 所以要先设 env 再清 require 缓存。
  */
-function loadRuntimeOnPort(port) {
+function loadRuntimeOnPort(port, overrides = {}) {
   const prev = process.env.FLOPS_RUNTIME_URL;
   process.env.FLOPS_RUNTIME_URL = `http://127.0.0.1:${port}`;
   delete require.cache[require.resolve(path.join(ROOT, "bridge/runtimeClient.js"))];
@@ -346,7 +340,7 @@ function loadRuntimeOnPort(port) {
     return loadMainModule("main/runtime.js", {
       app: { isPackaged: false, getPath: () => os.tmpdir() },
       BrowserWindow: { getAllWindows: () => [] },
-    }, runtimeStubs);
+    }, { ...runtimeStubs, ...overrides });
   } finally {
     if (prev === undefined) {
       delete process.env.FLOPS_RUNTIME_URL;
@@ -433,6 +427,29 @@ test("stopCoreServiceFromUi：停止后自动重启被闸门挡住，显式启�
   } finally {
     if (pidAliveRaw(first.pid)) first.kill("SIGKILL");
     if (second && pidAliveRaw(second.pid)) second.kill("SIGKILL");
+  }
+});
+
+test("并发后台任务查询与健康检查同时连接重置时，不重复启动 Core", async () => {
+  let probes = 0;
+  let launches = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/health") probes++;
+    res.destroy();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const runtime = loadRuntimeOnPort(server.address().port, {
+      "./businessNetwork": { requireReady() {} },
+      child_process: { spawn: () => { launches++; throw new Error("unexpected launch"); } },
+    });
+    const results = await Promise.allSettled(["a", "b"].map(device =>
+      runtime.requestRuntimeWithAutoStart(`/core/local_executor/${device}/bg_tasks?running_only=true`)));
+    assert.strictEqual(launches, 0);
+    assert.strictEqual(probes, 2, "并发请求应共享同一次恢复检查");
+    assert.ok(results.every(result => result.status === "rejected" && result.reason.code === "ECONNRESET"));
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });
 
