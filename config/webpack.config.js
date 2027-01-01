@@ -17,6 +17,7 @@ module.exports = {
     entry: {
         bundle: path.resolve(__dirname, '../src/index.js'),
         'cobrowser-chrome': path.resolve(__dirname, '../src/cobrowserChromeEntry.jsx'),
+        'aux-workspace': path.resolve(__dirname, '../src/auxWorkspaceEntry.jsx'),
     },
     resolve: {
         modules: [path.join(rootDir, 'node_modules'), 'node_modules'],
@@ -89,6 +90,11 @@ module.exports = {
             template: path.resolve(__dirname, '../public/cobrowser-chrome.html'),
             filename: 'cobrowser-chrome.html',
             chunks: ['cobrowser-chrome'],
+        }),
+        new HtmlWebpackPlugin({
+            template: path.resolve(__dirname, '../public/aux-workspace.html'),
+            filename: 'aux-workspace.html',
+            chunks: ['aux-workspace'],
         }),
     ],
     devServer: {

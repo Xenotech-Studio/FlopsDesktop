@@ -480,7 +480,7 @@ function hideAllWindowsToBackground() {
   for (const win of windows) {
     // 投屏宿主不能 hide：整窗隐藏会断掉合成，远端正在看的画面当场冻住（实测隐藏后零帧）。
     if (browserView.isCastHostWindow(win)) continue;
-    if (!win.isDestroyed() && !floatBall.isDeskPetFloatingFamilyWindow(win) && !auxWorkspace.isAuxWindow(win) && !auxWorkspace.isPreviewWindow(win)) {
+    if (!win.isDestroyed() && !floatBall.isDeskPetFloatingFamilyWindow(win) && !auxWorkspace.isAuxWindow(win) && !auxWorkspace.isPreviewWindow(win) && !auxWorkspace.isSpareWindow(win)) {
       win.hide();
     }
   }
@@ -1473,7 +1473,7 @@ app.whenReady().then(async () => {
     app,
     BrowserWindow,
     getMainWindow,
-    isIgnoredWindow: (win) => floatBall.isDeskPetFloatingFamilyWindow(win) || auxWorkspace.isPreviewWindow(win),
+    isIgnoredWindow: (win) => floatBall.isDeskPetFloatingFamilyWindow(win) || auxWorkspace.isPreviewWindow(win) || auxWorkspace.isSpareWindow(win),
     onSecondaryWindowModW: (win) => auxWorkspace.handleSecondaryWindowModW(win),
   });
   nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });

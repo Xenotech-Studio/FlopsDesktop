@@ -52,6 +52,7 @@ const { createAuxDragPreviewController } = require("./auxDragPreview");
 const { createAuxWindowOcclusionChecker } = require("./auxWindowOcclusion");
 
 const AUX_ROUTE_HASH = "aux-workspace";
+const AUX_LIGHT_HTML_FILENAME = "aux-workspace.html";
 const DEFAULT_DEV_SERVER_ORIGIN = "http://localhost:4000";
 
 const DEFAULT_AUX_WIDTH = 980;
@@ -60,6 +61,8 @@ const MIN_AUX_WIDTH = 460;
 const MIN_AUX_HEIGHT = 360;
 const DRAG_STALE_TIMEOUT_MS = 30000;
 const DEFAULT_ACCEPTED_DROP_GRACE_MS = 600;
+const SPARE_WARM_IDLE_DELAY_MS = 800;
+const SPARE_REPLENISH_DELAY_MS = 450;
 
 function pointInRect(pt, rect) {
   if (!pt || !rect) return false;
@@ -178,6 +181,9 @@ function createAuxWorkspaceManager() {
   const observedEscapeWebContents = new WeakSet();
   let dragTimeoutHandle = null;
   let acceptedDropGraceHandle = null;
+  let spareAux = null; // At most 1 hidden, sensitive-data-free standby aux BrowserWindow
+  let spareAuxWarmTimer = null;
+  const devLightAuxUnsupportedOrigins = new Set();
   let relayRpcSeq = 0;
   const pendingMainRelays = new Map(); // reqId -> { resolve, timer }
   const pendingAuxRelays = new Map(); // reqId -> { auxId, resolve, timer }
@@ -462,6 +468,15 @@ function createAuxWorkspaceManager() {
     }
   }
 
+  function expectedPackagedLightAuxPathname() {
+    if (!deps?.appRoot) return "";
+    try {
+      return new URL(pathToFileURL(path.join(deps.appRoot, "dist", AUX_LIGHT_HTML_FILENAME)).href).pathname;
+    } catch (_e) {
+      return "";
+    }
+  }
+
   function isAuxRouteHash(rawHash) {
     const clean = String(rawHash || "").replace(/^#\/?/, "");
     return clean === AUX_ROUTE_HASH;
@@ -470,16 +485,22 @@ function createAuxWorkspaceManager() {
   function isAuxShellUrl(rawUrl) {
     try {
       const parsed = new URL(String(rawUrl || ""));
-      // 1. Packaged / built React app entry (`dist/index.html#/aux-workspace`)
+      // 1a. Packaged dedicated lightweight aux entry (`dist/aux-workspace.html`)
+      const distLightPath = expectedPackagedLightAuxPathname();
+      if (distLightPath && parsed.protocol === "file:" && parsed.pathname === distLightPath) {
+        return true;
+      }
+      // 1b. Packaged / built legacy React app entry (`dist/index.html#/aux-workspace`)
       const distPath = expectedPackagedIndexPathname();
       if (distPath && parsed.protocol === "file:" && parsed.pathname === distPath && isAuxRouteHash(parsed.hash)) {
         return true;
       }
-      // 2. Development webpack-dev-server React entry (`http://localhost:4000/...#/aux-workspace`)
+      // 2. Development webpack-dev-server entries (`http://localhost:4000/aux-workspace.html` or `/...#/aux-workspace`)
       const isPackaged = Boolean(deps?.app?.isPackaged);
       const devOrigin = String(deps?.devServerOrigin || DEFAULT_DEV_SERVER_ORIGIN);
-      if (!isPackaged && parsed.origin === devOrigin && parsed.pathname === "/" && isAuxRouteHash(parsed.hash)) {
-        return true;
+      if (!isPackaged && parsed.origin === devOrigin) {
+        if (parsed.pathname === `/${AUX_LIGHT_HTML_FILENAME}`) return true;
+        if (parsed.pathname === "/" && isAuxRouteHash(parsed.hash)) return true;
       }
       // 3. Static HTML fallback (`bridge/aux-workspace-window.html`, used when offline/headless without dev server)
       const staticPath = expectedStaticAuxShellPathname();
@@ -585,6 +606,295 @@ function createAuxWorkspaceManager() {
 
   function isPreviewWindow(bw) {
     return Boolean(dragPreview && dragPreview.isPreviewWindow(bw));
+  }
+
+  function isSpareWindow(bw) {
+    return Boolean(bw && spareAux && spareAux.bw === bw && !bw.isDestroyed?.());
+  }
+
+  function isSpareCaller(event) {
+    if (!spareAux || !spareAux.bw || spareAux.bw.isDestroyed()) return false;
+    if (!event || !event.sender || event.sender.isDestroyed?.()) return false;
+    if (event.senderFrame !== event.sender.mainFrame) return false;
+    if (event.sender !== spareAux.bw.webContents) return false;
+    let url = "";
+    try { url = event.sender.getURL(); } catch (_e) {}
+    return isAuxShellUrl(url);
+  }
+
+  function isSpareAuxEnabled() {
+    if (shuttingDown || systemLocked || systemSuspended) return false;
+    if (!deps?.BrowserWindow || !deps?.appRoot) return false;
+    if (deps?.enableSpareAuxPrewarm === false) return false;
+    if (deps?.enableSpareAuxPrewarm !== true && !ipcRegistered) return false;
+    if (deps?.useStaticAuxShell === true && deps?.enableSpareAuxPrewarm !== true) return false;
+    return true;
+  }
+
+  function clearSpareAuxWarmTimer() {
+    if (spareAuxWarmTimer) {
+      clearTimeout(spareAuxWarmTimer);
+      spareAuxWarmTimer = null;
+    }
+  }
+
+  function destroySpareAuxWindow(_reason = "destroy") {
+    clearSpareAuxWarmTimer();
+    const sp = spareAux;
+    if (!sp) return;
+    spareAux = null;
+    try { sp.detachStandbyListeners?.(); } catch (_e) {}
+    if (sp.bw && !sp.bw.isDestroyed()) {
+      try { sp.bw.destroy(); } catch (_e) {}
+    }
+  }
+
+  function sendSparePreloadKind(sp, kind) {
+    const k = String(kind || "").trim().toLowerCase();
+    if (!sp || !NON_COBROWSER_KINDS.has(k) || sp.preloadedMultiKind) return;
+    if (!sp.bw || sp.bw.isDestroyed()) return;
+    if (sp.ready) {
+      sp.preloadedMultiKind = true;
+      sp.pendingPreloadKind = "";
+      try { sp.bw.webContents.send("aux:preload-kind", { kind: k }); } catch (_e) {}
+    } else {
+      sp.pendingPreloadKind = k;
+    }
+  }
+
+  function loadAuxShellIntoWindow(bw, queryObj, fatalRef) {
+    const { appRoot } = deps;
+    const distLightPath = path.join(appRoot, "dist", AUX_LIGHT_HTML_FILENAME);
+    const distIndexPath = path.join(appRoot, "dist", "index.html");
+    const staticHtmlPath = path.join(appRoot, "bridge", "aux-workspace-window.html");
+
+    if (deps?.useStaticAuxShell === true) {
+      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, _validatedUrl, isMainFrame) => {
+        if (!isMainFrame || errorCode === -3 || bw.isDestroyed()) return;
+        fatalRef.onFail?.("aux-static-shell-load-failed");
+      });
+      void bw.loadFile(staticHtmlPath, { query: queryObj });
+      return;
+    }
+
+    if (deps?.app?.isPackaged) {
+      const hasLightDist = fs.existsSync(distLightPath);
+      let fellBackToLegacyDist = false;
+      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, _validatedUrl, isMainFrame) => {
+        if (!isMainFrame || errorCode === -3 || bw.isDestroyed()) return;
+        if (hasLightDist && !fellBackToLegacyDist && fs.existsSync(distIndexPath)) {
+          fellBackToLegacyDist = true;
+          void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
+          return;
+        }
+        fatalRef.onFail?.("aux-packaged-shell-load-failed");
+      });
+      if (hasLightDist) {
+        void bw.loadFile(distLightPath, { query: queryObj });
+      } else {
+        void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
+      }
+      return;
+    }
+
+    const devOrigin = String(deps?.devServerOrigin || DEFAULT_DEV_SERVER_ORIGIN);
+    const qs = new URLSearchParams(queryObj).toString();
+    const devLightUrl = `${devOrigin}/${AUX_LIGHT_HTML_FILENAME}?${qs}`;
+    const devLegacyUrl = `${devOrigin}/?${qs}#/${AUX_ROUTE_HASH}`;
+    const tryLightFirst = !devLightAuxUnsupportedOrigins.has(devOrigin);
+    let fellBackToLegacyDev = !tryLightFirst;
+    let fellBackToFile = false;
+
+    const fallbackToLocalFile = () => {
+      if (fellBackToFile || bw.isDestroyed()) return false;
+      fellBackToFile = true;
+      if (fs.existsSync(distLightPath)) {
+        void bw.loadFile(distLightPath, { query: queryObj });
+      } else if (fs.existsSync(distIndexPath)) {
+        void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
+      } else {
+        void bw.loadFile(staticHtmlPath, { query: queryObj });
+      }
+      return true;
+    };
+
+    // If an older dev server or test HTTP server returns 404 for `/aux-workspace.html`,
+    // transparently fall back to `/?...#/aux-workspace` and remember for this origin.
+    bw.webContents.on("did-navigate", (_ev, navUrl, httpResponseCode) => {
+      if (bw.isDestroyed() || fellBackToLegacyDev || fellBackToFile) return;
+      if (Number(httpResponseCode) >= 400 && String(navUrl || "").startsWith(`${devOrigin}/${AUX_LIGHT_HTML_FILENAME}`)) {
+        devLightAuxUnsupportedOrigins.add(devOrigin);
+        fellBackToLegacyDev = true;
+        void bw.loadURL(devLegacyUrl);
+      }
+    });
+
+    bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, validatedUrl, isMainFrame) => {
+      if (!isMainFrame || bw.isDestroyed() || errorCode === -3) return;
+      if (!fellBackToFile && String(validatedUrl || "").startsWith(devOrigin)) {
+        fallbackToLocalFile();
+        return;
+      }
+      fatalRef.onFail?.("aux-shell-load-failed");
+    });
+
+    void bw.loadURL(tryLightFirst ? devLightUrl : devLegacyUrl);
+  }
+
+  function ensureSpareAuxWindow({ initialBounds = null, preloadKind = "", reason = "" } = {}) {
+    if (!isSpareAuxEnabled()) return null;
+    if (spareAux && spareAux.bw && !spareAux.bw.isDestroyed() && spareAux.loadState !== "failed") {
+      if (preloadKind) sendSparePreloadKind(spareAux, preloadKind);
+      return spareAux;
+    }
+    if (spareAux) destroySpareAuxWindow("replace-stale");
+
+    const { BrowserWindow, screen, appRoot, getSelectedIconPath, effectiveAppearanceIsDark } = deps;
+    const isDark = typeof effectiveAppearanceIsDark === "function" ? Boolean(effectiveAppearanceIsDark()) : false;
+    const normInit = normalizeRect(initialBounds);
+    const bounds = clampWindowBoundsToDisplay(
+      screen,
+      normInit || { width: DEFAULT_AUX_WIDTH, height: DEFAULT_AUX_HEIGHT },
+    );
+    const iconPath = typeof getSelectedIconPath === "function" ? getSelectedIconPath() : "";
+    const themeName = isDark ? "dark" : "light";
+
+    let bw;
+    try {
+      bw = new BrowserWindow({
+        ...bounds,
+        minWidth: MIN_AUX_WIDTH,
+        minHeight: MIN_AUX_HEIGHT,
+        show: false,
+        title: "Flops 辅助窗口",
+        backgroundColor: isDark ? "#18181b" : "#ffffff",
+        ...(process.platform === "darwin"
+          ? {
+              frame: true,
+              titleBarStyle: "hiddenInset",
+              trafficLightPosition: { x: 14, y: 15 },
+            }
+          : {}),
+        ...(process.platform === "win32" ? { frame: false } : {}),
+        ...(iconPath ? { icon: iconPath } : {}),
+        webPreferences: {
+          preload: path.join(appRoot, "bridge", "auxWorkspacePreload.js"),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+    } catch (_e) {
+      return null;
+    }
+
+    if (
+      !bw ||
+      !bw.webContents ||
+      typeof bw.once !== "function" ||
+      typeof bw.webContents.setWindowOpenHandler !== "function"
+    ) {
+      try { bw?.destroy?.(); } catch (_e) {}
+      return null;
+    }
+
+    try {
+      if (typeof bw.setOpacity === "function") bw.setOpacity(0);
+    } catch (_e) {}
+
+    // Identical hard security boundary as active aux windows.
+    bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    bw.webContents.on("will-navigate", (event, targetUrl) => {
+      if (!isAuxShellUrl(targetUrl)) {
+        event.preventDefault();
+      }
+    });
+    bw.webContents.on("will-attach-webview", (event) => {
+      event.preventDefault();
+    });
+    bw.webContents.on("did-finish-load", () => {
+      if (bw.isDestroyed()) return;
+      try {
+        void Promise.resolve(bw.webContents.setVisualZoomLevelLimits(1, 1)).catch(() => {});
+        bw.webContents.setZoomFactor(1);
+      } catch (_e) {}
+    });
+
+    const fatalRef = {
+      onFail: () => {
+        if (spareAux && spareAux.bw === bw) {
+          spareAux.loadState = "failed";
+          destroySpareAuxWindow("spare-load-failed");
+        }
+      },
+    };
+
+    const sp = {
+      bw,
+      ready: false,
+      readyToShow: false,
+      supportsViewportStill: false,
+      supportsMultiKindHosts: false,
+      preloadedMultiKind: false,
+      pendingPreloadKind: NON_COBROWSER_KINDS.has(String(preloadKind || "").toLowerCase())
+        ? String(preloadKind).toLowerCase()
+        : "",
+      theme: themeName,
+      loadState: "loading",
+      reason,
+      createdAt: Date.now(),
+      fatalRef,
+      detachStandbyListeners: null,
+    };
+
+    const onReadyToShow = () => {
+      sp.readyToShow = true;
+    };
+    const onCrash = () => {
+      if (spareAux === sp) {
+        sp.loadState = "failed";
+        destroySpareAuxWindow("spare-renderer-gone");
+      }
+    };
+    const onClosed = () => {
+      if (spareAux === sp) {
+        spareAux = null;
+      }
+    };
+    bw.once("ready-to-show", onReadyToShow);
+    bw.webContents.on("render-process-gone", onCrash);
+    bw.on("closed", onClosed);
+    sp.detachStandbyListeners = () => {
+      try { bw.removeListener?.("ready-to-show", onReadyToShow); } catch (_e) {}
+      try { bw.webContents?.removeListener?.("render-process-gone", onCrash); } catch (_e) {}
+      try { bw.removeListener?.("closed", onClosed); } catch (_e) {}
+    };
+
+    spareAux = sp;
+    // Strictly sensitive-data-free standby query: NO auxId, NO user/session/tab payload!
+    loadAuxShellIntoWindow(
+      bw,
+      { standby: "1", platform: process.platform, theme: themeName },
+      fatalRef,
+    );
+    return sp;
+  }
+
+  function scheduleSpareAuxWarm(reason = "idle", delayMs = SPARE_WARM_IDLE_DELAY_MS) {
+    if (!isSpareAuxEnabled()) return;
+    if (spareAux && spareAux.bw && !spareAux.bw.isDestroyed() && spareAux.loadState !== "failed") return;
+    clearSpareAuxWarmTimer();
+    const wait = Number.isFinite(Number(deps?.spareAuxWarmDelayMs))
+      ? Math.max(0, Math.round(Number(deps.spareAuxWarmDelayMs)))
+      : Math.max(0, Math.round(Number(delayMs) || 0));
+    spareAuxWarmTimer = setTimeout(() => {
+      spareAuxWarmTimer = null;
+      if (!isSpareAuxEnabled() || activePtrDrag) return;
+      if (spareAux && spareAux.bw && !spareAux.bw.isDestroyed() && spareAux.loadState !== "failed") return;
+      ensureSpareAuxWindow({ reason });
+    }, wait);
+    if (spareAuxWarmTimer.unref) spareAuxWarmTimer.unref();
   }
 
   function ensureDragPreview() {
@@ -954,6 +1264,7 @@ function createAuxWorkspaceManager() {
           h.stage = "done";
           rec.handoff = null;
           sendAuxSnapshot(auxId);
+          scheduleSpareAuxWarm("handoff-replenish", SPARE_REPLENISH_DELAY_MS);
         }
       },
     });
@@ -1134,10 +1445,11 @@ function createAuxWorkspaceManager() {
       try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
       clearAllPtrDragFeedback();
     }
-    // Physically destroy the transient preview BrowserWindow on account switch / logout /
-    // lock-screen / suspend so no prior-account DOM or GPU compositor backing surface can
-    // survive across security boundaries; the controller recreates a fresh window on next drag.
+    // Physically destroy the transient preview BrowserWindow AND any pre-warmed spare aux
+    // window on account switch / logout / lock-screen / suspend so no prior-account DOM,
+    // module cache, or GPU compositor backing surface can survive across security boundaries.
     try { dragPreview?.destroy?.(); } catch (_e) {}
+    destroySpareAuxWindow(`system:${reason}`);
     const legacyDrag = state.getDragSession();
     if (legacyDrag && state.clearDragSession(legacyDrag.dragId)) {
       broadcastDragState();
@@ -1362,6 +1674,21 @@ function createAuxWorkspaceManager() {
       });
       const previewBounds = layout.bounds;
       session.lastPreviewBounds = previewBounds;
+      if (session.eligible) {
+        let isSoleTabAuxWindowDrag = false;
+        if (session.sourceWindowId !== MAIN_HOST_ID) {
+          const srcSnap = state.getAuxWindowSnapshot(session.sourceWindowId);
+          const totalItemsInSrc = (srcSnap?.conversations || []).reduce((sum, c) => sum + c.itemCount, 0);
+          isSoleTabAuxWindowDrag = totalItemsInSrc <= 1;
+        }
+        if (!isSoleTabAuxWindowDrag) {
+          ensureSpareAuxWindow({
+            initialBounds: previewBounds,
+            preloadKind: session.kind,
+            reason: "detached-preview",
+          });
+        }
+      }
       if (preview) {
         const tabLayoutChanged =
           session.lastWindowTabInsetX !== layout.tabInsetX ||
@@ -2060,6 +2387,7 @@ function createAuxWorkspaceManager() {
       h && (h.stage === "loading" || h.stage === "warming")
         ? {
             dragId: h.dragId,
+            kind: h.kind || "",
             itemKey: h.itemKey,
             sourceTabInsetX: h.sourceTabInsetX,
             sourceTabWidth: h.sourceTabWidth,
@@ -2187,6 +2515,13 @@ function createAuxWorkspaceManager() {
       try { rec.bw.setBackgroundColor(bg); } catch (_e) {}
       if (rec.ready) {
         try { rec.bw.webContents.send("aux:theme-changed", { theme }); } catch (_e) {}
+      }
+    }
+    if (spareAux && spareAux.bw && !spareAux.bw.isDestroyed()) {
+      spareAux.theme = theme;
+      try { spareAux.bw.setBackgroundColor(bg); } catch (_e) {}
+      if (spareAux.ready) {
+        try { spareAux.bw.webContents.send("aux:theme-changed", { theme }); } catch (_e) {}
       }
     }
   }
@@ -2341,6 +2676,7 @@ function createAuxWorkspaceManager() {
       tearOffHandoff = null,
       prevPlacement = null,
       sourceHostId = MAIN_HOST_ID,
+      allowSpare = true,
     } = {},
   ) {
     const existing = hostWindows.get(auxId);
@@ -2349,6 +2685,8 @@ function createAuxWorkspaceManager() {
     }
     const { BrowserWindow, screen, appRoot, getSelectedIconPath, effectiveAppearanceIsDark } = deps;
     const isDark = typeof effectiveAppearanceIsDark === "function" ? Boolean(effectiveAppearanceIsDark()) : false;
+    const themeName = isDark ? "dark" : "light";
+    const bgHex = isDark ? "#18181b" : "#ffffff";
     const normTargetBounds = normalizeRect(targetBounds);
     const desiredBounds = normTargetBounds
       ? normTargetBounds
@@ -2366,51 +2704,78 @@ function createAuxWorkspaceManager() {
     const bounds = clampWindowBoundsToDisplay(screen, desiredBounds);
     const iconPath = typeof getSelectedIconPath === "function" ? getSelectedIconPath() : "";
 
-    // Explicitly NO `parent: mainWindow`: auxiliary windows are independent
-    // non-main windows and must NOT be forcibly hidden/destroyed with mainWindow.
-    const bw = new BrowserWindow({
-      ...bounds,
-      minWidth: MIN_AUX_WIDTH,
-      minHeight: MIN_AUX_HEIGHT,
-      show: false,
-      title: "Flops 辅助窗口",
-      backgroundColor: isDark ? "#18181b" : "#ffffff",
-      ...(process.platform === "darwin"
-        ? {
-            frame: true,
-            titleBarStyle: "hiddenInset",
-            trafficLightPosition: { x: 14, y: 15 },
-          }
-        : {}),
-      ...(process.platform === "win32" ? { frame: false } : {}),
-      ...(iconPath ? { icon: iconPath } : {}),
-      webPreferences: {
-        preload: path.join(appRoot, "bridge", "auxWorkspacePreload.js"),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        backgroundThrottling: false,
-      },
-    });
+    let claimedSpare = null;
+    if (
+      allowSpare !== false &&
+      !restoreMaximized &&
+      spareAux &&
+      spareAux.bw &&
+      !spareAux.bw.isDestroyed() &&
+      spareAux.loadState !== "failed"
+    ) {
+      claimedSpare = spareAux;
+      spareAux = null;
+      clearSpareAuxWarmTimer();
+      try { claimedSpare.detachStandbyListeners?.(); } catch (_e) {}
+    }
 
-    // Hard security boundary (B2): aux shell webContents may NEVER navigate away
-    // from bridge/aux-workspace-window.html, open popups, attach webviews, or zoom.
-    bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-    bw.webContents.on("will-navigate", (event, targetUrl) => {
-      if (!isAuxShellUrl(targetUrl)) {
-        event.preventDefault();
+    let bw;
+    if (claimedSpare) {
+      bw = claimedSpare.bw;
+      if (claimedSpare.theme !== themeName) {
+        try { bw.setBackgroundColor(bgHex); } catch (_e) {}
+        if (claimedSpare.ready) {
+          try { bw.webContents.send("aux:theme-changed", { theme: themeName }); } catch (_e) {}
+        }
       }
-    });
-    bw.webContents.on("will-attach-webview", (event) => {
-      event.preventDefault();
-    });
-    bw.webContents.on("did-finish-load", () => {
-      if (bw.isDestroyed()) return;
-      try {
-        void Promise.resolve(bw.webContents.setVisualZoomLevelLimits(1, 1)).catch(() => {});
-        bw.webContents.setZoomFactor(1);
-      } catch (_e) {}
-    });
+      applyExactBoundsIfDrifted(bw, bounds);
+    } else {
+      // Explicitly NO `parent: mainWindow`: auxiliary windows are independent
+      // non-main windows and must NOT be forcibly hidden/destroyed with mainWindow.
+      bw = new BrowserWindow({
+        ...bounds,
+        minWidth: MIN_AUX_WIDTH,
+        minHeight: MIN_AUX_HEIGHT,
+        show: false,
+        title: "Flops 辅助窗口",
+        backgroundColor: bgHex,
+        ...(process.platform === "darwin"
+          ? {
+              frame: true,
+              titleBarStyle: "hiddenInset",
+              trafficLightPosition: { x: 14, y: 15 },
+            }
+          : {}),
+        ...(process.platform === "win32" ? { frame: false } : {}),
+        ...(iconPath ? { icon: iconPath } : {}),
+        webPreferences: {
+          preload: path.join(appRoot, "bridge", "auxWorkspacePreload.js"),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+
+      // Hard security boundary (B2): aux shell webContents may NEVER navigate away
+      // from allowed aux shell URLs, open popups, attach webviews, or zoom.
+      bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      bw.webContents.on("will-navigate", (event, targetUrl) => {
+        if (!isAuxShellUrl(targetUrl)) {
+          event.preventDefault();
+        }
+      });
+      bw.webContents.on("will-attach-webview", (event) => {
+        event.preventDefault();
+      });
+      bw.webContents.on("did-finish-load", () => {
+        if (bw.isDestroyed()) return;
+        try {
+          void Promise.resolve(bw.webContents.setVisualZoomLevelLimits(1, 1)).catch(() => {});
+          bw.webContents.setZoomFactor(1);
+        } catch (_e) {}
+      });
+    }
 
     const inheritedZoom =
       Number.isFinite(Number(initialZoomFactor)) && Number(initialZoomFactor) > 0
@@ -2425,7 +2790,10 @@ function createAuxWorkspaceManager() {
       geometryTracker: null,
       restoreMaximized: Boolean(restoreMaximized),
       viewportBounds: null,
-      ready: false,
+      ready: Boolean(claimedSpare?.ready),
+      supportsViewportStill: Boolean(claimedSpare?.supportsViewportStill),
+      supportsMultiKindHosts: Boolean(claimedSpare?.supportsMultiKindHosts),
+      promotedFromSpare: Boolean(claimedSpare),
       visible: false,
       closing: false,
       hiddenForBackground: false,
@@ -2624,7 +2992,7 @@ function createAuxWorkspaceManager() {
       }
     });
 
-    bw.once("ready-to-show", () => {
+    const handleReadyToShow = () => {
       if (bw.isDestroyed() || rec.closing) return;
       if (rec.handoff && rec.handoff.stage !== "done" && rec.handoff.stage !== "aborted") {
         rec.handoff.windowReadyToShow = true;
@@ -2634,6 +3002,9 @@ function createAuxWorkspaceManager() {
       if (rec.restoreMaximized) {
         try { bw.maximize(); } catch (_e) {}
         rec.geometryTracker?.markInitialMaximizeApplied?.();
+      }
+      if (typeof bw.setOpacity === "function") {
+        try { bw.setOpacity(1); } catch (_e) {}
       }
       rec.visible = true;
       if (rec.activateOnReady) {
@@ -2651,50 +3022,34 @@ function createAuxWorkspaceManager() {
         try { dragPreview?.hide({ clearImage: true, expectedDragId: expectedId }); } catch (_e) {}
       }
       deps?.browserView?.applyBounds?.();
-    });
+    };
 
-    const themeName = isDark ? "dark" : "light";
-    const queryObj = { auxId, platform: process.platform, theme: themeName };
-    const distIndexPath = path.join(appRoot, "dist", "index.html");
-    const staticHtmlPath = path.join(appRoot, "bridge", "aux-workspace-window.html");
+    const onFatalLoadFailure = (reason) => {
+      if (rec.handoff && rec.handoff.stage !== "done") {
+        abortHandoffWithRollback(auxId, reason || "aux-shell-load-failed");
+      }
+    };
 
-    if (deps?.useStaticAuxShell === true) {
-      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, _validatedUrl, isMainFrame) => {
-        if (!isMainFrame || errorCode === -3 || bw.isDestroyed()) return;
-        if (rec.handoff && rec.handoff.stage !== "done") {
-          abortHandoffWithRollback(auxId, "aux-static-shell-load-failed");
+    if (claimedSpare) {
+      claimedSpare.fatalRef.onFail = onFatalLoadFailure;
+      if (!claimedSpare.readyToShow) {
+        bw.once("ready-to-show", handleReadyToShow);
+      } else if (rec.handoff) {
+        rec.handoff.windowReadyToShow = true;
+      }
+      if (rec.ready) {
+        if (currentSessionContext && !bw.isDestroyed()) {
+          try { bw.webContents.send("aux:session-context", { ...currentSessionContext }); } catch (_e) {}
         }
-      });
-      void bw.loadFile(staticHtmlPath, { query: queryObj });
-    } else if (deps?.app?.isPackaged) {
-      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, _validatedUrl, isMainFrame) => {
-        if (!isMainFrame || errorCode === -3 || bw.isDestroyed()) return;
-        if (rec.handoff && rec.handoff.stage !== "done") {
-          abortHandoffWithRollback(auxId, "aux-packaged-shell-load-failed");
-        }
-      });
-      void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
+        sendAuxSnapshot(auxId);
+      }
+      if (claimedSpare.readyToShow && !rec.handoff) {
+        handleReadyToShow();
+      }
     } else {
-      const devOrigin = String(deps?.devServerOrigin || DEFAULT_DEV_SERVER_ORIGIN);
-      const qs = new URLSearchParams(queryObj).toString();
-      const devUrl = `${devOrigin}/?${qs}#/${AUX_ROUTE_HASH}`;
-      let fellBack = false;
-      bw.webContents.on("did-fail-load", (_ev, errorCode, _desc, validatedUrl, isMainFrame) => {
-        if (!isMainFrame || bw.isDestroyed() || errorCode === -3) return;
-        if (!fellBack && String(validatedUrl || "").startsWith(devOrigin)) {
-          fellBack = true;
-          if (fs.existsSync(distIndexPath)) {
-            void bw.loadFile(distIndexPath, { hash: `/${AUX_ROUTE_HASH}`, query: queryObj });
-          } else {
-            void bw.loadFile(staticHtmlPath, { query: queryObj });
-          }
-          return;
-        }
-        if (rec.handoff && rec.handoff.stage !== "done") {
-          abortHandoffWithRollback(auxId, "aux-shell-load-failed");
-        }
-      });
-      void bw.loadURL(devUrl);
+      bw.once("ready-to-show", handleReadyToShow);
+      const queryObj = { auxId, platform: process.platform, theme: themeName };
+      loadAuxShellIntoWindow(bw, queryObj, { onFail: onFatalLoadFailure });
     }
 
     return rec;
@@ -3866,6 +4221,7 @@ function createAuxWorkspaceManager() {
 
   function hideAllForBackground() {
     sessionCtrl?.flushPersistedState?.("hide-to-background");
+    destroySpareAuxWindow("background-hide");
     if (activePtrDrag) {
       cancelPointerDrag(activePtrDrag.dragId, "background-hide");
     } else {
@@ -4378,6 +4734,7 @@ function createAuxWorkspaceManager() {
         restoreMaximized: Boolean(resolvedGeometry?.isMaximized),
         initialZoomFactor: winSpec.zoomFactor,
         activate: false,
+        allowSpare: false,
       });
     }
 
@@ -4531,7 +4888,32 @@ function createAuxWorkspaceManager() {
 
     ipcMain.handle("aux:ready", (event, payload) => {
       const auxId = getAuxCallerId(event);
-      if (!auxId) return { ok: false, error: "forbidden" };
+      if (!auxId) {
+        if (isSpareCaller(event)) {
+          spareAux.ready = true;
+          if (payload && typeof payload === "object" && payload.supportsViewportStill === true) {
+            spareAux.supportsViewportStill = true;
+          }
+          if (payload && typeof payload === "object" && payload.supportsMultiKindHosts === true) {
+            spareAux.supportsMultiKindHosts = true;
+          }
+          const isDarkNow = typeof deps?.effectiveAppearanceIsDark === "function"
+            ? Boolean(deps.effectiveAppearanceIsDark())
+            : Boolean(deps?.nativeTheme?.shouldUseDarkColors);
+          const themeNow = isDarkNow ? "dark" : "light";
+          if (spareAux.theme !== themeNow) {
+            spareAux.theme = themeNow;
+            try { spareAux.bw.setBackgroundColor(isDarkNow ? "#18181b" : "#ffffff"); } catch (_e) {}
+            try { spareAux.bw.webContents.send("aux:theme-changed", { theme: themeNow }); } catch (_e) {}
+          }
+          if (spareAux.pendingPreloadKind) {
+            sendSparePreloadKind(spareAux, spareAux.pendingPreloadKind);
+          }
+          // Standby spare receives ZERO account/session/state data until promoted.
+          return { ok: true, standby: true };
+        }
+        return { ok: false, error: "forbidden" };
+      }
       const rec = hostWindows.get(auxId);
       if (rec) {
         rec.ready = true;
@@ -4541,12 +4923,12 @@ function createAuxWorkspaceManager() {
         if (payload && typeof payload === "object" && payload.supportsMultiKindHosts === true) {
           rec.supportsMultiKindHosts = true;
         }
-        sendAuxSnapshot(auxId);
         if (currentSessionContext && rec.bw && !rec.bw.isDestroyed()) {
           try {
             rec.bw.webContents.send("aux:session-context", { ...currentSessionContext });
           } catch (_e) {}
         }
+        sendAuxSnapshot(auxId);
       }
       const snap = state.getAuxWindowSnapshot(auxId);
       return {
@@ -5459,6 +5841,9 @@ function createAuxWorkspaceManager() {
           if ((deps?.platform || process.platform) === "win32" && !systemLocked && !systemSuspended) {
             try { ensureDragPreview()?.warm?.(); } catch (_e) {}
           }
+          if (isMain && !systemLocked && !systemSuspended) {
+            scheduleSpareAuxWarm("tab-strip-mounted", SPARE_WARM_IDLE_DELAY_MS);
+          }
         } else {
           tabStripClientRects.delete(callerId);
         }
@@ -5665,6 +6050,7 @@ function createAuxWorkspaceManager() {
 
   function beginAppQuit(reason = "app-quit") {
     shuttingDown = true;
+    destroySpareAuxWindow(`quit:${reason}`);
     const res = sessionCtrl ? sessionCtrl.beginAppQuit(reason) : { ok: true, frozen: true };
     if (res?.quitPersistFailed) {
       // B-4: Quit persist failure must never be silent; surface a non-blocking OS notification
@@ -5713,6 +6099,8 @@ function createAuxWorkspaceManager() {
       try { dragPreview.destroy(); } catch (_e) {}
       dragPreview = null;
     }
+    destroySpareAuxWindow("destroy-all");
+    devLightAuxUnsupportedOrigins.clear();
     for (const auxId of Array.from(hostWindows.keys())) {
       destroyAuxBrowserWindow(auxId);
     }
@@ -5742,6 +6130,7 @@ function createAuxWorkspaceManager() {
     syncTheme,
     isAuxWindow,
     isPreviewWindow,
+    isSpareWindow,
     isAuxShellUrl,
     isTrustedHostWebContents,
     hasVisibleWindows,
@@ -5780,6 +6169,8 @@ function createAuxWorkspaceManager() {
     hasProductionOcclusionChecker: () => Boolean(defaultOcclusionChecker),
     getOcclusionChecker: () => getActiveOcclusionChecker(),
     getDragPreviewController: () => dragPreview,
+    getSpareWindowForTest: () => (spareAux ? { ...spareAux } : null),
+    ensureSpareAuxWindowForTest: (opts) => ensureSpareAuxWindow(opts),
     getGlobalSnapshot: () => state.getGlobalSnapshot(),
     getAuxWindowSnapshot: (auxId) => state.getAuxWindowSnapshot(auxId),
     getHostBrowserWindow: (auxId) => hostWindows.get(auxId)?.bw || null,

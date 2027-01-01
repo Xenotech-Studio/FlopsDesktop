@@ -1012,7 +1012,14 @@ export function AuxFlowTaskItemHost({
     return undefined;
   }, [active]);
 
-  // Keep flowtask-core singleton session & timezone synchronized inside this aux renderer.
+  // Keep flowtask-core singleton session & timezone synchronized BEFORE child `<ProjectGraphPanel>`
+  // effects run (`openProjectSocket` / `fetchTasks` fire bottom-up before parent `useEffect`, and
+  // under packaged `file://` an unprimed session yields a relative `/api/ws/...` URL that throws
+  // `SyntaxError: Failed to construct 'WebSocket'`).
+  if (session) {
+    setFlowtaskSession(session);
+    if (session.time_zone) setFlowtaskTimeZone(session.time_zone);
+  }
   useEffect(() => {
     if (!session) return;
     setFlowtaskSession(session);

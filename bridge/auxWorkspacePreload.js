@@ -9,6 +9,12 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
   setViewportBounds: (bounds) => ipcRenderer.invoke("aux:set-viewport-bounds", bounds),
   captureViewportStill: (itemId) => ipcRenderer.invoke("aux:capture-viewport-still", { itemId }),
   notifyHandoffReady: (payload) => ipcRenderer.invoke("aux:handoff-shell-ready", payload || {}),
+  onPreloadKind: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:preload-kind", handler);
+    return () => ipcRenderer.removeListener("aux:preload-kind", handler);
+  },
   onHandoffPlay: (cb) => {
     if (typeof cb !== "function") return () => {};
     const handler = (_e, data) => cb(data);

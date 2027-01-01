@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Flops 辅助窗口</title>
+    <script>
+      (function () {
+        try {
+          var p = new URLSearchParams(window.location.search || "");
+          var t = p.get("theme");
+          if (t !== "dark" && t !== "light") {
+            t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+          }
+          document.documentElement.dataset.theme = t;
+          var plat = p.get("platform");
+          if (plat) document.documentElement.dataset.platform = plat;
+        } catch (_e) {}
+        // Under packaged `file://` with `sandbox: true`, Chromium treats the origin as opaque so
+        // accessing `window.sessionStorage`/`window.localStorage` throws SecurityError (DOMException).
+        // Install a strictly in-memory, per-window fallback (zero disk persistence, wiped on close)
+        // so shared collaborative editors (e.g. FlowTask instanceIds) never crash on packaged aux windows.
+        function makeMemStorage() {
+          var m = Object.create(null);
+          return {
+            get length() { return Object.keys(m).length; },
+            key: function (i) { return Object.keys(m)[i] || null; },
+            getItem: function (k) { return Object.prototype.hasOwnProperty.call(m, String(k)) ? m[String(k)] : null; },
+            setItem: function (k, v) { m[String(k)] = String(v); },
+            removeItem: function (k) { delete m[String(k)]; },
+            clear: function () { m = Object.create(null); },
+          };
+        }
+        ["sessionStorage", "localStorage"].forEach(function (name) {
+          try {
+            void window[name];
+          } catch (_err) {
+            try {
+              Object.defineProperty(window, name, {
+                configurable: true,
+                enumerable: true,
+                value: makeMemStorage(),
+              });
+            } catch (_e2) {}
+          }
+        });
+      })();
+    </script>
+    <style>
+      html,
+      body,
+      #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #ffffff;
+      }
+      html[data-theme="dark"],
+      html[data-theme="dark"] body,
+      html[data-theme="dark"] #root {
+        background: #18181b;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

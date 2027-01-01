@@ -102,10 +102,14 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   const [auxCocoderDeviceStatus, setAuxCocoderDeviceStatus] = useState(null);
   const [mountedCollabItems, setMountedCollabItems] = useState({});
   const [multiKindModule, setMultiKindModule] = useState(null);
+  const [multiKindLoadFailed, setMultiKindLoadFailed] = useState(false);
+  const [preloadMultiKindRequested, setPreloadMultiKindRequested] = useState(false);
   const multiKindModuleRef = useRef(null);
   multiKindModuleRef.current = multiKindModule;
   const lastSessionAccountSigRef = useRef("");
   const multiKindLoadStartedRef = useRef(false);
+  const auxBootstrapDoneRef = useRef(false);
+  const handoffNotifiedDragIdRef = useRef("");
   const [incomingHtml5Drag, setIncomingHtml5Drag] = useState(null);
   const [incomingTabStripDrop, setIncomingTabStripDrop] = useState(false);
   const hostHandlersRef = useRef(new Map()); // itemKey -> { beforeClose, exportHandoff }
@@ -325,9 +329,52 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   useEffect(() => {
     if (!aux) return undefined;
     let alive = true;
+    const fetchAuxBootstrapData = () => {
+      if (auxBootstrapDoneRef.current) return;
+      auxBootstrapDoneRef.current = true;
+      void Promise.resolve()
+        .then(() => aux.getSessionContext?.())
+        .then((res) => {
+          if (alive && res?.ok && res.session && typeof res.session === "object") {
+            setSessionContext(res.session);
+          }
+        })
+        .catch(() => {});
+      void Promise.resolve()
+        .then(() => aux.listBookmarks?.())
+        .then((res) => {
+          if (alive && Array.isArray(res?.bookmarks)) setBookmarks(res.bookmarks);
+        })
+        .catch((err) => {
+          if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] listBookmarks error:", err);
+        });
+      void Promise.resolve()
+        .then(() => aux.getProxyState?.())
+        .then((res) => {
+          if (alive && res?.state && typeof res.state === "object") setProxyState(res.state);
+        })
+        .catch((err) => {
+          if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] getProxyState error:", err);
+        });
+      void Promise.resolve()
+        .then(() => aux.getZoom?.())
+        .then((res) => {
+          const z = Number(res?.zoom);
+          if (alive && Number.isFinite(z) && z > 0) {
+            auxZoomRef.current = z;
+            setAuxZoom(z);
+          }
+        })
+        .catch((err) => {
+          if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] getZoom error:", err);
+        });
+    };
     const offState = aux.onState?.((nextState) => {
       if (!alive) return;
       setAuxState(nextState);
+      if (nextState?.auxWindowId) {
+        fetchAuxBootstrapData();
+      }
       const nextZ = Number(nextState?.zoom);
       if (Number.isFinite(nextZ) && nextZ > 0) {
         auxZoomRef.current = nextZ;
@@ -335,6 +382,13 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       }
       if (nextState?.proxyState && typeof nextState.proxyState === "object") {
         setProxyState(nextState.proxyState);
+      }
+    });
+    const offPreloadKind = aux.onPreloadKind?.((payload) => {
+      if (!alive) return;
+      const k = String(payload?.kind || "").trim().toLowerCase();
+      if (k === "cocoder" || k === "cowriter" || k === "coplanner") {
+        setPreloadMultiKindRequested(true);
       }
     });
     const offBookmarks = aux.onBookmarksChanged?.((payload) => {
@@ -490,55 +544,27 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       .then(() => aux.ready?.({ supportsViewportStill: true, supportsMultiKindHosts: true }))
       .then((res) => {
         if (!alive) return;
-        if (res?.ok && res.state) {
-          setAuxState(res.state);
+        // Standby spare window: remain completely data-free until promoted via `aux:state`.
+        if (res?.ok && res.standby === true) {
+          return;
         }
         if (res?.ok && res.session && typeof res.session === "object") {
           setSessionContext(res.session);
+        }
+        if (res?.ok && res.state) {
+          setAuxState(res.state);
+        }
+        if (res?.ok) {
+          fetchAuxBootstrapData();
         }
       })
       .catch((err) => {
         if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] ready error:", err);
       });
-    void Promise.resolve()
-      .then(() => aux.getSessionContext?.())
-      .then((res) => {
-        if (alive && res?.ok && res.session && typeof res.session === "object") {
-          setSessionContext(res.session);
-        }
-      })
-      .catch(() => {});
-    void Promise.resolve()
-      .then(() => aux.listBookmarks?.())
-      .then((res) => {
-        if (alive && Array.isArray(res?.bookmarks)) setBookmarks(res.bookmarks);
-      })
-      .catch((err) => {
-        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] listBookmarks error:", err);
-      });
-    void Promise.resolve()
-      .then(() => aux.getProxyState?.())
-      .then((res) => {
-        if (alive && res?.state && typeof res.state === "object") setProxyState(res.state);
-      })
-      .catch((err) => {
-        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] getProxyState error:", err);
-      });
-    void Promise.resolve()
-      .then(() => aux.getZoom?.())
-      .then((res) => {
-        const z = Number(res?.zoom);
-        if (alive && Number.isFinite(z) && z > 0) {
-          auxZoomRef.current = z;
-          setAuxZoom(z);
-        }
-      })
-      .catch((err) => {
-        if (!isMissingIpcHandlerError(err, "aux:")) console.error("[aux] getZoom error:", err);
-      });
     return () => {
       alive = false;
       offState?.();
+      offPreloadKind?.();
       offBookmarks?.();
       offProxy?.();
       offZoom?.();
@@ -660,9 +686,10 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     if (!hasMountedCocoderItems) setAuxCocoderDeviceStatus(null);
   }, [hasMountedCocoderItems]);
   useEffect(() => {
-    if (!hasMountedCollabItems || multiKindModule || multiKindLoadStartedRef.current) return undefined;
+    if ((!hasMountedCollabItems && !preloadMultiKindRequested) || multiKindModule || multiKindLoadStartedRef.current) return undefined;
     if (typeof loadMultiKindHosts !== "function") return undefined;
     multiKindLoadStartedRef.current = true;
+    setMultiKindLoadFailed(false);
     let alive = true;
     void Promise.resolve(loadMultiKindHosts())
       .then((mod) => {
@@ -670,12 +697,13 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       })
       .catch((err) => {
         multiKindLoadStartedRef.current = false;
+        if (alive) setMultiKindLoadFailed(true);
         console.error("[aux] failed to load multi-kind hosts:", err);
       });
     return () => {
       alive = false;
     };
-  }, [hasMountedCollabItems, multiKindModule, loadMultiKindHosts]);
+  }, [hasMountedCollabItems, preloadMultiKindRequested, multiKindModule, loadMultiKindHosts]);
 
   const activeNavError = activeItem?.kind === "cobrowser" ? (activeItem?.meta?.navigationError || null) : null;
   const activeDialog = activeItem?.meta?.pendingDialog || null;
@@ -988,69 +1016,91 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   }, [syncViewportBounds]);
 
   // Tear-off handoff: pin the newly detached tab horizontally at its preview
-  // release position BEFORE first visible frame, sync viewport bounds, then
-  // notify main process that the aux shell is layout/paint ready for seamless swap.
+  // release position BEFORE first visible frame, sync viewport bounds, wait for
+  // real host mount on non-CoBrowser kinds (never revealing a blank empty frame!),
+  // then notify main process that the aux shell is layout/paint ready for seamless swap.
   useLayoutEffect(() => {
     const handoff = auxState?.handoff;
-    if (!aux || !handoff || !handoff.dragId) return undefined;
-    if (handoffSlideRef.current.dragId === handoff.dragId) return undefined;
+    if (!aux || !handoff || !handoff.dragId) {
+      handoffNotifiedDragIdRef.current = "";
+      return undefined;
+    }
 
-    clearHandoffTabSlide();
-    const track = innerTabsTrackRef.current;
     const targetKey = String(handoff.itemKey || "");
-    const tabEl = track && targetKey
-      ? Array.from(track.querySelectorAll(".browser-tab")).find((el) => el.dataset.itemKey === targetKey) || null
-      : null;
     const reduced = Boolean(
       handoff.reducedMotion ||
       (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
     );
-    let deltaX = 0;
-    if (!reduced && tabEl && Number.isFinite(Number(handoff.sourceTabInsetX))) {
-      try {
-        const resting = tabEl.getBoundingClientRect();
-        if (resting && Number.isFinite(resting.left) && resting.width > 0) {
-          const winW = Math.round(window.innerWidth || 0);
-          let targetStartX = Math.round(Number(handoff.sourceTabInsetX));
-          if (winW > 0) {
-            const maxStartX = Math.max(1, Math.round(winW - resting.width - 8));
-            targetStartX = Math.max(1, Math.min(maxStartX, targetStartX));
+
+    if (handoffSlideRef.current.dragId !== handoff.dragId) {
+      clearHandoffTabSlide();
+      const track = innerTabsTrackRef.current;
+      const tabEl = track && targetKey
+        ? Array.from(track.querySelectorAll(".browser-tab")).find((el) => el.dataset.itemKey === targetKey) || null
+        : null;
+      let deltaX = 0;
+      if (!reduced && tabEl && Number.isFinite(Number(handoff.sourceTabInsetX))) {
+        try {
+          const resting = tabEl.getBoundingClientRect();
+          if (resting && Number.isFinite(resting.left) && resting.width > 0) {
+            const winW = Math.round(window.innerWidth || 0);
+            let targetStartX = Math.round(Number(handoff.sourceTabInsetX));
+            if (winW > 0) {
+              const maxStartX = Math.max(1, Math.round(winW - resting.width - 8));
+              targetStartX = Math.max(1, Math.min(maxStartX, targetStartX));
+            }
+            const rawDelta = Math.round(targetStartX - resting.left);
+            deltaX = Math.abs(rawDelta) <= 1 ? 0 : rawDelta;
           }
-          const rawDelta = Math.round(targetStartX - resting.left);
-          deltaX = Math.abs(rawDelta) <= 1 ? 0 : rawDelta;
-        }
-      } catch (_e) {}
-    }
+        } catch (_e) {}
+      }
 
-    handoffSlideRef.current = {
-      dragId: handoff.dragId,
-      itemKey: targetKey,
-      deltaX,
-      reducedMotion: reduced,
-      durationMs: Number(handoff.durationMs) || 180,
-      played: false,
-      tabEl: Math.abs(deltaX) > 1 ? tabEl : null,
-      timer: null,
-      onEnd: null,
-    };
+      handoffSlideRef.current = {
+        dragId: handoff.dragId,
+        itemKey: targetKey,
+        deltaX,
+        reducedMotion: reduced,
+        durationMs: Number(handoff.durationMs) || 140,
+        played: false,
+        tabEl: Math.abs(deltaX) > 1 ? tabEl : null,
+        timer: null,
+        onEnd: null,
+      };
 
-    if (!reduced && tabEl && Math.abs(deltaX) > 1) {
-      try {
-        tabEl.dataset.handoffSlide = "pinned";
-        tabEl.style.transform = `translate3d(${deltaX}px, 0, 0)`;
-      } catch (_e) {}
-      setHandoffSettling(true);
+      if (!reduced && tabEl && Math.abs(deltaX) > 1) {
+        try {
+          tabEl.dataset.handoffSlide = "pinned";
+          tabEl.style.transform = `translate3d(${deltaX}px, 0, 0)`;
+        } catch (_e) {}
+        setHandoffSettling(true);
+      }
     }
 
     syncViewportBounds();
+    if (handoffNotifiedDragIdRef.current === handoff.dragId) return undefined;
+
+    const handoffKind = String(handoff.kind || activeItem?.kind || "").toLowerCase();
+    const isNonBrowserHandoff = handoffKind === "cocoder" || handoffKind === "cowriter" || handoffKind === "coplanner";
+    if (isNonBrowserHandoff && typeof loadMultiKindHosts === "function" && !multiKindLoadFailed) {
+      if (!multiKindModule || !mountedCollabItems[targetKey]) {
+        return undefined;
+      }
+      const vpEl = viewportRef.current;
+      const mountedSlot = vpEl ? vpEl.querySelector(".aux-kind-slot:not([hidden])") : null;
+      if (!mountedSlot) {
+        return undefined;
+      }
+    }
+
     let cancelled = false;
     const notify = () => {
-      if (cancelled) return;
+      if (cancelled || handoffNotifiedDragIdRef.current === handoff.dragId) return;
+      handoffNotifiedDragIdRef.current = handoff.dragId;
       syncViewportBounds();
       void aux.notifyHandoffReady?.({
         dragId: handoff.dragId,
         itemKey: targetKey,
-        deltaX,
+        deltaX: handoffSlideRef.current.deltaX,
         reducedMotion: reduced,
       }).catch(() => {});
     };
@@ -1062,7 +1112,19 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       cancelled = true;
       if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
     };
-  }, [aux, auxState?.handoff?.dragId, auxState?.handoff?.itemKey, syncViewportBounds, clearHandoffTabSlide]);
+  }, [
+    aux,
+    auxState?.handoff?.dragId,
+    auxState?.handoff?.itemKey,
+    auxState?.handoff?.kind,
+    activeItem?.kind,
+    loadMultiKindHosts,
+    multiKindModule,
+    multiKindLoadFailed,
+    mountedCollabItems,
+    syncViewportBounds,
+    clearHandoffTabSlide,
+  ]);
 
   useEffect(() => {
     const el = viewportRef.current;
