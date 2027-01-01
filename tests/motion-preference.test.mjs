@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,7 +23,7 @@ const {
 const {
   installDesktopMotionRuntime,
   isDesktopReducedMotion,
-} = await import(path.join(root, "src/lib/motionPreferenceRuntime.mjs"));
+} = await import(pathToFileURL(path.join(root, "src/lib/motionPreferenceRuntime.mjs")).href);
 
 function createMockWebContents({
   url = "http://localhost:4000/",

@@ -150,12 +150,16 @@ Element.prototype.scrollIntoView = function (arg) {
   return __origScrollIntoView.apply(this, arguments);
 };
 
-// Track FloatBall RAF activity cleanly
-window.__rafCount = 0;
+// Track FloatBall RAF activity cleanly (both scheduled calls and executed frame callbacks)
+window.__rafScheduled = 0;
+window.__rafExecuted = 0;
 const __origRaf = window.requestAnimationFrame.bind(window);
 window.requestAnimationFrame = function (cb) {
-  window.__rafCount += 1;
-  return __origRaf(cb);
+  window.__rafScheduled += 1;
+  return __origRaf(function (ts) {
+    window.__rafExecuted += 1;
+    return cb(ts);
+  });
 };
 
 // Install motion runtime synchronously BEFORE initial React render
@@ -490,6 +494,8 @@ async function runParentOrchestrator() {
     const runScenario = (scenario) =>
       new Promise((resolve, reject) => {
         const reportPath = path.join(sharedTmpDir, `report-${scenario}.json`);
+        const childTmpDir = path.join(sharedTmpDir, `child-${scenario}`);
+        fs.mkdirSync(childTmpDir, { recursive: true });
         const child = spawn(electronPath, [__filename], {
           cwd: ROOT,
           env: {
@@ -498,6 +504,7 @@ async function runParentOrchestrator() {
             FLOPS_MOTION_E2E_SCENARIO: scenario,
             FLOPS_MOTION_E2E_BUNDLE: bundlePath,
             FLOPS_MOTION_E2E_REPORT: reportPath,
+            FLOPS_MOTION_E2E_CHILD_TMP: childTmpDir,
             FLOPS_MOTION_E2E_THIRD_PARTY_URL: thirdPartyUrl,
           },
           stdio: ["ignore", "pipe", "pipe"],
@@ -592,10 +599,16 @@ async function runElectronChild() {
     app.commandLine.appendSwitch("force-prefers-reduced-motion");
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `flops-motion-e2e-${SCENARIO}-`));
+  const tmpDir = process.env.FLOPS_MOTION_E2E_CHILD_TMP
+    ? process.env.FLOPS_MOTION_E2E_CHILD_TMP
+    : fs.mkdtempSync(path.join(os.tmpdir(), `flops-motion-e2e-${SCENARIO}-`));
+  fs.mkdirSync(tmpDir, { recursive: true });
   const userDataDir = path.join(tmpDir, "userData");
   fs.mkdirSync(userDataDir, { recursive: true });
   app.setPath("userData", userDataDir);
+  if (process.platform === "darwin" && app.dock) {
+    try { app.dock.hide(); } catch (_e) {}
+  }
 
   const settingsFile = path.join(userDataDir, "settings.json");
   // Seed legacy settings.json WITHOUT motionPreference to verify old-user upgrade default ("all")
@@ -731,13 +744,24 @@ contextBridge.exposeInMainWorld("testApi", {
     "utf8",
   );
 
-  // Main desktop window
+  // Main desktop window: matches production backgroundThrottling: false, plus invisible non-focusing
+  // showInactive() (opacity: 0, focusable: false, skipTaskbar: true) so Windows DWM ticks RAF cleanly
+  // without ever stealing focus or appearing visibly on screen.
   const mainWin = new BrowserWindow({
     show: false,
+    opacity: 0,
+    focusable: false,
+    skipTaskbar: true,
     width: 1000,
     height: 760,
-    webPreferences: { preload: preloadPath, contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
   });
+  try { mainWin.setIgnoreMouseEvents(true); } catch (_e) {}
   motionCtrl.registerWebContents(mainWin.webContents);
 
   // Auxiliary desktop window (loading real AuxWorkspaceWindowRoot.css + bridge/aux-workspace-window.css)
@@ -756,7 +780,7 @@ contextBridge.exposeInMainWorld("testApi", {
     show: false,
     width: 720,
     height: 500,
-    webPreferences: { contextIsolation: true, nodeIntegration: false },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
   motionCtrl.registerWebContents(auxWin.webContents);
 
@@ -765,7 +789,7 @@ contextBridge.exposeInMainWorld("testApi", {
     show: false,
     width: 400,
     height: 300,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   motionCtrl.registerWebContents(cursorWin.webContents);
 
@@ -774,7 +798,7 @@ contextBridge.exposeInMainWorld("testApi", {
     show: false,
     width: 400,
     height: 300,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   motionCtrl.registerWebContents(borderWin.webContents);
 
@@ -792,6 +816,7 @@ contextBridge.exposeInMainWorld("testApi", {
     borderWin.loadFile(path.join(ROOT, "bridge/computer-use-border.html")),
     thirdPartyView.webContents.loadURL(thirdPartyUrl),
   ]);
+  try { mainWin.showInactive(); } catch (_e) {}
   await wait(160);
 
   // Seed cursorWin operating frame & activate borderWin to verify real CSS animation rules
@@ -1051,14 +1076,27 @@ contextBridge.exposeInMainWorld("testApi", {
     }
   };
 
+  const waitForRafAdvance = async (minFrames = 2, timeoutMs = 1500) => {
+    const start = await mainWin.webContents.executeJavaScript("({ s: window.__rafScheduled, e: window.__rafExecuted })");
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await wait(25);
+      const cur = await mainWin.webContents.executeJavaScript("({ s: window.__rafScheduled, e: window.__rafExecuted })");
+      if (cur.e - start.e >= minFrames && cur.s - start.s >= minFrames) {
+        return { deltaScheduled: cur.s - start.s, deltaExecuted: cur.e - start.e };
+      }
+    }
+    const end = await mainWin.webContents.executeJavaScript("({ s: window.__rafScheduled, e: window.__rafExecuted })");
+    assert.fail(
+      `FloatBallOrbVisual RAF loop did not advance >= ${minFrames} frames within ${timeoutMs}ms (scheduled +${end.s - start.s}, executed +${end.e - start.e})`,
+    );
+  };
+
   // State 1: Initial default "all"
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
 
-  // Verify FloatBallOrbVisual 60fps RAF loop runs under "all"
-  const rafBeforeAll = await mainWin.webContents.executeJavaScript("window.__rafCount");
-  await wait(90);
-  const rafAfterAll = await mainWin.webContents.executeJavaScript("window.__rafCount");
-  assert.ok(rafAfterAll > rafBeforeAll, "FloatBallOrbVisual RAF loop should tick under 'all'");
+  // Verify FloatBallOrbVisual 60fps RAF loop ticks actively under "all"
+  await waitForRafAdvance(2, 1500);
 
   // State 2: Switch to "跟随系统" (system)
   await clickMotionLabel("跟随系统");
@@ -1070,12 +1108,13 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(settings.readWindowCloseSetting().motionPreference, "reduce");
   assertDesktopMotionState(await readProbeState(), { expectReduced: true, expectedMode: "reduce" });
 
-  // Verify FloatBallOrbVisual 60fps RAF loop STOPS under "reduce"!
-  await wait(40);
-  const rafBeforeReduce = await mainWin.webContents.executeJavaScript("window.__rafCount");
-  await wait(120);
-  const rafAfterReduce = await mainWin.webContents.executeJavaScript("window.__rafCount");
-  assert.equal(rafAfterReduce, rafBeforeReduce, "FloatBallOrbVisual RAF loop must stop completely under 'reduce'");
+  // Verify FloatBallOrbVisual 60fps RAF loop STOPS completely under "reduce"!
+  await wait(50);
+  const rafBeforeReduce = await mainWin.webContents.executeJavaScript("({ s: window.__rafScheduled, e: window.__rafExecuted })");
+  await wait(140);
+  const rafAfterReduce = await mainWin.webContents.executeJavaScript("({ s: window.__rafScheduled, e: window.__rafExecuted })");
+  assert.equal(rafAfterReduce.s, rafBeforeReduce.s, "FloatBallOrbVisual must not schedule new RAF frames under 'reduce'");
+  assert.equal(rafAfterReduce.e, rafBeforeReduce.e, "FloatBallOrbVisual must not execute RAF frames under 'reduce'");
 
   // Finding #2 Proof: External debugger attach + Emulation.setEmulatedMedia (print + dark) + detach
   // MUST work with ZERO error and ZERO mutual clobbering across motion switches!
@@ -1095,8 +1134,9 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(extCheck1.motionAttr, "full");
   mainWin.webContents.debugger.detach();
   await wait(60);
-  // After external debugger detach, desktop motion preference MUST remain intact!
+  // After external debugger detach, desktop motion preference MUST remain intact and FloatBall RAF MUST resume!
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
+  await waitForRafAdvance(2, 1500);
 
   // Light/Dark nativeTheme coexistence
   await clickAppearanceLabel("深色");
@@ -1107,20 +1147,53 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(snapDark.main.focusCueAnim, "shortcutFocusCueReducedDark");
   assertDesktopMotionState(snapDark, { expectReduced: true, expectedMode: "reduce" });
   await clickAppearanceLabel("浅色");
-  await clickMotionLabel("保留所有动画");
 
-  // Finding #5.1 Fault Injection: Read-only settings.json MUST report error honestly and revert UI!
+  // Finding #5.1 Cross-Platform Fault Injection (Windows FILE_ATTRIBUTE_READONLY + POSIX 0o444, with root EISDIR fallback):
+  // Persist non-default "system" first so rollback proves real recovery to previous persisted mode (not just default "all").
+  await clickMotionLabel("跟随系统");
+  assert.equal(settings.readWindowCloseSetting().motionPreference, "system");
+  let faultKind = "readonly";
+  let savedSettingsRaw = fs.readFileSync(settingsFile, "utf8");
   fs.chmodSync(settingsFile, 0o444);
+  // Confirm OS actually enforces read-only write refusal (Windows FILE_ATTRIBUTE_READONLY -> EPERM; non-root POSIX -> EACCES).
+  // Only under root POSIX where 0o444 stays writable, replace settings.json with a directory to force EISDIR.
+  let readonlyBlocksWrite = false;
+  try {
+    const fd = fs.openSync(settingsFile, "r+");
+    fs.closeSync(fd);
+  } catch (_e) {
+    readonlyBlocksWrite = true;
+  }
+  if (!readonlyBlocksWrite) {
+    faultKind = "eisdir";
+    fs.chmodSync(settingsFile, 0o644);
+    fs.rmSync(settingsFile, { force: true });
+    fs.mkdirSync(settingsFile);
+  }
   try {
     await clickMotionLabel("减少动画");
     const snapErr = await readProbeState();
-    assert.ok(snapErr.main.motionErrorText.length > 0, "Read-only settings.json must display inline error alert");
-    assert.equal(snapErr.main.motionModeAttr, "all", "Failed write must revert UI/runtime back to persisted 'all'");
-    assert.equal(snapErr.main.motionAttr, "full");
-    assert.equal(settings.readWindowCloseSetting().motionPreference, "all");
+    assert.ok(snapErr.main.motionErrorText.length > 0, `Fault injection (${faultKind}) must display inline error alert`);
+    const expectedRollbackMode = faultKind === "readonly" ? "system" : "all";
+    const expectedRollbackReduced = expectedRollbackMode === "system" ? actualOsReduced : false;
+    assert.equal(
+      snapErr.main.motionModeAttr,
+      expectedRollbackMode,
+      `Failed write (${faultKind}) must revert UI/runtime back to persisted '${expectedRollbackMode}'`,
+    );
+    assert.equal(snapErr.main.motionAttr, expectedRollbackReduced ? "reduce" : "full");
+    assert.equal(settings.readWindowCloseSetting().motionPreference, expectedRollbackMode);
   } finally {
-    fs.chmodSync(settingsFile, 0o644);
+    if (faultKind === "readonly") {
+      fs.chmodSync(settingsFile, 0o644);
+    } else {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.writeFileSync(settingsFile, savedSettingsRaw, "utf8");
+    }
   }
+  // Verify writes succeed again cleanly after clearing fault injection
+  await clickMotionLabel("保留所有动画");
+  assert.equal(settings.readWindowCloseSetting().motionPreference, "all");
 
   // Finding #5.2 Rapid-Switch Race: slow first request ("reduce") + immediate second request ("all")
   // MUST converge to "all" (never overwritten back to "reduce" by stale first IPC!)
@@ -1148,7 +1221,12 @@ contextBridge.exposeInMainWorld("testApi", {
     show: false,
     width: 900,
     height: 700,
-    webPreferences: { preload: preloadPath, contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
   });
   restartedCtrl.registerWebContents(restartWin.webContents);
   await restartWin.loadFile(mainHtml);
@@ -1184,7 +1262,9 @@ contextBridge.exposeInMainWorld("testApi", {
     fs.writeFileSync(process.env.FLOPS_MOTION_E2E_REPORT, JSON.stringify(report, null, 2), "utf8");
   }
 
-  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) {}
+  if (!process.env.FLOPS_MOTION_E2E_CHILD_TMP) {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) {}
+  }
   console.log(
     `PASS [scenario=${SCENARIO}, actualOs=${actualOsMode}]: zero-debugger, 3rd-party View+iframe isolated, main+aux+cursor+border synced, all categories+RAF+scroll verified, fault+race+frame0 passed.`,
   );
