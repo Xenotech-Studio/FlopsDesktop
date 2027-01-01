@@ -818,6 +818,9 @@ def build_handler(
                 if path == "/core/models/provider_key/test":
                     _json_response(self, 200, service.test_provider_key(payload))
                     return
+                if path == "/core/models/provider_models/refresh":
+                    _json_response(self, 200, service.refresh_provider_models(payload))
+                    return
                 if path == "/core/executor/config":
                     _json_response(self, 200, service.set_executor_config(payload))
                     return

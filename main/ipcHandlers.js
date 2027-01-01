@@ -939,6 +939,12 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:model:refreshProviderModels", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/models/provider_models/refresh", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
 
   ipcMain.handle("core:user:usageSummary", async (_event, payload) => {
     const days =

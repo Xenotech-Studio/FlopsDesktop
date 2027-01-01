@@ -868,6 +868,7 @@ class ClientRemote:
             token=access_token,
             payload={"provider": provider, "api_key": api_key, **({"purpose": purpose} if purpose else {})},
             extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=30.0,
         )
 
     def test_provider_key(
@@ -880,6 +881,20 @@ class ClientRemote:
             token=access_token,
             payload={"provider": provider, "api_key": api_key, **({"mode": mode} if mode else {})},
             extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=30.0,
+        )
+
+    def refresh_provider_models(
+        self, *, base_url: str, access_token: str, device_id: str, provider: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/provider_models/refresh",
+            token=access_token,
+            payload={"provider": provider},
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=30.0,
         )
 
     def set_specialist_config(self, *, session, payload):
