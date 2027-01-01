@@ -1,6 +1,14 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
+import { installDesktopMotionRuntime, readInitialMotionMode } from "./lib/motionPreferenceRuntime.mjs";
+
+const chromeMotionRuntime = installDesktopMotionRuntime(window, readInitialMotionMode(window.flopsCore));
+window.flopsCore?.onMotionPreferenceChanged?.((payload) => {
+  if (payload && typeof payload.motionPreference === "string") {
+    chromeMotionRuntime?.applyMode(payload.motionPreference);
+  }
+});
 
 // Keep html[data-theme] in sync with Chromium's nativeTheme.themeSource so
 // self-styled panels (CobrowserSettingsModal, data/history/permissions) match

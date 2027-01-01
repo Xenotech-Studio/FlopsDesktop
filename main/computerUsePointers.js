@@ -427,6 +427,7 @@ function createSessionPointerOverlayManager(deps = {}) {
     appRoot = path.resolve(__dirname, ".."),
     isEnabled = () => false,
     isDestroyed = () => false,
+    registerMotionWebContents = null,
     onClickThroughOverlayWindowsChanged = null,
     now = () => Date.now(),
   } = deps;
@@ -542,6 +543,7 @@ function createSessionPointerOverlayManager(deps = {}) {
           backgroundThrottling: false,
         },
       });
+      try { registerMotionWebContents?.(win.webContents); } catch (_e) {}
       try {
         win.setAlwaysOnTop?.(true, "screen-saver", 1);
       } catch (_e) {
@@ -801,6 +803,7 @@ function createSessionPointerOverlayManager(deps = {}) {
       });
 
       // Strict fail-closed click-through gate: setIgnoreMouseEvents(true) MUST succeed BEFORE showInactive!
+      try { registerMotionWebContents?.(win.webContents); } catch (_e) {}
       let clickThroughOk = false;
       try {
         if (typeof win.setIgnoreMouseEvents === "function") {

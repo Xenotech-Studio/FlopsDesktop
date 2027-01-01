@@ -228,9 +228,12 @@ html[data-theme="dark"] .aux-single-conv-badge.is-diverged {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .aux-workspace-pane .browser-tab[data-handoff-slide="animating"] {
+  html:not([data-motion="full"]) .aux-workspace-pane .browser-tab[data-handoff-slide="animating"] {
     transition: none !important;
   }
+}
+html[data-motion="reduce"] .aux-workspace-pane .browser-tab[data-handoff-slide="animating"] {
+  transition: none !important;
 }
 
 .aux-tab-incoming-line {

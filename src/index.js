@@ -83,6 +83,12 @@ import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
 import "./theme-desktop.css";
 import "./composer-software-rendering.css";
+import "./motion-preference.css";
+import {
+  installDesktopMotionRuntime,
+  normalizeMotionMode,
+  readInitialMotionMode,
+} from "./lib/motionPreferenceRuntime.mjs";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
@@ -209,10 +215,6 @@ const WIN_CAPTION_GLYPH = {
 
 function normalizeAppearanceMode(value) {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
-}
-
-function normalizeMotionMode(value) {
-  return value === "all" || value === "system" || value === "reduce" ? value : "all";
 }
 
 const DEFAULT_TIME_ZONE = "Asia/Shanghai";
@@ -496,7 +498,11 @@ function App() {
   /** 界面主题：system 跟随 OS，light / dark 固定 */
   const [appearanceMode, setAppearanceMode] = useState("system");
   /** 界面动画：默认 all（保留所有动画），另支持 system（跟随系统）与 reduce（减少动画） */
-  const [motionMode, setMotionMode] = useState("all");
+  const [motionMode, setMotionMode] = useState(() => readInitialMotionMode(coreApi));
+  const [motionError, setMotionError] = useState("");
+  const motionReqSeqRef = useRef(0);
+  const motionInFlightRef = useRef(0);
+  const motionBroadcastSeqRef = useRef(0);
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
@@ -3224,18 +3230,38 @@ function App() {
 
   useEffect(() => {
     if (!coreApi || typeof coreApi.getMotionPreference !== "function") return;
+    const reqAtMount = motionReqSeqRef.current;
     coreApi
       .getMotionPreference()
       .then((res) => {
+        if (motionReqSeqRef.current !== reqAtMount) return;
         if (res && typeof res.motionPreference === "string") {
-          setMotionMode(normalizeMotionMode(res.motionPreference));
+          const next = normalizeMotionMode(res.motionPreference);
+          setMotionMode(next);
+          installDesktopMotionRuntime(window, next);
         }
       })
       .catch(() => {});
   }, [coreApi]);
 
   useEffect(() => {
-    document.documentElement.dataset.motionMode = normalizeMotionMode(motionMode);
+    if (!coreApi || typeof coreApi.onMotionPreferenceChanged !== "function") return undefined;
+    return coreApi.onMotionPreferenceChanged((payload) => {
+      if (!payload || typeof payload.motionPreference !== "string") return;
+      const incomingSeq = Number(payload.seq);
+      if (Number.isFinite(incomingSeq) && incomingSeq > 0) {
+        if (incomingSeq < motionBroadcastSeqRef.current) return;
+        motionBroadcastSeqRef.current = incomingSeq;
+      }
+      if (motionInFlightRef.current > 0) return;
+      const next = normalizeMotionMode(payload.motionPreference);
+      setMotionMode(next);
+      installDesktopMotionRuntime(window, next);
+    });
+  }, [coreApi]);
+
+  useEffect(() => {
+    installDesktopMotionRuntime(window, motionMode);
   }, [motionMode]);
 
   useEffect(() => {
@@ -3968,15 +3994,40 @@ function App() {
 
   async function handleMotionModeChange(mode) {
     const next = normalizeMotionMode(mode);
+    const prev = normalizeMotionMode(motionMode);
+    const reqSeq = ++motionReqSeqRef.current;
+    motionInFlightRef.current += 1;
+    setMotionError("");
     setMotionMode(next);
-    if (!coreApi || typeof coreApi.setMotionPreference !== "function") return;
+    installDesktopMotionRuntime(window, next);
+    if (!coreApi || typeof coreApi.setMotionPreference !== "function") {
+      motionInFlightRef.current = Math.max(0, motionInFlightRef.current - 1);
+      return;
+    }
     try {
       const res = await coreApi.setMotionPreference({ motionPreference: next });
-      if (res && typeof res.motionPreference === "string") {
-        setMotionMode(normalizeMotionMode(res.motionPreference));
+      if (reqSeq !== motionReqSeqRef.current) return;
+      if (res && res.stale) return;
+      if (res && res.ok === false) {
+        const fallback = normalizeMotionMode(res.motionPreference || prev);
+        setMotionMode(fallback);
+        installDesktopMotionRuntime(window, fallback);
+        setMotionError(res.error || "保存动画偏好设置失败");
+        return;
       }
-    } catch (_e) {
-      /* ignore */
+      if (res && typeof res.motionPreference === "string") {
+        const confirmed = normalizeMotionMode(res.motionPreference);
+        setMotionMode(confirmed);
+        installDesktopMotionRuntime(window, confirmed);
+      }
+    } catch (err) {
+      if (reqSeq !== motionReqSeqRef.current) return;
+      const fallback = readInitialMotionMode(coreApi);
+      setMotionMode(fallback);
+      installDesktopMotionRuntime(window, fallback);
+      setMotionError(err && err.message ? err.message : "保存动画偏好设置失败");
+    } finally {
+      motionInFlightRef.current = Math.max(0, motionInFlightRef.current - 1);
     }
   }
 
@@ -5048,6 +5099,7 @@ function App() {
               onAppearanceModeChange={handleAppearanceModeChange}
               motionMode={motionMode}
               onMotionModeChange={handleMotionModeChange}
+              motionError={motionError}
               appVersion={appVersion}
               onCheckForUpdates={handleCheckForUpdates}
               updateStatus={updateStatus}
@@ -5188,6 +5240,25 @@ const floatBallRoute = (() => {
     return null;
   }
 })();
+
+const initialMotionApi =
+  typeof window !== "undefined" ? (window.flopsCore || window.flopsAuxWindow || null) : null;
+const bootMotionRuntime =
+  typeof window !== "undefined"
+    ? installDesktopMotionRuntime(window, readInitialMotionMode(initialMotionApi))
+    : null;
+if (initialMotionApi && typeof initialMotionApi.onMotionPreferenceChanged === "function") {
+  let lastBootSeq = 0;
+  initialMotionApi.onMotionPreferenceChanged((payload) => {
+    if (!payload || typeof payload.motionPreference !== "string") return;
+    const seq = Number(payload.seq);
+    if (Number.isFinite(seq) && seq > 0) {
+      if (seq < lastBootSeq) return;
+      lastBootSeq = seq;
+    }
+    bootMotionRuntime?.applyMode(payload.motionPreference);
+  });
+}
 
 const root = createRoot(document.getElementById("root"));
 if (floatBallRoute === "ball") {

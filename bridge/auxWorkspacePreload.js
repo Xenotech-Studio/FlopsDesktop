@@ -133,6 +133,20 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.on("aux:theme-changed", handler);
     return () => ipcRenderer.removeListener("aux:theme-changed", handler);
   },
+  getMotionPreferenceSync: () => {
+    try {
+      const res = ipcRenderer.sendSync("core:settings:getMotionPreferenceSync");
+      return res && typeof res.motionPreference === "string" ? res : { motionPreference: "all" };
+    } catch (_e) {
+      return { motionPreference: "all" };
+    }
+  },
+  onMotionPreferenceChanged: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("core:settings:motionPreferenceChanged", handler);
+    return () => ipcRenderer.removeListener("core:settings:motionPreferenceChanged", handler);
+  },
   onMaximizedState: (cb) => {
     if (typeof cb !== "function") return () => {};
     const handler = (_e, data) => cb(data);

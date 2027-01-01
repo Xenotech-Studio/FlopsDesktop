@@ -999,6 +999,7 @@ function createComputerUseController(deps = {}) {
     appRoot,
     isEnabled: () => !destroyed && supported && readEnabledSetting(),
     isDestroyed: () => destroyed,
+    registerMotionWebContents,
     onClickThroughOverlayWindowsChanged: syncClickThroughOverlayHwnds,
     now,
   });
@@ -1602,6 +1603,7 @@ function createComputerUseController(deps = {}) {
         },
       });
       cursorBoundsKey = nextBoundsKey;
+      try { registerMotionWebContents?.(cursorWindow.webContents); } catch (_e) {}
       try {
         // Pure click-through without forwarding full-screen mouse moves to renderer
         cursorWindow.setIgnoreMouseEvents?.(true);

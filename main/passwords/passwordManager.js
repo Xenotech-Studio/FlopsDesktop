@@ -6,7 +6,7 @@ const { PasswordService, originOf } = require('./PasswordService');
 const { installFocusComposerKeyRelay } = require('../pageNavigationRelay');
 const UI_CHANNEL = 'cobrowser:password-manager';
 
-function createPasswordManager({ getParent, partition, onOpenManageTab = null, passkeyManager = null }) {
+function createPasswordManager({ getParent, partition, onOpenManageTab = null, passkeyManager = null, registerMotionWebContents = null }) {
   const vault = new PasswordVault({ file: path.join(app.getPath('userData'), 'cobrowser-password-vault.json'), safeStorage, requireAuthorization: true,
     authorizationFile: path.join(app.getPath('userData'), 'cobrowser-password-access') });
   // Transient prompt BrowserWindow state (automatic login candidate / locked-vault autofill authorization / standalone open).
@@ -63,6 +63,7 @@ function createPasswordManager({ getParent, partition, onOpenManageTab = null, p
     const v = new WebContentsView({ webPreferences: { sandbox: true, contextIsolation: true,
       nodeIntegration: false, preload: path.resolve(__dirname, '../../bridge/cobrowserPasswordUiPreload.js') } });
     tabView = v;
+    try { registerMotionWebContents?.(v.webContents); } catch {}
     v.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     v.webContents.on('will-navigate', e => e.preventDefault());
     v.webContents.on('before-input-event', (event, input) => {
@@ -152,6 +153,8 @@ function createPasswordManager({ getParent, partition, onOpenManageTab = null, p
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
     view = new WebContentsView({ webPreferences: { sandbox: true, contextIsolation: true,
       nodeIntegration: false, preload: path.resolve(__dirname, '../../bridge/cobrowserPasswordUiPreload.js') } });
+    try { registerMotionWebContents?.(panel.webContents); } catch {}
+    try { registerMotionWebContents?.(view.webContents); } catch {}
     panel.contentView.addChildView(view);
     const resize = () => { const [width, height] = panel.getContentSize(); view.setBounds({ x: 0, y: 0, width, height }); };
     resize(); panel.on('resize', resize); layout();

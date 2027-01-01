@@ -3785,10 +3785,14 @@ button.context-ring-extreme-btn--disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .composer-context-ring-activity,
-  .context-ring-compact-spinner {
+  html:not([data-motion="full"]) .composer-context-ring-activity,
+  html:not([data-motion="full"]) .context-ring-compact-spinner {
     animation: none;
   }
+}
+html[data-motion="reduce"] .composer-context-ring-activity,
+html[data-motion="reduce"] .context-ring-compact-spinner {
+  animation: none;
 }
 
 .chat-composer-wrap .chat-composer-model-agent-row > .model-row {
@@ -7403,9 +7407,12 @@ html[data-theme="dark"] .coding-agent-section {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .welcome-agent-picker-shake.welcome-agent-tab-wiggle {
+  html:not([data-motion="full"]) .welcome-agent-picker-shake.welcome-agent-tab-wiggle {
     animation: none !important;
   }
+}
+html[data-motion="reduce"] .welcome-agent-picker-shake.welcome-agent-tab-wiggle {
+  animation: none !important;
 }
 
 .chat-composer-model-agent-row .chat-agent-readonly-label {
@@ -8474,29 +8481,35 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .composer-empty-history-btn,
-  .chat-empty-stage .composer-pill {
+  html:not([data-motion="full"]) .composer-empty-history-btn,
+  html:not([data-motion="full"]) .chat-empty-stage .composer-pill {
     transition: none;
   }
 
-  /*
-   * 不再在 reduce 下关闭欢迎页进场动画：Windows 常默认开启「动画效果/减少动态效果」，
-   * 会导致与 Mac 观感严重不一致；欢迎页为短时强调动效，保留与产品期望一致。
-   * 未加 .chat-empty-stage--enter 时的静态兜底仍作用于非进场态，避免与进场 keyframes 抢样式。
-   */
-  .chat-empty-stage:not(.chat-empty-stage--enter)::before {
+  html:not([data-motion="full"]) .chat-empty-stage:not(.chat-empty-stage--enter)::before {
     opacity: 0.72;
     transform: translate(-50%, -50%) scale(1);
   }
 
-  .chat-empty-stage:not(.chat-empty-stage--enter)::after {
+  html:not([data-motion="full"]) .chat-empty-stage:not(.chat-empty-stage--enter)::after {
     opacity: 0.35;
   }
 
-  .chat-empty-stage--enter.chat-empty-stage--exit-grid::after {
+  html:not([data-motion="full"]) .chat-empty-stage--enter.chat-empty-stage--exit-grid::after {
     animation: none;
     opacity: 0;
   }
+}
+html[data-motion="reduce"] .composer-empty-history-btn,
+html[data-motion="reduce"] .chat-empty-stage .composer-pill {
+  transition: none;
+}
+html[data-motion="reduce"] .chat-empty-stage:not(.chat-empty-stage--enter)::before {
+  opacity: 0.72;
+  transform: translate(-50%, -50%) scale(1);
+}
+html[data-motion="reduce"] .chat-empty-stage:not(.chat-empty-stage--enter)::after {
+  opacity: 0.35;
 }
 
 .composer-field {
@@ -9881,10 +9894,14 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
 }
 /* 无障碍：系统开了「减少动态效果」就不要开合动画，直接出现/消失（时长归零即可，逻辑层不受影响）。 */
 @media (prefers-reduced-motion: reduce) {
-  .cobrowser-bar .browser-tab.browser-tab--closing,
-  .cobrowser-bar .browser-tab.browser-tab--opening {
+  html:not([data-motion="full"]) .cobrowser-bar .browser-tab.browser-tab--closing,
+  html:not([data-motion="full"]) .cobrowser-bar .browser-tab.browser-tab--opening {
     animation-duration: 1ms;
   }
+}
+html[data-motion="reduce"] .cobrowser-bar .browser-tab.browser-tab--closing,
+html[data-motion="reduce"] .cobrowser-bar .browser-tab.browser-tab--opening {
+  animation-duration: 1ms;
 }
 /* 「＋」也钉到同一个胶囊尺寸：它原本是 padding 6px + 15px 图标 = 27px 的方角钮，与下一行
    地址栏那排 28px 圆钮差 1px、圆角也不同族。同一列上下两行的圆钮理应长得一样。 */
@@ -10303,9 +10320,11 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-reload-btn.is-pressed {
   to { transform: rotate(180deg); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .cobrowser-addressbar .cobrowser-reload-btn,
-  .cobrowser-addressbar .cobrowser-reload-btn.is-pressed svg { transition: none; animation: none; }
+  html:not([data-motion="full"]) .cobrowser-addressbar .cobrowser-reload-btn,
+  html:not([data-motion="full"]) .cobrowser-addressbar .cobrowser-reload-btn.is-pressed svg { transition: none; animation: none; }
 }
+html[data-motion="reduce"] .cobrowser-addressbar .cobrowser-reload-btn,
+html[data-motion="reduce"] .cobrowser-addressbar .cobrowser-reload-btn.is-pressed svg { transition: none; animation: none; }
 
 /* 地址输入：全圆角胶囊 + 胶囊 token 高 + 灰底轨道观感；聚焦**只加一圈中性 outline**——
    底色不变、无晕影、不是蓝色聚焦环。地址栏是常驻控件，一天要聚焦几十次：换底会让整条栏
@@ -11456,8 +11475,11 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   30% { opacity: 1; transform: translateY(-5px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .chat-startup, .chat-startup__bubble span { animation: none; }
+  html:not([data-motion="full"]) .chat-startup,
+  html:not([data-motion="full"]) .chat-startup__bubble span { animation: none; }
 }
+html[data-motion="reduce"] .chat-startup,
+html[data-motion="reduce"] .chat-startup__bubble span { animation: none; }
 
 /* Layout only: keep the mode capsule positioned safely below narrow-window controls. */
 .main-mode-bar {
@@ -11777,9 +11799,12 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app-global-error-banner__btn--retry.is-retrying .app-global-error-banner__icon {
+  html:not([data-motion="full"]) .app-global-error-banner__btn--retry.is-retrying .app-global-error-banner__icon {
     animation: none;
   }
+}
+html[data-motion="reduce"] .app-global-error-banner__btn--retry.is-retrying .app-global-error-banner__icon {
+  animation: none;
 }
 
 @media (max-width: 520px) {

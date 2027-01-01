@@ -16,6 +16,7 @@ function openWebAuthnPrompt({
   details,
   electron = require('electron'),
   verifyLocalHuman = null,
+  registerMotionWebContents = null,
   timeoutMs = 120000,
 } = {}) {
   const { BrowserWindow } = electron;
@@ -41,6 +42,7 @@ function openWebAuthnPrompt({
       navigateOnDragDrop: false,
     },
   });
+  try { registerMotionWebContents?.(win.webContents); } catch (_) {}
 
   let settled = false;
   let verifying = false;

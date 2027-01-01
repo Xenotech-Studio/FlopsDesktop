@@ -776,15 +776,20 @@ function readWindowCloseSetting() {
   }
 }
 
+function writeWindowCloseSettingStrict(value) {
+  const p = getSettingsPath();
+  const data = { ...readWindowCloseSetting(), ...value };
+  data.motionPreference = normalizeMotionMode(data.motionPreference);
+  data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
+  data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
+  return data;
+}
+
 function writeWindowCloseSetting(value) {
   try {
-    const p = getSettingsPath();
-    const data = { ...readWindowCloseSetting(), ...value };
-    data.motionPreference = normalizeMotionMode(data.motionPreference);
-    data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
-    data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
+    writeWindowCloseSettingStrict(value);
   } catch (_error) {
     // ignore
   }
@@ -855,4 +860,5 @@ module.exports = {
   clearLocalSettingsNamespaces,
   readWindowCloseSetting,
   writeWindowCloseSetting,
+  writeWindowCloseSettingStrict,
 };

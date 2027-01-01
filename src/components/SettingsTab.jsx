@@ -192,6 +192,7 @@ export default function SettingsTab({
   onAppearanceModeChange,
   motionMode = "all",
   onMotionModeChange,
+  motionError = "",
   // updates
   appVersion,
   onCheckForUpdates,
@@ -1880,6 +1881,7 @@ export default function SettingsTab({
                     <span>减少动画</span>
                   </label>
                 </div>
+                {motionError ? <p className="settings-error" role="alert">{motionError}</p> : null}
               </section>
             </div>
           ) : null}

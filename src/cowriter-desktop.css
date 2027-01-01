@@ -2002,9 +2002,12 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton {
+  html:not([data-motion="full"]) .cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton {
     transition: none;
   }
+}
+html[data-motion="reduce"] .cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton {
+  transition: none;
 }
 
 .cowriter-rich-editor-wrap {

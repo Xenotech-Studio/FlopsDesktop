@@ -103,11 +103,18 @@ function createSystemWebAuthnManager({
   getWindowForFrame = () => null,
   onWaitingChange = () => {},
   promptOpener = openWebAuthnPrompt,
+  registerMotionWebContents = null,
   capabilityInspector = inspectWebAuthnCapabilities,
   electron = null,
   platform = process.platform,
   experimentalHybridQr = process.env.FLOPS_EXPERIMENTAL_WEBAUTHN_HYBRID_QR === '1',
 } = {}) {
+  const openPrompt = (opts) =>
+    promptOpener(
+      registerMotionWebContents
+        ? { ...(opts || {}), registerMotionWebContents }
+        : opts,
+    );
   const hybridQrAdapterEnabled = platform === 'darwin' && experimentalHybridQr === true;
   let capabilities = capabilityInspector({ platform, app, systemPreferences, safeStorage });
   let configured = false;
@@ -255,7 +262,7 @@ function createSystemWebAuthnManager({
     publishWaiting();
 
     try {
-      handle = promptOpener({
+      handle = openPrompt({
         parent: getParent(),
         details: promptDetails,
         ...(electron ? { electron } : {}),
@@ -346,7 +353,7 @@ function createSystemWebAuthnManager({
     publishWaiting();
 
     try {
-      handle = promptOpener({
+      handle = openPrompt({
         parent: getParent(),
         details: promptDetails,
         ...(electron ? { electron } : {}),
@@ -431,7 +438,7 @@ function createSystemWebAuthnManager({
     publishWaiting();
 
     try {
-      handle = promptOpener({
+      handle = openPrompt({
         parent: getParent(),
         details: promptDetails,
         verifyLocalHuman,
@@ -573,7 +580,7 @@ function createSystemWebAuthnManager({
     publishWaiting();
 
     try {
-      handle = promptOpener({
+      handle = openPrompt({
         parent: getParent(),
         details: promptDetails,
         ...(electron ? { electron } : {}),

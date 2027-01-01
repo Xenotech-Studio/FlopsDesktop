@@ -144,14 +144,22 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .desktop-update-ring.is-downloading .desktop-update-ring__arrow--down,
-  .desktop-update-ring.is-ready:not(.is-installing) .desktop-update-ring__arrow--up {
+  html:not([data-motion="full"]) .desktop-update-ring.is-downloading .desktop-update-ring__arrow--down,
+  html:not([data-motion="full"]) .desktop-update-ring.is-ready:not(.is-installing) .desktop-update-ring__arrow--up {
     animation: none;
     transform: none;
   }
-  .desktop-update-ring__arc {
+  html:not([data-motion="full"]) .desktop-update-ring__arc {
     transition: none;
   }
+}
+html[data-motion="reduce"] .desktop-update-ring.is-downloading .desktop-update-ring__arrow--down,
+html[data-motion="reduce"] .desktop-update-ring.is-ready:not(.is-installing) .desktop-update-ring__arrow--up {
+  animation: none;
+  transform: none;
+}
+html[data-motion="reduce"] .desktop-update-ring__arc {
+  transition: none;
 }
 
 @media (forced-colors: active) {

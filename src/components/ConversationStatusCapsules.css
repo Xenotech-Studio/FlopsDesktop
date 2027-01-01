@@ -100,9 +100,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
+  html:not([data-motion="full"]) .chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
     transition-duration: 0ms;
   }
+}
+html[data-motion="reduce"] .chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
+  transition-duration: 0ms;
 }
 
 .chat-body-main:has(.conversation-status-capsules .conversation-status-capsule) .chat-area-scroll {
@@ -136,13 +139,19 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
+  html:not([data-motion="full"]) .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
     transition-delay: 0ms;
   }
 
-  .conversation-status-capsule__mode-btn {
+  html:not([data-motion="full"]) .conversation-status-capsule__mode-btn {
     transition: none;
   }
+}
+html[data-motion="reduce"] .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
+  transition-delay: 0ms;
+}
+html[data-motion="reduce"] .conversation-status-capsule__mode-btn {
+  transition: none;
 }
 
 .conversation-status-capsules .conversation-status-capsule {

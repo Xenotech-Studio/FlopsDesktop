@@ -318,57 +318,111 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .float-orb-layer,
-  .float-orb-pulse,
-  .float-orb-core-shine {
+  html:not([data-motion="full"]) .float-orb-layer,
+  html:not([data-motion="full"]) .float-orb-pulse,
+  html:not([data-motion="full"]) .float-orb-core-shine {
     animation: none !important;
   }
 
-  .float-orb-layer--2,
-  .float-orb-layer--3 {
+  html:not([data-motion="full"]) .float-orb-layer--2,
+  html:not([data-motion="full"]) .float-orb-layer--3 {
     animation-delay: 0s !important;
   }
 
-  .float-orb-stack[data-hovered="1"] .float-orb-body {
+  html:not([data-motion="full"]) .float-orb-stack[data-hovered="1"] .float-orb-body {
     opacity: 0.97;
     filter: blur(11px);
   }
 
-  .float-orb-stack[data-hovered="1"] .float-orb-layer {
+  html:not([data-motion="full"]) .float-orb-stack[data-hovered="1"] .float-orb-layer {
     opacity: 0.94;
     filter: blur(20px);
   }
 
-  .float-orb-stack[data-hovered="1"] .float-orb-layer--2 {
+  html:not([data-motion="full"]) .float-orb-stack[data-hovered="1"] .float-orb-layer--2 {
     opacity: 0.88;
   }
 
-  .float-orb-stack[data-hovered="1"] .float-orb-layer--3 {
+  html:not([data-motion="full"]) .float-orb-stack[data-hovered="1"] .float-orb-layer--3 {
     opacity: 0.82;
   }
 
-  .float-orb-stack[data-dragging="1"] .float-orb-body {
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-body {
     filter: blur(11px);
     opacity: 0.97;
   }
 
-  .float-orb-stack[data-dragging="1"] .float-orb-layer--1,
-  .float-orb-stack[data-dragging="1"] .float-orb-layer--2,
-  .float-orb-stack[data-dragging="1"] .float-orb-layer--3 {
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-layer--1,
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-layer--2,
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-layer--3 {
     filter: blur(20px);
     opacity: 0.94;
   }
 
-  .float-orb-stack[data-dragging="1"] .float-orb-layer--2 {
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-layer--2 {
     opacity: 0.88;
   }
 
-  .float-orb-stack[data-dragging="1"] .float-orb-layer--3 {
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-layer--3 {
     opacity: 0.82;
   }
 
-  .float-orb-stack[data-dragging="1"] .float-orb-pulse {
+  html:not([data-motion="full"]) .float-orb-stack[data-dragging="1"] .float-orb-pulse {
     width: 52%;
     height: 52%;
   }
+}
+
+html[data-motion="reduce"] .float-orb-layer,
+html[data-motion="reduce"] .float-orb-pulse,
+html[data-motion="reduce"] .float-orb-core-shine {
+  animation: none !important;
+}
+
+html[data-motion="reduce"] .float-orb-layer--2,
+html[data-motion="reduce"] .float-orb-layer--3 {
+  animation-delay: 0s !important;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-hovered="1"] .float-orb-body {
+  opacity: 0.97;
+  filter: blur(11px);
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-hovered="1"] .float-orb-layer {
+  opacity: 0.94;
+  filter: blur(20px);
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-hovered="1"] .float-orb-layer--2 {
+  opacity: 0.88;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-hovered="1"] .float-orb-layer--3 {
+  opacity: 0.82;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-body {
+  filter: blur(11px);
+  opacity: 0.97;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-layer--1,
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-layer--2,
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-layer--3 {
+  filter: blur(20px);
+  opacity: 0.94;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-layer--2 {
+  opacity: 0.88;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-layer--3 {
+  opacity: 0.82;
+}
+
+html[data-motion="reduce"] .float-orb-stack[data-dragging="1"] .float-orb-pulse {
+  width: 52%;
+  height: 52%;
 }

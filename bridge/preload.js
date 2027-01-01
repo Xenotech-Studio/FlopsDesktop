@@ -449,8 +449,22 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setKeymap: (payload) => ipcRenderer.invoke("core:settings:setKeymap", payload),
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
+  getMotionPreferenceSync: () => {
+    try {
+      const res = ipcRenderer.sendSync("core:settings:getMotionPreferenceSync");
+      return res && typeof res.motionPreference === "string" ? res : { motionPreference: "all" };
+    } catch (_e) {
+      return { motionPreference: "all" };
+    }
+  },
   getMotionPreference: () => ipcRenderer.invoke("core:settings:getMotionPreference"),
   setMotionPreference: (payload) => ipcRenderer.invoke("core:settings:setMotionPreference", payload),
+  onMotionPreferenceChanged: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("core:settings:motionPreferenceChanged", listener);
+    return () => ipcRenderer.removeListener("core:settings:motionPreferenceChanged", listener);
+  },
   getCobrowserZoom: () => ipcRenderer.invoke("core:settings:getCobrowserZoom"),
   getCobrowserMemorySaver: () => ipcRenderer.invoke("core:settings:getCobrowserMemorySaver"),
   setCobrowserMemorySaver: (payload) => ipcRenderer.invoke("core:settings:setCobrowserMemorySaver", payload),

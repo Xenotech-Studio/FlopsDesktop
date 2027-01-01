@@ -12,6 +12,14 @@
 .cobrowser-jsdialog-card {
   animation: cobrowser-jsdialog-in 0.14s ease-out;
 }
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-motion="full"]) .cobrowser-jsdialog-card {
+    animation: none;
+  }
+}
+html[data-motion="reduce"] .cobrowser-jsdialog-card {
+  animation: none;
+}
 /* External reference admission should feel immediate; keep other dialogs unchanged. */
 .cobrowser-jsdialog-card.cobrowser-external-reference-card {
   animation-duration: 0.06s;

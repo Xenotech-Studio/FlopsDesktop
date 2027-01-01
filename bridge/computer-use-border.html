@@ -180,14 +180,22 @@
     }
 
     @media (prefers-reduced-motion: reduce) {
-      #cu-border-root,
-      #cu-border-action,
-      .edge-frame,
-      .edge-glow,
-      .edge-fade {
+      html:not([data-motion="full"]) #cu-border-root,
+      html:not([data-motion="full"]) #cu-border-action,
+      html:not([data-motion="full"]) .edge-frame,
+      html:not([data-motion="full"]) .edge-glow,
+      html:not([data-motion="full"]) .edge-fade {
         animation: none !important;
         transition: none !important;
       }
+    }
+    html[data-motion="reduce"] #cu-border-root,
+    html[data-motion="reduce"] #cu-border-action,
+    html[data-motion="reduce"] .edge-frame,
+    html[data-motion="reduce"] .edge-glow,
+    html[data-motion="reduce"] .edge-fade {
+      animation: none !important;
+      transition: none !important;
     }
   </style>
 </head>

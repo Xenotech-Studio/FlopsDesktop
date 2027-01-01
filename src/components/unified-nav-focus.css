@@ -366,11 +366,16 @@ html[data-theme="dark"] :is(
 }
 
 @media (prefers-reduced-motion: reduce) {
-  [data-global-tab-nav-settle="true"],
-  .conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"],
-  html[data-theme="dark"] [data-global-tab-nav-settle="true"] {
+  html:not([data-motion="full"]) [data-global-tab-nav-settle="true"],
+  html:not([data-motion="full"]) .conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"],
+  html[data-theme="dark"]:not([data-motion="full"]) [data-global-tab-nav-settle="true"] {
     animation: none;
   }
+}
+html[data-motion="reduce"] [data-global-tab-nav-settle="true"],
+html[data-motion="reduce"] .conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"],
+html[data-theme="dark"][data-motion="reduce"] [data-global-tab-nav-settle="true"] {
+  animation: none;
 }
 
 /* ==================== 3. Contextual Focus Shortcut Badge ==================== */

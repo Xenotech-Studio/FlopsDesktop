@@ -34,16 +34,26 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .float-ball-hit {
+  html:not([data-motion="full"]) .float-ball-hit {
     transition: none;
   }
 
-  .float-ball-hit:hover,
-  .float-ball-hit:active {
+  html:not([data-motion="full"]) .float-ball-hit:hover,
+  html:not([data-motion="full"]) .float-ball-hit:active {
     filter: none;
   }
 
-  .float-ball-hit:focus-visible {
+  html:not([data-motion="full"]) .float-ball-hit:focus-visible {
     filter: none;
   }
+}
+
+html[data-motion="reduce"] .float-ball-hit {
+  transition: none;
+}
+
+html[data-motion="reduce"] .float-ball-hit:hover,
+html[data-motion="reduce"] .float-ball-hit:active,
+html[data-motion="reduce"] .float-ball-hit:focus-visible {
+  filter: none;
 }

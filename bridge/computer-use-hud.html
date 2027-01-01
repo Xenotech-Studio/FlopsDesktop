@@ -140,9 +140,12 @@
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .stop-btn {
+      html:not([data-motion="full"]) .stop-btn {
         transition: none !important;
       }
+    }
+    html[data-motion="reduce"] .stop-btn {
+      transition: none !important;
     }
   </style>
 </head>

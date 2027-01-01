@@ -229,19 +229,34 @@ html[data-theme="dark"] .chat-skeleton--browser {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-skeleton-pill,
-  .chat-skeleton-line,
-  .chat-skeleton-doc-title,
-  .chat-skeleton-doc-meta,
-  .chat-skeleton-doc-head,
-  .chat-skeleton-pane-pill,
-  .chat-skeleton-code-gutter {
+  html:not([data-motion="full"]) .chat-skeleton-pill,
+  html:not([data-motion="full"]) .chat-skeleton-line,
+  html:not([data-motion="full"]) .chat-skeleton-doc-title,
+  html:not([data-motion="full"]) .chat-skeleton-doc-meta,
+  html:not([data-motion="full"]) .chat-skeleton-doc-head,
+  html:not([data-motion="full"]) .chat-skeleton-pane-pill,
+  html:not([data-motion="full"]) .chat-skeleton-code-gutter {
     animation: none;
     background-image: none;
   }
-  .chat-skeleton-browser-surface {
+  html:not([data-motion="full"]) .chat-skeleton-browser-surface {
     animation: none;
     background-image: none;
     background-color: var(--sk-browser-card-base);
   }
+}
+html[data-motion="reduce"] .chat-skeleton-pill,
+html[data-motion="reduce"] .chat-skeleton-line,
+html[data-motion="reduce"] .chat-skeleton-doc-title,
+html[data-motion="reduce"] .chat-skeleton-doc-meta,
+html[data-motion="reduce"] .chat-skeleton-doc-head,
+html[data-motion="reduce"] .chat-skeleton-pane-pill,
+html[data-motion="reduce"] .chat-skeleton-code-gutter {
+  animation: none;
+  background-image: none;
+}
+html[data-motion="reduce"] .chat-skeleton-browser-surface {
+  animation: none;
+  background-image: none;
+  background-color: var(--sk-browser-card-base);
 }

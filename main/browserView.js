@@ -422,6 +422,7 @@ function ensurePasskeyManager() {
       onStateChange: () => {
         passwordManager?.refreshTab?.();
       },
+      registerMotionWebContents: (wc) => deps?.registerMotionWebContents?.(wc),
       fetchImpl: businessFetch,
     });
     passkeyManager.configureSystemWebAuthn();
@@ -437,6 +438,7 @@ function ensurePasswordManager() {
     getParent: getMainWindow,
     partition: session.fromPartition(BROWSER_PARTITION),
     passkeyManager: passkeys,
+    registerMotionWebContents: (wc) => deps?.registerMotionWebContents?.(wc),
     onOpenManageTab: (wc) => {
       const win = [...windows.values()].find(w => w.view.webContents === wc) || null;
       const gkey = win ? (presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId)) : GLOBAL_GROUP;
@@ -3034,6 +3036,7 @@ function ensureSplitterView() {
   } catch (_e) {}
   splitterView.view = v;
   splitterView.orderDirty = true;
+  try { deps?.registerMotionWebContents?.(v.webContents); } catch (_e) {}
   v.webContents.on("did-finish-load", () => {
     splitterView.ready = true;
     // **首开 F12 的坑**：applySplitterBounds 会先于这次 did-finish-load 跑（view 刚建、页面还在载），
@@ -4784,6 +4787,7 @@ function ensureDeviceShellView() {
   } catch (_e) {}
   deviceShellView.view = v;
   deviceShellView.styleKey = "";
+  try { deps?.registerMotionWebContents?.(v.webContents); } catch (_e) {}
   v.webContents.on("did-finish-load", () => {
     deviceShellView.ready = true;
     deviceShellView.styleKey = ""; // 几何重新下发一次（下一轮 applyBounds 会补）
@@ -4902,6 +4906,7 @@ function ensureScreenOverlayPart(part) {
   } catch (_e) {}
   screenOverlay.views[part] = v;
   screenOverlay.ready[part] = false;
+  try { deps?.registerMotionWebContents?.(v.webContents); } catch (_e) {}
   v.webContents.on("did-finish-load", () => {
     screenOverlay.ready[part] = true;
     screenOverlay.styleKey = ""; // 重新下发一次

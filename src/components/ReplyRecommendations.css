@@ -255,26 +255,49 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .capsule-scroll-overflow { transition: none; }
+  html:not([data-motion="full"]) .capsule-scroll-overflow { transition: none; }
 
-  .reply-recommendations,
-  .conversation-status-capsules .conversation-status-capsule,
-  .conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule,
-  .reply-recommendations[data-scroll-hidden="true"],
-  .chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
+  html:not([data-motion="full"]) .reply-recommendations,
+  html:not([data-motion="full"]) .conversation-status-capsules .conversation-status-capsule,
+  html:not([data-motion="full"]) .conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule,
+  html:not([data-motion="full"]) .reply-recommendations[data-scroll-hidden="true"],
+  html:not([data-motion="full"]) .chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
     transform: none;
     will-change: opacity;
     transition: opacity 140ms linear;
   }
 
-  .reply-recommendations[data-entering="true"][data-scroll-hidden="false"],
-  .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule[data-entering="true"] {
+  html:not([data-motion="full"]) .reply-recommendations[data-entering="true"][data-scroll-hidden="false"],
+  html:not([data-motion="full"]) .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule[data-entering="true"] {
     animation: none;
   }
 
-  .reply-recommendations__dot {
+  html:not([data-motion="full"]) .reply-recommendations__dot {
     animation: none;
     transform: none;
     opacity: 0.62;
   }
+}
+
+html[data-motion="reduce"] .capsule-scroll-overflow { transition: none; }
+
+html[data-motion="reduce"] .reply-recommendations,
+html[data-motion="reduce"] .conversation-status-capsules .conversation-status-capsule,
+html[data-motion="reduce"] .conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule,
+html[data-motion="reduce"] .reply-recommendations[data-scroll-hidden="true"],
+html[data-motion="reduce"] .chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
+  transform: none;
+  will-change: opacity;
+  transition: opacity 140ms linear;
+}
+
+html[data-motion="reduce"] .reply-recommendations[data-entering="true"][data-scroll-hidden="false"],
+html[data-motion="reduce"] .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule[data-entering="true"] {
+  animation: none;
+}
+
+html[data-motion="reduce"] .reply-recommendations__dot {
+  animation: none;
+  transform: none;
+  opacity: 0.62;
 }

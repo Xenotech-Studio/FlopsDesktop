@@ -68,15 +68,27 @@ html[data-theme="dark"] .chat-empty-stage--enter .composer-empty-row .composer-p
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .composer-pill.composer-pill--shortcut-focus-cue,
-  .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
-  .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+  html:not([data-motion="full"]) .composer-pill.composer-pill--shortcut-focus-cue,
+  html:not([data-motion="full"]) .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+  html:not([data-motion="full"]) .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
     animation: shortcutFocusCueReducedLight 280ms ease-out 0ms 1 both;
   }
 
-  html[data-theme="dark"] .composer-pill.composer-pill--shortcut-focus-cue,
-  html[data-theme="dark"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
-  html[data-theme="dark"] .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+  html[data-theme="dark"]:not([data-motion="full"]) .composer-pill.composer-pill--shortcut-focus-cue,
+  html[data-theme="dark"]:not([data-motion="full"]) .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+  html[data-theme="dark"]:not([data-motion="full"]) .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
     animation: shortcutFocusCueReducedDark 280ms ease-out 0ms 1 both;
   }
+}
+
+html[data-motion="reduce"] .composer-pill.composer-pill--shortcut-focus-cue,
+html[data-motion="reduce"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+html[data-motion="reduce"] .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+  animation: shortcutFocusCueReducedLight 280ms ease-out 0ms 1 both;
+}
+
+html[data-theme="dark"][data-motion="reduce"] .composer-pill.composer-pill--shortcut-focus-cue,
+html[data-theme="dark"][data-motion="reduce"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+html[data-theme="dark"][data-motion="reduce"] .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+  animation: shortcutFocusCueReducedDark 280ms ease-out 0ms 1 both;
 }

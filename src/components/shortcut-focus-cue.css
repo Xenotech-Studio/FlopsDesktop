@@ -199,17 +199,31 @@ html[data-theme="dark"] .shortcut-focus-cue-portal::after {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .shortcut-focus-cue--active {
+  html:not([data-motion="full"]) .shortcut-focus-cue--active {
     animation: shortcutFocusCueReducedLight 280ms ease-out 0ms 1 both;
   }
 
-  html[data-theme="dark"] .shortcut-focus-cue--active {
+  html[data-theme="dark"]:not([data-motion="full"]) .shortcut-focus-cue--active {
     animation: shortcutFocusCueReducedDark 280ms ease-out 0ms 1 both;
   }
 
-  .shortcut-focus-cue--active::after,
-  .shortcut-focus-cue-portal {
+  html:not([data-motion="full"]) .shortcut-focus-cue--active::after,
+  html:not([data-motion="full"]) .shortcut-focus-cue-portal {
     display: none;
     animation: none;
   }
+}
+
+html[data-motion="reduce"] .shortcut-focus-cue--active {
+  animation: shortcutFocusCueReducedLight 280ms ease-out 0ms 1 both;
+}
+
+html[data-theme="dark"][data-motion="reduce"] .shortcut-focus-cue--active {
+  animation: shortcutFocusCueReducedDark 280ms ease-out 0ms 1 both;
+}
+
+html[data-motion="reduce"] .shortcut-focus-cue--active::after,
+html[data-motion="reduce"] .shortcut-focus-cue-portal {
+  display: none;
+  animation: none;
 }

@@ -1,57 +1,49 @@
 "use strict";
 
 /**
- * Real Electron 45 E2E verification for the 3-mode desktop motion preference:
- *   - Default: "all" (保留所有动画) — keeps desktop animations active even when OS prefers-reduced-motion=reduce (e.g., Windows)
- *   - "system" (跟随系统) — passes OS prefers-reduced-motion through untouched
- *   - "reduce" (减少动画) — forces reduced motion even when OS prefers-reduced-motion=no-preference
+ * Real Electron 45 E2E verification for the zero-debugger 3-mode desktop motion preference:
+ *   - Default: "all" (保留所有动画)
+ *   - "system" (跟随系统)
+ *   - "reduce" (减少动画)
  *
  * Host OS environment strategy (no weakened assertions, never mutates OS settings):
  *   1. Always runs `host-native` first (no Chromium motion switch) and inspects the REAL host OS
  *      `prefers-reduced-motion` state (asserting `systemPreferences.getAnimationSettings().prefersReducedMotion`
- *      agrees with an untouched third-party WebContentsView's `matchMedia('(prefers-reduced-motion: reduce)')`).
- *      All assertions in `host-native` are strictly evaluated against that real host OS state.
+ *      agrees with untouched third-party WebContentsView AND cross-origin third-party iframe).
  *   2. If the real host OS is `no-preference`, also runs `forced-reduce` (`--force-prefers-reduced-motion`)
- *      and strictly asserts `actualOs=reduce`, covering BOTH `no-preference` and `reduce` environments.
- *   3. If the real host OS is ALREADY `reduce` (e.g., Windows with system animations disabled, or macOS
- *      with Reduce Motion enabled), `host-native` genuinely verifies real-host `OS=reduce` without flags,
- *      and the script EXPLICITLY reports `OS=no-preference` as UNSIMULATABLE on this host (Chromium provides
- *      `--force-prefers-reduced-motion` for `reduce`, but no switch to force OS `no-preference` without
- *      mutating host OS settings). Pass `--require-both-os-modes` (or `FLOPS_MOTION_E2E_REQUIRE_BOTH=1`)
- *      to fail if both OS modes cannot be exercised on the current host.
+ *      and strictly asserts `actualOs=reduce`.
+ *   3. If the real host OS is ALREADY `reduce`, explicitly reports `OS=no-preference` as UNSIMULATABLE.
  *
- * In every executed Electron environment, strictly verifies:
- *   - Legacy settings.json (no motionPreference field) defaults to "all", persists updates, survives restart
- *   - Real SettingsTab component (light & dark themes): restrained placement at bottom of general preferences below 外观,
- *     3 radio pills (保留所有动画 / 跟随系统 / 减少动画), clicking triggers real IPC core:settings:setMotionPreference
- *   - Real desktop CSS & components across BOTH main window AND auxiliary window:
- *       * Composer compaction ring (.composer-context-ring-activity, .context-ring-compact-spinner)
- *       * Startup 3 dots (.chat-startup, .chat-startup__bubble span)
- *       * Chat skeleton (.chat-skeleton-line, .chat-skeleton-browser-surface)
- *       * Flowdoc editor skeleton (.flowdoc-editor-skeleton--pulse .flowdoc-editor-skeleton__bar) [submodule CSS]
- *       * PaperEditor busy overlay (.paper-html-busy-overlay-text) accessibility visibility guard [submodule CSS]
- *       * Desktop update capsule (.desktop-update-ring__arrow--down)
- *       * Reply recommendations (.reply-recommendations__dot)
- *       * Aux workspace tab handoff slide (.aux-workspace-pane .browser-tab[data-handoff-slide="animating"]) + JS matchMedia
- *   - Third-party WebContentsView isolation (always matches actual OS mode across all 3 desktop preference modes)
- *   - Light/dark nativeTheme.themeSource coexistence
- *   - DevTools open/close resilience
+ * Verifies every critical requirement & independent review finding:
+ *   - Zero `webContents.debugger` occupation across all 3 modes; external `debugger.attach("1.3")`,
+ *     external `Emulation.setEmulatedMedia({ media: "print", features: [prefers-color-scheme: dark] })`,
+ *     and external `debugger.detach()` have ZERO conflict and ZERO side effects!
+ *   - Strict third-party isolation for BOTH CoBrowser `WebContentsView` AND cross-origin `<iframe src="http://127.0.0.1:<port>/">`!
+ *   - Multi-window sync: mainWindow + auxWindow + real `bridge/computer-use-cursor.html` + `bridge/computer-use-border.html`!
+ *   - Category-by-category animation & accessibility coverage:
+ *       * Composer compaction ring, startup 3 dots, ChatSkeleton (chat & browser), DesktopUpdateCapsule, ReplyRecommendations
+ *       * Read-only submodule CSS: EditorSkeleton pulse + PaperEditor busy overlay visibility guard + ref-chip__spinner
+ *       * Previously uncovered animations: Welcome stage entrance (opacity:1 visible!), ConfirmDialog modal,
+ *         conv-sidebar-status-spinner, thinking-block live dot, composer-executor-pill-running-dot
+ *       * `animationend`-safe rules preserved: `.browser-tab--opening` (`0.001s`) & `.shortcut-focus-cue--active` (`shortcutFocusCueReducedLight`)
+ *       * Real `FloatBallOrbVisual` 60fps RAF loop pauses under `reduce` and resumes under `all`!
+ *       * Desktop smooth scroll (`scrollIntoView({ behavior: "smooth" })`) downgrades to `"auto"` under `reduce`!
+ *   - Fault injection: read-only `settings.json` returns `{ ok: false }`, surfaces inline `role="alert"` error in SettingsTab,
+ *     reverts UI radio & live `data-motion` to persisted mode!
+ *   - Rapid-switch race: out-of-order slow IPC cannot overwrite newer user selection!
+ *   - Zero first-frame React flash on restart with persisted `"reduce"`!
  */
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 
-/**
- * Pure scenario planner used by the orchestrator (exported for unit tests).
- * Never weakens expectations: maps observed real-host OS reduced-motion state to
- * exact runnable scenarios and any unsimulatable OS mode.
- */
 function planMotionE2eAfterHostRun({ hostActualOsMode, requireBothOsModes = false }) {
   const normalizedHost = hostActualOsMode === "reduce" ? "reduce" : "no-preference";
   if (normalizedHost === "no-preference") {
@@ -124,18 +116,56 @@ export const backdropDismiss = () => ({});
   fs.writeFileSync(
     entryPath,
     `
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ${JSON.stringify(path.join(ROOT, "src/app.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/theme-desktop.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/ChatSkeleton.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/DesktopUpdateCapsuleIndicator.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/components/ReplyRecommendations.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/shortcut-focus-cue.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/ConfirmDialog.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/conversation-sidebar.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/ThinkingBlock.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/components/ComposerExecutorPill.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/flops-chat-ui/chat-ui.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/flowdoc-editor-core/Editor/components/editorSkeleton.css"))};
 import ${JSON.stringify(path.join(ROOT, "src/flowdoc-editor-core/PaperEditor.css"))};
+import ${JSON.stringify(path.join(ROOT, "src/motion-preference.css"))};
+import {
+  installDesktopMotionRuntime,
+  normalizeMotionMode,
+  readInitialMotionMode,
+} from ${JSON.stringify(path.join(ROOT, "src/lib/motionPreferenceRuntime.mjs"))};
 import SettingsTab from ${JSON.stringify(path.join(ROOT, "src/components/SettingsTab.jsx"))};
 import ComposerContextRing from ${JSON.stringify(path.join(ROOT, "src/components/ComposerContextRing.jsx"))};
 import ChatSkeleton from ${JSON.stringify(path.join(ROOT, "src/components/ChatSkeleton.jsx"))};
+import FloatBallOrbVisual from ${JSON.stringify(path.join(ROOT, "deskpet-packs/orb/FloatBallOrbVisual.jsx"))};
+
+// Track smooth-scroll behavior BEFORE runtime wraps Element.prototype.scrollIntoView
+window.__observedScrollBehaviors = [];
+const __origScrollIntoView = Element.prototype.scrollIntoView;
+Element.prototype.scrollIntoView = function (arg) {
+  window.__observedScrollBehaviors.push(arg && typeof arg === "object" ? arg.behavior : String(arg));
+  return __origScrollIntoView.apply(this, arguments);
+};
+
+// Track FloatBall RAF activity cleanly
+window.__rafCount = 0;
+const __origRaf = window.requestAnimationFrame.bind(window);
+window.requestAnimationFrame = function (cb) {
+  window.__rafCount += 1;
+  return __origRaf(cb);
+};
+
+// Install motion runtime synchronously BEFORE initial React render
+const initialModeAtBoot = readInitialMotionMode(window.testApi);
+installDesktopMotionRuntime(window, initialModeAtBoot);
+window.__firstFrameSnapshot = {
+  initialModeAtBoot,
+  motionModeAttr: document.documentElement.dataset.motionMode,
+  motionAttr: document.documentElement.dataset.motion,
+};
 
 const EMPTY_RUNTIME_SNAPSHOT = {};
 const RUNTIME_INFO_STORE = {
@@ -143,16 +173,39 @@ const RUNTIME_INFO_STORE = {
   getSnapshot: () => EMPTY_RUNTIME_SNAPSHOT,
 };
 
+const ORB_INTERACTION = {
+  isHovered: false,
+  isPressed: false,
+  isDragging: false,
+  dirX: 0,
+  dirY: 0,
+  normalizedDragSpeed: 0,
+};
+
 function Harness() {
   const [appearanceMode, setAppearanceMode] = useState("light");
-  const [motionMode, setMotionMode] = useState("all");
+  const [motionMode, setMotionMode] = useState(() => readInitialMotionMode(window.testApi));
+  const [motionError, setMotionError] = useState("");
+  const reqSeqRef = useRef(0);
+  const inFlightRef = useRef(0);
+
+  if (!window.__firstReactRenderMotionMode) {
+    window.__firstReactRenderMotionMode = motionMode;
+  }
 
   useEffect(() => {
     window.testApi.getAppearance().then((r) => {
       if (r?.appearance) setAppearanceMode(r.appearance);
     });
-    window.testApi.getMotionPreference().then((r) => {
-      if (r?.motionPreference) setMotionMode(r.motionPreference);
+  }, []);
+
+  useEffect(() => {
+    return window.testApi.onMotionPreferenceChanged((payload) => {
+      if (!payload || typeof payload.motionPreference !== "string") return;
+      if (inFlightRef.current > 0) return;
+      const next = normalizeMotionMode(payload.motionPreference);
+      setMotionMode(next);
+      installDesktopMotionRuntime(window, next);
     });
   }, []);
 
@@ -173,7 +226,7 @@ function Harness() {
   }, [appearanceMode]);
 
   useEffect(() => {
-    document.documentElement.dataset.motionMode = motionMode;
+    installDesktopMotionRuntime(window, motionMode);
   }, [motionMode]);
 
   const onAppearanceModeChange = async (mode) => {
@@ -183,10 +236,41 @@ function Harness() {
   };
 
   const onMotionModeChange = async (mode) => {
-    setMotionMode(mode);
-    const res = await window.testApi.setMotionPreference({ motionPreference: mode });
-    if (res?.motionPreference) setMotionMode(res.motionPreference);
+    const next = normalizeMotionMode(mode);
+    const prev = normalizeMotionMode(motionMode);
+    const seq = ++reqSeqRef.current;
+    inFlightRef.current += 1;
+    setMotionError("");
+    setMotionMode(next);
+    installDesktopMotionRuntime(window, next);
+    try {
+      const res = await window.testApi.setMotionPreference({ motionPreference: next });
+      if (seq !== reqSeqRef.current) return;
+      if (res && res.stale) return;
+      if (res && res.ok === false) {
+        const fallback = normalizeMotionMode(res.motionPreference || prev);
+        setMotionMode(fallback);
+        installDesktopMotionRuntime(window, fallback);
+        setMotionError(res.error || "保存动画偏好设置失败");
+        return;
+      }
+      if (res && typeof res.motionPreference === "string") {
+        const confirmed = normalizeMotionMode(res.motionPreference);
+        setMotionMode(confirmed);
+        installDesktopMotionRuntime(window, confirmed);
+      }
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return;
+      const fallback = readInitialMotionMode(window.testApi);
+      setMotionMode(fallback);
+      installDesktopMotionRuntime(window, fallback);
+      setMotionError(err?.message || "保存动画偏好设置失败");
+    } finally {
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+    }
   };
+
+  const iframeUrl = window.__thirdPartyIframeUrl || "";
 
   return (
     <div>
@@ -212,12 +296,49 @@ function Harness() {
         <div className="paper-html-busy-overlay-card">
           <span className="paper-html-busy-overlay-text" id="probe-paper-busy-text">正在加载 arXiv HTML…</span>
         </div>
+        <span className="ref-chip__spinner" id="probe-ref-spinner" />
         <div className="desktop-update-ring is-downloading" id="probe-update-ring">
           <span className="desktop-update-ring__arrow desktop-update-ring__arrow--down" id="probe-update-arrow" />
         </div>
         <div className="reply-recommendations" data-entering="true" data-scroll-hidden="false" id="probe-reply-recs">
           <span className="reply-recommendations__dot" id="probe-reply-dot" />
         </div>
+
+        {/* Welcome stage 7 entrance animations */}
+        <div className="chat-empty-stage chat-empty-stage--enter" id="probe-welcome-stage">
+          <h1 className="welcome-title" id="probe-welcome-title">Welcome</h1>
+          <p className="welcome-subtitle" id="probe-welcome-subtitle">Subtitle</p>
+          <div className="composer-empty-row" id="probe-welcome-composer-row">
+            <div className="composer-pill" id="probe-welcome-pill" />
+          </div>
+        </div>
+
+        {/* Previously uncovered categories: modals, sidebar spinners, thinking dot, executor pill */}
+        <div className="confirm-dialog-overlay" id="probe-confirm-overlay" style={{ position: "static" }}>
+          <div className="confirm-dialog-modal" id="probe-confirm-modal">Confirm</div>
+        </div>
+        <span className="conv-sidebar-status-spinner" id="probe-sidebar-spinner" />
+        <div className="thinking-block live" id="probe-thinking-block">
+          <span className="thinking-block-label" id="probe-thinking-label">Thinking</span>
+        </div>
+        <span className="composer-executor-pill-running-dot" id="probe-executor-dot" />
+
+        {/* animationend-safe rules */}
+        <div className="cobrowser-bar">
+          <div className="browser-tab browser-tab--opening" id="probe-tab-opening">Tab</div>
+        </div>
+        <div className="shortcut-focus-cue--active" id="probe-focus-cue">Focus</div>
+
+        {/* Real FloatBallOrbVisual component */}
+        <div id="probe-floatball-wrap" style={{ width: 64, height: 64 }}>
+          <FloatBallOrbVisual interaction={ORB_INTERACTION} />
+        </div>
+
+        {/* Smooth scroll probe */}
+        <div id="probe-scroll-target">ScrollTarget</div>
+
+        {/* Cross-origin third-party iframe (must stay 100% isolated from desktop motion preference!) */}
+        {iframeUrl ? <iframe id="probe-third-party-iframe" src={iframeUrl} width="120" height="40" /> : null}
       </div>
 
       <SettingsTab
@@ -233,6 +354,7 @@ function Harness() {
         onAppearanceModeChange={onAppearanceModeChange}
         motionMode={motionMode}
         onMotionModeChange={onMotionModeChange}
+        motionError={motionError}
         runtimeInfoStore={RUNTIME_INFO_STORE}
         showTokenUsageInChat={true}
         onShowTokenUsageInChatChange={() => {}}
@@ -278,8 +400,8 @@ createRoot(document.getElementById("root")).render(<Harness />);
           [path.join(ROOT, "src/components/userAuth/EditProfileModal.jsx")]: noopStub,
           [path.join(ROOT, "src/components/userAuth/ChangePasswordModal.jsx")]: noopStub,
           [path.join(ROOT, "src/components/userAuth/AccountSecurityModal.jsx")]: noopStub,
-          [path.join(ROOT, "src/flops-chat-ui/index.js")]: noopStub,
-          [path.join(ROOT, "src/flops-chat-ui")]: noopStub,
+          [path.join(ROOT, "src/flops-chat-ui/index.js") + "$"]: noopStub,
+          [path.join(ROOT, "src/flops-chat-ui") + "$"]: noopStub,
           [path.join(ROOT, "src/shortcuts/store.js")]: noopStub,
           [path.join(ROOT, "src/shortcuts/core.mjs")]: noopStub,
           [path.join(ROOT, "src/lib/escClaimRegistry.js")]: noopStub,
@@ -320,6 +442,40 @@ createRoot(document.getElementById("root")).render(<Harness />);
   });
 }
 
+function startThirdPartyServer() {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><style>
+        .site-anim { animation: spin 1s linear infinite; }
+        @keyframes spin { from { opacity: 1; } to { opacity: 0.5; } }
+        @media (prefers-reduced-motion: reduce) { .site-anim { animation: none; } }
+      </style></head><body>
+        <div class="site-anim" id="site-anim">3rd</div>
+        <script>
+          window.addEventListener("message", (ev) => {
+            if (ev.data === "probe-motion") {
+              ev.source.postMessage({
+                type: "third-party-iframe-motion",
+                prefersReduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
+                anim: getComputedStyle(document.querySelector("#site-anim")).animationName,
+              }, "*");
+            }
+          });
+        </script>
+      </body></html>`);
+    });
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      resolve({
+        server: srv,
+        url: `http://127.0.0.1:${addr.port}/third-party`,
+      });
+    });
+  });
+}
+
 async function runParentOrchestrator() {
   const electronPath = require("electron");
   const requireBothOsModes =
@@ -327,51 +483,63 @@ async function runParentOrchestrator() {
     process.env.FLOPS_MOTION_E2E_REQUIRE_BOTH === "1";
 
   const sharedTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-motion-e2e-shared-"));
+  const { server, url: thirdPartyUrl } = await startThirdPartyServer();
   try {
     const bundlePath = await buildFixtureBundle(sharedTmpDir);
 
-    const runScenario = (scenario) => {
-      const reportPath = path.join(sharedTmpDir, `report-${scenario}.json`);
-      const res = spawnSync(electronPath, [__filename], {
-        cwd: ROOT,
-        env: {
-          ...process.env,
-          FLOPS_MOTION_E2E_CHILD: "1",
-          FLOPS_MOTION_E2E_SCENARIO: scenario,
-          FLOPS_MOTION_E2E_BUNDLE: bundlePath,
-          FLOPS_MOTION_E2E_REPORT: reportPath,
-        },
-        encoding: "utf8",
-        timeout: 45000,
+    const runScenario = (scenario) =>
+      new Promise((resolve, reject) => {
+        const reportPath = path.join(sharedTmpDir, `report-${scenario}.json`);
+        const child = spawn(electronPath, [__filename], {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            FLOPS_MOTION_E2E_CHILD: "1",
+            FLOPS_MOTION_E2E_SCENARIO: scenario,
+            FLOPS_MOTION_E2E_BUNDLE: bundlePath,
+            FLOPS_MOTION_E2E_REPORT: reportPath,
+            FLOPS_MOTION_E2E_THIRD_PARTY_URL: thirdPartyUrl,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          try { child.kill("SIGKILL"); } catch (_e) {}
+        }, 45000);
+        child.stdout.on("data", (chunk) => process.stdout.write(chunk));
+        child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+        child.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once("close", (code, signal) => {
+          clearTimeout(timer);
+          try {
+            assert.equal(timedOut, false, `Electron child timed out for scenario "${scenario}"`);
+            assert.equal(
+              code,
+              0,
+              `Electron child failed for scenario "${scenario}" (status=${code}, signal=${signal})`,
+            );
+            assert.ok(fs.existsSync(reportPath), `Electron child did not write report for scenario "${scenario}"`);
+            resolve(JSON.parse(fs.readFileSync(reportPath, "utf8")));
+          } catch (err) {
+            reject(err);
+          }
+        });
       });
-      if (res.stdout) process.stdout.write(res.stdout);
-      if (res.stderr) process.stderr.write(res.stderr);
-      assert.equal(
-        res.status,
-        0,
-        `Electron child failed for scenario "${scenario}" (status=${res.status}, signal=${res.signal})`,
-      );
-      assert.ok(fs.existsSync(reportPath), `Electron child did not write report for scenario "${scenario}"`);
-      return JSON.parse(fs.readFileSync(reportPath, "utf8"));
-    };
 
-    // 1. Always run against the real host OS state first (zero Chromium motion flags unless test-only simulate env is set)
-    const hostReport = runScenario("host-native");
+    const hostReport = await runScenario("host-native");
     const plan = planMotionE2eAfterHostRun({
       hostActualOsMode: hostReport.actualOsMode,
       requireBothOsModes,
     });
 
     const executedReports = [hostReport];
-
-    // 2. When host OS is no-preference, also exercise OS=reduce via --force-prefers-reduced-motion
     if (plan.runForcedReduce) {
-      const reduceReport = runScenario("forced-reduce");
-      assert.equal(
-        reduceReport.actualOsMode,
-        "reduce",
-        "forced-reduce child must report actualOsMode='reduce'",
-      );
+      const reduceReport = await runScenario("forced-reduce");
+      assert.equal(reduceReport.actualOsMode, "reduce");
       executedReports.push(reduceReport);
     }
 
@@ -379,16 +547,10 @@ async function runParentOrchestrator() {
       console.log(`UNSIMULATABLE [OS=${item.osMode}]: ${item.reason}`);
     }
 
-    const verifiedLabel = executedReports
-      .map((r) => `${r.actualOsMode}(${r.scenario})`)
-      .join(",");
+    const verifiedLabel = executedReports.map((r) => `${r.actualOsMode}(${r.scenario})`).join(",");
     const unsimulatableLabel =
-      plan.unsimulatable.length > 0
-        ? plan.unsimulatable.map((u) => u.osMode).join(",")
-        : "none";
-    console.log(
-      `SUMMARY: hostOs=${plan.hostOsMode} verified=${verifiedLabel} unsimulatable=${unsimulatableLabel}`,
-    );
+      plan.unsimulatable.length > 0 ? plan.unsimulatable.map((u) => u.osMode).join(",") : "none";
+    console.log(`SUMMARY: hostOs=${plan.hostOsMode} verified=${verifiedLabel} unsimulatable=${unsimulatableLabel}`);
 
     if (plan.shouldFailForCoverage) {
       console.error(
@@ -405,9 +567,8 @@ async function runParentOrchestrator() {
       );
     }
   } finally {
-    try {
-      fs.rmSync(sharedTmpDir, { recursive: true, force: true });
-    } catch (_e) {}
+    try { server.close(); } catch (_e) {}
+    try { fs.rmSync(sharedTmpDir, { recursive: true, force: true }); } catch (_e) {}
   }
 }
 
@@ -436,9 +597,10 @@ async function runElectronChild() {
   fs.mkdirSync(userDataDir, { recursive: true });
   app.setPath("userData", userDataDir);
 
+  const settingsFile = path.join(userDataDir, "settings.json");
   // Seed legacy settings.json WITHOUT motionPreference to verify old-user upgrade default ("all")
   fs.writeFileSync(
-    path.join(userDataDir, "settings.json"),
+    settingsFile,
     JSON.stringify({ appearance: "light", destroyWindowOnClose: false }, null, 2),
     "utf8",
   );
@@ -450,31 +612,20 @@ async function runElectronChild() {
   await app.whenReady();
 
   const bundlePath = process.env.FLOPS_MOTION_E2E_BUNDLE || (await buildFixtureBundle(tmpDir));
+  const thirdPartyUrl = process.env.FLOPS_MOTION_E2E_THIRD_PARTY_URL || "";
 
-  // 1. Verify legacy settings.json defaults to "all"
+  // 1. Legacy settings.json defaults to "all"
   const initialSettings = settings.readWindowCloseSetting();
-  assert.equal(
-    initialSettings.motionPreference,
-    "all",
-    "Legacy settings.json without motionPreference must default to 'all'",
-  );
+  assert.equal(initialSettings.motionPreference, "all", "Legacy settings.json must default to 'all'");
   assert.equal(initialSettings.appearance, "light");
 
-  // 2. Inspect actual OS animation preference (strictly require reduce when forced-reduce!)
+  // 2. Inspect actual OS animation preference
   const animSettings = systemPreferences.getAnimationSettings?.();
-  assert.equal(
-    typeof animSettings?.prefersReducedMotion,
-    "boolean",
-    "systemPreferences.getAnimationSettings().prefersReducedMotion must be a boolean",
-  );
+  assert.equal(typeof animSettings?.prefersReducedMotion, "boolean");
   const actualOsReduced = Boolean(animSettings.prefersReducedMotion);
   const actualOsMode = actualOsReduced ? "reduce" : "no-preference";
   if (SCENARIO === "forced-reduce" || SIMULATE_HOST_REDUCE) {
-    assert.equal(
-      actualOsReduced,
-      true,
-      `Scenario "${SCENARIO}" with --force-prefers-reduced-motion must report prefersReducedMotion=true`,
-    );
+    assert.equal(actualOsReduced, true);
   }
 
   const motionCtrl = createMotionPreferenceController({
@@ -482,6 +633,16 @@ async function runElectronChild() {
     systemPreferences,
   });
 
+  // Wire identical IPC semantics as main/ipcHandlers.js (sync getter + strict write + readback + serialized queue)
+  let artificialFirstDelayMs = 0;
+  let motionWriteSeq = 0;
+  let motionWriteQueue = Promise.resolve();
+
+  ipcMain.on("core:settings:getMotionPreferenceSync", (event) => {
+    event.returnValue = {
+      motionPreference: settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference),
+    };
+  });
   ipcMain.handle("core:settings:getAppearance", () => ({
     appearance: settings.normalizeAppearanceMode(settings.readWindowCloseSetting().appearance),
   }));
@@ -496,9 +657,47 @@ async function runElectronChild() {
   }));
   ipcMain.handle("core:settings:setMotionPreference", async (_e, payload) => {
     const next = settings.normalizeMotionMode(payload?.motionPreference);
-    settings.writeWindowCloseSetting({ motionPreference: next });
-    await motionCtrl.setMode(next);
-    return { motionPreference: next };
+    const reqSeq = ++motionWriteSeq;
+    const delayThis = artificialFirstDelayMs;
+    artificialFirstDelayMs = 0;
+    const task = motionWriteQueue.then(async () => {
+      if (delayThis > 0) await wait(delayThis);
+      if (reqSeq !== motionWriteSeq) {
+        return {
+          ok: true,
+          stale: true,
+          seq: reqSeq,
+          motionPreference: settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference),
+        };
+      }
+      const previous = settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference);
+      try {
+        settings.writeWindowCloseSettingStrict({ motionPreference: next });
+        const persisted = settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference);
+        if (persisted !== next) throw new Error("readback mismatch");
+      } catch (err) {
+        return {
+          ok: false,
+          seq: reqSeq,
+          motionPreference: previous,
+          error: `无法保存动画偏好设置：${err.message}`,
+        };
+      }
+      const applyRes = await motionCtrl.setMode(next);
+      if (!applyRes.ok) {
+        return {
+          ok: false,
+          seq: reqSeq,
+          persisted: true,
+          motionPreference: next,
+          failedCount: applyRes.failedCount,
+          error: applyRes.error || "apply failed",
+        };
+      }
+      return { ok: true, seq: reqSeq, motionPreference: next };
+    });
+    motionWriteQueue = task.catch(() => {});
+    return task;
   });
 
   nativeTheme.themeSource = initialSettings.appearance;
@@ -512,8 +711,14 @@ contextBridge.exposeInMainWorld("testApi", {
   platform: process.platform,
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (p) => ipcRenderer.invoke("core:settings:setAppearance", p),
+  getMotionPreferenceSync: () => ipcRenderer.sendSync("core:settings:getMotionPreferenceSync"),
   getMotionPreference: () => ipcRenderer.invoke("core:settings:getMotionPreference"),
   setMotionPreference: (p) => ipcRenderer.invoke("core:settings:setMotionPreference", p),
+  onMotionPreferenceChanged: (cb) => {
+    const fn = (_e, data) => cb(data);
+    ipcRenderer.on("core:settings:motionPreferenceChanged", fn);
+    return () => ipcRenderer.removeListener("core:settings:motionPreferenceChanged", fn);
+  },
 });
 `,
     "utf8",
@@ -522,27 +727,20 @@ contextBridge.exposeInMainWorld("testApi", {
   const mainHtml = path.join(tmpDir, "main.html");
   fs.writeFileSync(
     mainHtml,
-    `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script src="${pathToFileURL(bundlePath).href}"></script></body></html>`,
+    `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script>window.__thirdPartyIframeUrl = ${JSON.stringify(thirdPartyUrl)};</script><script src="${pathToFileURL(bundlePath).href}"></script></body></html>`,
     "utf8",
   );
 
-  // Main desktop window (registered!)
+  // Main desktop window
   const mainWin = new BrowserWindow({
     show: false,
     width: 1000,
     height: 760,
     webPreferences: { preload: preloadPath, contextIsolation: true, nodeIntegration: false },
   });
-  mainWin.webContents.on("console-message", (event) => {
-    const level = typeof event?.level === "number" ? event.level : 0;
-    const msg = event?.message || "";
-    if (level >= 2 && !msg.includes("Insecure Content-Security-Policy")) {
-      console.error(`[mainWin console] ${msg}`);
-    }
-  });
   motionCtrl.registerWebContents(mainWin.webContents);
 
-  // Auxiliary desktop window (registered!, loading real AuxWorkspaceWindowRoot.css + bridge/aux-workspace-window.css!)
+  // Auxiliary desktop window (loading real AuxWorkspaceWindowRoot.css + bridge/aux-workspace-window.css)
   const auxCss1 = fs.readFileSync(path.join(ROOT, "src/components/AuxWorkspaceWindowRoot.css"), "utf8");
   const auxCss2 = fs.readFileSync(path.join(ROOT, "bridge/aux-workspace-window.css"), "utf8");
   const auxHtml = path.join(tmpDir, "aux.html");
@@ -562,26 +760,58 @@ contextBridge.exposeInMainWorld("testApi", {
   });
   motionCtrl.registerWebContents(auxWin.webContents);
 
+  // Real Computer Use cursor overlay window (previously missed in Finding #4!)
+  const cursorWin = new BrowserWindow({
+    show: false,
+    width: 400,
+    height: 300,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  motionCtrl.registerWebContents(cursorWin.webContents);
+
+  // Real Computer Use border overlay window
+  const borderWin = new BrowserWindow({
+    show: false,
+    width: 400,
+    height: 300,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  motionCtrl.registerWebContents(borderWin.webContents);
+
   // Third-party webpage WebContentsView (NEVER registered!)
   const thirdPartyView = new WebContentsView({
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   mainWin.contentView.addChildView(thirdPartyView);
   thirdPartyView.setBounds({ x: 0, y: 0, width: 100, height: 100 });
-  const thirdPartyUrl =
-    "data:text/html;charset=utf-8," +
-    encodeURIComponent(`<!doctype html><html><head><style>
-      .site-anim { animation: spin 1s linear infinite; }
-      @keyframes spin { from { opacity: 1; } to { opacity: 0.5; } }
-      @media (prefers-reduced-motion: reduce) { .site-anim { animation: none; } }
-    </style></head><body><div class="site-anim" id="site-anim">3rd</div></body></html>`);
 
   await Promise.all([
     mainWin.loadFile(mainHtml),
     auxWin.loadFile(auxHtml),
+    cursorWin.loadFile(path.join(ROOT, "bridge/computer-use-cursor.html")),
+    borderWin.loadFile(path.join(ROOT, "bridge/computer-use-border.html")),
     thirdPartyView.webContents.loadURL(thirdPartyUrl),
   ]);
-  await wait(120);
+  await wait(160);
+
+  // Seed cursorWin operating frame & activate borderWin to verify real CSS animation rules
+  await Promise.all([
+    cursorWin.webContents.executeJavaScript(`(() => {
+      const f = document.createElement("div");
+      f.id = "probe-cu-frame";
+      f.className = "session-window-frame phase-operating";
+      document.body.appendChild(f);
+    })()`),
+    borderWin.webContents.executeJavaScript(`(() => {
+      document.documentElement.dataset.active = "1";
+    })()`),
+  ]);
+
+  // Assert ZERO debugger occupation on ALL desktop windows!
+  assert.equal(mainWin.webContents.debugger.isAttached(), false, "mainWindow debugger must NOT be occupied");
+  assert.equal(auxWin.webContents.debugger.isAttached(), false, "auxWindow debugger must NOT be occupied");
+  assert.equal(cursorWin.webContents.debugger.isAttached(), false, "cursorWindow debugger must NOT be occupied");
+  assert.equal(borderWin.webContents.debugger.isAttached(), false, "borderWindow debugger must NOT be occupied");
 
   // Verify SettingsTab UI placement, labels, restrained bottom position
   const uiMeta = await mainWin.webContents.executeJavaScript(`(() => {
@@ -593,7 +823,6 @@ contextBridge.exposeInMainWorld("testApi", {
       label: el.closest("label")?.textContent?.trim() || "",
     }));
     return {
-      titles,
       motionIndex: cards.indexOf(motionCard),
       appearanceIndex: titles.indexOf("外观"),
       totalCards: cards.length,
@@ -602,29 +831,51 @@ contextBridge.exposeInMainWorld("testApi", {
     };
   })()`);
 
-  assert.equal(uiMeta.motionIndex, uiMeta.totalCards - 1, "Motion preference card must be the last card in general preferences");
-  assert.ok(uiMeta.motionIndex > uiMeta.appearanceIndex + 2, "Motion preference card must sit well below 外观");
+  assert.equal(uiMeta.motionIndex, uiMeta.totalCards - 1);
+  assert.ok(uiMeta.motionIndex > uiMeta.appearanceIndex + 2);
   assert.equal(uiMeta.badge, "仅本机");
-  assert.deepEqual(
-    uiMeta.radios,
-    [
-      { checked: true, label: "保留所有动画" },
-      { checked: false, label: "跟随系统" },
-      { checked: false, label: "减少动画" },
-    ],
-    "Default checked option must be 保留所有动画",
-  );
+  assert.deepEqual(uiMeta.radios, [
+    { checked: true, label: "保留所有动画" },
+    { checked: false, label: "跟随系统" },
+    { checked: false, label: "减少动画" },
+  ]);
 
   const readProbeState = async () => {
-    const main = await mainWin.webContents.executeJavaScript(`(() => {
+    const main = await mainWin.webContents.executeJavaScript(`(async () => {
       const animName = (sel) => getComputedStyle(document.querySelector(sel)).animationName;
       const busyStyle = getComputedStyle(document.querySelector("#probe-paper-busy-text"));
       const skelLineStyle = getComputedStyle(document.querySelector("#probe-chat-skeleton .chat-skeleton-line"));
       const skelBrowserStyle = getComputedStyle(document.querySelector("#probe-browser-skeleton .chat-skeleton-browser-surface"));
       const startupDotStyle = getComputedStyle(document.querySelector("#probe-startup-dot"));
       const ringEl = document.querySelector(".composer-context-ring-activity");
+      const welcomeTitleStyle = getComputedStyle(document.querySelector("#probe-welcome-title"));
+      const thinkingDotStyle = getComputedStyle(document.querySelector("#probe-thinking-label"), "::after");
+      const tabOpeningStyle = getComputedStyle(document.querySelector("#probe-tab-opening"));
+
+      // Probe smooth scroll behavior interception
+      window.__observedScrollBehaviors = [];
+      document.querySelector("#probe-scroll-target").scrollIntoView({ behavior: "smooth", block: "center" });
+      const lastScrollBehavior = window.__observedScrollBehaviors.at(-1);
+
+      // Probe cross-origin third-party iframe via postMessage
+      const iframeMotion = await new Promise((resolve) => {
+        const iframe = document.querySelector("#probe-third-party-iframe");
+        if (!iframe || !iframe.contentWindow) return resolve(null);
+        const timer = setTimeout(() => resolve({ timedOut: true }), 1500);
+        const onMsg = (ev) => {
+          if (ev.data && ev.data.type === "third-party-iframe-motion") {
+            clearTimeout(timer);
+            window.removeEventListener("message", onMsg);
+            resolve(ev.data);
+          }
+        };
+        window.addEventListener("message", onMsg);
+        iframe.contentWindow.postMessage("probe-motion", "*");
+      });
+
       return {
         motionModeAttr: document.documentElement.dataset.motionMode,
+        motionAttr: document.documentElement.dataset.motion,
         themeAttr: document.documentElement.dataset.theme,
         prefersReduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
         prefersDark: matchMedia("(prefers-color-scheme: dark)").matches,
@@ -642,26 +893,52 @@ contextBridge.exposeInMainWorld("testApi", {
         paperBusyAnim: busyStyle.animationName,
         paperBusyTextFill: busyStyle.webkitTextFillColor,
         paperBusyOpacity: busyStyle.opacity,
+        refSpinnerAnim: animName("#probe-ref-spinner"),
         updateArrowAnim: animName("#probe-update-arrow"),
         replyDotAnim: animName("#probe-reply-dot"),
+        welcomeTitleAnim: welcomeTitleStyle.animationName,
+        welcomeTitleOpacity: welcomeTitleStyle.opacity,
+        confirmModalAnim: animName("#probe-confirm-modal"),
+        sidebarSpinnerAnim: animName("#probe-sidebar-spinner"),
+        thinkingDotAnim: thinkingDotStyle.animationName,
+        executorDotAnim: animName("#probe-executor-dot"),
+        tabOpeningDuration: tabOpeningStyle.animationDuration,
+        focusCueAnim: animName("#probe-focus-cue"),
+        floatBallReducedAttr: document.querySelector("#probe-floatball-wrap .float-orb-stack")?.dataset?.reducedMotion,
+        lastScrollBehavior,
+        iframeMotion,
+        motionErrorText: document.querySelector('[data-settings-card="motion-preference"] .settings-error')?.textContent?.trim() || "",
       };
     })()`);
 
     const aux = await auxWin.webContents.executeJavaScript(`(() => ({
+      motionModeAttr: document.documentElement.dataset.motionMode,
+      motionAttr: document.documentElement.dataset.motion,
       prefersReduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
       reactTabTransition: getComputedStyle(document.querySelector("#aux-react-tab")).transitionProperty,
       bridgeTabTransition: getComputedStyle(document.querySelector("#aux-bridge-tab")).transitionProperty,
     }))()`);
 
-    const thirdParty = await thirdPartyView.webContents.executeJavaScript(`(() => ({
+    const cursor = await cursorWin.webContents.executeJavaScript(`(() => ({
+      motionAttr: document.documentElement.dataset.motion,
+      frameAnim: getComputedStyle(document.querySelector("#probe-cu-frame")).animationName,
+      cursorTransition: getComputedStyle(document.querySelector("#ai-cursor")).transitionProperty,
+    }))()`);
+
+    const border = await borderWin.webContents.executeJavaScript(`(() => ({
+      motionAttr: document.documentElement.dataset.motion,
+      edgeAnim: getComputedStyle(document.querySelector(".edge-glow")).animationName,
+    }))()`);
+
+    const thirdPartyViewState = await thirdPartyView.webContents.executeJavaScript(`(() => ({
       prefersReduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
       anim: getComputedStyle(document.querySelector("#site-anim")).animationName,
     }))()`);
 
-    return { main, aux, thirdParty };
+    return { main, aux, cursor, border, thirdPartyViewState };
   };
 
-  const clickMotionLabel = async (labelText) => {
+  const clickMotionLabel = async (labelText, settleMs = 120) => {
     const clicked = await mainWin.webContents.executeJavaScript(`(() => {
       const inputs = Array.from(document.querySelectorAll('input[name="flops-motion-mode"]'));
       const target = inputs.find((el) => el.closest("label")?.textContent?.trim() === ${JSON.stringify(labelText)});
@@ -670,7 +947,7 @@ contextBridge.exposeInMainWorld("testApi", {
       return true;
     })()`);
     assert.equal(clicked, true, `Failed to click motion radio "${labelText}"`);
-    await wait(120);
+    if (settleMs > 0) await wait(settleMs);
   };
 
   const clickAppearanceLabel = async (labelText) => {
@@ -681,59 +958,76 @@ contextBridge.exposeInMainWorld("testApi", {
       target.click();
       return true;
     })()`);
-    assert.equal(clicked, true, `Failed to click appearance radio "${labelText}"`);
+    assert.equal(clicked, true);
     await wait(100);
   };
 
   const assertDesktopMotionState = (snap, { expectReduced, expectedMode }) => {
+    const expectedMotionAttr = expectReduced ? "reduce" : "full";
     assert.equal(snap.main.motionModeAttr, expectedMode);
-    assert.equal(
-      snap.main.prefersReduce,
-      expectReduced,
-      `main prefersReduce mismatch for mode=${expectedMode} scenario=${SCENARIO} actualOs=${actualOsMode}`,
-    );
-    assert.equal(
-      snap.aux.prefersReduce,
-      expectReduced,
-      `aux prefersReduce mismatch for mode=${expectedMode} scenario=${SCENARIO} actualOs=${actualOsMode}`,
-    );
-    assert.equal(
-      motionCtrl.isReducedMotionEffective(),
-      expectReduced,
-      `main-process effective reduced motion mismatch for mode=${expectedMode} scenario=${SCENARIO} actualOs=${actualOsMode}`,
-    );
+    assert.equal(snap.main.motionAttr, expectedMotionAttr);
+    assert.equal(snap.main.prefersReduce, expectReduced);
+    assert.equal(snap.aux.motionModeAttr, expectedMode);
+    assert.equal(snap.aux.motionAttr, expectedMotionAttr);
+    assert.equal(snap.aux.prefersReduce, expectReduced);
+    assert.equal(snap.cursor.motionAttr, expectedMotionAttr);
+    assert.equal(snap.border.motionAttr, expectedMotionAttr);
+    assert.equal(motionCtrl.isReducedMotionEffective(), expectReduced);
 
-    // Third-party webpage MUST ALWAYS match actual OS state (and agree with systemPreferences), regardless of desktop preference!
+    // BOTH third-party WebContentsView AND cross-origin third-party iframe MUST ALWAYS match actual OS state!
+    assert.equal(snap.thirdPartyViewState.prefersReduce, actualOsReduced, "3rd-party WebContentsView leaked!");
+    assert.equal(snap.thirdPartyViewState.anim, actualOsReduced ? "none" : "spin");
+    assert.ok(snap.main.iframeMotion && !snap.main.iframeMotion.timedOut, "cross-origin iframe did not respond");
     assert.equal(
-      snap.thirdParty.prefersReduce,
+      snap.main.iframeMotion.prefersReduce,
       actualOsReduced,
-      `third-party webpage prefersReduce must match actualOs=${actualOsMode} (${actualOsReduced}) under mode=${expectedMode}`,
+      `cross-origin third-party iframe prefersReduce leaked under desktop mode=${expectedMode}!`,
     );
-    assert.equal(snap.thirdParty.anim, actualOsReduced ? "none" : "spin");
+    assert.equal(snap.main.iframeMotion.anim, actualOsReduced ? "none" : "spin");
+
+    // Smooth scroll interception
+    assert.equal(snap.main.lastScrollBehavior, expectReduced ? "auto" : "smooth");
+    // FloatBallOrbVisual reduced state
+    assert.equal(snap.main.floatBallReducedAttr, expectReduced ? "1" : "0");
 
     if (expectReduced) {
       assert.equal(snap.main.composerRingAnim, "none");
-      assert.notEqual(snap.main.composerRingStroke, "none", "compacting ring must stay visible under reduce");
+      assert.notEqual(snap.main.composerRingStroke, "none");
       assert.equal(snap.main.compactSpinnerAnim, "none");
       assert.equal(snap.main.startupWrapAnim, "none");
       assert.equal(snap.main.startupDotAnim, "none");
-      assert.notEqual(snap.main.startupDotBg, "rgba(0, 0, 0, 0)", "startup dots must stay visible under reduce");
+      assert.notEqual(snap.main.startupDotBg, "rgba(0, 0, 0, 0)");
       assert.equal(snap.main.chatSkeletonAnim, "none");
       assert.equal(snap.main.chatSkeletonBgImage, "none");
-      assert.notEqual(snap.main.chatSkeletonBgColor, "rgba(0, 0, 0, 0)", "chat skeleton must remain visible");
-      assert.notEqual(snap.main.browserSkeletonBgColor, "rgba(0, 0, 0, 0)", "browser skeleton must remain visible");
+      assert.notEqual(snap.main.chatSkeletonBgColor, "rgba(0, 0, 0, 0)");
+      assert.notEqual(snap.main.browserSkeletonBgColor, "rgba(0, 0, 0, 0)");
       assert.equal(snap.main.editorSkeletonAnim, "none");
       assert.equal(snap.main.paperBusyAnim, "none");
-      assert.notEqual(
-        snap.main.paperBusyTextFill,
-        "rgba(0, 0, 0, 0)",
-        "PaperEditor busy text accessibility safeguard must keep text visible (not transparent) under reduce",
-      );
+      assert.notEqual(snap.main.paperBusyTextFill, "rgba(0, 0, 0, 0)");
       assert.equal(snap.main.paperBusyOpacity, "1");
+      assert.equal(snap.main.refSpinnerAnim, "none");
       assert.equal(snap.main.updateArrowAnim, "none");
       assert.equal(snap.main.replyDotAnim, "none");
+      // Newly covered categories: welcome stage (visible!), modals, spinners, dots, cursor/border
+      assert.equal(snap.main.welcomeTitleAnim, "none");
+      assert.equal(snap.main.welcomeTitleOpacity, "1", "welcome title must stay visible when entrance animation is disabled");
+      assert.equal(snap.main.confirmModalAnim, "none");
+      assert.equal(snap.main.sidebarSpinnerAnim, "none");
+      assert.equal(snap.main.thinkingDotAnim, "none");
+      assert.equal(snap.main.executorDotAnim, "none");
+      // animationend-safe rules preserved!
+      assert.equal(snap.main.tabOpeningDuration, "0.001s", "browser-tab--opening must keep 1ms for animationend");
+      assert.equal(
+        snap.main.focusCueAnim,
+        snap.main.themeAttr === "dark" ? "shortcutFocusCueReducedDark" : "shortcutFocusCueReducedLight",
+        "shortcut-focus-cue must keep theme-aware reduced cue",
+      );
+      // Aux & Computer Use windows
       assert.equal(snap.aux.reactTabTransition, "none");
       assert.equal(snap.aux.bridgeTabTransition, "none");
+      assert.equal(snap.cursor.frameAnim, "none");
+      assert.equal(snap.cursor.cursorTransition, "none");
+      assert.equal(snap.border.edgeAnim, "none");
     } else {
       assert.equal(snap.main.composerRingAnim, "context-ring-compact-spin");
       assert.equal(snap.main.compactSpinnerAnim, "context-ring-compact-spin");
@@ -742,65 +1036,110 @@ contextBridge.exposeInMainWorld("testApi", {
       assert.equal(snap.main.chatSkeletonAnim, "chat-skeleton-shimmer");
       assert.equal(snap.main.editorSkeletonAnim, "flowdoc-editor-skeleton-pulse");
       assert.equal(snap.main.paperBusyAnim, "paper-html-busy-wave-breathe");
+      assert.equal(snap.main.refSpinnerAnim, "ref-chip-spin");
       assert.equal(snap.main.updateArrowAnim, "desktopUpdateArrowDown");
       assert.equal(snap.main.replyDotAnim, "reply-recommendations-dot-wave");
+      assert.equal(snap.main.welcomeTitleAnim, "welcomeTitleIn");
+      assert.equal(snap.main.confirmModalAnim, "slideUp");
+      assert.equal(snap.main.sidebarSpinnerAnim, "conv-sidebar-status-spin");
+      assert.equal(snap.main.thinkingDotAnim, "thinking-block-pulse");
+      assert.equal(snap.main.executorDotAnim, "composer-executor-pulse");
       assert.equal(snap.aux.reactTabTransition, "transform");
       assert.equal(snap.aux.bridgeTabTransition, "transform");
+      assert.equal(snap.cursor.frameAnim, "frame-operating-pulse");
+      assert.equal(snap.border.edgeAnim, "edge-breathe");
     }
   };
 
-  // State 1: Initial default "all" (even when actualOsMode === "reduce"!)
+  // State 1: Initial default "all"
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
+
+  // Verify FloatBallOrbVisual 60fps RAF loop runs under "all"
+  const rafBeforeAll = await mainWin.webContents.executeJavaScript("window.__rafCount");
+  await wait(90);
+  const rafAfterAll = await mainWin.webContents.executeJavaScript("window.__rafCount");
+  assert.ok(rafAfterAll > rafBeforeAll, "FloatBallOrbVisual RAF loop should tick under 'all'");
 
   // State 2: Switch to "跟随系统" (system)
   await clickMotionLabel("跟随系统");
   assert.equal(settings.readWindowCloseSetting().motionPreference, "system");
-  assertDesktopMotionState(await readProbeState(), {
-    expectReduced: actualOsReduced,
-    expectedMode: "system",
-  });
+  assertDesktopMotionState(await readProbeState(), { expectReduced: actualOsReduced, expectedMode: "system" });
 
-  // State 3: Switch to "减少动画" (reduce) — MUST reduce even when actualOsMode === "no-preference"!
+  // State 3: Switch to "减少动画" (reduce)
   await clickMotionLabel("减少动画");
   assert.equal(settings.readWindowCloseSetting().motionPreference, "reduce");
   assertDesktopMotionState(await readProbeState(), { expectReduced: true, expectedMode: "reduce" });
 
-  // Theme coexistence: switch to dark theme while in "reduce", then back to light while in "all"
-  await clickAppearanceLabel("深色");
-  let snapDark = await readProbeState();
-  assert.equal(snapDark.main.themeAttr, "dark");
-  assert.equal(snapDark.main.prefersDark, true);
-  assertDesktopMotionState(snapDark, { expectReduced: true, expectedMode: "reduce" });
+  // Verify FloatBallOrbVisual 60fps RAF loop STOPS under "reduce"!
+  await wait(40);
+  const rafBeforeReduce = await mainWin.webContents.executeJavaScript("window.__rafCount");
+  await wait(120);
+  const rafAfterReduce = await mainWin.webContents.executeJavaScript("window.__rafCount");
+  assert.equal(rafAfterReduce, rafBeforeReduce, "FloatBallOrbVisual RAF loop must stop completely under 'reduce'");
 
-  // Switch back to "保留所有动画" while in dark theme
+  // Finding #2 Proof: External debugger attach + Emulation.setEmulatedMedia (print + dark) + detach
+  // MUST work with ZERO error and ZERO mutual clobbering across motion switches!
+  mainWin.webContents.debugger.attach("1.3");
+  await mainWin.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+    media: "print",
+    features: [{ name: "prefers-color-scheme", value: "dark" }],
+  });
   await clickMotionLabel("保留所有动画");
-  assert.equal(settings.readWindowCloseSetting().motionPreference, "all");
-  snapDark = await readProbeState();
+  const extCheck1 = await mainWin.webContents.executeJavaScript(`({
+    isPrint: matchMedia("print").matches,
+    isDark: matchMedia("(prefers-color-scheme: dark)").matches,
+    motionAttr: document.documentElement.dataset.motion,
+  })`);
+  assert.equal(extCheck1.isPrint, true, "External CDP media='print' must NOT be clobbered by motion switch");
+  assert.equal(extCheck1.isDark, true, "External CDP prefers-color-scheme='dark' must NOT be clobbered");
+  assert.equal(extCheck1.motionAttr, "full");
+  mainWin.webContents.debugger.detach();
+  await wait(60);
+  // After external debugger detach, desktop motion preference MUST remain intact!
+  assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
+
+  // Light/Dark nativeTheme coexistence
+  await clickAppearanceLabel("深色");
+  await clickMotionLabel("减少动画");
+  const snapDark = await readProbeState();
   assert.equal(snapDark.main.themeAttr, "dark");
   assert.equal(snapDark.main.prefersDark, true);
-  assertDesktopMotionState(snapDark, { expectReduced: false, expectedMode: "all" });
-
-  // Switch back to light theme and confirm motion stays "all"
+  assert.equal(snapDark.main.focusCueAnim, "shortcutFocusCueReducedDark");
+  assertDesktopMotionState(snapDark, { expectReduced: true, expectedMode: "reduce" });
   await clickAppearanceLabel("浅色");
-  const snapLight = await readProbeState();
-  assert.equal(snapLight.main.themeAttr, "light");
-  assert.equal(snapLight.main.prefersDark, false);
-  assertDesktopMotionState(snapLight, { expectReduced: false, expectedMode: "all" });
+  await clickMotionLabel("保留所有动画");
 
-  // DevTools open & close resilience under "all" (especially important under actualOsMode === "reduce")
-  mainWin.webContents.openDevTools({ mode: "detach" });
-  await wait(550);
-  assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
-  mainWin.webContents.closeDevTools();
-  await wait(150);
-  assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
+  // Finding #5.1 Fault Injection: Read-only settings.json MUST report error honestly and revert UI!
+  fs.chmodSync(settingsFile, 0o444);
+  try {
+    await clickMotionLabel("减少动画");
+    const snapErr = await readProbeState();
+    assert.ok(snapErr.main.motionErrorText.length > 0, "Read-only settings.json must display inline error alert");
+    assert.equal(snapErr.main.motionModeAttr, "all", "Failed write must revert UI/runtime back to persisted 'all'");
+    assert.equal(snapErr.main.motionAttr, "full");
+    assert.equal(settings.readWindowCloseSetting().motionPreference, "all");
+  } finally {
+    fs.chmodSync(settingsFile, 0o644);
+  }
 
-  // Simulate restart persistence: save "reduce", construct fresh controller + fresh BrowserWindow
+  // Finding #5.2 Rapid-Switch Race: slow first request ("reduce") + immediate second request ("all")
+  // MUST converge to "all" (never overwritten back to "reduce" by stale first IPC!)
+  artificialFirstDelayMs = 220;
+  await clickMotionLabel("减少动画", 20);
+  await clickMotionLabel("保留所有动画", 360);
+  const snapAfterRace = await readProbeState();
+  assert.equal(snapAfterRace.main.motionModeAttr, "all", "Rapid switch reduce->all must converge to 'all'");
+  assert.equal(snapAfterRace.main.motionAttr, "full");
+  assert.equal(snapAfterRace.aux.motionModeAttr, "all");
+  assert.equal(settings.readWindowCloseSetting().motionPreference, "all");
+
+  // Finding #6.2 Zero First-Frame Flash & Restart Persistence:
+  // Persist "reduce", boot fresh window + fresh controller, verify frame-0 initial React state === "reduce"!
   await clickMotionLabel("减少动画");
   assert.equal(settings.readWindowCloseSetting().motionPreference, "reduce");
   motionCtrl.destroy();
   const restartedSettings = settings.readWindowCloseSetting();
-  assert.equal(restartedSettings.motionPreference, "reduce", "Restarted settings read must preserve 'reduce'");
+  assert.equal(restartedSettings.motionPreference, "reduce");
   const restartedCtrl = createMotionPreferenceController({
     initialMode: restartedSettings.motionPreference,
     systemPreferences,
@@ -815,16 +1154,23 @@ contextBridge.exposeInMainWorld("testApi", {
   await restartWin.loadFile(mainHtml);
   await wait(120);
   const restartSnap = await restartWin.webContents.executeJavaScript(`(() => ({
+    firstFrame: window.__firstFrameSnapshot,
+    firstReactRender: window.__firstReactRenderMotionMode,
     prefersReduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
     motionModeAttr: document.documentElement.dataset.motionMode,
+    motionAttr: document.documentElement.dataset.motion,
     checkedLabel: Array.from(document.querySelectorAll('input[name="flops-motion-mode"]'))
       .find((el) => el.checked)?.closest("label")?.textContent?.trim() || "",
     ringAnim: getComputedStyle(document.querySelector(".composer-context-ring-activity")).animationName,
+    debuggerAttached: false,
   }))()`);
+  assert.equal(restartSnap.firstFrame.initialModeAtBoot, "reduce", "Frame-0 boot mode must be 'reduce' without flash");
+  assert.equal(restartSnap.firstFrame.motionAttr, "reduce", "Frame-0 data-motion must be 'reduce' without flash");
+  assert.equal(restartSnap.firstReactRender, "reduce", "Initial React render must start at 'reduce' without 'all' flash");
   assert.equal(restartSnap.prefersReduce, true);
-  assert.equal(restartSnap.motionModeAttr, "reduce");
   assert.equal(restartSnap.checkedLabel, "减少动画");
   assert.equal(restartSnap.ringAnim, "none");
+  assert.equal(restartWin.webContents.debugger.isAttached(), false);
 
   restartedCtrl.destroy();
 
@@ -838,11 +1184,9 @@ contextBridge.exposeInMainWorld("testApi", {
     fs.writeFileSync(process.env.FLOPS_MOTION_E2E_REPORT, JSON.stringify(report, null, 2), "utf8");
   }
 
-  try {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  } catch (_e) {}
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) {}
   console.log(
-    `PASS [scenario=${SCENARIO}, actualOs=${actualOsMode}]: default/all, system, reduce, main+aux windows, 3rd-party isolation, light/dark coexistence, DevTools, restart persistence.`,
+    `PASS [scenario=${SCENARIO}, actualOs=${actualOsMode}]: zero-debugger, 3rd-party View+iframe isolated, main+aux+cursor+border synced, all categories+RAF+scroll verified, fault+race+frame0 passed.`,
   );
   app.exit(0);
 }

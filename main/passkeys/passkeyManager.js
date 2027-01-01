@@ -25,6 +25,7 @@ function createPasskeyManager({
   fetchImpl = globalThis.fetch,
   storeBaseDir = null,
   promptOpener = null,
+  registerMotionWebContents = null,
   allowLoopbackHttp = false,
   platform = process.platform,
 } = {}) {
@@ -49,6 +50,7 @@ function createPasskeyManager({
     getWindowForFrame,
     onWaitingChange,
     ...(promptOpener ? { promptOpener } : {}),
+    ...(registerMotionWebContents ? { registerMotionWebContents } : {}),
     platform,
   });
 

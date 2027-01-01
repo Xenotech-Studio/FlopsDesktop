@@ -1,0 +1,261 @@
+/**
+ * Desktop 3-mode motion preference stylesheet (`html[data-motion="full" | "reduce"]`).
+ *
+ * Loaded AFTER component & read-only submodule stylesheets so:
+ *   1. Under `html[data-motion="full"]` (default "all" even when OS has
+ *      `prefers-reduced-motion: reduce`, or "system" when OS has `no-preference`):
+ *      restores read-only submodule animations that were suppressed by submodule
+ *      `@media (prefers-reduced-motion: reduce|no-preference)` rules, without modifying
+ *      any submodule file.
+ *   2. Under `html[data-motion="reduce"]` (explicit "reduce" on any OS, or "system" when
+ *      OS has `reduce`): disables audited desktop & submodule animations cleanly by category
+ *      while preserving:
+ *        - `animationend`-dependent 1ms rules (`.browser-tab--opening/closing`)
+ *        - accessible reduced focus cues (`.shortcut-focus-cue--active`)
+ *        - gentle scroll-hidden fade (`.reply-recommendations[data-scroll-hidden]`)
+ *        - full visual visibility of every functional loading / busy / skeleton state
+ *          (never turning busy overlays transparent or hiding spinners/dots/skeletons).
+ */
+
+/* ============================================================================
+ * 1. html[data-motion="full"] — restore read-only submodule animations under OS reduce
+ * ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion="full"] .flowdoc-editor-skeleton--pulse .flowdoc-editor-skeleton__bar {
+    animation: flowdoc-editor-skeleton-pulse 1.4s ease-in-out infinite;
+  }
+
+  html[data-motion="full"] .paper-html-busy-overlay-text {
+    background-image: linear-gradient(
+      100deg,
+      color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 36%, transparent) 0%,
+      color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 52%, transparent) 28%,
+      color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 92%, transparent) 50%,
+      color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 52%, transparent) 72%,
+      color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 36%, transparent) 100%
+    );
+    background-size: 220% 100%;
+    background-repeat: no-repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    animation: paper-html-busy-wave-breathe 2.6s ease-in-out infinite;
+  }
+
+  html[data-motion="full"] .ref-chip__spinner {
+    animation: ref-chip-spin 0.8s linear infinite;
+  }
+
+  html[data-motion="full"] .topbar-perf-skel,
+  html[data-motion="full"] .topbar-perf-ring.is-loading .topbar-perf-ring__svg,
+  html[data-motion="full"] .topbar-perf-bar.is-loading .topbar-perf-bar__track {
+    animation: topbar-perf-skeleton-pulse 1.5s ease-in-out infinite;
+  }
+}
+
+/* ============================================================================
+ * 2. html[data-motion="reduce"] — audited category-by-category reduced motion
+ * ============================================================================ */
+
+html[data-motion="reduce"],
+html[data-motion="reduce"] * {
+  scroll-behavior: auto !important;
+}
+
+/* 2a. Welcome stage entrance (all 7 keyframes disabled cleanly, full visibility preserved) */
+html[data-motion="reduce"] .chat-empty-stage--enter::before {
+  animation: none;
+  opacity: 0.72;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+html[data-motion="reduce"] .chat-empty-stage--enter::after {
+  animation: none;
+  opacity: 0.35;
+}
+
+html[data-motion="reduce"] .chat-empty-stage--enter.chat-empty-stage--exit-grid::after {
+  animation: none;
+  opacity: 0;
+}
+
+html[data-motion="reduce"] .chat-empty-stage--enter .welcome-title,
+html[data-motion="reduce"] .chat-empty-stage--enter .welcome-subtitle,
+html[data-motion="reduce"] .chat-empty-stage--enter .attachment-row-empty,
+html[data-motion="reduce"] .chat-empty-stage--enter .composer-empty-row,
+html[data-motion="reduce"] .chat-empty-stage--enter .composer-empty-history-btn,
+html[data-motion="reduce"] .chat-empty-stage--enter .chat-composer-model-agent-row,
+html[data-motion="reduce"] .chat-empty-stage--enter .composer-empty-row .composer-pill {
+  animation: none;
+  opacity: 1;
+  transform: none;
+}
+
+/* 2b. Read-only submodule PRM rules + accessibility visibility safeguards */
+html[data-motion="reduce"] .flowdoc-editor-skeleton--pulse .flowdoc-editor-skeleton__bar {
+  animation: none;
+}
+
+html[data-motion="reduce"] .paper-html-busy-overlay-text {
+  animation: none;
+  background: none;
+  color: color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 78%, transparent);
+  -webkit-text-fill-color: unset;
+  -webkit-background-clip: unset;
+  background-clip: unset;
+  opacity: 1;
+}
+
+html[data-motion="reduce"] .ref-chip__spinner {
+  animation: none;
+}
+
+html[data-motion="reduce"] .topbar-perf-pill,
+html[data-motion="reduce"] .topbar-perf-pill__name-zone,
+html[data-motion="reduce"] .topbar-perf-ring,
+html[data-motion="reduce"] .topbar-perf-ring__svg,
+html[data-motion="reduce"] .topbar-perf-ring__track,
+html[data-motion="reduce"] .topbar-perf-ring__progress,
+html[data-motion="reduce"] .topbar-perf-ring__text-group,
+html[data-motion="reduce"] .topbar-perf-ring__icon-wrap,
+html[data-motion="reduce"] .topbar-perf-bar,
+html[data-motion="reduce"] .topbar-perf-bar__inner,
+html[data-motion="reduce"] .topbar-perf-bar__track,
+html[data-motion="reduce"] .topbar-perf-bar__track-bg,
+html[data-motion="reduce"] .topbar-perf-bar__fill,
+html[data-motion="reduce"] .topbar-perf-bar__tag {
+  transition: none;
+}
+
+html[data-motion="reduce"] .topbar-perf-skel,
+html[data-motion="reduce"] .topbar-perf-ring.is-loading .topbar-perf-ring__svg,
+html[data-motion="reduce"] .topbar-perf-bar.is-loading .topbar-perf-bar__track {
+  animation: none;
+}
+
+/* 2c. Spinners & functional loading indicators (stop rotation, keep visible) */
+html[data-motion="reduce"] .macos-cu-perms-spin,
+html[data-motion="reduce"] .allowlist-spinner,
+html[data-motion="reduce"] .conversation-tab-stream-spinner,
+html[data-motion="reduce"] .conversation-tab-creating-spinner,
+html[data-motion="reduce"] .chat-pending-create-spinner,
+html[data-motion="reduce"] .version-history-refresh-icon.spinning,
+html[data-motion="reduce"] .executor-icon-spin,
+html[data-motion="reduce"] .executor-fs-shield-spinner,
+html[data-motion="reduce"] .cobrowser-tab-loading-ring,
+html[data-motion="reduce"] .cobrowser-connecting-spin,
+html[data-motion="reduce"] .port-forward-refresh-btn .is-spinning,
+html[data-motion="reduce"] .executor-pill-spin,
+html[data-motion="reduce"] .conv-header-menu-capture-loading,
+html[data-motion="reduce"] .exec-task-detail-spin,
+html[data-motion="reduce"] .subagent-view-spin,
+html[data-motion="reduce"] .conv-sidebar-status-spinner,
+html[data-motion="reduce"] .new-conv-menu-spin,
+html[data-motion="reduce"] .project-chat-dock__tab-spinner,
+html[data-motion="reduce"] .projects-tab-icon-btn .is-spinning,
+html[data-motion="reduce"] .skills-hub-spin,
+html[data-motion="reduce"] .user-system-edit-profile-spin,
+html[data-motion="reduce"] .cocoder-add-spin,
+html[data-motion="reduce"] .dl-spin,
+html[data-motion="reduce"] .branch-confirm-spinner,
+html[data-motion="reduce"] .flops-read-pages-card-spinner,
+html[data-motion="reduce"] .markdown-audio-btn__spinner,
+html[data-motion="reduce"] .rt-spin,
+html[data-motion="reduce"] .user-injection-recall-spinner,
+html[data-motion="reduce"] .paper-html-translate-spinner,
+html[data-motion="reduce"] .vpsh-spin,
+html[data-motion="reduce"] .attachment-preview-spinner,
+html[data-motion="reduce"] .file-dl-ring--spin {
+  animation: none;
+}
+
+/* 2d. Pulses, breathing indicators, shimmers & indeterminate bars (keep visible static state) */
+html[data-motion="reduce"] .conversation-tab.is-collapsed.is-streaming .conversation-tab-collapsed-dot,
+html[data-motion="reduce"] .composer-mic-button.is-dictation,
+html[data-motion="reduce"] .composer-mic-button.is-finalizing,
+html[data-motion="reduce"] .composer-mic-button.is-locked-speaking,
+html[data-motion="reduce"] .composer-mic-button.is-remote-recording,
+html[data-motion="reduce"] .cobrowser-status-dot,
+html[data-motion="reduce"] .browser-tab-agent-dot,
+html[data-motion="reduce"] .composer-executor-pill-running-dot,
+html[data-motion="reduce"] .slide-to-lock__chevrons,
+html[data-motion="reduce"] .thinking-block.live .thinking-block-label::after,
+html[data-motion="reduce"] .voice-toggle-btn.is-connecting,
+html[data-motion="reduce"] .dl-rect--growing,
+html[data-motion="reduce"][data-theme="dark"] .dl-rect--growing,
+html[data-motion="reduce"] .graph-row .graph-ci.graph-ci-in_progress,
+html[data-motion="reduce"] .tool-card-attachment-transfer-fill--indeterminate,
+html[data-motion="reduce"] .file-dl-bar__fill--indeterminate,
+html[data-motion="reduce"] .flops-read-pages-card-header-loadbar::after,
+html[data-motion="reduce"] .top-bar-tabs-loading.is-loading::after,
+html[data-motion="reduce"] .composer-drop-caret,
+html[data-motion="reduce"] .rt-call-dot,
+html[data-motion="reduce"] .rt-call-dot.is-connecting,
+html[data-motion="reduce"] .ftc-root .hammer-icon,
+html[data-motion="reduce"] .ftc-root .hammer-icon-superfast,
+html[data-motion="reduce"] .ftc-root .ftc-agenda-task__hammer {
+  animation: none;
+}
+
+/* Running indicators whose base opacity is low for pulsing -> lift to clear static visibility */
+html[data-motion="reduce"] .chat-reload-pending-banner__dot {
+  animation: none;
+  opacity: 0.75;
+}
+
+html[data-motion="reduce"] .dpic-step--running .dpic-step-icon {
+  animation: none;
+  opacity: 0.85;
+}
+
+/* Secondary shimmer skeletons (keep solid visible background blocks) */
+html[data-motion="reduce"] .subagent-view-skel-bar,
+html[data-motion="reduce"] .subagent-view-skel-card,
+html[data-motion="reduce"] .skills-hub-skeleton-card {
+  animation: none;
+  background-image: none;
+  background-color: var(--color-bg-muted, #eef0f3);
+}
+
+/* 2e. Modals, dialogs, overlays, toasts & reveal flashes (land cleanly at full visibility) */
+html[data-motion="reduce"] .confirm-dialog-overlay,
+html[data-motion="reduce"] .confirm-dialog-modal,
+html[data-motion="reduce"] .pending-img-markup-overlay,
+html[data-motion="reduce"] .rename-modal-backdrop,
+html[data-motion="reduce"] .rename-modal-card,
+html[data-motion="reduce"] .branch-confirm-backdrop,
+html[data-motion="reduce"] .branch-confirm-card,
+html[data-motion="reduce"] .regen-confirm-backdrop,
+html[data-motion="reduce"] .regen-confirm-card,
+html[data-motion="reduce"] .skills-hub-modal,
+html[data-motion="reduce"] .paper-img-preview-overlay,
+html[data-motion="reduce"] .chat-file-drop-overlay,
+html[data-motion="reduce"] .chat-drop-folder-toast,
+html[data-motion="reduce"] .coplanner-focus-toast,
+html[data-motion="reduce"] .cowriter-flowdoc-tree-row--reveal-flash,
+html[data-motion="reduce"] .cocoder-tree-callout,
+html[data-motion="reduce"] .cocoder-reveal-line,
+html[data-motion="reduce"] .cocoder-md-reveal-flash,
+html[data-motion="reduce"] .tool-card-att-xfer-copy-toast,
+html[data-motion="reduce"] .flowdoc-editor-block-flash-edit::before,
+html[data-motion="reduce"] .flowdoc-editor-block-flash-add::before,
+html[data-motion="reduce"] .flowdoc-editor-block-flash-edit::after,
+html[data-motion="reduce"] .flowdoc-editor-block-flash-add::after,
+html[data-motion="reduce"] .ftc-root .toast {
+  animation: none;
+}
+
+/* 2f. Decorative transitions on desktop UI controls (preserving ReplyRecommendations gentle opacity fade) */
+html[data-motion="reduce"] .slide-to-lock:not(.is-dragging) .slide-to-lock__fill,
+html[data-motion="reduce"] .settings-radio-pill,
+html[data-motion="reduce"] .startup-toggle,
+html[data-motion="reduce"] .startup-toggle-thumb,
+html[data-motion="reduce"] .settings-sidebar-item,
+html[data-motion="reduce"] .conversation-tab,
+html[data-motion="reduce"] .browser-tab,
+html[data-motion="reduce"] .browser-nav-btn,
+html[data-motion="reduce"] .chat-composer-usage-icon {
+  transition: none;
+}

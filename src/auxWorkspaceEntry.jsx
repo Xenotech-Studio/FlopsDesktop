@@ -4,6 +4,8 @@ import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
 import "./theme-desktop.css";
+import "./motion-preference.css";
+import { installDesktopMotionRuntime, readInitialMotionMode } from "./lib/motionPreferenceRuntime.mjs";
 import { installClientCompat } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import AuxWorkspaceWindowRoot from "./components/AuxWorkspaceWindowRoot.jsx";
@@ -42,6 +44,12 @@ class AuxWorkspaceErrorBoundary extends React.Component {
 
 installClientCompat();
 installDownloadInterceptor();
+const auxMotionRuntime = installDesktopMotionRuntime(window, readInitialMotionMode(window.flopsAuxWindow));
+window.flopsAuxWindow?.onMotionPreferenceChanged?.((payload) => {
+  if (payload && typeof payload.motionPreference === "string") {
+    auxMotionRuntime?.applyMode(payload.motionPreference);
+  }
+});
 
 const root = createRoot(document.getElementById("root"));
 root.render(

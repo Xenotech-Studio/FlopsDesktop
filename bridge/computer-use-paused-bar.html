@@ -97,6 +97,14 @@
     #status-line.error {
       color: #fca5a5;
     }
+    @media (prefers-reduced-motion: reduce) {
+      html:not([data-motion="full"]) button {
+        transition: none !important;
+      }
+    }
+    html[data-motion="reduce"] button {
+      transition: none !important;
+    }
   </style>
 </head>
 <body>

@@ -205,6 +205,24 @@
     .session-ai-pointer .cursor-badge {
       border: 1px solid rgba(255, 255, 255, 0.55);
     }
+    @media (prefers-reduced-motion: reduce) {
+      html:not([data-motion="full"]) .session-window-frame.phase-operating,
+      html:not([data-motion="full"]) .ripple {
+        animation: none !important;
+      }
+      html:not([data-motion="full"]) #ai-cursor,
+      html:not([data-motion="full"]) .session-ai-pointer {
+        transition: none !important;
+      }
+    }
+    html[data-motion="reduce"] .session-window-frame.phase-operating,
+    html[data-motion="reduce"] .ripple {
+      animation: none !important;
+    }
+    html[data-motion="reduce"] #ai-cursor,
+    html[data-motion="reduce"] .session-ai-pointer {
+      transition: none !important;
+    }
   </style>
 </head>
 <body>

@@ -274,17 +274,79 @@ function registerIpcHandlers(opts) {
     } catch (_e) {}
     return { appearance: next };
   });
+  ipcMain.on("core:settings:getMotionPreferenceSync", (event) => {
+    try {
+      const s = settings.readWindowCloseSetting();
+      event.returnValue = { motionPreference: settings.normalizeMotionMode(s.motionPreference) };
+    } catch (_e) {
+      event.returnValue = { motionPreference: settings.MOTION_MODE_DEFAULT };
+    }
+  });
   ipcMain.handle("core:settings:getMotionPreference", () => {
     const s = settings.readWindowCloseSetting();
     return { motionPreference: settings.normalizeMotionMode(s.motionPreference) };
   });
+  let motionWriteSeq = 0;
+  let motionWriteQueue = Promise.resolve();
   ipcMain.handle("core:settings:setMotionPreference", async (_event, payload) => {
     const next = settings.normalizeMotionMode(payload && payload.motionPreference);
-    settings.writeWindowCloseSetting({ motionPreference: next });
-    try {
-      await onMotionPreferenceChanged?.(next);
-    } catch (_e) {}
-    return { motionPreference: next };
+    const reqSeq = ++motionWriteSeq;
+    const task = motionWriteQueue.then(async () => {
+      if (reqSeq !== motionWriteSeq) {
+        const latest = settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference);
+        return { ok: true, stale: true, seq: reqSeq, motionPreference: latest };
+      }
+      const previous = settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference);
+      try {
+        if (typeof settings.writeWindowCloseSettingStrict === "function") {
+          settings.writeWindowCloseSettingStrict({ motionPreference: next });
+        } else {
+          settings.writeWindowCloseSetting({ motionPreference: next });
+        }
+        const persisted = settings.normalizeMotionMode(settings.readWindowCloseSetting().motionPreference);
+        if (persisted !== next) {
+          throw new Error("Motion preference persistence readback mismatch");
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        return {
+          ok: false,
+          seq: reqSeq,
+          motionPreference: previous,
+          error: `无法保存动画偏好设置：${msg}`,
+        };
+      }
+      let applyRes = null;
+      try {
+        applyRes = (await onMotionPreferenceChanged?.(next)) || null;
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        return {
+          ok: false,
+          seq: reqSeq,
+          persisted: true,
+          motionPreference: next,
+          error: `动画偏好已保存，但应用到部分窗口失败：${msg}`,
+        };
+      }
+      if (applyRes && applyRes.ok === false) {
+        return {
+          ok: false,
+          seq: reqSeq,
+          persisted: true,
+          motionPreference: next,
+          failedCount: applyRes.failedCount || 0,
+          error: `动画偏好已保存，但同步到 ${applyRes.failedCount || 1} 个窗口失败${applyRes.error ? `（${applyRes.error}）` : ""}`,
+        };
+      }
+      return {
+        ok: true,
+        seq: reqSeq,
+        motionPreference: next,
+      };
+    });
+    motionWriteQueue = task.catch(() => {});
+    return task;
   });
   // Cobrowser 网页显示比例（全局）。只读：写入 + 应用到各视图走 browserView 的 view.setZoom 命令
   //（那条路同时改全局缓存、落盘、应用到所有活窗口），这里只给渲染层拿初始值渲染菜单。
