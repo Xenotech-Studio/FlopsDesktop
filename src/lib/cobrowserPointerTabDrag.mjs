@@ -29,6 +29,29 @@ const LOCAL_STRIP_REATTACH_PAD_Y = 5;
 const LOCAL_STRIP_STAY_PAD_X = 12;
 const LOCAL_STRIP_STAY_PAD_Y = 10;
 
+function isPrimaryTabButton(el) {
+  return Boolean(
+    el &&
+    el.tagName === "BUTTON" &&
+    (el.getAttribute?.("role") === "tab" ||
+      el.classList?.contains("cowriter-doc-tab-segment-main") ||
+      el.hasAttribute?.("data-tab-drag-handle")),
+  );
+}
+
+function resolvePrimaryTabButton(event, dragTarget = null) {
+  if (!event) return null;
+  const raw = event.target;
+  const el = raw && raw.nodeType === 3 ? raw.parentElement : raw;
+  if (!el || typeof el.closest !== "function") return null;
+  const hit = el.closest(INTERACTIVE_DESCENDANT_SELECTOR);
+  const boundary = dragTarget || event.currentTarget || null;
+  if (!hit || hit === boundary) return null;
+  if (!isPrimaryTabButton(hit)) return null;
+  if (boundary && typeof boundary.contains === "function" && !boundary.contains(hit)) return null;
+  return hit;
+}
+
 function isInteractiveDescendant(event, dragTarget = null) {
   if (!event) return false;
   const raw = event.target;
@@ -39,12 +62,7 @@ function isInteractiveDescendant(event, dragTarget = null) {
   if (!hit || hit === boundary) return false;
   // Allow dragging from a tab segment's primary <button role="tab"> body (FlowDoc / FlowTask /
   // CoCoder tab segments) while still excluding dismiss/close buttons and other interactive controls.
-  if (
-    hit.tagName === "BUTTON" &&
-    (hit.getAttribute?.("role") === "tab" ||
-      hit.classList?.contains("cowriter-doc-tab-segment-main") ||
-      hit.hasAttribute?.("data-tab-drag-handle"))
-  ) {
+  if (isPrimaryTabButton(hit)) {
     return false;
   }
   return true;
@@ -134,15 +152,16 @@ export function createCobrowserPointerTabDragController({
       } catch (_e) {}
       session.rafId = 0;
     }
-    if (session.captureEl && session.onLostCapture) {
+    const captureTarget = session.pointerCaptureEl || session.captureEl;
+    if (captureTarget && session.onLostCapture) {
       try {
-        session.captureEl.removeEventListener?.("lostpointercapture", session.onLostCapture);
+        captureTarget.removeEventListener?.("lostpointercapture", session.onLostCapture);
       } catch (_e) {}
     }
-    if (session.captureEl && session.pointerId != null) {
+    if (captureTarget && session.pointerId != null) {
       try {
-        if (session.captureEl.hasPointerCapture?.(session.pointerId)) {
-          session.captureEl.releasePointerCapture(session.pointerId);
+        if (captureTarget.hasPointerCapture?.(session.pointerId)) {
+          captureTarget.releasePointerCapture(session.pointerId);
         }
       } catch (_e) {}
     }
@@ -322,10 +341,17 @@ export function createCobrowserPointerTabDragController({
           }
         : null;
 
+    // Keep `captureEl` on the outer tab capsule `<div>` for whole-pill geometry and horizontal
+    // slide transforms, while targeting `setPointerCapture` at the inner primary `<button role="tab">`
+    // when clicked (CoCoder / FlowDoc / FlowTask) so Blink's synthetic `click` / `dblclick` stays
+    // on `<button>` instead of retargeting to the parent `<div>`!
+    const pointerCaptureEl = resolvePrimaryTabButton(event, targetEl) || targetEl;
+
     const session = {
       token,
       pointerId: event.pointerId ?? null,
       captureEl: targetEl,
+      pointerCaptureEl,
       startClientX,
       startClientY,
       lastClientX: startClientX,
@@ -630,11 +656,13 @@ export function createCobrowserPointerTabDragController({
     active = session;
     // Capture pointer IMMEDIATELY on pointerdown so moving <5px downward into an embedded
     // native WebContentsView still routes subsequent pointermove/pointerup to this controller.
+    // Capturing on `pointerCaptureEl` (inner primary `<button role="tab">` when present, else
+    // outer `targetEl`) preserves native Blink `click` & `dblclick` delivery on `<button>`.
     try {
-      if (targetEl && session.pointerId != null) {
-        targetEl.setPointerCapture?.(session.pointerId);
+      if (pointerCaptureEl && session.pointerId != null) {
+        pointerCaptureEl.setPointerCapture?.(session.pointerId);
       }
-      targetEl?.addEventListener?.("lostpointercapture", session.onLostCapture);
+      pointerCaptureEl?.addEventListener?.("lostpointercapture", session.onLostCapture);
     } catch (_e) {}
 
     win.addEventListener("pointermove", session.onMove, true);

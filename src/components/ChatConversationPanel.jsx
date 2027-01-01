@@ -3731,6 +3731,46 @@ function ChatConversationPanel({
         }),
     [cocoderOpenFileKeys],
   );
+  // Hoisted here so `effectiveCocoderActiveFileKey` / `effectiveCocoderActiveGitTab` /
+  // `effectiveCocoderActiveLensTab` drive BOTH width-bucket selection AND `CocoderPane` view props
+  // when an active code file moves to an aux window and main falls back to a Git Graph / Disk Lens tab.
+  const [auxPlacements, setAuxPlacements] = useState({});
+  const visibleCocoderOpenFiles = useMemo(
+    () =>
+      filterMainVisibleItemsByKind({
+        items: cocoderOpenFiles,
+        kind: "cocoder",
+        getItemId: (f) => (f?.kind === "file" ? String(f.key || "") : ""),
+        placements: auxPlacements,
+        ownerConversationId: panelId,
+      }).visible,
+    [cocoderOpenFiles, auxPlacements, panelId],
+  );
+  const effectiveCocoderActiveFileKey = useMemo(() => {
+    if (cocoderActiveFileKey && visibleCocoderOpenFiles.some((f) => f.key === cocoderActiveFileKey)) {
+      return cocoderActiveFileKey;
+    }
+    return visibleCocoderOpenFiles[0]?.key || null;
+  }, [cocoderActiveFileKey, visibleCocoderOpenFiles]);
+  const effectiveCocoderActiveFile = useMemo(() => {
+    if (!effectiveCocoderActiveFileKey) return null;
+    const f = visibleCocoderOpenFiles.find((x) => x.key === effectiveCocoderActiveFileKey);
+    return f && f.kind === "file" ? { deviceId: f.deviceId, path: f.path } : null;
+  }, [effectiveCocoderActiveFileKey, visibleCocoderOpenFiles]);
+  const effectiveCocoderActiveGitTab = useMemo(
+    () =>
+      effectiveCocoderActiveFileKey && isGitTabKey(effectiveCocoderActiveFileKey)
+        ? parseGitTabKey(effectiveCocoderActiveFileKey)
+        : null,
+    [effectiveCocoderActiveFileKey],
+  );
+  const effectiveCocoderActiveLensTab = useMemo(
+    () =>
+      effectiveCocoderActiveFileKey && isLensTabKey(effectiveCocoderActiveFileKey)
+        ? parseLensTabKey(effectiveCocoderActiveFileKey)
+        : null,
+    [effectiveCocoderActiveFileKey],
+  );
   /** 终端面板 tab 数据（供 CocoderPane 底部面板渲染）：{ key, deviceId, termId, name }。
    *  名称优先取 cocoderTermNames（创建时分配 / 用户改名，随 key 持久化）；旧数据无名字时按位置编号兜底。 */
   const cocoderTerminals = useMemo(
@@ -4592,7 +4632,13 @@ function ChatConversationPanel({
       e.preventDefault();
       e.stopPropagation();
       // 选桶判据与渲染侧共用同一个纯函数，不再各写一遍（见 leftPaneWidthBucket）。
-      const bucket = leftPaneWidthBucket({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab });
+      const bucket = leftPaneWidthBucket({
+        chatLayoutMode,
+        cowriterDocKind,
+        cowriterDocWide,
+        cocoderActiveGitTab: effectiveCocoderActiveGitTab,
+        cocoderActiveLensTab: effectiveCocoderActiveLensTab,
+      });
       cowriterResizeTargetBucketRef.current = bucket;
       cowriterPaneResizeStartX.current = e.clientX;
       cowriterPaneResizeStartWidth.current =
@@ -4604,7 +4650,7 @@ function ChatConversationPanel({
       cowriterPaneResizingRef.current = true;
       setCowriterPaneResizing(true);
     },
-    [chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab],
+    [chatLayoutMode, cowriterDocKind, cowriterDocWide, effectiveCocoderActiveGitTab, effectiveCocoderActiveLensTab],
   );
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
@@ -11830,8 +11876,8 @@ function ChatConversationPanel({
     chatLayoutMode,
     cowriterDocKind: effectiveCowriterDocKind,
     cowriterDocWide,
-    cocoderActiveGitTab,
-    cocoderActiveLensTab,
+    cocoderActiveGitTab: effectiveCocoderActiveGitTab,
+    cocoderActiveLensTab: effectiveCocoderActiveLensTab,
   });
   const leftPaneWidthKind = bootPaneSkeletonVisible
     ? bootLayoutHint?.widthBucket || bootLayoutHint?.docKind || ""
@@ -12382,7 +12428,6 @@ function ChatConversationPanel({
 
   /* ── Auxiliary Workspace Windows (CoCoder / FlowDoc / FlowTask) display-layer filtering,
    *    live-state handoff, drag-out, reclaim, and aux-close synchronization ── */
-  const [auxPlacements, setAuxPlacements] = useState({});
   const [auxWindowList, setAuxWindowList] = useState([]);
   const [auxCollabNotice, setAuxCollabNotice] = useState("");
   const [cocoderReclaimRecovery, setCocoderReclaimRecovery] = useState(null);
@@ -12566,29 +12611,6 @@ function ChatConversationPanel({
     }
     return visibleCoplannerOpenProjectIds[0] || null;
   }, [coplannerActiveProjectId, visibleCoplannerOpenProjectIds]);
-
-  const visibleCocoderOpenFiles = useMemo(
-    () =>
-      filterMainVisibleItemsByKind({
-        items: cocoderOpenFiles,
-        kind: "cocoder",
-        getItemId: (f) => (f?.kind === "file" ? String(f.key || "") : ""),
-        placements: auxPlacements,
-        ownerConversationId: panelId,
-      }).visible,
-    [cocoderOpenFiles, auxPlacements, panelId],
-  );
-  const effectiveCocoderActiveFileKey = useMemo(() => {
-    if (cocoderActiveFileKey && visibleCocoderOpenFiles.some((f) => f.key === cocoderActiveFileKey)) {
-      return cocoderActiveFileKey;
-    }
-    return visibleCocoderOpenFiles[0]?.key || null;
-  }, [cocoderActiveFileKey, visibleCocoderOpenFiles]);
-  const effectiveCocoderActiveFile = useMemo(() => {
-    if (!effectiveCocoderActiveFileKey) return null;
-    const f = visibleCocoderOpenFiles.find((x) => x.key === effectiveCocoderActiveFileKey);
-    return f && f.kind === "file" ? { deviceId: f.deviceId, path: f.path } : null;
-  }, [effectiveCocoderActiveFileKey, visibleCocoderOpenFiles]);
 
   // Local display-layer collapse when the last main-visible tab of Cowriter / CoPlanner / CoCoder
   // moves into an auxiliary window (matches CoBrowser's local collapse: NEVER writes server layout).
@@ -15477,11 +15499,11 @@ function ChatConversationPanel({
             onToggleAutoSelectInTree={toggleCocoderAutoSelectInTree}
             onOpenTerminal={openCocoderTerminal}
             onOpenGitGraph={openCocoderGitGraph}
-            gitView={isActive ? cocoderActiveGitTab : null}
+            gitView={isActive ? effectiveCocoderActiveGitTab : null}
             onCloseGitView={closeCocoderGitGraph}
             onOpenPerformance={openCocoderPerformance}
             onOpenDiskLens={openCocoderDiskLens}
-            lensView={isActive ? cocoderActiveLensTab : null}
+            lensView={isActive ? effectiveCocoderActiveLensTab : null}
             onCloseDiskLens={closeCocoderDiskLens}
             onConfirmDiskLensTarget={confirmCocoderDiskLensTarget}
             terminals={cocoderTerminals}

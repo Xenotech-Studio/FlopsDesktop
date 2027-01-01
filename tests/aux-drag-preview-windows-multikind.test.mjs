@@ -76,6 +76,7 @@ test("cobrowserPointerTabDrag: allows <button role='tab'> tab body while rejecti
   `);
   const wrap = doc.getElementById("wrap");
   const tab = doc.getElementById("tab");
+  const mainBtn = doc.getElementById("mainBtn");
   const label = doc.getElementById("label");
   const closeBtn = doc.getElementById("closeBtn");
 
@@ -120,7 +121,9 @@ test("cobrowserPointerTabDrag: allows <button role='tab'> tab body while rejecti
     },
   );
   assert.equal(startedOnMain, true, "primary <button role='tab'> body must initiate pointer drag");
-  assert.equal(captured.get(tab), 4, "pointer capture must attach to captureEl (tab), not outer wrapper");
+  assert.equal(captured.get(mainBtn), 4, "pointer capture must attach to inner primary <button role='tab'> so Blink click/dblclick stay on <button>");
+  assert.equal(captured.has(tab), false, "outer tab <div> must not steal pointer capture from inner <button>");
+  assert.equal(captured.has(wrap), false, "outer wrapper must not capture pointer");
 
   win.dispatchEvent(new win.Event("pointermove"));
   const mv = new win.Event("pointermove");
@@ -724,4 +727,65 @@ test("P1-1 + P2 regressions (real entrypoints): blocked notice delivered for ine
   cmView.destroy();
   Object.assign(globalThis, savedGlobals);
   mgr.destroyAll();
+});
+
+test("CoCoder/FlowDoc/FlowTask tab click capture targets inner <button role='tab'> while keeping outer <div> geometry, and effectiveCocoderActiveGitTab/LensTab drive fallback views", () => {
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <div id="seg" class="cowriter-doc-tab-segment cocoder-file-tab" data-cocoder-tab="git:dev-1:/repo">
+      <button id="main-btn" type="button" class="cowriter-doc-tab-segment-main" role="tab">
+        <span id="label">repo</span>
+      </button>
+      <button id="close-btn" type="button" class="cowriter-doc-tab-segment-dismiss">×</button>
+    </div>
+    <div id="browser-tab" class="browser-tab"><span id="bt-label">Web</span></div>
+  </body></html>`);
+  const { window: win } = dom;
+  const { document: doc } = win;
+  const seg = doc.getElementById("seg");
+  const mainBtn = doc.getElementById("main-btn");
+  const label = doc.getElementById("label");
+  const browserTab = doc.getElementById("browser-tab");
+  const btLabel = doc.getElementById("bt-label");
+
+  const capturedOn = [];
+  for (const el of [seg, mainBtn, browserTab]) {
+    el.getBoundingClientRect = () => ({ left: 20, top: 8, width: 140, height: 28, right: 160, bottom: 36 });
+    el.setPointerCapture = (id) => capturedOn.push({ id: el.id, pointerId: id });
+    el.hasPointerCapture = () => true;
+    el.releasePointerCapture = () => {};
+  }
+
+  const ctrl = createCobrowserPointerTabDragController({
+    getAuxApi: () => ({ ptrDragStart: async () => ({ ok: true, dragId: "d1" }), ptrDragMove: async () => ({ ok: true }), ptrDragEnd: async () => ({ ok: true }) }),
+    win,
+  });
+
+  // 1. Clicking inside <button class="cowriter-doc-tab-segment-main" role="tab"> captures on mainBtn (NOT parent seg!)
+  const okSeg = ctrl.begin(
+    { button: 0, pointerId: 11, clientX: 60, clientY: 18, screenX: 60, screenY: 18, target: label, currentTarget: seg },
+    { captureEl: seg, buildStartPayload: () => ({ kind: "cocoder", itemId: "git:dev-1:/repo", ownerConversationId: "c1" }) },
+  );
+  assert.equal(okSeg, true);
+  assert.deepEqual(capturedOn, [{ id: "main-btn", pointerId: 11 }], "pointer capture MUST land on inner primary <button>, never parent <div>");
+  ctrl.cancel("done");
+
+  // 2. Clicking inside CoBrowser <div class="browser-tab"> still captures on browser-tab itself
+  capturedOn.length = 0;
+  const okBt = ctrl.begin(
+    { button: 0, pointerId: 12, clientX: 60, clientY: 18, screenX: 60, screenY: 18, target: btLabel, currentTarget: browserTab },
+    { captureEl: browserTab, buildStartPayload: () => ({ kind: "cobrowser", itemId: "w-1", ownerConversationId: "c1" }) },
+  );
+  assert.equal(okBt, true);
+  assert.deepEqual(capturedOn, [{ id: "browser-tab", pointerId: 12 }], "CoBrowser tab continues immediate capture on <div.browser-tab>");
+  ctrl.cancel("done");
+
+  // 3. Verify ChatConversationPanel.jsx derives effectiveCocoderActiveGitTab & effectiveCocoderActiveLensTab
+  //    from effectiveCocoderActiveFileKey and passes them to BOTH leftPaneWidthBucket and MemoCocoderPane!
+  const chatSrc = fs.readFileSync(path.join(ROOT, "src", "components", "ChatConversationPanel.jsx"), "utf8");
+  assert.match(chatSrc, /const effectiveCocoderActiveGitTab = useMemo\(/);
+  assert.match(chatSrc, /const effectiveCocoderActiveLensTab = useMemo\(/);
+  assert.match(chatSrc, /gitView=\{isActive \? effectiveCocoderActiveGitTab : null\}/);
+  assert.match(chatSrc, /lensView=\{isActive \? effectiveCocoderActiveLensTab : null\}/);
+  assert.match(chatSrc, /cocoderActiveGitTab:\s*effectiveCocoderActiveGitTab/);
+  assert.match(chatSrc, /cocoderActiveLensTab:\s*effectiveCocoderActiveLensTab/);
 });
