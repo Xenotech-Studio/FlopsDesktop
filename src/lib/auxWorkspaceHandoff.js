@@ -186,43 +186,106 @@ export function clearMainReclaimHandoffs() {
   clearAuxTransportPubkeyCache();
 }
 
+let lastMonotonicStatusTs = 0;
+
+export function nextCocoderStatusTimestamp() {
+  const now = Date.now();
+  lastMonotonicStatusTs = now > lastMonotonicStatusTs ? now : lastMonotonicStatusTs + 1;
+  return lastMonotonicStatusTs;
+}
+
+export function normalizeCocoderDeviceId(entry) {
+  if (typeof entry === "string") return entry.trim();
+  if (!entry || typeof entry !== "object") return "";
+  return String(entry.deviceId || entry.device_id || entry.id || "").trim();
+}
+
 /**
- * Build a per-device `{ [deviceId]: boolean }` offline patch from real `cocoderListDevices`
- * entries (`{ deviceId, name, online, ... }`), `cocoderOfflineDeviceIds`, and any device IDs
- * previously reported offline by this host so reconnect ALWAYS emits `false` even when the
- * offline set becomes empty!
+ * Build an authoritative account-global CoCoder executor device status snapshot strictly from
+ * the full `/api/local_executor/devices` response (`cocoderDevices`) and `devicesLoaded`.
+ *
+ * NEVER derives from conversation-local `cocoderOfflineDeviceIds`:
+ * - `loaded: false` -> Unknown (do NOT falsely lock).
+ * - `loaded: true`  -> Authoritative full list:
+ *     - `onlineDeviceIds`: devices present with `online !== false`
+ *     - `offlineDeviceIds`: devices explicitly present with `online === false`
+ *     - Any device absent/disappeared from a loaded full list is NOT in `onlineDeviceIds`
+ *       and therefore resolves to OFFLINE via `resolveCocoderDeviceOffline`.
  */
-export function buildCocoderDeviceOfflinePatch({
+export function buildCocoderDeviceStatusSnapshot({
   cocoderDevices = [],
-  cocoderOfflineDeviceIds = null,
-  prevReportedOfflineIds = null,
+  devicesLoaded = false,
+  updatedAt = 0,
 } = {}) {
-  const deviceIds = new Set();
+  if (!devicesLoaded) {
+    return {
+      loaded: false,
+      onlineDeviceIds: [],
+      offlineDeviceIds: [],
+      updatedAt: 0,
+      sig: "",
+    };
+  }
+  const onlineSet = new Set();
+  const offlineSet = new Set();
   for (const d of cocoderDevices || []) {
-    const id = String(d?.deviceId || d?.device_id || d?.id || "").trim();
-    if (id) deviceIds.add(id);
+    const id = normalizeCocoderDeviceId(d);
+    if (!id) continue;
+    if (d && d.online === false) {
+      if (!onlineSet.has(id)) offlineSet.add(id);
+    } else {
+      onlineSet.add(id);
+      offlineSet.delete(id);
+    }
   }
-  for (const id of cocoderOfflineDeviceIds || []) {
-    const clean = String(id || "").trim();
-    if (clean) deviceIds.add(clean);
+  const onlineDeviceIds = Array.from(onlineSet).sort();
+  const offlineDeviceIds = Array.from(offlineSet).sort();
+  const ts =
+    Number.isFinite(Number(updatedAt)) && Number(updatedAt) > 0
+      ? Math.floor(Number(updatedAt))
+      : nextCocoderStatusTimestamp();
+  const sig = `on:${onlineDeviceIds.join(",")}|off:${offlineDeviceIds.join(",")}`;
+  return {
+    loaded: true,
+    onlineDeviceIds,
+    offlineDeviceIds,
+    updatedAt: ts,
+    sig,
+  };
+}
+
+/**
+ * Pick the newer loaded account-global device status snapshot across two sources
+ * (e.g. auxiliary window's own `useCocoderDeviceList` poller vs main-window IPC snapshot).
+ * Unloaded/null snapshots are ignored so an unloaded source never masks a loaded one.
+ */
+export function pickLatestCocoderDeviceStatus(primary, secondary) {
+  const a = primary && typeof primary === "object" && primary.loaded === true ? primary : null;
+  const b = secondary && typeof secondary === "object" && secondary.loaded === true ? secondary : null;
+  if (!a && !b) return null;
+  if (a && !b) return a;
+  if (!a && b) return b;
+  const tsA = Number(a.updatedAt || 0);
+  const tsB = Number(b.updatedAt || 0);
+  return tsB > tsA ? b : a;
+}
+
+/**
+ * Resolve whether `deviceId` should be locked offline given an account-global status snapshot:
+ * - Unknown (`!statusSnapshot || statusSnapshot.loaded !== true`) -> `false` (do NOT falsely lock)
+ * - Loaded & present in `onlineDeviceIds` -> `false` (ONLINE)
+ * - Loaded & explicitly `online === false` OR disappeared/unbound from server list -> `true` (OFFLINE)
+ */
+export function resolveCocoderDeviceOffline(deviceId, statusSnapshot) {
+  const cleanId = String(deviceId || "").trim();
+  if (!cleanId) return false;
+  if (!statusSnapshot || statusSnapshot.loaded !== true) {
+    return false;
   }
-  for (const id of prevReportedOfflineIds || []) {
-    const clean = String(id || "").trim();
-    if (clean) deviceIds.add(clean);
-  }
-  if (deviceIds.size === 0) {
-    return { patch: null, sig: "", nextOfflineIds: new Set() };
-  }
-  const patch = {};
-  const nextOfflineIds = new Set();
-  const sorted = Array.from(deviceIds).sort();
-  for (const id of sorted) {
-    const isOff = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(id));
-    patch[id] = isOff;
-    if (isOff) nextOfflineIds.add(id);
-  }
-  const sig = sorted.map((id) => `${id}:${patch[id] ? 1 : 0}`).join("\0");
-  return { patch, sig, nextOfflineIds };
+  const onlineList = Array.isArray(statusSnapshot.onlineDeviceIds)
+    ? statusSnapshot.onlineDeviceIds
+    : [];
+  return !onlineList.includes(cleanId);
 }
 
 /* ───────────────────────── CoCoder DOM / CM6 Handoff ───────────────────────── */

@@ -978,13 +978,17 @@ test("EXP0 + P1-8: Restore authority supports legacy single-slot cowriter_layout
   assert.equal(legacyDefaultClosed.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
 });
 
-test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logout, and real deviceId offline -> online patch unlocks cleanly", async () => {
+test("P0-1 + P1-3 + P1-5: Account-global /api/local_executor/devices status (shared 2-conv, disappeared != online, reconnect, race guard, logout/account wipe)", async () => {
+  const http = require("node:http");
   const {
-    buildCocoderDeviceOfflinePatch,
+    buildCocoderDeviceStatusSnapshot,
+    pickLatestCocoderDeviceStatus,
+    resolveCocoderDeviceOffline,
     stashMainReclaimHandoff,
     peekMainReclaimHandoff,
     clearMainReclaimHandoffs,
   } = await import("../src/lib/auxWorkspaceHandoff.js");
+  const { cocoderListDevices } = await import("../src/cocoder-ui-core/lib/cocoderFs.js");
 
   clearMainReclaimHandoffs();
   stashMainReclaimHandoff("cocoder:conv-bg::dev-1:/a.js", {
@@ -996,34 +1000,32 @@ test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logo
   clearMainReclaimHandoffs();
   assert.equal(peekMainReclaimHandoff("cocoder:conv-bg::dev-1:/a.js"), null);
 
-  // Real cocoderListDevices shape uses `{ deviceId, name, online }` (NO `device_id` / `id`!).
-  // 1) dev-1 goes offline -> patch emits { "dev-1": true }
-  const step1 = buildCocoderDeviceOfflinePatch({
-    cocoderDevices: [{ deviceId: "dev-1", name: "MacBook", online: false }],
-    cocoderOfflineDeviceIds: new Set(["dev-1"]),
-    prevReportedOfflineIds: new Set(),
-  });
-  assert.deepEqual(step1.patch, { "dev-1": true });
-  assert.deepEqual(Array.from(step1.nextOfflineIds), ["dev-1"]);
+  // 0) Unknown before first load -> NEVER falsely lock!
+  const unloadedSnap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: [], devicesLoaded: false });
+  assert.equal(unloadedSnap.loaded, false);
+  assert.equal(resolveCocoderDeviceOffline("dev-1", unloadedSnap), false);
+  assert.equal(resolveCocoderDeviceOffline("dev-1", null), false);
 
-  // 2) dev-1 reconnects online -> cocoderOfflineDeviceIds is empty Set, MUST emit { "dev-1": false }!
-  const step2 = buildCocoderDeviceOfflinePatch({
-    cocoderDevices: [{ deviceId: "dev-1", name: "MacBook", online: true }],
-    cocoderOfflineDeviceIds: new Set(),
-    prevReportedOfflineIds: step1.nextOfflineIds,
+  // Spin up a real isolated local HTTP server serving `/api/local_executor/devices`
+  let serverDevices = [
+    { device_id: "dev-1", device_name: "MacBook-A", online: false },
+    { device_id: "dev-2", device_name: "Linux-B", online: true },
+  ];
+  let requestCount = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/local_executor/devices" && req.method === "GET") {
+      requestCount += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ devices: serverDevices }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
   });
-  assert.deepEqual(step2.patch, { "dev-1": false });
-  assert.deepEqual(Array.from(step2.nextOfflineIds), []);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const session = { server_base_url: baseUrl, access_token: "tok-dev-test" };
 
-  // 3) Even if a previously offline device disappears from cocoderDevices, prevReportedOfflineIds ensures `false` is emitted!
-  const step3 = buildCocoderDeviceOfflinePatch({
-    cocoderDevices: [],
-    cocoderOfflineDeviceIds: new Set(),
-    prevReportedOfflineIds: new Set(["dev-gone"]),
-  });
-  assert.deepEqual(step3.patch, { "dev-gone": false });
-
-  // End-to-end manager test: offline -> cross-conv non-interference -> reconnect unlock!
   const { mgr, ipcHandlers, mainEv, auxWins, auxEvFor } = makeMockHarness();
   try {
     const d1 = mgr.detachOrMoveItem({
@@ -1037,36 +1039,119 @@ test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logo
     const auxEv = auxEvFor(auxWins[0]);
     ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
 
-    // Offline via real buildCocoderDeviceOfflinePatch output
+    // 1) P0-1: Conv A & Conv B share the exact same full `/api/local_executor/devices` list:
+    //    dev-1 is offline, dev-2 is online. Even if Conv B only opens dev-2, Conv B's report
+    //    is derived strictly from the full list and MUST NEVER unlock dev-1!
+    const convADevices = await cocoderListDevices({ session });
+    const convASnap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: convADevices, devicesLoaded: true });
+    assert.equal(convASnap.loaded, true);
+    assert.deepEqual(convASnap.onlineDeviceIds, ["dev-2"]);
+    assert.deepEqual(convASnap.offlineDeviceIds, ["dev-1"]);
+    assert.equal(resolveCocoderDeviceOffline("dev-1", convASnap), true);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", convASnap), false);
+
     ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
       __sessionMeta__: {
-        server_base_url: "https://flops.example.test",
-        access_token: "tok-1",
+        server_base_url: baseUrl,
+        access_token: "tok-dev-test",
         user_id: "u-1",
         device_id: "dev-local",
-        deviceOfflinePatch: step1.patch,
+        cocoderDeviceStatus: convASnap,
       },
     });
-    assert.deepEqual(ipcHandlers.get("aux:get-session-context")(auxEv).session.offlineDeviceIds, ["dev-1"]);
+    let auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), true);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", auxSession.cocoderDeviceStatus), false);
+    assert.deepEqual(auxSession.offlineDeviceIds, ["dev-1"]);
 
-    // Conv B reporting dev-2 online must NOT clear dev-1 offline
-    const convBOnline = buildCocoderDeviceOfflinePatch({
-      cocoderDevices: [{ deviceId: "dev-2", name: "Linux", online: true }],
-      cocoderOfflineDeviceIds: new Set(),
-      prevReportedOfflineIds: new Set(),
+    // Conv B fetches the same full list and reports; dev-1 MUST stay offline!
+    const convBDevices = await cocoderListDevices({ session });
+    const convBSnap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: convBDevices, devicesLoaded: true });
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { cocoderDeviceStatus: convBSnap },
+    });
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), true);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", auxSession.cocoderDeviceStatus), false);
+    assert.deepEqual(auxSession.offlineDeviceIds, ["dev-1"]);
+
+    // 2) P1-3: dev-1 disappears / is unbound from `/api/local_executor/devices`!
+    //    MUST remain treated as OFFLINE (never falsely unlocked as online).
+    serverDevices = [{ device_id: "dev-2", device_name: "Linux-B", online: true }];
+    const afterDisappear = await cocoderListDevices({ session });
+    const disappearSnap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: afterDisappear, devicesLoaded: true });
+    assert.deepEqual(disappearSnap.onlineDeviceIds, ["dev-2"]);
+    assert.deepEqual(disappearSnap.offlineDeviceIds, []);
+    assert.equal(resolveCocoderDeviceOffline("dev-1", disappearSnap), true);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", disappearSnap), false);
+
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { cocoderDeviceStatus: disappearSnap },
+    });
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), true);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", auxSession.cocoderDeviceStatus), false);
+
+    // Even when server returns an empty device list (all devices unbound), every device is OFFLINE.
+    serverDevices = [];
+    const emptyList = await cocoderListDevices({ session });
+    const emptySnap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: emptyList, devicesLoaded: true });
+    assert.equal(resolveCocoderDeviceOffline("dev-1", emptySnap), true);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", emptySnap), true);
+
+    // 3) Offline/Disappeared -> Online reconnect: dev-1 returns with online: true -> UNLOCKS!
+    serverDevices = [
+      { device_id: "dev-1", device_name: "MacBook-A", online: true },
+      { device_id: "dev-2", device_name: "Linux-B", online: true },
+    ];
+    const reconnectedList = await cocoderListDevices({ session });
+    const reconnectedSnap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: reconnectedList, devicesLoaded: true });
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { cocoderDeviceStatus: reconnectedSnap },
+    });
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), false);
+    assert.equal(resolveCocoderDeviceOffline("dev-2", auxSession.cocoderDeviceStatus), false);
+    assert.deepEqual(auxSession.offlineDeviceIds, []);
+
+    // 4) Async out-of-order race guard: stale older timestamp AND unloaded snapshot MUST be ignored!
+    const staleOfflineSnap = {
+      ...convASnap,
+      updatedAt: Math.max(1, reconnectedSnap.updatedAt - 5000),
+    };
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { cocoderDeviceStatus: staleOfflineSnap },
     });
     ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
-      __sessionMeta__: { deviceOfflinePatch: convBOnline.patch },
+      __sessionMeta__: { cocoderDeviceStatus: unloadedSnap },
     });
-    assert.deepEqual(ipcHandlers.get("aux:get-session-context")(auxEv).session.offlineDeviceIds, ["dev-1"]);
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), false);
 
-    // dev-1 reconnects online -> step2.patch `{ "dev-1": false }` unlocks aux window!
+    // pickLatestCocoderDeviceStatus prefers newer loaded snapshot and ignores unloaded/null
+    assert.equal(pickLatestCocoderDeviceStatus(unloadedSnap, reconnectedSnap), reconnectedSnap);
+    assert.equal(pickLatestCocoderDeviceStatus(staleOfflineSnap, reconnectedSnap), reconnectedSnap);
+    assert.equal(pickLatestCocoderDeviceStatus(reconnectedSnap, staleOfflineSnap), reconnectedSnap);
+
+    // 5) Cross-account switch wipes previous account's device status & timestamp watermark
     ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
-      __sessionMeta__: { deviceOfflinePatch: step2.patch },
+      __sessionMeta__: {
+        server_base_url: baseUrl,
+        access_token: "tok-user-2",
+        user_id: "u-2",
+        device_id: "dev-local",
+      },
     });
-    assert.deepEqual(ipcHandlers.get("aux:get-session-context")(auxEv).session.offlineDeviceIds, []);
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(auxSession.user_id, "u-2");
+    assert.equal(auxSession.cocoderDeviceStatus, undefined);
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), false);
+
+    // Verify real HTTP calls hit `/api/local_executor/devices`
+    assert.ok(requestCount >= 5, `expected >= 5 real /api/local_executor/devices calls, got ${requestCount}`);
   } finally {
     mgr.destroyAll();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 
@@ -1151,4 +1236,147 @@ test("P0-3: ChatConversationPanel CoCoder context menu handler NEVER calls preve
   assert.ok(!body.includes("e.stopPropagation()"), "must NEVER stopPropagation on CoCoder tab context menu");
   assert.ok(body.includes(".cocoder-tab-ctx-dropdown[role='menu']"), "must attach portal to native CocoderPane menu");
   assert.ok(body.includes('file.kind !== "file"'), "must not alter context menu for git/lens/performance tabs");
+});
+
+test("P0-1 + P0-2 + P1-3 (Real React useCocoderDeviceList hook): two conversations sharing full /api/local_executor/devices + main collapsed (cocoderHasAuxHosted) + disappeared device", async () => {
+  const http = require("node:http");
+  const { JSDOM } = require("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const ReactMod = await import("react");
+  const React = ReactMod.default || ReactMod;
+  const { createRoot } = await import("react-dom/client");
+  const { act } = ReactMod;
+  const { useCocoderDeviceList } = await import("../src/cocoder-ui-core/lib/useCocoderDeviceList.js");
+  const {
+    buildCocoderDeviceStatusSnapshot,
+    resolveCocoderDeviceOffline,
+  } = await import("../src/lib/auxWorkspaceHandoff.js");
+
+  let serverDevices = [
+    { device_id: "dev-1", device_name: "Mac-A", online: false },
+    { device_id: "dev-2", device_name: "Linux-B", online: true },
+  ];
+  let hits = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/local_executor/devices" && req.method === "GET") {
+      hits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ devices: serverDevices }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const { mgr, ipcHandlers, mainEv, auxWins, auxEvFor } = makeMockHarness();
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const refreshHandles = {};
+
+  function ConvPanelPoller({ id, session, chatLayoutMode, cocoderHasAuxHosted }) {
+    const active = chatLayoutMode === "cocoder" || cocoderHasAuxHosted;
+    const { devices, devicesLoaded, refresh } = useCocoderDeviceList({ session, active });
+    refreshHandles[id] = refresh;
+    const lastSigRef = React.useRef("");
+    React.useEffect(() => {
+      if (!devicesLoaded || !active) return;
+      const snap = buildCocoderDeviceStatusSnapshot({ cocoderDevices: devices, devicesLoaded: true });
+      if (!snap.loaded || !snap.sig || snap.sig === lastSigRef.current) return;
+      lastSigRef.current = snap.sig;
+      ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+        __sessionMeta__: { cocoderDeviceStatus: snap },
+      });
+    }, [devices, devicesLoaded, active]);
+    return null;
+  }
+
+  try {
+    const d1 = mgr.detachOrMoveItem({
+      kind: "cocoder",
+      itemId: "dev-1:/repo/a.js",
+      ownerConversationId: "conv-A",
+      title: "a.js",
+      meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/a.js" },
+    });
+    assert.equal(d1.ok, true);
+    const auxEv = auxEvFor(auxWins[0]);
+    ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    const session = {
+      server_base_url: baseUrl,
+      access_token: "tok-hook",
+      user_id: "u-hook",
+      device_id: "dev-local",
+    };
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, { __sessionMeta__: session });
+
+    // Mount Conv A (main collapsed to "default" because all files moved to aux -> cocoderHasAuxHosted=true!)
+    // AND Conv B (active in "cocoder" opening only dev-2).
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(ConvPanelPoller, { id: "conv-A", session, chatLayoutMode: "default", cocoderHasAuxHosted: true }),
+          React.createElement(ConvPanelPoller, { id: "conv-B", session, chatLayoutMode: "cocoder", cocoderHasAuxHosted: false }),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+
+    assert.ok(hits >= 2, `both real useCocoderDeviceList hooks must hit /api/local_executor/devices (got ${hits})`);
+    let auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), true, "dev-1 must stay offline despite Conv B");
+    assert.equal(resolveCocoderDeviceOffline("dev-2", auxSession.cocoderDeviceStatus), false, "dev-2 must be online");
+
+    // Unmount Conv B; ONLY collapsed Conv A (chatLayoutMode="default", cocoderHasAuxHosted=true) remains!
+    // Remove dev-1 from /api/local_executor/devices (disappeared!) -> must stay offline!
+    serverDevices = [{ device_id: "dev-2", device_name: "Linux-B", online: true }];
+    await act(async () => {
+      root.render(
+        React.createElement(ConvPanelPoller, { id: "conv-A", session, chatLayoutMode: "default", cocoderHasAuxHosted: true }),
+      );
+      refreshHandles["conv-A"]();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), true, "disappeared dev-1 must stay offline");
+
+    // Reconnect dev-1 online while main is STILL collapsed in "default" mode -> Conv A's real hook unlocks it!
+    serverDevices = [
+      { device_id: "dev-1", device_name: "Mac-A", online: true },
+      { device_id: "dev-2", device_name: "Linux-B", online: true },
+    ];
+    await act(async () => {
+      refreshHandles["conv-A"]();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    auxSession = ipcHandlers.get("aux:get-session-context")(auxEv).session;
+    assert.equal(resolveCocoderDeviceOffline("dev-1", auxSession.cocoderDeviceStatus), false, "collapsed main Conv A must unlock reconnected dev-1");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    mgr.destroyAll();
+    dom.window.close();
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

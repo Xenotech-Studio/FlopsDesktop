@@ -23,7 +23,7 @@ import { filterMainVisibleItemsByKind } from "./auxTabDisplayFilter.mjs";
 import {
   applyCocoderDomHandoff,
   applyCowriterDocHandoffBeforeMount,
-  buildCocoderDeviceOfflinePatch,
+  buildCocoderDeviceStatusSnapshot,
   checkCocoderCloseSafety,
   consumeMainReclaimHandoff,
   extractCocoderDomHandoff,
@@ -3488,11 +3488,15 @@ function ChatConversationPanel({
   useBrowserOcclusionClaim(isActive && (cocoderAddOpen || !!cocoderWorkspacePick));
   // 在线执行端列表轮询下沉 cocoder-ui-core（state + 6s poll + 手动重试都在 hook 内）。
   // 宿主据 devices 派生 cocoderOfflineDeviceIds / cocoderDeviceLabels（见下）。
+  // 当本对话有代码文件移入辅助窗口时也保持轮询活跃，避免主窗折叠/切换模式后停止上报设备状态。
+  const [cocoderHasAuxHosted, setCocoderHasAuxHosted] = useState(false);
+  const cocoderDevicesPollActive =
+    chatLayoutMode === "cocoder" || cocoderAddOpen || !!cocoderWorkspacePick || cocoderHasAuxHosted;
   const {
     devices: cocoderDevices,
     devicesLoaded: cocoderDevicesLoaded,
     refresh: refreshCocoderDevices,
-  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" || cocoderAddOpen || !!cocoderWorkspacePick });
+  } = useCocoderDeviceList({ session, active: cocoderDevicesPollActive });
   const cocoderPickModalDevices = useMemo(
     () =>
       cocoderWorkspacePick
@@ -12588,6 +12592,10 @@ function ChatConversationPanel({
     cocoderOpenFiles.length > 0 &&
     visibleCocoderOpenFiles.length === 0 &&
     cocoderTerminals.length === 0;
+  const hasAuxHostedCocoderFiles = cocoderOpenFiles.length > visibleCocoderOpenFiles.length;
+  useEffect(() => {
+    setCocoderHasAuxHosted(hasAuxHostedCocoderFiles);
+  }, [hasAuxHostedCocoderFiles]);
 
   useEffect(() => {
     const prev = auxCollabLocallyCollapsedRef.current;
@@ -12611,25 +12619,28 @@ function ChatConversationPanel({
     }
   }, [cowriterAllHostedInAux, coplannerAllHostedInAux, cocoderAllHostedInAux, pickFallbackLayoutMode]);
 
-  // Sync per-device offline status to main process ONLY after cocoderDevices has loaded
-  // (prevents an unloaded conversation from overwriting another conversation's offline device set,
-  // and reads real `d.deviceId` + tracks previously reported offline IDs so reconnect ALWAYS unlocks!).
-  const lastOfflineSyncSigRef = useRef("");
-  const reportedOfflineDeviceIdsRef = useRef(new Set());
+  // Sync account-global executor device online/offline status to main process ONLY after
+  // cocoderDevices has loaded and polling is active. Derived strictly from the full
+  // `/api/local_executor/devices` list (NEVER from conversation-local `cocoderOfflineDeviceIds`),
+  // so another conversation can NEVER overwrite an offline device as online, and devices that
+  // disappear from the server list remain treated as offline.
+  const lastDeviceStatusSyncSigRef = useRef("");
+  const deviceStatusAccountKey = `${String(session?.user_id || session?.userId || "").trim()}@${String(session?.server_base_url || session?.serverBaseUrl || "").trim().replace(/\/+$/, "").toLowerCase()}`;
   useEffect(() => {
-    if (!cocoderDevicesLoaded || !coreApi?.auxWorkspace?.setConversationTitles) return;
-    const { patch, sig, nextOfflineIds } = buildCocoderDeviceOfflinePatch({
+    lastDeviceStatusSyncSigRef.current = "";
+  }, [deviceStatusAccountKey]);
+  useEffect(() => {
+    if (!cocoderDevicesLoaded || !cocoderDevicesPollActive || !coreApi?.auxWorkspace?.setConversationTitles) return;
+    const snapshot = buildCocoderDeviceStatusSnapshot({
       cocoderDevices,
-      cocoderOfflineDeviceIds,
-      prevReportedOfflineIds: reportedOfflineDeviceIdsRef.current,
+      devicesLoaded: true,
     });
-    if (!patch || !sig || sig === lastOfflineSyncSigRef.current) return;
-    lastOfflineSyncSigRef.current = sig;
-    reportedOfflineDeviceIdsRef.current = nextOfflineIds;
+    if (!snapshot.loaded || !snapshot.sig || snapshot.sig === lastDeviceStatusSyncSigRef.current) return;
+    lastDeviceStatusSyncSigRef.current = snapshot.sig;
     void coreApi.auxWorkspace
-      .setConversationTitles({ __sessionMeta__: { deviceOfflinePatch: patch } })
+      .setConversationTitles({ __sessionMeta__: { cocoderDeviceStatus: snapshot } })
       .catch(() => {});
-  }, [cocoderDevicesLoaded, cocoderDevices, coreApi, cocoderOfflineDeviceIds]);
+  }, [cocoderDevicesLoaded, cocoderDevicesPollActive, cocoderDevices, coreApi]);
 
   // Consume any stashed FlowDoc reclaim handoffs that arrived while this conversation panel was
   // unmounted or in background (never expires dirty/unsynced queues!).

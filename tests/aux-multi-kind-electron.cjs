@@ -130,6 +130,11 @@ function createRealIsolatedFlopsServer() {
     kConvCalls: [],
     kConvWireHeadersReceived: [],
     kConvReturnError: false,
+    devices: [
+      { device_id: "dev-1", device_name: "MacBook Dev1", online: true, shared: false, capabilities: ["executor.files.read", "executor.files.write"] },
+      { device_id: "dev-2", device_name: "Linux Dev2", online: true, shared: false, capabilities: ["executor.files.read", "executor.files.write"] },
+    ],
+    devicesRequestCount: 0,
     files: {
       "dev-1:/repo/demo.js": "const greeting = 'hello original';\nconsole.log(greeting);\n",
       "dev-1:/repo/conflict.js": "const baseLine = 1;\n",
@@ -259,6 +264,14 @@ function createRealIsolatedFlopsServer() {
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    // 0. Real executor device list endpoint GET /api/local_executor/devices
+    if (u.pathname === "/api/local_executor/devices" && req.method === "GET") {
+      state.devicesRequestCount += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ devices: state.devices }));
       return;
     }
 
@@ -719,42 +732,106 @@ async function run() {
   assert.equal(closeDirtyCode.reason, "unsaved_changes_safe_mode");
   console.log("[E2E] 1c. Dirty CoCoder safeMode close blocked as expected.");
 
-  // Simulate executor going OFFLINE and RECONNECTING ONLINE through the REAL main-process
-  // `aux:set-conversation-titles` (`__sessionMeta__.deviceOfflinePatch`) -> `aux:session-context`
-  // pipeline using real `cocoderListDevices` `{ deviceId, name, online }` payload semantics!
-  const setTitlesEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
-  const setTitlesHandler = registeredHandlers.get("aux:set-conversation-titles");
-  assert.equal(typeof setTitlesHandler, "function", "aux:set-conversation-titles must be registered");
+  // REAL end-to-end executor device status chain:
+  // Isolated `GET /api/local_executor/devices` -> real production `AuxCocoderDevicePoller`
+  // (`useCocoderDeviceList` + `cocoderListDevices`) -> real aux `<CocoderFileView>` lock/unlock!
+  // Note: Main window has NO `ChatConversationPanel` in `cocoder` mode (simulating all CoCoder
+  // files moved to aux / main collapsed or switched away — P0-2).
+  await waitUntil(() => state.devicesRequestCount >= 1, 5000);
+  const initialOfflineState = await auxBw.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline'))`,
+  );
+  assert.equal(initialOfflineState, false, "dev-1 is online on /api/local_executor/devices -> must start unlocked");
 
-  // 1) Offline: real `{ deviceId: "dev-1", online: false }` -> deviceOfflinePatch `{ "dev-1": true }`
-  await setTitlesHandler(setTitlesEv, {
-    __sessionMeta__: { ...sessionPayload, deviceOfflinePatch: { "dev-1": true } },
-  });
+  // 1) P0-2 + Offline lock via REAL 6s `useCocoderDeviceList` polling timer (ZERO manual patch injection,
+  //    ZERO manual event dispatch): flip dev-1 online: false on server while dev-2 stays online: true.
+  const reqCountBeforeOffline = state.devicesRequestCount;
+  state.devices = [
+    { device_id: "dev-1", device_name: "MacBook Dev1", online: false, shared: false, capabilities: ["executor.files.read"] },
+    { device_id: "dev-2", device_name: "Linux Dev2", online: true, shared: false, capabilities: ["executor.files.read"] },
+  ];
   await waitUntil(async () => {
+    if (state.devicesRequestCount <= reqCountBeforeOffline) return false;
     return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline'))`);
-  }, 6000);
+  }, 9500);
   const closeOfflineCode = await auxBw.webContents.executeJavaScript(
     `window.flopsAuxWindow.closeItem(${JSON.stringify(codeItemKey)})`,
   );
   assert.equal(closeOfflineCode.ok, false);
   assert.equal(closeOfflineCode.blocked, true);
-  // Confirm unsaved content is still intact while locked offline
   const textWhileOffline = await auxBw.webContents.executeJavaScript(
     `document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cm-content')?.innerText || ''`,
   );
   assert.ok(textWhileOffline.includes("UNSAVED_FROM_MAIN_E2E"), "unsaved buffer must stay intact while offline");
-  console.log("[E2E] 1d. Real CoCoder offline lock (.cocoder-view--offline) & dirty close block verified via deviceOfflinePatch.");
+  console.log(`[E2E] 1d-1. Real 6s /api/local_executor/devices poll locked aux CoCoder offline (hits: ${reqCountBeforeOffline} -> ${state.devicesRequestCount}) & preserved unsaved buffer.`);
 
-  // 2) Reconnect online: real `{ deviceId: "dev-1", online: true }` -> deviceOfflinePatch `{ "dev-1": false }`
-  //    MUST unlock `.cocoder-view--offline` in aux window and flush unsaved content cleanly via PUT /api/cocoder/file_stream!
+  // 2) P0-1: Conv B sharing the exact same full `/api/local_executor/devices` list (with dev-2 online, dev-1 offline)
+  //    reports its account-global snapshot via main IPC -> MUST NOT unlock dev-1!
+  const setTitlesEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
+  const setTitlesHandler = registeredHandlers.get("aux:set-conversation-titles");
+  assert.equal(typeof setTitlesHandler, "function", "aux:set-conversation-titles must be registered");
+  const { buildCocoderDeviceStatusSnapshot } = await import("../src/lib/auxWorkspaceHandoff.js");
+  const { cocoderListDevices } = await import("../src/cocoder-ui-core/lib/cocoderFs.js");
+  const convBFullList = await cocoderListDevices({ session: sessionPayload });
+  const convBSnapshot = buildCocoderDeviceStatusSnapshot({ cocoderDevices: convBFullList, devicesLoaded: true });
   await setTitlesHandler(setTitlesEv, {
-    __sessionMeta__: { deviceOfflinePatch: { "dev-1": false } },
+    __sessionMeta__: { ...sessionPayload, cocoderDeviceStatus: convBSnapshot },
   });
+  await sleep(250);
+  const stillLockedAfterConvB = await auxBw.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline'))`,
+  );
+  assert.equal(stillLockedAfterConvB, true, "Conv B reporting full list must NEVER unlock offline dev-1");
+  console.log("[E2E] 1d-2. P0-1 verified: Conv B sharing full device list kept dev-1 locked offline.");
+
+  // 3) P1-3: dev-1 disappears / is unbound from `/api/local_executor/devices` (only dev-2 remains online).
+  //    Trigger real aux `online` event -> `AuxCocoderDevicePoller` calls `useCocoderDeviceList.refresh()` ->
+  //    real `GET /api/local_executor/devices` returns only dev-2 -> dev-1 MUST STAY LOCKED OFFLINE!
+  const reqCountBeforeDisappear = state.devicesRequestCount;
+  state.devices = [
+    { device_id: "dev-2", device_name: "Linux Dev2", online: true, shared: false, capabilities: ["executor.files.read"] },
+  ];
+  await auxBw.webContents.executeJavaScript(`window.dispatchEvent(new Event('online'))`);
+  await waitUntil(() => state.devicesRequestCount > reqCountBeforeDisappear, 4000);
+  await sleep(300);
+  const stillLockedAfterDisappear = await auxBw.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline'))`,
+  );
+  assert.equal(stillLockedAfterDisappear, true, "disappeared/unbound device MUST stay locked offline (never falsely online)");
+  const closeDisappearedCode = await auxBw.webContents.executeJavaScript(
+    `window.flopsAuxWindow.closeItem(${JSON.stringify(codeItemKey)})`,
+  );
+  assert.equal(closeDisappearedCode.ok, false);
+  assert.equal(closeDisappearedCode.blocked, true);
+  console.log(`[E2E] 1d-3. P1-3 verified: disappeared dev-1 stayed locked offline & blocked close (hits: ${reqCountBeforeDisappear} -> ${state.devicesRequestCount}).`);
+
+  // 4) Reconnect (disappeared/offline -> online) via REAL `/api/local_executor/devices`:
+  //    Restore dev-1 online: true on server -> real `useCocoderDeviceList.refresh()` fetches it ->
+  //    aux `<CocoderFileView>` unlocks `.cocoder-view--offline` AND flushes unsaved buffer via PUT /api/cocoder/file_stream!
+  const reqCountBeforeReconnect = state.devicesRequestCount;
+  state.devices = [
+    { device_id: "dev-1", device_name: "MacBook Dev1", online: true, shared: false, capabilities: ["executor.files.read", "executor.files.write"] },
+    { device_id: "dev-2", device_name: "Linux Dev2", online: true, shared: false, capabilities: ["executor.files.read", "executor.files.write"] },
+  ];
+  await auxBw.webContents.executeJavaScript(`window.dispatchEvent(new Event('online'))`);
   await waitUntil(async () => {
+    if (state.devicesRequestCount <= reqCountBeforeReconnect) return false;
     return auxBw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline')`);
-  }, 6000);
+  }, 5000);
   await waitUntil(() => state.files["dev-1:/repo/demo.js"].includes("UNSAVED_FROM_MAIN_E2E"), 6000);
-  console.log("[E2E] 1d-reconnect. Real CoCoder offline -> online unlocked via deviceOfflinePatch:false and flushed unsaved buffer!");
+
+  // 5) Out-of-order stale IPC snapshot MUST NOT re-lock an online device!
+  await setTitlesHandler(setTitlesEv, {
+    __sessionMeta__: {
+      cocoderDeviceStatus: { loaded: true, onlineDeviceIds: ["dev-2"], offlineDeviceIds: ["dev-1"], updatedAt: 1 },
+    },
+  });
+  await sleep(250);
+  const stillUnlockedAfterStale = await auxBw.webContents.executeJavaScript(
+    `!document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline')`,
+  );
+  assert.equal(stillUnlockedAfterStale, true, "stale older updatedAt snapshot must not override newer online state");
+  console.log(`[E2E] 1d-4. Real /api/local_executor/devices reconnect unlocked aux CoCoder (hits: ${reqCountBeforeReconnect} -> ${state.devicesRequestCount}), flushed unsaved buffer, and rejected stale out-of-order snapshot!`);
   // Wait for post-reconnect flush to settle (no saving/error), then type a fresh unsaved edit in safeMode
   // so final system bw.close() verifies fresh live handoff export of unsaved aux edits!
   await waitUntil(async () => {

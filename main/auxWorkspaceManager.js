@@ -187,6 +187,35 @@ function createAuxWorkspaceManager() {
   const handoffSnapshots = new Map(); // itemKey -> { kind, itemId, ownerConversationId, data, createdAt }
   const liveItemStatus = new Map(); // itemKey -> { dirty, editing, blockedReason, handoffSnapshot, updatedAt }
 
+  function sanitizeCocoderDeviceStatus(raw) {
+    if (!raw || typeof raw !== "object" || raw.loaded !== true) return null;
+    const onlineDeviceIds = Array.isArray(raw.onlineDeviceIds)
+      ? Array.from(new Set(raw.onlineDeviceIds.map((x) => String(x || "").trim()).filter(Boolean))).sort()
+      : [];
+    const onlineSet = new Set(onlineDeviceIds);
+    const offlineDeviceIds = Array.isArray(raw.offlineDeviceIds)
+      ? Array.from(
+          new Set(
+            raw.offlineDeviceIds
+              .map((x) => String(x || "").trim())
+              .filter((id) => id && !onlineSet.has(id)),
+          ),
+        ).sort()
+      : [];
+    const updatedAt =
+      Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0
+        ? Math.floor(Number(raw.updatedAt))
+        : Date.now();
+    const sig = `on:${onlineDeviceIds.join(",")}|off:${offlineDeviceIds.join(",")}`;
+    return {
+      loaded: true,
+      onlineDeviceIds,
+      offlineDeviceIds,
+      updatedAt,
+      sig,
+    };
+  }
+
   function sanitizeSessionContext(raw) {
     if (!raw || typeof raw !== "object") return null;
     const server_base_url = String(raw.server_base_url || raw.serverBaseUrl || "").trim().replace(/\/+$/, "");
@@ -196,15 +225,19 @@ function createAuxWorkspaceManager() {
     if (!server_base_url || !access_token || !user_id) return null;
     const nickname = String(raw.nickname || raw.display_name || "").trim();
     const time_zone = String(raw.time_zone || raw.timeZone || "").trim();
-    const offlineDeviceIds = Array.isArray(raw.offlineDeviceIds)
-      ? Array.from(new Set(raw.offlineDeviceIds.map((x) => String(x || "").trim()).filter(Boolean))).sort()
-      : [];
+    const cocoderDeviceStatus = sanitizeCocoderDeviceStatus(raw.cocoderDeviceStatus);
+    const offlineDeviceIds = cocoderDeviceStatus
+      ? [...cocoderDeviceStatus.offlineDeviceIds]
+      : Array.isArray(raw.offlineDeviceIds)
+        ? Array.from(new Set(raw.offlineDeviceIds.map((x) => String(x || "").trim()).filter(Boolean))).sort()
+        : [];
     return {
       server_base_url,
       access_token,
       user_id,
       device_id,
       offlineDeviceIds,
+      ...(cocoderDeviceStatus ? { cocoderDeviceStatus } : {}),
       ...(nickname ? { nickname } : {}),
       ...(time_zone ? { time_zone } : {}),
     };
@@ -266,42 +299,56 @@ function createAuxWorkspaceManager() {
     }
   }
 
-  // Per-device offline map merged across conversations so an unloaded or switched conversation
-  // can NEVER overwrite another conversation's known offline executor state. Cleared on logout.
-  const deviceOfflineMap = new Map(); // deviceId -> boolean
+  // Account-global authoritative CoCoder executor device status snapshot (NEVER conversation-local).
+  // Protected by monotonic `updatedAt` against async out-of-order reports, and wiped on logout or account switch.
+  let currentCocoderDeviceStatus = null;
+  let lastDeviceStatusAccountSig = "";
 
   function updateSessionContext(patch) {
     if (patch === null) {
-      deviceOfflineMap.clear();
+      currentCocoderDeviceStatus = null;
+      lastDeviceStatusAccountSig = "";
       currentSessionContext = null;
       broadcastSessionContextToAux();
       return;
     }
     const p = patch && typeof patch === "object" ? { ...patch } : {};
-    if (p.deviceOfflinePatch && typeof p.deviceOfflinePatch === "object") {
-      for (const [devId, isOff] of Object.entries(p.deviceOfflinePatch)) {
-        const cleanDev = String(devId || "").trim();
-        if (!cleanDev) continue;
-        deviceOfflineMap.set(cleanDev, Boolean(isOff));
-      }
-      delete p.deviceOfflinePatch;
-      p.offlineDeviceIds = Array.from(deviceOfflineMap.entries())
-        .filter(([, isOff]) => isOff)
-        .map(([devId]) => devId)
-        .sort();
-    } else if (Array.isArray(p.offlineDeviceIds)) {
-      deviceOfflineMap.clear();
-      for (const devId of p.offlineDeviceIds) {
-        const cleanDev = String(devId || "").trim();
-        if (cleanDev) deviceOfflineMap.set(cleanDev, true);
+    const nextUserId = String(p.user_id || p.userId || currentSessionContext?.user_id || "").trim();
+    const nextServerBase = String(
+      p.server_base_url || p.serverBaseUrl || currentSessionContext?.server_base_url || "",
+    )
+      .trim()
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    const nextAccountSig = nextUserId && nextServerBase ? `${nextUserId}@${nextServerBase}` : "";
+
+    if (lastDeviceStatusAccountSig && nextAccountSig && nextAccountSig !== lastDeviceStatusAccountSig) {
+      currentCocoderDeviceStatus = null;
+      lastDeviceStatusAccountSig = nextAccountSig;
+    } else if (!lastDeviceStatusAccountSig && nextAccountSig) {
+      lastDeviceStatusAccountSig = nextAccountSig;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(p, "cocoderDeviceStatus")) {
+      const incoming = sanitizeCocoderDeviceStatus(p.cocoderDeviceStatus);
+      delete p.cocoderDeviceStatus;
+      if (incoming && nextAccountSig) {
+        const prevTs = Number(currentCocoderDeviceStatus?.updatedAt || 0);
+        if (incoming.updatedAt >= prevTs) {
+          currentCocoderDeviceStatus = incoming;
+        }
       }
     }
+    delete p.deviceOfflinePatch;
+    delete p.offlineDeviceIds;
+
     const merged = { ...(currentSessionContext || {}), ...p };
-    if (deviceOfflineMap.size > 0) {
-      merged.offlineDeviceIds = Array.from(deviceOfflineMap.entries())
-        .filter(([, isOff]) => isOff)
-        .map(([devId]) => devId)
-        .sort();
+    if (currentCocoderDeviceStatus) {
+      merged.cocoderDeviceStatus = currentCocoderDeviceStatus;
+      merged.offlineDeviceIds = [...currentCocoderDeviceStatus.offlineDeviceIds];
+    } else {
+      delete merged.cocoderDeviceStatus;
+      merged.offlineDeviceIds = [];
     }
     const next = sanitizeSessionContext(merged);
     if (!next) return;

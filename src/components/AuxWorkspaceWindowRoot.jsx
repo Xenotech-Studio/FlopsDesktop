@@ -99,6 +99,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
 
   const [auxState, setAuxState] = useState(null);
   const [sessionContext, setSessionContext] = useState(null);
+  const [auxCocoderDeviceStatus, setAuxCocoderDeviceStatus] = useState(null);
   const [mountedCollabItems, setMountedCollabItems] = useState({});
   const [multiKindModule, setMultiKindModule] = useState(null);
   const multiKindModuleRef = useRef(null);
@@ -380,6 +381,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       // and transport pubkey cache) even when this aux window stays alive hosting a `__global__` tab!
       if (!normalized || (prevSig && nextSig && prevSig !== nextSig)) {
         try { multiKindModuleRef.current?.resetAuxMultiKindSingletons?.(); } catch (_e) {}
+        setAuxCocoderDeviceStatus(null);
       }
       lastSessionAccountSigRef.current = nextSig;
       setSessionContext(normalized);
@@ -647,6 +649,16 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   }, [auxState]);
 
   const hasMountedCollabItems = Object.keys(mountedCollabItems).length > 0;
+  const hasMountedCocoderItems = useMemo(
+    () => Object.values(mountedCollabItems).some((it) => it && it.kind === "cocoder"),
+    [mountedCollabItems],
+  );
+  const sessionAccountSig = sessionContext
+    ? `${String(sessionContext.user_id || "").trim()}@${String(sessionContext.server_base_url || "").trim().replace(/\/+$/, "").toLowerCase()}`
+    : "";
+  useEffect(() => {
+    if (!hasMountedCocoderItems) setAuxCocoderDeviceStatus(null);
+  }, [hasMountedCocoderItems]);
   useEffect(() => {
     if (!hasMountedCollabItems || multiKindModule || multiKindLoadStartedRef.current) return undefined;
     if (typeof loadMultiKindHosts !== "function") return undefined;
@@ -2042,6 +2054,14 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
 
         {/* Native WebContentsView viewport host + React collaborative editor hosts + overlays */}
         <div id="viewport" className="cobrowser-viewport-wrap aux-viewport" ref={viewportRef}>
+          {hasMountedCocoderItems && multiKindModule?.AuxCocoderDevicePoller && sessionContext ? (
+            <multiKindModule.AuxCocoderDevicePoller
+              key={sessionAccountSig || "anon"}
+              session={sessionContext}
+              active
+              onStatus={setAuxCocoderDeviceStatus}
+            />
+          ) : null}
           {hasMountedCollabItems && multiKindModule
             ? Object.values(mountedCollabItems).map((hostedItem) => {
                 const isItemActive = Boolean(
@@ -2057,6 +2077,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                       item={hostedItem}
                       active={isItemActive}
                       session={sessionContext}
+                      auxDeviceStatus={auxCocoderDeviceStatus}
                       aux={aux}
                       registerHandlers={registerHostHandlers}
                       onNotify={showNavNotice}

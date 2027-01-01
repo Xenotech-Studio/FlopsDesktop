@@ -17,7 +17,8 @@ import { EditorView } from "@codemirror/view";
 import { CocoderFileIcon } from "../cocoder-ui-core/lib/cocoderFileIcon.jsx";
 import CocoderFileView from "../cocoder-ui-core/components/CocoderFileView.jsx";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
-import { parseRootId, pathBasename } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { cocoderListDevices, parseRootId, pathBasename } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { useCocoderDeviceList } from "../cocoder-ui-core/lib/useCocoderDeviceList.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import { __resetDocSessionPool } from "../flowdoc/cowriterDocSession.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
@@ -38,6 +39,7 @@ import { acquireEscClaim } from "../lib/escClaimRegistry.js";
 import {
   applyCocoderDomHandoff,
   applyCowriterDocHandoffBeforeMount,
+  buildCocoderDeviceStatusSnapshot,
   checkCocoderCloseSafety,
   checkCowriterCloseSafety,
   clearAuxTransportPubkeyCache,
@@ -50,7 +52,9 @@ import {
   findCocoderViewScopeForFile,
   inspectCocoderDomState,
   inspectFlowtaskEditingState,
+  pickLatestCocoderDeviceStatus,
   recordCocoderCleanBaseline,
+  resolveCocoderDeviceOffline,
 } from "../lib/auxWorkspaceHandoff.js";
 
 const FLOWTASK_WEB_ORIGIN = "https://task.xenotech.studio";
@@ -138,12 +142,120 @@ function buildAuxCoreAdapter(aux) {
   };
 }
 
+/* ───────────────────────── CoCoder Autonomous Device Poller ───────────────────────── */
+
+/**
+ * Autonomous account-global CoCoder device poller mounted inside an auxiliary window whenever
+ * it hosts at least one CoCoder file. Uses the unmodified production `useCocoderDeviceList`
+ * hook so executor online/offline/disappeared transitions keep updating even when the main
+ * window has collapsed or switched away from `cocoder` mode.
+ */
+export function AuxCocoderDevicePoller({ session, active = true, onStatus }) {
+  // Memoize an auth-only session slice so IPC updates to `session.cocoderDeviceStatus`
+  // do NOT re-trigger `useCocoderDeviceList`'s effect in a feedback loop.
+  const pollSession = useMemo(() => {
+    const server_base_url = String(session?.server_base_url || "").trim();
+    const access_token = String(session?.access_token || "").trim();
+    if (!server_base_url || !access_token) return null;
+    return { server_base_url, access_token };
+  }, [session?.server_base_url, session?.access_token]);
+
+  const isActive = Boolean(active && pollSession);
+  const { devices, devicesLoaded, refresh } = useCocoderDeviceList({
+    session: pollSession,
+    active: isActive,
+  });
+
+  const localSnapshotRef = useRef(null);
+  const lastSigRef = useRef("");
+  const [reconcileNonce, setReconcileNonce] = useState(0);
+
+  useEffect(() => {
+    if (!devicesLoaded) return;
+    const snapshot = buildCocoderDeviceStatusSnapshot({
+      cocoderDevices: devices,
+      devicesLoaded: true,
+    });
+    if (!snapshot.loaded) return;
+    if (lastSigRef.current === snapshot.sig && localSnapshotRef.current) return;
+    lastSigRef.current = snapshot.sig;
+    localSnapshotRef.current = snapshot;
+    onStatus?.(snapshot);
+  }, [devices, devicesLoaded, onStatus]);
+
+  // Immediately refresh when network reconnects or aux window regains focus (throttled).
+  const lastFocusRefreshRef = useRef(0);
+  useEffect(() => {
+    if (!isActive || typeof window === "undefined") return undefined;
+    const onOnline = () => {
+      refresh();
+      setReconcileNonce((n) => n + 1);
+    };
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 1500) return;
+      lastFocusRefreshRef.current = now;
+      refresh();
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [isActive, refresh]);
+
+  // Reconciliation guard: if main pushed a newer snapshot that disagrees with our local snapshot
+  // (e.g. a sub-6s online->offline->online flap while main stopped polling so `useCocoderDeviceList`
+  // retained the same `devices` array reference), verify directly against `/api/local_executor/devices`
+  // with AbortController race protection so the aux window can never stay stuck on a stale snapshot.
+  const remoteStatus = session?.cocoderDeviceStatus;
+  useEffect(() => {
+    if (!isActive || !pollSession) return undefined;
+    const local = localSnapshotRef.current;
+    if (!local || !local.loaded || !remoteStatus || remoteStatus.loaded !== true) return undefined;
+    if (remoteStatus.sig === local.sig) return undefined;
+    if (Number(remoteStatus.updatedAt || 0) <= Number(local.updatedAt || 0)) return undefined;
+    let cancelled = false;
+    let ac = null;
+    const verifyOnce = () => {
+      if (cancelled) return;
+      try { ac?.abort(); } catch (_e) {}
+      ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      cocoderListDevices({ session: pollSession, signal: ac?.signal })
+        .then((list) => {
+          if (cancelled) return;
+          const fresh = buildCocoderDeviceStatusSnapshot({
+            cocoderDevices: list,
+            devicesLoaded: true,
+          });
+          if (!fresh.loaded) return;
+          lastSigRef.current = fresh.sig;
+          localSnapshotRef.current = fresh;
+          onStatus?.(fresh);
+          if (fresh.sig !== local.sig) refresh();
+        })
+        .catch(() => {});
+    };
+    if (reconcileNonce > 0) verifyOnce();
+    const timer = setInterval(verifyOnce, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      try { ac?.abort(); } catch (_e) {}
+    };
+  }, [isActive, pollSession, remoteStatus?.sig, remoteStatus?.updatedAt, reconcileNonce, onStatus, refresh]);
+
+  return null;
+}
+
 /* ───────────────────────── CoCoder File Host ───────────────────────── */
 
 export function AuxCocoderItemHost({
   item,
   active,
   session,
+  auxDeviceStatus = null,
   aux,
   registerHandlers,
   onNotify,
@@ -175,12 +287,20 @@ export function AuxCocoderItemHost({
 
   const deviceName = String(item?.meta?.deviceName || "");
 
-  // Real executor offline state synced from main window -> currentSessionContext.offlineDeviceIds
-  const isOffline = useMemo(() => {
-    if (!file?.deviceId) return false;
-    const list = Array.isArray(session?.offlineDeviceIds) ? session.offlineDeviceIds : [];
-    return list.includes(file.deviceId);
-  }, [file?.deviceId, session?.offlineDeviceIds]);
+  // Account-global authoritative executor offline state: pick the newer loaded snapshot
+  // between this aux window's live `AuxCocoderDevicePoller` (`useCocoderDeviceList`) and
+  // main-window IPC `session.cocoderDeviceStatus`.
+  // - Unknown (not yet loaded) -> false (never falsely lock)
+  // - Loaded & online -> false (unlocked)
+  // - Loaded & offline OR disappeared/unbound from server list -> true (locked)
+  const effectiveDeviceStatus = useMemo(
+    () => pickLatestCocoderDeviceStatus(auxDeviceStatus, session?.cocoderDeviceStatus),
+    [auxDeviceStatus, session?.cocoderDeviceStatus],
+  );
+  const isOffline = useMemo(
+    () => resolveCocoderDeviceOffline(file?.deviceId, effectiveDeviceStatus),
+    [file?.deviceId, effectiveDeviceStatus],
+  );
   const isOfflineRef = useRef(isOffline);
   isOfflineRef.current = isOffline;
 
