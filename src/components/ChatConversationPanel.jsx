@@ -1343,6 +1343,8 @@ function ChatConversationPanel({
     ? JSON.stringify([session.server_base_url, session.user_id, panelId])
     : null;
   const composerAuthScope = composerScope ? JSON.stringify([authSessionFingerprint, composerScope]) : null;
+  const composerAuthScopeRef = useRef(composerAuthScope);
+  composerAuthScopeRef.current = composerAuthScope;
   const [composerMetaAccess, setComposerMetaAccess] = useState(null);
   const [composerHistoryAccess, setComposerHistoryAccess] = useState(null);
   const [composerBootFailure, setComposerBootFailure] = useState(null);
@@ -7196,7 +7198,8 @@ function ChatConversationPanel({
     async (options = {}) => {
       /* B1: 首发刚发出、parent 还没把 panelId 同步成新 cid 时，用 ref 兜底 */
       const cid = String(panelId || "").trim() || assignedCidRef.current || "";
-      if (!cid || !coreApi || typeof coreApi.getConversation !== "function") return false;
+      if (!cid || sessionKeyLockedRef.current || !coreApi || typeof coreApi.getConversation !== "function") return false;
+      const hydrateAuthScope = composerAuthScopeRef.current;
       const reqGen = ++historyRequestGenRef.current;
       try {
         // [getconv-perf] 临时埋点：把 644ms 后台 getConv 拆成两段——(a) await 往返(IPC→Core→远端 flops→Core 解密)
@@ -7221,7 +7224,8 @@ function ChatConversationPanel({
         if (
           reqGen !== historyRequestGenRef.current ||
           sessionKeyLockedRef.current ||
-          (panelIdRef.current && panelIdRef.current !== cid)
+          (panelIdRef.current && panelIdRef.current !== cid) ||
+          (hydrateAuthScope && hydrateAuthScope !== composerAuthScopeRef.current)
         ) {
           return false;
         }
@@ -7239,7 +7243,7 @@ function ChatConversationPanel({
           } catch { /* ignore */ }
         }
         const conv = res?.conversation;
-        if (!conv) return false;
+        if (!conv || (conv.id && conv.id !== cid)) return false;
         storeResumeSnapshot(cid, resumeTicket, conv);
         setReceiptAccess({ conversationId: cid, agentId: conv?.bound_agent_id, locked: Boolean(conv?.locked_reason) });
         contextUsage.acceptGet(cid, conv);
@@ -7315,6 +7319,23 @@ function ChatConversationPanel({
           local = applyLocalAskAnswerOverlay(local, pendingAskAnswerOverlayRef.current);
         }
         setMessages(local);
+        // 若同会话 canonical hydrate 已成功应用（例如抢占了 boot 尚在进行的 cowriter_layout 水合），
+        // 在严格校验 authScope / 未锁屏 / panelId 一致的前提下同步确认历史访问权限与加载完成标志，
+        // 绝不放松 scope/锁/草稿保护（locked_reason 仍由上面的 setReceiptAccess 拦截），避免输入框永久只读。
+        if (
+          hydrateAuthScope &&
+          hydrateAuthScope === composerAuthScopeRef.current &&
+          !sessionKeyLockedRef.current &&
+          panelIdRef.current === cid
+        ) {
+          pendingRuntimeRecoveryScopeRef.current = null;
+          setComposerBootFailure(null);
+          setComposerBootError(null);
+          clearScopedBootGlobalError(hydrateAuthScope);
+          setComposerHistoryAccess(hydrateAuthScope);
+          loadedRef.current = true;
+          setShowDocLayoutReady(true);
+        }
         // [eot timer] 子段：getConv 之后的纯前端转换（rawMessagesToLocal + overlay）+ setMessages 入队完成。
         // 与上一段(getConv-done)之差 = 前端解析/转换成本；与终点 UI就绪之差含 cowriter hydrate + React commit。
         markEotStage("hydrate-applied");
@@ -7352,7 +7373,7 @@ function ChatConversationPanel({
       }
     },
     [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload, contextUsage.acceptGet,
-      getResumeEvidence, storeResumeSnapshot],
+      getResumeEvidence, storeResumeSnapshot, clearScopedBootGlobalError],
   );
 
   /**
@@ -9332,10 +9353,31 @@ function ChatConversationPanel({
             setComposerBootFailure(null);
             setComposerBootError(null);
             clearScopedBootGlobalError(composerAuthScope);
-            if (!activeRidStr) setComposerHistoryAccess(composerAuthScope);
-            // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
+            onConversationMetaUpdate?.(panelId, {
+              title: conv?.title || "新对话",
+              updated_at: conv?.updated_at || "",
+              encrypted: conv?.encrypted,
+              bound_agent_id: conv?.bound_agent_id || "",
+              agent_profile: conv?.agent_profile || {},
+              model: typeof conv?.model === "string" ? conv.model : "",
+              ...(conv && Object.prototype.hasOwnProperty.call(conv, "cowriter_layout")
+                ? { cowriter_layout: conv.cowriter_layout && typeof conv.cowriter_layout === "object" ? conv.cowriter_layout : null }
+                : {}),
+            });
+            bootActiveRid = activeRidStr;
+            // 兜底（与 inbox 退避双保险）：若 boot 重拉到的 active run 正是已 parked 在「等用户」态的那个 run，
+            // 不要再 setV2ResumeRunId 触发重订阅（否则又订阅→又挂起→inbox→死循环）。等用户答复时清空 parked 标志。
+            // 在进入异步 cowriter_layout 水合前就同步确立 v2ResumeRunId 与 composerHistoryAccess，
+            // 避免水合期间同会话 hydrateFromServerConversation 抢占 historyRequestGenRef 后跳过收尾导致输入框永久只读。
+            const nextResumeRid =
+              activeRidStr && activeRidStr === resumedAwaitingRunIdRef.current ? null : activeRidStr;
+            v2ResumeRunIdRef.current = nextResumeRid;
+            setV2ResumeRunId(nextResumeRid);
+            v2ResumeInFlightRef.current = false;
+            setComposerHistoryAccess(composerAuthScope);
+            // 消息与续订状态已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
             // 提前清 bootLoading：聊天先出来，文档面板由下方 hydrate 完成后再渐进挂上。
-            // 不提前标 loadedRef.current（仍在 finally 里设），避免 hydrate 期间被 inbox 重载打断后状态不一致。
+            // applyCowriterLayoutFromServerPayload 内部自带 cowriterLayoutApplyGenRef + historyRequestGenRef 守卫。
             setBootLoading(false);
             if (conv?.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
               const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
@@ -9358,29 +9400,6 @@ function ChatConversationPanel({
               }
             }
             if (cancelled || sessionKeyLockedRef.current) return;
-            if (bootGen !== historyRequestGenRef.current) {
-              superseded = true;
-              return;
-            }
-            onConversationMetaUpdate?.(panelId, {
-              title: conv?.title || "新对话",
-              updated_at: conv?.updated_at || "",
-              encrypted: conv?.encrypted,
-              bound_agent_id: conv?.bound_agent_id || "",
-              agent_profile: conv?.agent_profile || {},
-              model: typeof conv?.model === "string" ? conv.model : "",
-              ...(conv && Object.prototype.hasOwnProperty.call(conv, "cowriter_layout")
-                ? { cowriter_layout: conv.cowriter_layout && typeof conv.cowriter_layout === "object" ? conv.cowriter_layout : null }
-                : {}),
-            });
-            bootActiveRid = activeRidStr;
-            // 兜底（与 inbox 退避双保险）：若 boot 重拉到的 active run 正是已 parked 在「等用户」态的那个 run，
-            // 不要再 setV2ResumeRunId 触发重订阅（否则又订阅→又挂起→inbox→死循环）。等用户答复时清空 parked 标志。
-            setV2ResumeRunId(
-              activeRidStr && activeRidStr === resumedAwaitingRunIdRef.current ? null : activeRidStr,
-            );
-            v2ResumeInFlightRef.current = false;
-            setComposerHistoryAccess(composerAuthScope);
             return;
           } catch (e) {
             if (cancelled || sessionKeyLockedRef.current) return;
@@ -9458,7 +9477,7 @@ function ChatConversationPanel({
             setComposerMetaAccess(null);
           }
           setBootLoading(false);
-          if (!superseded) {
+          if (!superseded && !sessionKeyLockedRef.current) {
             loadedRef.current = true;
             setShowDocLayoutReady(true);
           }
@@ -9467,7 +9486,7 @@ function ChatConversationPanel({
           // 自己的 setV2ResumeRunId 已接手。
           const pendingRid = pendingInboxRunIdRef.current;
           pendingInboxRunIdRef.current = null;
-          if (!superseded && pendingRid && pendingRid !== bootActiveRid) {
+          if (!superseded && !sessionKeyLockedRef.current && pendingRid && pendingRid !== bootActiveRid) {
             void reconcileFromServerRef.current?.("boot-pending");
           }
         }

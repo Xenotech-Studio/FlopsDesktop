@@ -2448,3 +2448,202 @@ test("16. P2-D error classification: e.status preservation, Error: 401/429/503 r
     });
   });
 });
+
+test("17. REGRESSION-1: active run + cowriter_layout hydration preempted by same-conv hydrate never wedges composer, while keeping lock/scope/draft/message-order guards intact", { timeout: 15000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+  activeMessagesSpy = ({ messages }) =>
+    React.createElement(
+      "div",
+      { "data-testid": "captured-messages" },
+      JSON.stringify(Array.isArray(messages) ? messages : []),
+    );
+
+  try {
+    // 17a. Active run + slow cowriter_layout hydration preempted by same-conversation hydrate + SSE stream completion
+    await withDom(async ({ win, container }) => {
+      const root = createRoot(container);
+      const docDeferred = createDeferred();
+      const draftWrites = [];
+      let getConvCount = 0;
+
+      // Serve a real SSE done stream for /core/chat/v2/stream (so resume stream succeeds cleanly)
+      // while holding doc-reg1 metadata fetch open to reproduce the cowriter_layout hydration window.
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes("doc-reg1")) return docDeferred.promise;
+        if (u.includes("/core/chat/v2")) {
+          const enc = new TextEncoder();
+          const chunk = enc.encode('event: done\ndata: {"type":"done","run_id":"run-active-1"}\n\n');
+          let sent = false;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map([["content-type", "text/event-stream"]]),
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    if (sent) return { done: true, value: undefined };
+                    sent = true;
+                    return { done: false, value: chunk };
+                  },
+                  cancel() {},
+                };
+              },
+            },
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      };
+
+      const coreApi = {
+        runtimeBaseUrl: "http://127.0.0.1:18300",
+        getConversation: async (id) => {
+          getConvCount += 1;
+          if (getConvCount === 1) {
+            return {
+              conversation: {
+                id,
+                active_chat_v2_run_id: "run-active-1",
+                cowriter_layout: { layout_mode: "cowriter", doc_ids: ["doc-reg1"], active_doc_id: "doc-reg1" },
+                cowriter_layout_seq: 1,
+                messages: [{ id: "m1", role: "user", content: "boot-msg-v1" }],
+              },
+            };
+          }
+          return {
+            conversation: {
+              id,
+              active_chat_v2_run_id: null,
+              cowriter_layout: { layout_mode: "cowriter", doc_ids: ["doc-reg1"], active_doc_id: "doc-reg1" },
+              cowriter_layout_seq: 1,
+              messages: [
+                { id: "m1", role: "user", content: "boot-msg-v1" },
+                { id: "m2", role: "assistant", content: "hydrated-final-v2" },
+              ],
+            },
+          };
+        },
+        getComposerDraftMeta: async () => ({
+          ok: true,
+          updatedAt: Date.now() - 2000,
+          draft: makeDraftDoc("reg1-preserved-draft"),
+        }),
+        getComposerDraft: async () => makeDraftDoc("reg1-preserved-draft"),
+        saveComposerDraft: async (...a) => {
+          draftWrites.push(a);
+          return { ok: true };
+        },
+        setComposerDraft: async (...a) => {
+          draftWrites.push(a);
+          return { ok: true };
+        },
+      };
+
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-reg1", runtimeUp: true, coreApi })));
+      });
+      await flush(6);
+
+      // Trigger an additional same-conversation hydrate while doc-reg1 cowriter_layout hydration is still pending
+      await act(async () => {
+        win.dispatchEvent(new win.CustomEvent("flopsInboxConversationHistoryChanged", { detail: { conversationId: "conv-reg1" } }));
+      });
+      await flush(6);
+      assert.ok(getConvCount >= 2, `Expected same-conversation hydrate during cowriter_layout hydration (got ${getConvCount})`);
+
+      // Now cowriter_layout doc-reg1 resolves
+      await act(async () => {
+        docDeferred.resolve({ ok: true, json: async () => ({ id: "doc-reg1", is_subdoc: false }) });
+      });
+      await flush(8);
+
+      const editor = container.querySelector('[data-slate-editor="true"]');
+      assert.equal(editor?.getAttribute("contenteditable"), "true", "Composer MUST be editable after boot + hydrate + stream all succeed");
+      assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null, "No boot error banner should appear");
+      assert.match(editor?.textContent || "", /reg1-preserved-draft/, "Disk draft must remain preserved and restored");
+      assert.equal(draftWrites.length, 0, "Boot + hydrate must not trigger unprompted draft writes");
+      assert.match(
+        container.querySelector('[data-testid="captured-messages"]')?.textContent || "",
+        /hydrated-final-v2/,
+        "Newer hydrated messages must be preserved",
+      );
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+
+    // 17b. Security invariant: hydrate returning locked_reason or resolving after screen-lock MUST NEVER unlock composer or leak draft
+    await withDom(async ({ win, container }) => {
+      const root = createRoot(container);
+      const lockedHydrateDeferred = createDeferred();
+      let seq = 0;
+
+      const coreApi = {
+        getConversation: async (id) => {
+          seq += 1;
+          if (seq === 1) {
+            return { conversation: { id, messages: [{ id: "m1", role: "user", content: "hi" }] } };
+          }
+          if (seq === 2) {
+            return { conversation: { id, locked_reason: "missing_key", messages: [] } };
+          }
+          return lockedHydrateDeferred.promise;
+        },
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: makeDraftDoc("secret-locked-draft") }),
+        getComposerDraft: async () => makeDraftDoc("secret-locked-draft"),
+      };
+
+      const unlockedSession = { ...baseSession("tok-1"), k_user_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
+      const lockedSession = { ...baseSession("tok-1"), k_user_base64: "" };
+      const props = createPanelProps({ panelId: "conv-reg1-lock", session: unlockedSession, runtimeUp: true, coreApi });
+
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, props));
+      });
+      await flush(8);
+      assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+
+      // Hydrate returns locked_reason -> composer MUST lock immediately
+      await act(async () => {
+        win.dispatchEvent(new win.CustomEvent("flopsInboxConversationHistoryChanged", { detail: { conversationId: "conv-reg1-lock" } }));
+      });
+      await flush(6);
+      assert.equal(seq, 2);
+      assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "false", "locked_reason from hydrate must keep composer read-only");
+
+      // Start hydrate #3, then lock screen (k_user_base64="") BEFORE hydrate #3 resolves with unlocked conv -> MUST be discarded!
+      await act(async () => {
+        win.dispatchEvent(new win.CustomEvent("flopsInboxConversationHistoryChanged", { detail: { conversationId: "conv-reg1-lock" } }));
+      });
+      await flush(4);
+      assert.equal(seq, 3);
+
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, { ...props, session: lockedSession }));
+      });
+      await flush(4);
+
+      await act(async () => {
+        lockedHydrateDeferred.resolve({
+          conversation: { id: "conv-reg1-lock", messages: [{ id: "m-leak", role: "assistant", content: "must-not-apply-while-locked" }] },
+        });
+      });
+      await flush(6);
+
+      assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "false", "Late hydrate resolving while screen-locked must NEVER unlock composer");
+      assert.doesNotMatch(
+        container.querySelector('[data-testid="captured-messages"]')?.textContent || "",
+        /must-not-apply-while-locked/,
+        "Late hydrate resolving while screen-locked must be discarded",
+      );
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    activeMessagesSpy = null;
+  }
+});

@@ -509,14 +509,23 @@ test("requestRuntimeWithAutoStart：ETIMEDOUT 即使 /health 正常也绝不重�
   }
 });
 
-test("requestRuntimeWithAutoStart：ECONNRESET 即使 /health 正常也绝不重放 POST 或 GET(mark_read=true)", async () => {
+test("requestRuntimeWithAutoStart：ECONNRESET 即使 /health 正常也绝不重放 POST 或 GET(mark_read=true)，且不白等桥接推送或长轮询", async () => {
   let getHits = 0;
   let postHits = 0;
+  let bridgeHits = 0;
+  let healthHits = 0;
   let launches = 0;
+  const openRes = [];
   const server = http.createServer((req, res) => {
     if (req.url === "/health") {
+      healthHits += 1;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/core/browser-bridge/update" || req.url === "/core/computer-use-bridge/update") {
+      bridgeHits += 1;
+      openRes.push(res); // 若误触桥接推送会挂满 2500ms
       return;
     }
     if (req.method === "GET") getHits += 1;
@@ -527,8 +536,10 @@ test("requestRuntimeWithAutoStart：ECONNRESET 即使 /health 正常也绝不重
   try {
     const runtime = loadRuntimeOnPort(server.address().port, {
       "./businessNetwork": { requireReady() {} },
+      "./browserView": { getBridgeInfo: () => ({ url: "http://127.0.0.1:9999", token: "tok" }) },
       child_process: { spawn: () => { launches += 1; throw new Error("unexpected launch"); } },
     });
+    const t0 = Date.now();
     await assert.rejects(
       () => runtime.requestRuntimeWithAutoStart("/core/chat/conversations/c1?messages_limit=60"),
       (err) => err && err.code === "ECONNRESET",
@@ -541,10 +552,17 @@ test("requestRuntimeWithAutoStart：ECONNRESET 即使 /health 正常也绝不重
         }),
       (err) => err && err.code === "ECONNRESET",
     );
+    const elapsed = Date.now() - t0;
     assert.strictEqual(getHits, 1, "ECONNRESET 绝不能重放 mark_read=true GET");
     assert.strictEqual(postHits, 1, "ECONNRESET 绝不能重放非幂等 POST");
+    assert.strictEqual(bridgeHits, 0, "ECONNRESET 不应阻塞触发冗余桥接推送");
+    assert.strictEqual(healthHits, 2, "每次 ECONNRESET 至多做 1 次轻量 /health 确认（不再额外跑 waitForRuntimeReady）");
+    assert.ok(elapsed < 500, `ECONNRESET 不应白等桥接或长轮询，实测 ${elapsed}ms`);
     assert.strictEqual(launches, 0);
   } finally {
+    for (const r of openRes) {
+      try { r.destroy(); } catch (_e) {}
+    }
     await new Promise(resolve => server.close(resolve));
   }
 });

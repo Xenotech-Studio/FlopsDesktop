@@ -646,10 +646,43 @@ async function restartCoreServiceFromUi() {
 
 // 并发请求共享一次恢复，避免重复拉起 Core 或重复推送 bridge 地址。
 let recoveryInFlight = null;
+// 非拒连错误（如 ECONNRESET）共享轻量健康探测：绝不阻塞调用方等待桥接同步或 Core 完整重启。
+let recoveryProbeInFlight = null;
 
 async function recoverRuntime() {
   const state = await ensureServiceProcess();
-  return state.ok && await waitForRuntimeReady(60, 200);
+  if (!state.ok) {
+    return false;
+  }
+  // ensureServiceProcess 在 already_running（刚通过 isRuntimeReachable）与 started_new
+  // （startPythonRuntimeInner 内部已完成 waitForRuntimeReady）均已确认就绪，避免再多等一轮 12s 轮询。
+  if (state.mode === "already_running" || state.mode === "started_new") {
+    return true;
+  }
+  return waitForRuntimeReady(60, 200);
+}
+
+async function probeAndTriggerNonRefusedRecovery() {
+  // Core 仍健康（/health 200）：快速结束，不做 2.5s+2.5s 桥接推送也不跑 waitForRuntimeReady。
+  if (await isRuntimeReachable()) {
+    return;
+  }
+  // 第二次细分探测：区分“状态未确认（如 /health 也 ECONNRESET）”与“确认已离线（ECONNREFUSED 且无活锁）”。
+  const probe = await probeRuntimeHealth();
+  if (probe.health || !isRuntimeOffline(probe)) {
+    return;
+  }
+  if (coreStoppedByUser) {
+    return;
+  }
+  // Core 确实在请求中途崩溃离线：在后台单飞拉起新 Core，不阻塞已确定不重放的本次调用方等待整个启动流程。
+  if (!recoveryInFlight) {
+    recoveryInFlight = recoverRuntime()
+      .catch(() => false)
+      .finally(() => {
+        recoveryInFlight = null;
+      });
+  }
 }
 
 function isLocalCoreConnectionRefusedError(error) {
@@ -682,15 +715,25 @@ async function requestRuntimeWithAutoStart(pathname, init) {
     if (coreStoppedByUser) {
       throw _error;
     }
+    // 仅当首包被本机内核 TCP 拒连（ECONNREFUSED / WSAECONNREFUSED，请求字节从未送达 Core）
+    // 才等待完整恢复并安全重放一次；对 ECONNRESET / socket hang up 等已建连后断流，
+    // 绝不盲目重放非幂等请求，也只做轻量单飞健康探测（必要时后台拉起），不让调用方白等桥接推送或长轮询。
+    if (!isLocalCoreConnectionRefusedError(_error)) {
+      if (!recoveryInFlight) {
+        if (!recoveryProbeInFlight) {
+          recoveryProbeInFlight = probeAndTriggerNonRefusedRecovery().finally(() => {
+            recoveryProbeInFlight = null;
+          });
+        }
+        await recoveryProbeInFlight;
+      }
+      init?.signal?.throwIfAborted();
+      throw _error;
+    }
     if (!recoveryInFlight) {
       recoveryInFlight = recoverRuntime().finally(() => { recoveryInFlight = null; });
     }
     if (!await recoveryInFlight) {
-      throw _error;
-    }
-    // 仅当首包被本机内核 TCP 拒连（ECONNREFUSED / WSAECONNREFUSED，请求字节从未送达 Core）
-    // 才可安全重放；对 ECONNRESET / socket hang up 等已建连后断流，绝不盲目重放非幂等请求。
-    if (!isLocalCoreConnectionRefusedError(_error)) {
       throw _error;
     }
     init?.signal?.throwIfAborted();
