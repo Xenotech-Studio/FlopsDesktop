@@ -1380,6 +1380,7 @@ function createAuxWorkspaceManager() {
           session.lastWindowTabHeight = layout.tabHeight;
           preview.show({
             dragId: session.dragId,
+            kind: session.kind,
             mode: PREVIEW_MODES.WINDOW,
             title: session.title,
             url: session.url,
@@ -1416,6 +1417,7 @@ function createAuxWorkspaceManager() {
         if (needsShow) {
           preview.show({
             dragId: session.dragId,
+            kind: session.kind,
             mode: PREVIEW_MODES.CHIP,
             title: session.title,
             url: session.url,
@@ -5427,8 +5429,17 @@ function createAuxWorkspaceManager() {
       const callerId = auxId || MAIN_HOST_ID;
       if (payload && Object.prototype.hasOwnProperty.call(payload, "tabStripRect")) {
         const norm = normalizeRect(payload.tabStripRect);
-        if (norm) tabStripClientRects.set(callerId, norm);
-        else tabStripClientRects.delete(callerId);
+        if (norm) {
+          tabStripClientRects.set(callerId, norm);
+          // On Windows, cold-starting the first transparent preview BrowserWindow on demand
+          // can take 150-400ms+ (missing quick first drags). Pre-warm lazily once an active
+          // tab strip mounts; security/logout/lock paths still destroy() and recreate cleanly.
+          if ((deps?.platform || process.platform) === "win32" && !systemLocked && !systemSuspended) {
+            try { ensureDragPreview()?.warm?.(); } catch (_e) {}
+          }
+        } else {
+          tabStripClientRects.delete(callerId);
+        }
       }
       if (isMain && payload && Object.prototype.hasOwnProperty.call(payload, "docVisible")) {
         mainDocVisible = payload.docVisible !== false;

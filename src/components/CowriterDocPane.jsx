@@ -57,6 +57,12 @@ import {
   makeDocSessionKey,
   retainDocSession,
 } from '../flowdoc/cowriterDocSession.js';
+import {
+  createCobrowserPointerTabDragController,
+  getUntransformedTabRect,
+  serializeClientRect,
+} from '../lib/cobrowserPointerTabDrag.mjs';
+import { createTabDragClickSuppressor } from './CobrowserChromeShared.jsx';
 
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于 tab 右键菜单外链 */
 const FLOWDOC_WEB_ORIGIN = 'https://doc.xenotech.studio';
@@ -228,9 +234,14 @@ function CowriterDocTabSegment({
   isPreview = false,
   onPromote = null,
   isDragSource = false,
+  onPointerDown = null,
   onDragStart = null,
   onDragEnd = null,
 }) {
+  const dragSuppressorRef = useRef(null);
+  if (!dragSuppressorRef.current) {
+    dragSuppressorRef.current = createTabDragClickSuppressor();
+  }
   const resolvedName = useFlowDocItemTitle(docId, conversationId);
   const label = useMemo(() => {
     const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
@@ -257,16 +268,21 @@ function CowriterDocTabSegment({
     [onContextMenu, docId, label, refTitle],
   );
 
-  const draggable = typeof onDragStart === 'function';
+  const draggable = typeof onDragStart === 'function' && typeof onPointerDown !== 'function';
 
   return (
     <div
       className={`cowriter-doc-tab-segment${isActive ? ' cowriter-doc-tab-segment--active' : ''}${
         isPreview ? ' cowriter-doc-tab-segment--preview' : ''
-      }${isDragSource ? ' cowriter-doc-tab-segment--drag-source' : ''}`}
+      }${isDragSource ? ' cowriter-doc-tab-segment--drag-source browser-tab--dragging' : ''}`}
       role="none"
       data-cowriter-doc-tab={docId}
       draggable={draggable}
+      onPointerDown={
+        typeof onPointerDown === 'function'
+          ? (e) => onPointerDown(e, dragSuppressorRef.current, docId, { title: refTitle, canRef })
+          : undefined
+      }
       onDragStart={
         draggable
           ? (e) => {
@@ -285,7 +301,10 @@ function CowriterDocTabSegment({
         role="tab"
         aria-selected={isActive}
         id={`cowriter-tab-${docId}`}
-        onClick={() => onSelect(docId)}
+        onClick={() => {
+          if (isDragSource || dragSuppressorRef.current?.isSuppressed?.()) return;
+          onSelect(docId);
+        }}
         onDoubleClick={isPreview && typeof onPromote === 'function' ? () => onPromote(docId) : undefined}
         title={label}
       >
@@ -1679,6 +1698,8 @@ export default function CowriterDocPane({
   onAuxDetachDoc = null,
   onAuxDragStartDoc = null,
   onAuxDragEndDoc = null,
+  onAuxBuildDragPayloadDoc = null,
+  onAuxNotice = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const hasDocTabs = ids.length > 1 || (ids.length === 1 && Boolean(onMinimizePane));
@@ -2492,8 +2513,109 @@ export default function CowriterDocPane({
     },
     [stopTabAutoScroll],
   );
+  const auxWorkspaceApi = coreApi?.auxWorkspace || null;
+  const auxWorkspaceApiRef = useRef(auxWorkspaceApi);
+  auxWorkspaceApiRef.current = auxWorkspaceApi;
+  const onAuxNoticeRef = useRef(onAuxNotice);
+  onAuxNoticeRef.current = onAuxNotice;
+  const pointerTabDragRef = useRef(null);
+  if (!pointerTabDragRef.current) {
+    pointerTabDragRef.current = createCobrowserPointerTabDragController({
+      getAuxApi: () => auxWorkspaceApiRef.current,
+      onBlocked: (msg) => onAuxNoticeRef.current?.(msg),
+    });
+  }
+  const usePointerAuxDrag = Boolean(
+    !hideFloatingBar &&
+      conversationId &&
+      auxWorkspaceApi &&
+      typeof auxWorkspaceApi.ptrDragStart === 'function' &&
+      typeof onAuxBuildDragPayloadDoc === 'function',
+  );
+  useEffect(() => {
+    if (!auxWorkspaceApi || typeof auxWorkspaceApi.onPtrDragCancelled !== 'function') return undefined;
+    return auxWorkspaceApi.onPtrDragCancelled((payload) => {
+      pointerTabDragRef.current?.cancelFromMain?.(payload?.dragId || '', payload?.reason || 'main-cancelled');
+    });
+  }, [auxWorkspaceApi]);
+
+  const computeDocTabReorderSlot = useCallback((docId, clientX) => {
+    if (!reorderEnabled) return null;
+    const track = tabsTrackRef.current;
+    if (!track || !docId || !Number.isFinite(Number(clientX))) return null;
+    const tabs = Array.from(track.querySelectorAll('[data-cowriter-doc-tab]'));
+    if (tabs.length <= 1) return null;
+    const fromIndex = idsRef.current.indexOf(docId);
+    if (fromIndex < 0) return null;
+    return computeTabReorderSlot({
+      rects: tabs.map((el) => getUntransformedTabRect(el)),
+      fromIndex,
+      clientX: Number(clientX),
+      trackLeft: track.getBoundingClientRect().left,
+      indicatorWidth: 2,
+    });
+  }, [reorderEnabled]);
+
+  const handlePointerDocTabDown = useCallback(
+    (e, clickSuppressor, docId, meta = null) => {
+      const id = String(docId || '').trim();
+      if (!id || !pointerTabDragRef.current) return;
+      const canRef = meta ? Boolean(meta.canRef) : !isCowriterCreateDraftDocId(id);
+      const refTitle = String(meta?.title || '').trim() || id;
+      const docType = docMetaById[id]?.type || '';
+      const docKind = docType === 'document' ? 'rich' : docType;
+      pointerTabDragRef.current.begin(e, {
+        getSourceTabStripRect: () =>
+          serializeClientRect(paneRef.current?.querySelector?.('.cowriter-doc-floating-bar') || tabsTrackRef.current),
+        getSourceContainerRect: () => serializeClientRect(paneRef.current),
+        getPreviewSize: () => {
+          const r = serializeClientRect(paneRef.current);
+          return r ? { width: r.width, height: r.height } : { width: 920, height: 660 };
+        },
+        buildStartPayload: () => {
+          const built = onAuxBuildDragPayloadDoc?.(id, {
+            title: refTitle,
+            docKind,
+            isDraft: isCowriterCreateDraftDocId(id),
+          });
+          return {
+            kind: 'cowriter',
+            itemId: id,
+            ownerConversationId: conversationId,
+            title: refTitle,
+            url: '',
+            meta: { docKind },
+            ...(built && typeof built === 'object' ? built : {}),
+            refDescriptor:
+              canRef && typeof onPickDocAsChatRef === 'function'
+                ? { kind: 'flowdoc_full', docId: id, title: refTitle, ...(docType ? { docType } : {}) }
+                : null,
+          };
+        },
+        computeReorderSlot: (clientX) => computeDocTabReorderSlot(id, clientX),
+        onDragActiveChange: (isActiveDrag) => {
+          dragTabDocIdRef.current = isActiveDrag ? id : null;
+          setDragTabDocId(isActiveDrag ? id : null);
+        },
+        onReorderSlotChange: (slot) => {
+          setDropIndicatorLeft(slot ? slot.left : null);
+        },
+        onReorderCommit: (slot) => {
+          if (!slot || typeof slot.index !== 'number') return;
+          const fromIdx = idsRef.current.indexOf(id);
+          if (fromIdx < 0 || slot.index === fromIdx || slot.index === fromIdx + 1) return;
+          onReorderDocsRef.current?.(fromIdx, slot.index);
+        },
+        onSuppressClickStart: () => clickSuppressor?.markDragStart?.(),
+        onSuppressClickEnd: () => clickSuppressor?.markDragEnd?.(),
+      });
+    },
+    [conversationId, docMetaById, onAuxBuildDragPayloadDoc, onPickDocAsChatRef, computeDocTabReorderSlot],
+  );
+
   useEffect(() => () => {
     stopTabAutoScroll();
+    pointerTabDragRef.current?.cancel?.('unmount');
     if (tabDragSessionIdRef.current != null) {
       tabDragSession.endSession(tabDragSessionIdRef.current);
       tabDragSessionIdRef.current = null;
@@ -2647,8 +2769,9 @@ export default function CowriterDocPane({
               isPreview={docId === previewDocId}
               onPromote={onPromoteDoc}
               isDragSource={docId === dragTabDocId}
-              onDragStart={tabDragEnabled ? handleTabDragStart : null}
-              onDragEnd={tabDragEnabled ? clearTabDrag : null}
+              onPointerDown={usePointerAuxDrag ? handlePointerDocTabDown : null}
+              onDragStart={!usePointerAuxDrag && tabDragEnabled ? handleTabDragStart : null}
+              onDragEnd={!usePointerAuxDrag && tabDragEnabled ? clearTabDrag : null}
             />
           ))
         : null}

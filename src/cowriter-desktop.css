@@ -1705,6 +1705,19 @@ html[data-theme="dark"] .cowriter-doc-tab-segment--active .cowriter-doc-tab-segm
   opacity: 0.4;
 }
 
+.cowriter-doc-tab-segment.browser-tab--dragging[data-tab-drag-mode="in-strip"] {
+  opacity: 1;
+  position: relative;
+  z-index: 6;
+  transition: none;
+  cursor: grabbing;
+  will-change: transform;
+}
+
+.cowriter-doc-tab-segment.browser-tab--dragging[data-tab-drag-mode="detached"] {
+  opacity: 0.35;
+}
+
 .cowriter-doc-tab-drop-indicator {
   position: absolute;
   top: 2px;

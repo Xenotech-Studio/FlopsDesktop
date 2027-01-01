@@ -6,6 +6,7 @@ import {
   createCobrowserPointerTabDragController,
   serializeClientRect,
 } from "../lib/cobrowserPointerTabDrag.mjs";
+import { createTabDragClickSuppressor } from "./CobrowserChromeShared.jsx";
 import { extractFlowtaskHandoff } from "../lib/auxWorkspaceHandoff.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -61,6 +62,10 @@ function useUserProjects() {
 /** 与 CowriterDocTabSegment 同款：灰色轨道 + 选中项白色浮片；多项目时可关单页；右键菜单同款交互。 */
 function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowClose, onContextMenu, onPointerDown = null, dragging = false }) {
   const label = name || pid || "—";
+  const dragSuppressorRef = useRef(null);
+  if (!dragSuppressorRef.current) {
+    dragSuppressorRef.current = createTabDragClickSuppressor();
+  }
 
   const handleContextMenu = useCallback(
     (e) => {
@@ -79,7 +84,7 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
       role="none"
       data-coplanner-tab={pid}
       onContextMenu={handleContextMenu}
-      onPointerDown={onPointerDown || undefined}
+      onPointerDown={onPointerDown ? (e) => onPointerDown(e, dragSuppressorRef.current) : undefined}
     >
       <button
         type="button"
@@ -87,7 +92,10 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
         role="tab"
         aria-selected={isActive}
         id={`coplanner-tab-${pid}`}
-        onClick={() => onSelect(pid)}
+        onClick={() => {
+          if (dragging || dragSuppressorRef.current?.isSuppressed?.()) return;
+          onSelect(pid);
+        }}
         title={label}
       >
         <span className="cowriter-doc-tab-segment-label">{label}</span>
@@ -171,6 +179,12 @@ export default function CoplannerPane({
     });
   }
   useEffect(() => () => pointerDragRef.current?.cancel?.("unmount"), []);
+  useEffect(() => {
+    if (!auxWorkspace || typeof auxWorkspace.onPtrDragCancelled !== "function") return undefined;
+    return auxWorkspace.onPtrDragCancelled((payload) => {
+      pointerDragRef.current?.cancelFromMain?.(payload?.dragId || "", payload?.reason || "main-cancelled");
+    });
+  }, [auxWorkspace]);
   const usePointerAuxDrag = Boolean(
     conversationId && auxWorkspace && typeof auxWorkspace.ptrDragStart === "function",
   );
@@ -344,7 +358,7 @@ export default function CoplannerPane({
                       onContextMenu={handleTabContextMenu}
                       onPointerDown={
                         usePointerAuxDrag
-                          ? (e) => {
+                          ? (e, clickSuppressor) => {
                               pointerDragRef.current?.begin(e, {
                                 getSourceTabStripRect: () => serializeClientRect(tabBarRef.current),
                                 getSourceContainerRect: () => serializeClientRect(paneRef.current),
@@ -379,6 +393,8 @@ export default function CoplannerPane({
                                 onDragActiveChange: (isActiveDrag) => {
                                   setDraggingPid(isActiveDrag ? pid : "");
                                 },
+                                onSuppressClickStart: () => clickSuppressor?.markDragStart?.(),
+                                onSuppressClickEnd: () => clickSuppressor?.markDragEnd?.(),
                               });
                             }
                           : null

@@ -29,13 +29,25 @@ const LOCAL_STRIP_REATTACH_PAD_Y = 5;
 const LOCAL_STRIP_STAY_PAD_X = 12;
 const LOCAL_STRIP_STAY_PAD_Y = 10;
 
-function isInteractiveDescendant(event) {
+function isInteractiveDescendant(event, dragTarget = null) {
   if (!event) return false;
   const raw = event.target;
   const el = raw && raw.nodeType === 3 ? raw.parentElement : raw;
   if (!el || typeof el.closest !== "function") return false;
   const hit = el.closest(INTERACTIVE_DESCENDANT_SELECTOR);
-  return Boolean(hit && hit !== event.currentTarget);
+  const boundary = dragTarget || event.currentTarget || null;
+  if (!hit || hit === boundary) return false;
+  // Allow dragging from a tab segment's primary <button role="tab"> body (FlowDoc / FlowTask /
+  // CoCoder tab segments) while still excluding dismiss/close buttons and other interactive controls.
+  if (
+    hit.tagName === "BUTTON" &&
+    (hit.getAttribute?.("role") === "tab" ||
+      hit.classList?.contains("cowriter-doc-tab-segment-main") ||
+      hit.hasAttribute?.("data-tab-drag-handle"))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function serializeClientRect(el) {
@@ -254,7 +266,8 @@ export function createCobrowserPointerTabDragController({
     if (event.defaultPrevented) return false;
     if (typeof event.button === "number" && event.button !== 0) return false;
     if (event.metaKey || event.ctrlKey || event.altKey) return false;
-    if (isInteractiveDescendant(event)) return false;
+    const targetEl = options.captureEl || event.currentTarget || null;
+    if (isInteractiveDescendant(event, targetEl)) return false;
 
     const aux = typeof getAuxApi === "function" ? getAuxApi() : null;
     if (!aux || typeof aux.ptrDragStart !== "function") return false;
@@ -262,7 +275,6 @@ export function createCobrowserPointerTabDragController({
     if (active) cancelActive("superseded");
 
     const token = ++seq;
-    const targetEl = event.currentTarget || null;
     let rawTabRect = null;
     try {
       const r = targetEl?.getBoundingClientRect?.();

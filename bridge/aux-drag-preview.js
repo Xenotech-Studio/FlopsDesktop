@@ -7,6 +7,7 @@
   const dotsEl = document.getElementById("pv-dots");
   const titleEl = document.getElementById("pv-title");
   const chipTitleEl = document.getElementById("pv-chip-title");
+  const addrRowEl = document.querySelector(".pv-addr-row");
   const addrEl = document.getElementById("pv-addr");
   const snapshotEl = document.getElementById("pv-snapshot");
   const skeletonEl = document.getElementById("pv-skeleton");
@@ -125,6 +126,7 @@
     clearAllMedia();
     clearAllText();
     clearTabGeometryVars();
+    if (addrRowEl) addrRowEl.classList.remove("is-hidden");
     document.documentElement.dataset.mode = "window";
     document.documentElement.dataset.cleared = "true";
   }
@@ -216,11 +218,14 @@
     }
 
     if (!payload.snapshotOnly && !payload.faviconOnly) {
+      const kind = String(payload.kind || "cobrowser").trim().toLowerCase();
       const title = String(payload.title || payload.url || "浏览器标签页");
       const url = String(payload.url || "");
+      const hideAddrRow = kind !== "cobrowser" && !url;
+      if (addrRowEl) addrRowEl.classList.toggle("is-hidden", hideAddrRow);
       if (titleEl) titleEl.textContent = title;
       if (chipTitleEl) chipTitleEl.textContent = title;
-      if (addrEl) addrEl.textContent = url || title;
+      if (addrEl) addrEl.textContent = hideAddrRow ? "" : (url || title);
       if (skelTitleEl) skelTitleEl.textContent = title;
       if (skelUrlEl) skelUrlEl.textContent = url;
       document.documentElement.dataset.cleared = "false";

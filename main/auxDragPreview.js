@@ -340,6 +340,7 @@ function createAuxDragPreviewController({
 
   function show({
     dragId,
+    kind = "cobrowser",
     mode = PREVIEW_MODES.WINDOW,
     title,
     url,
@@ -445,6 +446,7 @@ function createAuxDragPreviewController({
         : null;
     const msg = {
       dragId: nextDragId,
+      kind: String(kind || "cobrowser"),
       renderSeq,
       sessionSeq: currentSessionSeq,
       mode: nextMode,
