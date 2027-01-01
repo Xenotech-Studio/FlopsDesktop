@@ -166,6 +166,7 @@ import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 import { createRuntimeInfoStore } from "./lib/runtimeInfoStore.js";
 import GlobalErrorBanner from "./components/GlobalErrorBanner.jsx";
 import {
+  GLOBAL_ERROR_KINDS,
   RETRYABLE_GLOBAL_ERROR_SOURCES,
   clearGlobalErrorBySource,
   createGlobalErrorEntry,
@@ -173,6 +174,7 @@ import {
   dismissGlobalError,
   getAuxPersistenceWarningKey,
   isGlobalErrorRetryAvailable,
+  resolveGlobalErrorPresentation,
 } from "./lib/globalErrorBannerState.js";
 import { cobrowserProxyAuthPayload } from "./lib/cobrowserProxyAuthSync.mjs";
 import {
@@ -4461,6 +4463,22 @@ function App() {
     [loadModelConfig, retryRuntimeInfoFromBanner],
   );
   const globalErrorCanRetry = isGlobalErrorRetryAvailable(globalError, globalErrorRetryHandlers);
+  const onCoreStatusSettingsPage = Boolean(
+    session && activeTab === "settings" && activeSettingsSection === "executor" && !standaloneBrowserOpen,
+  );
+  const globalErrorPresentation = useMemo(
+    () =>
+      resolveGlobalErrorPresentation(globalError, {
+        runtimeBaseUrl: coreApi?.runtimeBaseUrl,
+        onCoreStatusPage: onCoreStatusSettingsPage,
+      }),
+    [globalError, coreApi?.runtimeBaseUrl, onCoreStatusSettingsPage],
+  );
+  const globalErrorCanNavigateCoreStatus = Boolean(
+    session &&
+      globalErrorPresentation?.kind === GLOBAL_ERROR_KINDS.LOCAL_CORE_UNREACHABLE &&
+      globalErrorPresentation.canShowAction,
+  );
   const globalErrorRetrying =
     globalError?.retryActionId === RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG
       ? modelConfigRetrying
@@ -4768,7 +4786,12 @@ function App() {
 
           {session && globalError ? (
             <GlobalErrorBanner
-              message={globalError.message}
+              message={globalErrorPresentation?.displayMessage || globalError.message}
+              rawDetail={globalErrorPresentation?.rawDetail || ""}
+              detailsLabel={globalErrorPresentation?.detailsLabel || "技术详情"}
+              actionLabel={globalErrorCanNavigateCoreStatus ? globalErrorPresentation.actionLabel : ""}
+              actionTitle={globalErrorCanNavigateCoreStatus ? globalErrorPresentation.actionTitle : ""}
+              onAction={globalErrorCanNavigateCoreStatus ? handleGoToExecutorInSettings : null}
               canRetry={globalErrorCanRetry}
               retrying={globalErrorRetrying}
               retryLabel={globalError.retryLabel || "重试"}
@@ -4781,6 +4804,10 @@ function App() {
               dismissLabel="关闭错误提示"
               dataAttributes={{
                 "data-global-error-source": globalError.source,
+                ...(globalErrorPresentation?.kind &&
+                globalErrorPresentation.kind !== GLOBAL_ERROR_KINDS.DEFAULT
+                  ? { "data-global-error-kind": globalErrorPresentation.kind }
+                  : null),
               }}
             />
           ) : null}

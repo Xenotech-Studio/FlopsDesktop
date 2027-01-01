@@ -15,6 +15,167 @@ export const RETRYABLE_GLOBAL_ERROR_SOURCES = Object.freeze({
   RUNTIME_INFO: "runtime-info",
 });
 
+export const GLOBAL_ERROR_KINDS = Object.freeze({
+  DEFAULT: "default",
+  LOCAL_CORE_UNREACHABLE: "local-core-unreachable",
+});
+
+export const DEFAULT_LOCAL_CORE_URL = "http://127.0.0.1:18300";
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Parse a configured local Core base URL into a validated loopback host + port.
+ *
+ * Fail-closed:
+ * - Omitted / blank input defaults to `http://127.0.0.1:18300`.
+ * - Explicitly provided non-loopback or invalid URLs return `null` so remote
+ *   endpoints can never be misclassified as the local Core process.
+ */
+export function parseLocalCoreEndpoint(runtimeBaseUrl) {
+  const raw = runtimeBaseUrl == null ? "" : String(runtimeBaseUrl).trim();
+  const candidate = raw || DEFAULT_LOCAL_CORE_URL;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  const host = String(parsed.hostname || "").toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    return null;
+  }
+  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  const portNum = Number.parseInt(port, 10);
+  if (!/^\d{1,5}$/.test(port) || portNum < 1 || portNum > 65535) {
+    return null;
+  }
+  return { host, port: String(portNum) };
+}
+
+/**
+ * Accurately identify local Flops Core loopback connection refusal errors
+ * (e.g. `Error invoking remote method 'core:chat:getConversation': Error: connect ECONNREFUSED 127.0.0.1:18300`).
+ *
+ * Fail-closed against other network errors:
+ * - Requires an explicit connection-refused errno (`ECONNREFUSED` / `WSAECONNREFUSED`)
+ *   targeting a loopback host on the exact configured local Core port.
+ * - If wrapped in Electron's IPC error header, requires a `core:*` channel and
+ *   no intermediate upstream text before `connect ECONNREFUSED`.
+ * - Never matches timeouts, DNS failures, TLS errors, HTTP 4xx/5xx, upstream/proxy
+ *   refusals on other ports (e.g. `127.0.0.1:7890`), or remote hosts.
+ */
+export function classifyLocalCoreConnectionError(rawMessage, options = {}) {
+  const text = typeof rawMessage === "string" ? rawMessage.trim() : String(rawMessage ?? "").trim();
+  if (!text) return null;
+
+  const endpointSpec = parseLocalCoreEndpoint(options?.runtimeBaseUrl);
+  if (!endpointSpec) return null;
+
+  const portPattern = escapeRegExp(endpointSpec.port);
+  const coreConnectPattern =
+    `connect\\s+(WSAECONNREFUSED|ECONNREFUSED)\\s+(127\\.0\\.0\\.1|localhost|\\[::1\\]|::1):(${portPattern})(?=$|[\\s),.;\\]])`;
+
+  const ipcHeaderMatch = text.match(/Error\s+invoking\s+remote\s+method\s+['"]([^'"]+)['"]\s*:/i);
+  if (ipcHeaderMatch) {
+    const ipcMethod = ipcHeaderMatch[1];
+    if (!ipcMethod.startsWith("core:")) {
+      return null;
+    }
+    const ipcFullRe = new RegExp(
+      `Error\\s+invoking\\s+remote\\s+method\\s+['"](core:[^'"]+)['"]\\s*:\\s*(?:(?:Aggregate)?Error(?:\\s*\\[[^\\]]*\\])?\\s*:\\s*)?${coreConnectPattern}`,
+      "i",
+    );
+    const match = text.match(ipcFullRe);
+    if (!match) return null;
+    const [, matchedMethod, errno, host, port] = match;
+    return {
+      kind: GLOBAL_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
+      ipcMethod: matchedMethod,
+      errno: errno.toUpperCase(),
+      host,
+      port,
+      endpoint: `${host}:${port}`,
+    };
+  }
+
+  const bareRe = new RegExp(
+    `^(?:(?:Aggregate)?Error(?:\\s*\\[[^\\]]*\\])?\\s*:\\s*)?${coreConnectPattern}`,
+    "i",
+  );
+  const bareMatch = text.match(bareRe);
+  if (!bareMatch) return null;
+  const [, errno, host, port] = bareMatch;
+  return {
+    kind: GLOBAL_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
+    ipcMethod: "",
+    errno: errno.toUpperCase(),
+    host,
+    port,
+    endpoint: `${host}:${port}`,
+  };
+}
+
+/**
+ * Resolve user-facing presentation for a global error banner entry while
+ * preserving the verbatim raw error message for diagnostics and keeping
+ * unknown/other errors on their original semantics.
+ */
+export function resolveGlobalErrorPresentation(entry, options = {}) {
+  const rawMessage =
+    entry && typeof entry === "object"
+      ? typeof entry.message === "string"
+        ? entry.message.trim()
+        : String(entry.message ?? "").trim()
+      : typeof entry === "string"
+        ? entry.trim()
+        : "";
+  if (!rawMessage) return null;
+
+  const match = classifyLocalCoreConnectionError(rawMessage, {
+    runtimeBaseUrl: options?.runtimeBaseUrl,
+  });
+  if (!match) {
+    return {
+      kind: GLOBAL_ERROR_KINDS.DEFAULT,
+      displayMessage: rawMessage,
+      rawDetail: "",
+      detailsLabel: "",
+      actionLabel: "",
+      actionTitle: "",
+      canShowAction: false,
+      endpoint: "",
+      ipcMethod: "",
+      errno: "",
+    };
+  }
+
+  const onCoreStatusPage = Boolean(options?.onCoreStatusPage);
+  const displayMessage = onCoreStatusPage
+    ? `无法连接本机 Flops Core 内核（${match.endpoint}），内核可能尚未启动或已异常退出。请在下方查看当前状态，并手动启动或重启 Core。`
+    : `无法连接本机 Flops Core 内核（${match.endpoint}），内核可能尚未启动或已异常退出。可前往「设置 → Executor」查看状态，并手动启动或重启 Core。`;
+
+  return {
+    kind: GLOBAL_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
+    displayMessage,
+    rawDetail: rawMessage,
+    detailsLabel: "技术详情",
+    actionLabel: onCoreStatusPage ? "" : "查看内核状态",
+    actionTitle: onCoreStatusPage ? "" : "前往「设置 → Executor」查看内核状态并手动启动或重启 Core",
+    canShowAction: !onCoreStatusPage,
+    endpoint: match.endpoint,
+    ipcMethod: match.ipcMethod,
+    errno: match.errno,
+  };
+}
+
 const RETRYABLE_SOURCE_SET = new Set(Object.values(RETRYABLE_GLOBAL_ERROR_SOURCES));
 
 export function isAllowlistedRetrySource(source) {

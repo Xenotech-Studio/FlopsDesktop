@@ -11,6 +11,11 @@ import React from "react";
  */
 export default function GlobalErrorBanner({
   message,
+  rawDetail = "",
+  detailsLabel = "技术详情",
+  actionLabel = "",
+  actionTitle = "",
+  onAction = null,
   canRetry = false,
   retrying = false,
   retryLabel = "重试",
@@ -24,6 +29,12 @@ export default function GlobalErrorBanner({
   const text = typeof message === "string" ? message.trim() : String(message ?? "").trim();
   if (!text) return null;
 
+  const detailText =
+    typeof rawDetail === "string" ? rawDetail.trim() : String(rawDetail ?? "").trim();
+  const showRawDetail = Boolean(detailText && detailText !== text);
+  const actionText =
+    typeof actionLabel === "string" ? actionLabel.trim() : String(actionLabel ?? "").trim();
+  const showAction = Boolean(actionText && typeof onAction === "function");
   const showRetry = Boolean(canRetry && typeof onRetry === "function");
   const showDismiss = typeof onDismiss === "function";
   const mergedClassName = ["error-message", "app-global-error-banner", className]
@@ -37,11 +48,31 @@ export default function GlobalErrorBanner({
       aria-atomic="true"
       {...(dataAttributes && typeof dataAttributes === "object" ? dataAttributes : null)}
     >
-      <div className="app-global-error-banner__body" title={text}>
-        <span className="app-global-error-banner__text">{text}</span>
+      <div className="app-global-error-banner__body" title={showRawDetail ? undefined : text}>
+        <span className="app-global-error-banner__text" title={text}>{text}</span>
+        {showRawDetail ? (
+          <details className="app-global-error-banner__details">
+            <summary className="app-global-error-banner__details-summary">
+              {detailsLabel || "技术详情"}
+            </summary>
+            <code className="app-global-error-banner__raw" title={detailText}>
+              {detailText}
+            </code>
+          </details>
+        ) : null}
       </div>
-      {showRetry || showDismiss ? (
+      {showAction || showRetry || showDismiss ? (
         <div className="app-global-error-banner__actions">
+          {showAction ? (
+            <button
+              type="button"
+              className="app-global-error-banner__btn app-global-error-banner__btn--action"
+              title={actionTitle || actionText}
+              onClick={() => onAction()}
+            >
+              <span>{actionText}</span>
+            </button>
+          ) : null}
           {showRetry ? (
             <button
               type="button"

@@ -11642,14 +11642,60 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
   word-break: break-word;
 }
 
+.app-global-error-banner__body:has(.app-global-error-banner__details[open]) {
+  max-height: 160px;
+}
+
 .app-global-error-banner__text {
   display: block;
+}
+
+.app-global-error-banner__details {
+  margin-top: 4px;
+}
+
+.app-global-error-banner__details-summary {
+  display: inline-block;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.35;
+  opacity: 0.85;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+.app-global-error-banner__details-summary:hover {
+  opacity: 1;
+}
+
+.app-global-error-banner__details-summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.app-global-error-banner__raw {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(159, 18, 57, 0.06);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.4;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-app-region: no-drag;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .app-global-error-banner__actions {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
   flex: 0 0 auto;
   margin-inline-start: auto;
@@ -11662,6 +11708,7 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
   justify-content: center;
   gap: 5px;
   min-height: 28px;
+  max-width: 100%;
   border-radius: 7px;
   border: 1px solid rgba(159, 18, 57, 0.24);
   background: rgba(255, 255, 255, 0.68);
@@ -11674,6 +11721,14 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
   -webkit-user-select: none;
   -webkit-app-region: no-drag;
   transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.app-global-error-banner__btn--action {
+  padding: 0 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-color: rgba(159, 18, 57, 0.34);
+  background: rgba(255, 255, 255, 0.88);
 }
 
 .app-global-error-banner__btn--retry {
