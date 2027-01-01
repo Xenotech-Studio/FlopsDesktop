@@ -961,10 +961,16 @@ test("5. Real app.css disabled selector does NOT false-match normal editable Sla
 test("6. Transient upstream blip auto-recovers silently with zero banners, and normal happy path adds zero retry latency", { timeout: 10000 }, async () => {
   const { ChatConversationPanel } = loadRealPanelWithRealComposer();
 
-  // 6a. Normal happy path: 1 attempt, fast settle (no backoff overhead)
+  // 6a. Normal happy path: 1 attempt, zero retry backoff timers scheduled
   await withDom(async ({ container }) => {
     const root = createRoot(container);
     let calls = 0;
+    const backoffDelaysScheduled = [];
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay === 250 || delay === 650) backoffDelaysScheduled.push(delay);
+      return origSetTimeout(fn, delay, ...args);
+    };
     const coreApi = {
       getConversationMeta: async (id) => ({ conversation: { id, messages: [] } }),
       getConversation: async (id) => {
@@ -975,17 +981,19 @@ test("6. Transient upstream blip auto-recovers silently with zero banners, and n
       getComposerDraft: async () => null,
     };
 
-    const t0 = Date.now();
-    await act(async () => {
-      root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-fast", runtimeUp: true, coreApi })));
-    });
-    await flush(4);
-    const elapsedMs = Date.now() - t0;
+    try {
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-fast", runtimeUp: true, coreApi })));
+      });
+      await flush(4);
 
-    assert.equal(calls, 1, "Happy path must make exactly 1 GET");
-    assert.ok(elapsedMs < 250, `Normal first paint must not incur retry backoff delay (elapsed=${elapsedMs}ms)`);
-    assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
-    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+      assert.equal(calls, 1, "Happy path must make exactly 1 GET");
+      assert.deepEqual(backoffDelaysScheduled, [], "Normal first paint must schedule ZERO retry backoff timers");
+      assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
+      assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
 
     await act(async () => {
       root.unmount();
@@ -1138,13 +1146,13 @@ test("8. Core runtimeUp null -> true (unknown -> online) recovers automatically,
     await act(async () => {
       root.render(React.createElement(ChatConversationPanel, props));
     });
-    // Wait for bounded retries to exhaust while runtimeUp stays null
+    // Wait for bounded retry while runtimeUp stays null (at most 1 retry = 2 attempts while unknown)
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 1100));
+      await new Promise((r) => setTimeout(r, 450));
     });
     await flush(6);
 
-    assert.equal(calls, 3);
+    assert.equal(calls, 2, "runtimeUp=null initial boot must cap at 1 retry (2 attempts) so null->true recovery cannot stack 3+3");
     const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
     assert.ok(banner, "Banner must appear after bounded retries while runtimeUp=null");
     assert.equal(banner.getAttribute("data-runtime-up"), "unknown");
@@ -1159,7 +1167,7 @@ test("8. Core runtimeUp null -> true (unknown -> online) recovers automatically,
     });
     await flush(10);
 
-    assert.equal(calls, 4, "runtimeUp null -> true must automatically trigger one read-only recovery retry");
+    assert.equal(calls, 3, "runtimeUp null -> true must automatically trigger one read-only recovery retry");
     assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
     const ed = container.querySelector('[data-slate-editor="true"]');
     assert.equal(ed?.getAttribute("contenteditable"), "true");
@@ -1215,32 +1223,56 @@ test("8. Core runtimeUp null -> true (unknown -> online) recovers automatically,
   });
 });
 
-test("9. Rapid tab switching coalesces in-flight read without duplicate calls and cancels pending backoff timers cleanly", { timeout: 10000 }, async () => {
+test("9. Rapid tab switching never reuses stale boot promise with fresh tickets (no live-run corruption) and cancels backoff timers cleanly", { timeout: 10000 }, async () => {
   const { ChatConversationPanel } = loadRealPanelWithRealComposer();
 
-  // 9a. Rapid B -> C -> B while B's getConversation is in-flight coalesces into 1 request
+  // 9a. Rapid B -> C -> B while T0 boot is in-flight MUST issue a fresh GET with matching ticket,
+  // and late T0 stale snapshot (active_chat_v2_run_id: null) MUST NEVER be paired with T2's fresh ticket!
   await withDom(async ({ container }) => {
     const root = createRoot(container);
-    let calls = 0;
-    const inflight = createDeferred();
+    const deferreds = [];
+    const streamingSnapshots = [];
+    let ticketSeq = 0;
+
     const coreApi = {
       getConversationMeta: async () => new Promise(() => {}),
       getConversation: async () => {
-        calls += 1;
-        return inflight.promise;
+        const d = createDeferred();
+        deferreds.push(d);
+        return d.promise;
       },
       getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
       getComposerDraft: async () => null,
     };
 
-    const props = createPanelProps({ panelId: "conv-rapid", isActive: true, runtimeUp: true, coreApi });
+    const onStreamingChange = (cid, _active, ev) => {
+      if (ev?.type === "read") {
+        ticketSeq += 1;
+        return { ticketId: ticketSeq, cid };
+      }
+      if (ev?.type === "snapshot") {
+        streamingSnapshots.push({
+          ticketId: ev.ticket?.ticketId,
+          activeRunId: ev.conversation?.active_chat_v2_run_id ?? null,
+        });
+      }
+      return null;
+    };
+
+    const props = createPanelProps({
+      panelId: "conv-rapid",
+      isActive: true,
+      runtimeUp: true,
+      coreApi,
+      onStreamingChange,
+    });
     await act(async () => {
       root.render(React.createElement(ChatConversationPanel, props));
     });
     await flush(2);
-    assert.equal(calls, 1);
+    assert.equal(deferreds.length, 1);
 
-    // Switch away (isActive: false) then immediately back (isActive: true)
+    // Switch away (B -> C) while T0 request is in-flight, then switch back (C -> B) after a live run started
     await act(async () => {
       root.render(React.createElement(ChatConversationPanel, { ...props, isActive: false }));
     });
@@ -1249,13 +1281,29 @@ test("9. Rapid tab switching coalesces in-flight read without duplicate calls an
       root.render(React.createElement(ChatConversationPanel, { ...props, isActive: true }));
     });
     await flush(2);
-    assert.equal(calls, 1, "Rapid switch away & back while identical read-only boot is in-flight must coalesce instead of duplicating");
+    assert.equal(deferreds.length, 2, "Switching back must issue a fresh GET matched to its fresh ticket instead of reusing T0's stale promise");
 
+    // Stale T0 response (before run started: active_chat_v2_run_id=null) arrives FIRST -> MUST be discarded!
     await act(async () => {
-      inflight.resolve({ conversation: { id: "conv-rapid", messages: [] } });
+      deferreds[0].resolve({
+        conversation: { id: "conv-rapid", active_chat_v2_run_id: null, messages: [] },
+      });
+    });
+    await flush(4);
+    assert.equal(
+      streamingSnapshots.length,
+      0,
+      "Stale T0 snapshot MUST NEVER be applied with T2's ticket or overwrite a live run!",
+    );
+
+    // Fresh T2 response arrives with the live run -> applied with ticket #2
+    await act(async () => {
+      deferreds[1].resolve({
+        conversation: { id: "conv-rapid", active_chat_v2_run_id: "run-live-2", messages: [] },
+      });
     });
     await flush(8);
-    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+    assert.deepEqual(streamingSnapshots, [{ ticketId: 2, activeRunId: "run-live-2" }]);
 
     await act(async () => {
       root.unmount();
@@ -1472,4 +1520,420 @@ test("10. Real GlobalErrorBanner + ChatConversationPanel + bridge/runtimeClient 
   } finally {
     await new Promise((resolve) => mockCore.close(resolve));
   }
+});
+
+test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout_ms budget over real runtimeClient + isolated loopback server", { timeout: 15000 }, async () => {
+  const httpMod = require("node:http");
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+  const {
+    COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS,
+    COMPOSER_BOOT_TOTAL_BUDGET_MS,
+    getComposerBootTransientRetryPlan,
+  } = loadModule(path.join(ROOT, "src", "lib", "composerBootRecovery.js"));
+
+  // 11a. Budget math: hard total budget cap prevents multi-minute timeout stacking, and runtime-recovery never runs nested retries
+  assert.equal(
+    getComposerBootTransientRetryPlan({
+      attempt: 0,
+      bootReason: "runtime-recovery",
+      elapsedMs: 100,
+      error: new Error("[HTTP 503] Overloaded"),
+      runtimeUp: true,
+    }),
+    null,
+    "runtime-recovery edge must run strictly 1 attempt (no nested retry loop)",
+  );
+  const afterSlowFirst = getComposerBootTransientRetryPlan({
+    attempt: 0,
+    bootReason: "initial",
+    elapsedMs: COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS,
+    error: new Error("[HTTP 504] Remote server timed out"),
+    runtimeUp: true,
+  });
+  assert.ok(afterSlowFirst && afterSlowFirst.nextAttemptTimeoutMs <= COMPOSER_BOOT_TOTAL_BUDGET_MS - COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS);
+  assert.equal(
+    getComposerBootTransientRetryPlan({
+      attempt: 1,
+      bootReason: "initial",
+      elapsedMs: COMPOSER_BOOT_TOTAL_BUDGET_MS - 1000,
+      error: new Error("[HTTP 504] Remote server timed out"),
+      runtimeUp: true,
+    }),
+    null,
+    "Must stop retrying once remaining wall-clock budget is below minimum attempt window",
+  );
+
+  // 11b. Real bridge/runtimeClient + IPC status-preservation contract for bodyless-status 401/403/404/429/503
+  let responseSpec = { status: 401, error: "Could not validate credentials" };
+  let hits = 0;
+  let lastReqUrl = "";
+  const mockCore = httpMod.createServer((req, res) => {
+    hits += 1;
+    lastReqUrl = req.url || "";
+    if (responseSpec.recoverOnSecond && hits >= 2) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ conversation: { id: responseSpec.convId, messages: [] } }));
+      return;
+    }
+    res.writeHead(responseSpec.status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: responseSpec.error }));
+  });
+
+  await new Promise((resolve) => mockCore.listen(0, "127.0.0.1", resolve));
+  const { port } = mockCore.address();
+  const isolatedRuntimeUrl = `http://127.0.0.1:${port}`;
+  const prevUrl = process.env.FLOPS_RUNTIME_URL;
+  process.env.FLOPS_RUNTIME_URL = isolatedRuntimeUrl;
+  const rcPath = require.resolve(path.join(ROOT, "bridge", "runtimeClient.js"));
+  delete require.cache[rcPath];
+  const runtimeClient = require(rcPath);
+  if (prevUrl === undefined) delete process.env.FLOPS_RUNTIME_URL;
+  else process.env.FLOPS_RUNTIME_URL = prevUrl;
+
+  // Load REAL main/ipcHandlers.js handler with a minimal electron stub (no Electron process needed)
+  const Module = require("node:module");
+  const origLoad = Module._load;
+  const electronStub = {
+    screen: {},
+    dialog: {},
+    BrowserWindow: { getAllWindows: () => [] },
+    nativeTheme: { themeSource: "system", shouldUseDarkColors: false, on: () => {} },
+    session: { defaultSession: { webRequest: { onBeforeRequest: () => {} } }, fromPartition: () => ({ webRequest: { onBeforeRequest: () => {} } }) },
+    app: { isPackaged: false, getPath: () => ROOT, getVersion: () => "0.0.0-test", on: () => {} },
+  };
+  let registerIpcHandlers;
+  const ipcHandlersPath = require.resolve(path.join(ROOT, "main", "ipcHandlers.js"));
+  Module._load = function (request, parent, isMain) {
+    if (request === "electron") return electronStub;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    delete require.cache[ipcHandlersPath];
+    ({ registerIpcHandlers } = require(ipcHandlersPath));
+  } finally {
+    Module._load = origLoad;
+  }
+
+  const registeredHandlers = new Map();
+  const noopRuntime = new Proxy(
+    {
+      requestRuntimeWithAutoStart: (pathname, init) => runtimeClient.requestRuntime(pathname, init),
+      requestRuntimeStatusOnly: async () => ({ ok: true, runtime_up: true }),
+      startCoreServiceFromUi: async () => ({ ok: true }),
+      restartCoreServiceFromUi: async () => ({ ok: true }),
+      stopCoreServiceFromUi: async () => ({ ok: true }),
+      ensureServiceProcess: async () => ({ ok: true }),
+    },
+    { get: (target, prop) => (prop in target ? target[prop] : () => {}) },
+  );
+  registerIpcHandlers({
+    ipcMain: {
+      handle: (channel, fn) => registeredHandlers.set(channel, fn),
+      on: () => {},
+      removeHandler: () => {},
+    },
+    app: electronStub.app,
+    getMainWindow: () => null,
+    runtime: noopRuntime,
+    settings: new Proxy({}, { get: () => () => ({}) }),
+    launchAgent: new Proxy({}, { get: () => () => ({}) }),
+    getAppIconOptions: () => [],
+    applyAppIconToWindowAndTray: () => {},
+    setLastOpenConversations: () => {},
+    getDestroyWindowOnClose: () => true,
+    setDestroyWindowOnClose: () => {},
+    autoUpdater: { on: () => {} },
+    desktopUpdater: new Proxy({}, { get: () => () => ({}) }),
+    runQuitAndInstallUpdate: async () => ({ ok: false }),
+    relaunchApp: async () => {},
+    updateBaseUrl: () => {},
+    shell: { openExternal: async () => {}, showItemInFolder: () => {} },
+    reregisterGlobalQuickOpenShortcut: () => {},
+    macosComputerUsePermissions: new Proxy({}, { get: () => () => ({}) }),
+    computerUse: new Proxy({}, { get: () => () => ({}) }),
+  });
+
+  const realGetConversationHandler = registeredHandlers.get("core:chat:getConversation");
+  assert.equal(typeof realGetConversationHandler, "function", "Real core:chat:getConversation IPC handler must be registered");
+
+  const invokeRealGetConversationIpc = async (id, opts = {}) => {
+    try {
+      return await realGetConversationHandler({}, { conversationId: id, ...opts });
+    } catch (e) {
+      // Simulate Electron IPC error serialization: only Error.message crosses IPC!
+      throw new Error(`Error invoking remote method 'core:chat:getConversation': Error: ${e?.message || String(e)}`);
+    }
+  };
+
+  try {
+    // 401, 403, 404, 429 (whose JSON bodies omit status numbers!) MUST each execute strictly 1 attempt (0 blind retries)
+    for (const [status, bodyErr, expectedKind, expectedPattern] of [
+      [401, "Could not validate credentials", "permanent", /登录状态已失效|无权访问/],
+      [403, "Access denied", "permanent", /登录状态已失效|无权访问/],
+      [404, "No such resource", "permanent", /对话加载失败/],
+      [429, "Slow down", "rate-limited", /请求过于频繁/],
+    ]) {
+      hits = 0;
+      lastReqUrl = "";
+      responseSpec = { status, error: bodyErr };
+      await withDom(async ({ container }) => {
+        const root = createRoot(container);
+        const coreApi = {
+          runtimeBaseUrl: isolatedRuntimeUrl,
+          getConversation: (id, opts) => invokeRealGetConversationIpc(id, opts),
+          getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+          getComposerDraft: async () => null,
+        };
+        await act(async () => {
+          root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: `conv-${status}`, runtimeUp: true, coreApi })));
+        });
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 350));
+        });
+        await flush(4);
+        assert.equal(hits, 1, `HTTP ${status} (${bodyErr}) must NOT be blindly retried across IPC`);
+        assert.match(lastReqUrl, /timeout_ms=11000/, "Boot GET must forward bounded upstream timeout_ms");
+        const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+        assert.ok(banner);
+        assert.equal(banner.getAttribute("data-boot-error-kind"), expectedKind);
+        assert.match(banner.textContent, expectedPattern);
+        await act(async () => {
+          root.unmount();
+        });
+      });
+    }
+
+    // 503 with body "Overloaded" (no "503" in body) -> IPC preserves [HTTP 503] -> auto-retries and heals silently on attempt 2!
+    hits = 0;
+    responseSpec = { status: 503, error: "Overloaded", recoverOnSecond: true, convId: "conv-503-heal" };
+    await withDom(async ({ container }) => {
+      const root = createRoot(container);
+      const coreApi = {
+        runtimeBaseUrl: isolatedRuntimeUrl,
+        getConversation: (id, opts) => invokeRealGetConversationIpc(id, opts),
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+        getComposerDraft: async () => null,
+      };
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-503-heal", runtimeUp: true, coreApi })));
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 450));
+      });
+      await flush(6);
+      assert.equal(hits, 2, "Preserved [HTTP 503] must auto-retry and heal on attempt 2");
+      assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
+      assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    await new Promise((resolve) => mockCore.close(resolve));
+  }
+});
+
+test("12. Screen lock (sessionKeyLocked) blocks boot requests, runtime-recovery executes strictly 1 attempt, and slow hydrate never overwrites new boot", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+
+  // 12a. Locking screen (removing k_user_base64 -> sessionKeyLocked=true) must NOT trigger getConversation/getConversationMeta
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let getConvCalls = 0;
+    let getMetaCalls = 0;
+    const coreApi = {
+      getConversationMeta: async (id) => {
+        getMetaCalls += 1;
+        return { conversation: { id, messages: [] } };
+      },
+      getConversation: async (id) => {
+        getConvCalls += 1;
+        return { conversation: { id, messages: [] } };
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    const unlockedSession = { ...baseSession("tok-1"), k_user_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
+    const lockedSession = { ...baseSession("tok-1"), k_user_base64: "" };
+    const props = createPanelProps({ panelId: "conv-lock-guard", session: unlockedSession, runtimeUp: true, coreApi });
+
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, props));
+    });
+    await flush(8);
+    const convBeforeLock = getConvCalls;
+    const metaBeforeLock = getMetaCalls;
+    assert.equal(convBeforeLock, 1);
+
+    // Lock screen: k_user_base64 disappears -> MUST NOT fire any new getConversation / getConversationMeta!
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, session: lockedSession }));
+    });
+    await flush(8);
+    assert.equal(getConvCalls, convBeforeLock, "Lock screen must NEVER fire getConversation");
+    assert.equal(getMetaCalls, metaBeforeLock, "Lock screen must NEVER fire getConversationMeta");
+    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "false");
+
+    // Unlock screen: k_user_base64 returns -> cleanly re-boots and unlocks
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, session: unlockedSession }));
+    });
+    await flush(8);
+    assert.equal(getConvCalls, convBeforeLock + 1, "Unlocking screen must resume boot cleanly");
+    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // 12b. runtimeUp false -> true recovery against persistent 503 executes STRICTLY 1 attempt (not 3)
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const coreApi = {
+      getConversationMeta: async () => {
+        throw new Error("[HTTP 503] Service Unavailable");
+      },
+      getConversation: async () => {
+        calls += 1;
+        throw new Error("[HTTP 503] Service Unavailable");
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    const props = createPanelProps({ panelId: "conv-rec-bound", runtimeUp: false, coreApi });
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, props));
+    });
+    await flush(6);
+    assert.equal(calls, 1);
+
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, runtimeUp: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    await flush(6);
+    assert.equal(calls, 2, "runtime-recovery edge must perform strictly 1 attempt (no nested transient retry explosion)");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // 12c. Slow cowriter layout hydrate from conv-old must NEVER overwrite conv-new after switch
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    const slowDocResolve = createDeferred();
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("doc-old")) return slowDocResolve.promise;
+      return { ok: true, json: async () => ({ id: "doc-new", is_subdoc: false }) };
+    };
+    const coreApi = {
+      getConversationMeta: async (id) => ({ conversation: { id, messages: [] } }),
+      getConversation: async (id) => ({
+        conversation: {
+          id,
+          messages: [],
+          cowriter_layout:
+            id === "conv-old"
+              ? { layout_mode: "cowriter", doc_ids: ["doc-old"], active_doc_id: "doc-old" }
+              : { layout_mode: "default" },
+          cowriter_layout_seq: 1,
+        },
+      }),
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    const props = createPanelProps({ panelId: "conv-old", runtimeUp: true, coreApi });
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, props));
+    });
+    await flush(4);
+
+    // Switch panelId to conv-new while conv-old's hydrate resolve is still pending
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, panelId: "conv-new" }));
+    });
+    await flush(6);
+    assert.equal(container.querySelector(".cowriter-split, .cowriter-pane"), null);
+
+    // Late resolution of conv-old's hydrate MUST be discarded and never flip conv-new into cowriter mode
+    await act(async () => {
+      slowDocResolve.resolve({ ok: true, json: async () => ({ id: "doc-old", is_subdoc: false }) });
+    });
+    await flush(6);
+    assert.equal(container.querySelector(".cowriter-split, .cowriter-pane"), null, "Slow hydrate from old conversation must not overwrite new conversation layout");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("13. Initial draft read IO failure warns user instead of silently dropping saves, preserves disk draft, and supports retry recovery", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let draftIoFail = true;
+    let draftReadCount = 0;
+    const diskWrites = [];
+
+    const coreApi = {
+      getConversationMeta: async (id) => ({ conversation: { id, messages: [] } }),
+      getConversation: async (id) => ({ conversation: { id, messages: [] } }),
+      getComposerDraftMeta: async (id) => {
+        if (id === "conv-draft-io") draftReadCount += 1;
+        if (draftIoFail) return { ok: false, reason: "io-error" };
+        if (id !== "conv-draft-io") return { ok: true, updatedAt: 0, draft: null };
+        return { ok: true, updatedAt: Date.now() - 5000, draft: makeDraftDoc("recovered-disk-draft") };
+      },
+      setComposerDraft: async (...a) => {
+        diskWrites.push(a);
+        return { ok: true };
+      },
+      saveComposerDraft: async (...a) => {
+        diskWrites.push(a);
+        return { ok: true };
+      },
+    };
+
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-draft-io", runtimeUp: true, coreApi })));
+    });
+    await flush(10);
+
+    // Typing is permitted, disk is NOT overwritten, and explicit draft-read-io-error warning + retry button are shown!
+    assert.equal(draftReadCount, 1);
+    assert.equal(diskWrites.length, 0, "Failed draft read must never overwrite disk draft");
+    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+    const warning = container.querySelector('[data-testid="composer-draft-warning"]');
+    assert.ok(warning, "Initial draft read IO failure must show explicit warning instead of silently disabling persistence");
+    assert.equal(warning.getAttribute("data-reason"), "draft-read-io-error");
+    assert.match(warning.textContent, /读取本地草稿失败.*已暂停自动保存/);
+    const retryDraftBtn = container.querySelector('[data-testid="composer-draft-warning-action"]');
+    assert.ok(retryDraftBtn);
+    assert.match(retryDraftBtn.textContent, /重试读取草稿/);
+
+    // Disk recovers -> user clicks "重试读取草稿" -> restores disk draft and clears warning!
+    draftIoFail = false;
+    await act(async () => {
+      retryDraftBtn.click();
+    });
+    await flush(10);
+
+    assert.equal(draftReadCount, 2);
+    assert.equal(container.querySelector('[data-testid="composer-draft-warning"]'), null);
+    assert.match(container.querySelector('[data-slate-editor="true"]')?.textContent || "", /recovered-disk-draft/);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

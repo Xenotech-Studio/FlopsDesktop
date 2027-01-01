@@ -238,13 +238,16 @@ export function dismissGlobalError(current, targetId = null) {
 }
 
 /**
- * Clear the global error only if it belongs to `source` (and optional `scope`),
- * preventing unrelated operations or other conversations from wiping an active error.
+ * Clear the global error only if it belongs to `source` AND exact `scope`
+ * (fail-closed in both directions: an unscoped clear never wipes a scoped error,
+ * and a scoped clear never wipes an unscoped or differently-scoped error).
  */
 export function clearGlobalErrorBySource(current, source, scope = null) {
   if (!current || !source) return current;
   if (current.source !== source) return current;
-  if (scope != null && current.scope !== scope) return current;
+  const currentScope = typeof current.scope === "string" && current.scope ? current.scope : null;
+  const targetScope = typeof scope === "string" && scope.trim() ? scope.trim() : null;
+  if (currentScope !== targetScope) return current;
   return null;
 }
 

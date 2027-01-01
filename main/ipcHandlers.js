@@ -706,6 +706,19 @@ function registerIpcHandlers(opts) {
     return { ok: true, forceDisableGpuAccel: next };
   });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
+  const formatCoreReadIpcError = (error) => {
+    if (!error || !error.coreError || !Number.isInteger(error.status)) {
+      return error;
+    }
+    const rawMsg = String(error.message || error || "").trim();
+    if (/\[HTTP\s+\d{3}\]|\bHTTP\s+\d{3}\b|Runtime request failed:\s*\d{3}/i.test(rawMsg)) {
+      return error;
+    }
+    const wrapped = new Error(`[HTTP ${error.status}] ${rawMsg || `Runtime request failed: ${error.status}`}`);
+    wrapped.status = error.status;
+    wrapped.coreError = true;
+    return wrapped;
+  };
   ipcMain.handle("core:chat:getConversation", async (_event, payload) => {
     const id =
       typeof payload === "string"
@@ -716,6 +729,12 @@ function registerIpcHandlers(opts) {
     // markRead 缺省 true；仅显式 false 时带 mark_read=false（后台/非前台聚焦加载不清未读，避免误灭未读绿点）。
     const markRead =
       payload && typeof payload === "object" ? payload.markRead ?? payload.mark_read : undefined;
+    const rawTimeoutMs =
+      payload && typeof payload === "object" ? Number(payload.timeoutMs ?? payload.timeout_ms) : NaN;
+    const hasCustomTimeout = Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0;
+    const boundedTimeoutMs = hasCustomTimeout
+      ? Math.max(1000, Math.min(Math.round(rawTimeoutMs), 60000))
+      : null;
     const params = [];
     if (ml != null && String(ml).trim() !== "") {
       params.push(`messages_limit=${encodeURIComponent(String(ml).trim())}`);
@@ -723,15 +742,26 @@ function registerIpcHandlers(opts) {
     if (markRead === false) {
       params.push("mark_read=false");
     }
+    if (boundedTimeoutMs != null) {
+      // Upstream timeout slightly tighter than local loopback timeout so Core returns
+      // a structured 504 before local fetch aborts with ETIMEDOUT.
+      const upstreamTimeoutMs = boundedTimeoutMs > 2000
+        ? boundedTimeoutMs - 1000
+        : Math.max(500, boundedTimeoutMs - 250);
+      params.push(`timeout_ms=${encodeURIComponent(String(upstreamTimeoutMs))}`);
+    }
     const qs = params.length ? `?${params.join("&")}` : "";
     try {
-      return await requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(id)}${qs}`);
+      return await requestRuntimeWithAutoStart(
+        `/core/chat/conversations/${encodeURIComponent(id)}${qs}`,
+        boundedTimeoutMs != null ? { timeoutMs: boundedTimeoutMs } : undefined,
+      );
     } catch (e) {
       const msg = String(e?.message || e || "").toLowerCase();
       if (msg.includes("conversation not found") || msg.includes("not found")) {
         return { notFound: true };
       }
-      throw e;
+      throw formatCoreReadIpcError(e);
     }
   });
   ipcMain.handle("core:chat:getConversationMeta", async (_event, payload) => {
@@ -749,7 +779,7 @@ function registerIpcHandlers(opts) {
       if (msg.includes("conversation not found") || msg.includes("not found")) {
         return { notFound: true };
       }
-      throw e;
+      throw formatCoreReadIpcError(e);
     }
   });
   ipcMain.handle("core:chat:getConversationMessagesBefore", async (_event, payload) => {

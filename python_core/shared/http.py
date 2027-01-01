@@ -127,6 +127,7 @@ def request_json(
     timeout: float = 90,
     response_headers: Optional[tuple[str, ...]] = None,
     always_direct: bool = True,
+    retry_incomplete_read: bool = True,
 ) -> Any:
     """Send a JSON request to the remote server; returns parsed JSON or raises RuntimeErrorResponse."""
     require_ready()
@@ -148,8 +149,7 @@ def request_json(
     if extra_headers:
         headers.update(extra_headers)
     headers = origin_headers(headers)
-    is_safe_bodyless_get = method.upper() == "GET" and data is None
-    attempts = 2 if is_safe_bodyless_get else 1
+    attempts = 2 if (method.upper() == "GET" and data is None and retry_incomplete_read) else 1
     for attempt in range(attempts):
         try:
             return _request_json_once(
@@ -160,13 +160,6 @@ def request_json(
             if attempt + 1 == attempts:
                 raise RuntimeErrorResponse(
                     502, f"Remote server response ended early: {exc}",
-                ) from exc
-        except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
-            if not is_safe_bodyless_get:
-                raise
-            if attempt + 1 == attempts:
-                raise RuntimeErrorResponse(
-                    502, f"Remote server connection interrupted: {exc}",
                 ) from exc
 
 

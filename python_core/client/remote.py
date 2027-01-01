@@ -333,6 +333,7 @@ class ClientRemote:
         conversation_id: str,
         messages_limit: Optional[int] = None,
         mark_read: bool = True,
+        timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         query: Dict[str, str] = {}
         if messages_limit is not None:
@@ -345,6 +346,17 @@ class ClientRemote:
         # 仅在显式 False 时带参（后台/非前台聚焦加载不清未读）；默认 True 不带参，保持后端旧语义。
         if not mark_read:
             query["mark_read"] = "false"
+        effective_timeout = 30.0
+        if timeout is not None:
+            try:
+                parsed_timeout = float(timeout)
+                if parsed_timeout > 0:
+                    effective_timeout = max(1.0, min(parsed_timeout, 60.0))
+            except (TypeError, ValueError):
+                pass
+        # 不在 Core HTTP 层对 get_conversation 做隐式重试：
+        #  - mark_read=True 会清未读（具副作用），严禁隐式重放；
+        #  - mark_read=False 的首屏/切换重试统一由上层按有界预算控制，避免 3×2=6 倍放大。
         return request_json(
             method="GET",
             base_url=base_url,
@@ -352,6 +364,8 @@ class ClientRemote:
             token=access_token,
             query=query or None,
             extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=effective_timeout,
+            retry_incomplete_read=False,
         )
 
     def get_conversation_meta(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import http.client
 import inspect
 import json
 import os
@@ -235,11 +236,23 @@ def build_handler(
                     # 供 Desktop 后台/非前台聚焦加载（done 回调对齐 / 后台 tab boot）使用。
                     _mr_raw = (_qs.get("mark_read") or [""])[0].strip().lower()
                     mark_read = _mr_raw not in ("false", "0", "no")
+                    _timeout_s = None
+                    _tm_raw = _qs.get("timeout_ms")
+                    if _tm_raw:
+                        try:
+                            _tm_val = float((_tm_raw[0] or "0").strip())
+                            if _tm_val > 0:
+                                _timeout_s = max(1.0, min(_tm_val / 1000.0, 60.0))
+                        except (TypeError, ValueError):
+                            _timeout_s = None
                     _json_response(
                         self,
                         200,
                         service.get_conversation(
-                            conv_id, messages_limit=messages_limit, mark_read=mark_read
+                            conv_id,
+                            messages_limit=messages_limit,
+                            mark_read=mark_read,
+                            timeout=_timeout_s,
                         ),
                     )
                     return
@@ -407,6 +420,8 @@ def build_handler(
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except http.client.RemoteDisconnected as exc:
+                _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
             except Exception as exc:  # pragma: no cover
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
@@ -920,6 +935,8 @@ def build_handler(
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except http.client.RemoteDisconnected as exc:
+                _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
             except Exception as exc:  # pragma: no cover
                 if isinstance(exc, ConnectionError):
                     return
@@ -958,6 +975,8 @@ def build_handler(
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except http.client.RemoteDisconnected as exc:
+                _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
             except Exception as exc:  # pragma: no cover
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 

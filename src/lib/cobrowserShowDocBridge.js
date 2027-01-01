@@ -1070,6 +1070,8 @@ export function formatComposerDraftErrorNotice(reason) {
       return "同一对话存在多份不同的未保存草稿，已立即备份并保留全部内容";
     case "draft-io-error":
       return "草稿写入磁盘失败，当前内容已保留在输入框中，请稍后重试";
+    case "draft-read-io-error":
+      return "读取本地草稿失败，当前可继续输入，但为防止覆盖原有磁盘草稿已暂停自动保存，请重试读取";
     case "draft-timestamp-conflict":
       return "检测到该对话有更新的草稿版本，已阻止覆盖并保留当前输入";
     case "ime-composing":

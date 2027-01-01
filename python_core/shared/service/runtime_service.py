@@ -2480,7 +2480,11 @@ class RuntimeService:
                 close()
 
     def get_conversation(
-        self, conversation_id: str, messages_limit: Optional[int] = None, mark_read: bool = True
+        self,
+        conversation_id: str,
+        messages_limit: Optional[int] = None,
+        mark_read: bool = True,
+        timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         start_epoch = self._current_auth_epoch()
@@ -2495,6 +2499,7 @@ class RuntimeService:
             conversation_id=conversation_id,
             messages_limit=messages_limit,
             mark_read=mark_read,
+            timeout=timeout,
         )
         _perf_http_ms = (time.perf_counter() - _perf_http0) * 1000.0
         _child_keys = 0  # 本次顺带解出的子对话 K_conv 数（见函数末尾返回值）

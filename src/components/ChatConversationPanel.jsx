@@ -314,11 +314,12 @@ import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import SendQueueItemMeta from "./SendQueueItemMeta.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
 import {
+  COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS,
   COMPOSER_BOOT_ERROR_KINDS,
   canRetryComposerBoot,
   classifyComposerBootError,
   formatComposerBootFailureMessage,
-  getComposerBootTransientRetryDelayMs,
+  getComposerBootTransientRetryPlan,
   isComposerBootFailureVisible,
   normalizeComposerBootErrorText,
   planRuntimeRecoveryRetry,
@@ -1307,9 +1308,13 @@ function ChatConversationPanel({
       setPendingDiscardConfirm(false);
       setComposerBootFailure(null);
       setComposerBootError(null);
+      setComposerHistoryAccess(null);
+      setComposerMetaAccess(null);
+      loadedRef.current = false;
       bootRetryInFlightRef.current = false;
       bootTriggerReasonRef.current = "initial";
-      inFlightBootReadRef.current = null;
+      draftReadFailedRef.current = false;
+      cowriterLayoutApplyGenRef.current += 1;
       pendingRuntimeRecoveryScopeRef.current = null;
       if (reportedGlobalBootErrorScopeRef.current) {
         const prevScope = reportedGlobalBootErrorScopeRef.current;
@@ -1343,9 +1348,10 @@ function ChatConversationPanel({
   const [composerBootFailure, setComposerBootFailure] = useState(null);
   const [composerBootError, setComposerBootError] = useState(null);
   const [bootRetryNonce, setBootRetryNonce] = useState(0);
+  const [draftReadRetryNonce, setDraftReadRetryNonce] = useState(0);
   const bootRetryInFlightRef = useRef(false);
   const bootTriggerReasonRef = useRef("initial");
-  const inFlightBootReadRef = useRef(null);
+  const draftReadFailedRef = useRef(false);
   const reportedGlobalBootErrorScopeRef = useRef(null);
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
@@ -1385,7 +1391,7 @@ function ChatConversationPanel({
         setSessionKeyLocked(false);
       }
       historyRequestGenRef.current += 1;
-      inFlightBootReadRef.current = null;
+      cowriterLayoutApplyGenRef.current += 1;
     }
   }, [authSessionFingerprint, scrubProtectedMemoryState]);
   /** inbox 实时触发重载：别端发消息/后台任务在本会话起 run 时 bump，让 boot 加载 effect 重跑(重拉新消息+订阅) */
@@ -1777,6 +1783,7 @@ function ChatConversationPanel({
     setDraftNoticeCollapsed(false);
     setConflictBackupsState([]);
     draftRestoredRef.current = false;
+    draftReadFailedRef.current = false;
     draftPersistEnabledRef.current = false;
     draftChangedAtRef.current = 0;
     lastFlushedDraftAtRef.current = 0;
@@ -4876,6 +4883,7 @@ function ChatConversationPanel({
         // 又切了 tab（⌘⇧←→ 连按最容易撞上）。回来时若 active 已经不是我们出发时定的那个，
         // 说明有更新的本地意图接管了，这份结果就过期了 —— 只补列表，不再把人拉回去。
         const intendedActive = keepLocalActive ? cowriterActiveDocIdRef.current : cwActive;
+        const startReqGen = historyRequestGenRef.current;
         const run = async () => {
           const cid = String(panelIdRef.current || "").trim();
           const resolved = await resolveCowriterLayoutFromServerIds(cwIds, cwActive || "", {
@@ -4884,7 +4892,13 @@ function ChatConversationPanel({
             serverBaseUrl: getServerBaseUrlRef.current(),
           });
           if (!resolved || !resolved.openDocIds.length) return;
-          if (myGen !== cowriterLayoutApplyGenRef.current) return;
+          if (
+            myGen !== cowriterLayoutApplyGenRef.current ||
+            startReqGen !== historyRequestGenRef.current ||
+            cid !== String(panelIdRef.current || "").trim()
+          ) {
+            return;
+          }
           const staleActive = cowriterActiveDocIdRef.current !== intendedActive;
           const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
           setCowriterOpenDocIds(openDocIds);
@@ -5043,6 +5057,7 @@ function ChatConversationPanel({
     }
 
     const myGen = ++cowriterLayoutApplyGenRef.current;
+    const startReqGen = historyRequestGenRef.current;
     const run = async () => {
       const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
       const activeRaw = String(layout.active_doc_id || "").trim();
@@ -5075,7 +5090,13 @@ function ChatConversationPanel({
       });
 
       if (!resolved || !resolved.openDocIds.length) return;
-      if (!hydrate && myGen !== cowriterLayoutApplyGenRef.current) return;
+      if (
+        myGen !== cowriterLayoutApplyGenRef.current ||
+        startReqGen !== historyRequestGenRef.current ||
+        cid !== String(panelIdRef.current || "").trim()
+      ) {
+        return;
+      }
       if (!hydrate && Number.isFinite(seq) && seq <= cowriterLayoutSeqRef.current) return;
 
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
@@ -9062,6 +9083,7 @@ function ChatConversationPanel({
     diskBaselineStampRef.current = 0;
     draftConflictStampRef.current = 0;
     draftRestoredRef.current = false;
+    draftReadFailedRef.current = false;
     draftPersistEnabledRef.current = false;
     composerIsComposingRef.current = false;
     lastSyncedDraftDocJsonRef.current = "";
@@ -9073,7 +9095,6 @@ function ChatConversationPanel({
     setComposerBootError(null);
     bootRetryInFlightRef.current = false;
     bootTriggerReasonRef.current = "initial";
-    inFlightBootReadRef.current = null;
     pendingRuntimeRecoveryScopeRef.current = null;
     clearScopedBootGlobalError();
     setComposerDraftScope(null);
@@ -9109,6 +9130,7 @@ function ChatConversationPanel({
     setMessageWindowMeta(null);
     serverActiveChatV2RunIdRef.current = null;
     historyRequestGenRef.current += 1;
+    cowriterLayoutApplyGenRef.current += 1;
     showDocLayoutCommittedRef.current = false;
     setShowDocLayoutReady(false);
   }, [panelId]);
@@ -9147,7 +9169,6 @@ function ChatConversationPanel({
     inboxReloadRef.current = false;
     const bootReason = bootTriggerReasonRef.current;
     bootTriggerReasonRef.current = "initial";
-    const isManualRetry = bootReason === "manual";
     if (loadedRef.current && prevAuthSessionRef.current === authSessionFingerprint &&
         composerHistoryAccess === composerAuthScope) {
       bootRetryInFlightRef.current = false;
@@ -9155,6 +9176,12 @@ function ChatConversationPanel({
     }
     if (!session || !panelId || !coreApi || typeof coreApi.getConversation !== "function") {
       bootRetryInFlightRef.current = false;
+      return () => {};
+    }
+    // 锁屏态（k_user 已清除）禁止发起 getConversation / getConversationMeta，避免锁屏后仍向外拉取会话。
+    if (sessionKeyLocked || sessionKeyLockedRef.current) {
+      bootRetryInFlightRef.current = false;
+      setBootLoading(false);
       return () => {};
     }
     // #3 后台 tab 懒 boot：未激活且从未 boot 过的面板，推迟到首次被切到（isActive 变 true）。
@@ -9176,6 +9203,7 @@ function ChatConversationPanel({
 
     let historySettled = false;
     let superseded = false;
+    let hadAttemptUnderRuntimeUpTrue = false;
     bootRetryInFlightRef.current = true;
     setComposerBootFailure((prev) => (prev === composerAuthScope ? prev : null));
     setComposerBootError((prev) => (prev?.scope === composerAuthScope ? prev : null));
@@ -9183,7 +9211,8 @@ function ChatConversationPanel({
     setComposerMetaAccess(null);
     if (coreApi.getConversationMeta) {
       void coreApi.getConversationMeta(panelId).then(({ conversation }) => {
-        if (!cancelled && !superseded && !historySettled && composerAccessRef.current.scope === composerScope &&
+        if (!cancelled && !superseded && !historySettled && !sessionKeyLockedRef.current &&
+            composerAccessRef.current.scope === composerScope &&
             conversation?.id === panelId && !conversation.locked_reason) {
           setComposerMetaAccess(composerAuthScope);
         }
@@ -9195,52 +9224,31 @@ function ChatConversationPanel({
     (async () => {
       setBootLoading(true);
       try {
+        const bootStartedAt = Date.now();
         const maxNotFoundAttempts = 3;
         const notFoundDelayMs = 400;
         let notFoundAttempt = 0;
         let transientAttempt = 0;
+        let currentAttemptTimeoutMs = COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS;
         while (!cancelled) {
-          if (cancelled) return;
+          if (cancelled || sessionKeyLockedRef.current) return;
           const reqGen = historyRequestGenRef.current;
+          if (runtimeUpRef.current === true) {
+            hadAttemptUnderRuntimeUpTrue = true;
+          }
           try {
             // boot/挂载加载只取内容，不当作「打开会话」清未读（markRead:false）：跨设备 follow 下别端 run
             // 结束时本面板可能正后台挂载着，boot 重拉若清未读会广播 unread=False 灭掉绿点。真正「打开会话」
             // 清未读由 index.js selectConversation（用户点 tab）走默认 markRead=true 的轻量 GET 触发。
+            // 每次尝试都现签与本次请求时刻匹配的 activityTicket / resumeTicket，绝不复用旧 Promise 覆盖活 run。
             const activityTicket = onStreamingChange?.(panelId, false, { type: 'read' });
             const resumeTicket = getResumeEvidence();
-            const existingInFlight = inFlightBootReadRef.current;
-            let bootPromise;
-            if (
-              !isManualRetry &&
-              !isInboxReload &&
-              transientAttempt === 0 &&
-              notFoundAttempt === 0 &&
-              existingInFlight &&
-              existingInFlight.scope === composerAuthScope &&
-              existingInFlight.reqGen === reqGen
-            ) {
-              bootPromise = existingInFlight.promise;
-            } else {
-              const rawPromise = Promise.resolve(
-                coreApi.getConversation(panelId, {
-                  messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
-                  markRead: false,
-                }),
-              );
-              const record = { scope: composerAuthScope, reqGen, promise: rawPromise };
-              inFlightBootReadRef.current = record;
-              rawPromise.then(
-                () => {
-                  if (inFlightBootReadRef.current === record) inFlightBootReadRef.current = null;
-                },
-                () => {
-                  if (inFlightBootReadRef.current === record) inFlightBootReadRef.current = null;
-                },
-              );
-              bootPromise = rawPromise;
-            }
-            const res = await bootPromise;
-            if (cancelled) return;
+            const res = await coreApi.getConversation(panelId, {
+              messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
+              markRead: false,
+              timeoutMs: currentAttemptTimeoutMs,
+            });
+            if (cancelled || sessionKeyLockedRef.current) return;
             if (reqGen !== historyRequestGenRef.current) {
               superseded = true;
               return;
@@ -9250,7 +9258,7 @@ function ChatConversationPanel({
               if (notFoundAttempt + 1 < maxNotFoundAttempts) {
                 notFoundAttempt += 1;
                 await sleepCancellable(notFoundDelayMs);
-                if (cancelled) return;
+                if (cancelled || sessionKeyLockedRef.current) return;
                 if (reqGen !== historyRequestGenRef.current) {
                   superseded = true;
                   return;
@@ -9339,7 +9347,7 @@ function ChatConversationPanel({
                 setCowriterActiveDocId(norm.active);
               }
             }
-            if (cancelled) return;
+            if (cancelled || sessionKeyLockedRef.current) return;
             if (reqGen !== historyRequestGenRef.current) {
               superseded = true;
               return;
@@ -9365,7 +9373,7 @@ function ChatConversationPanel({
             setComposerHistoryAccess(composerAuthScope);
             return;
           } catch (e) {
-            if (cancelled) return;
+            if (cancelled || sessionKeyLockedRef.current) return;
             if (reqGen !== historyRequestGenRef.current) {
               superseded = true;
               return;
@@ -9380,17 +9388,19 @@ function ChatConversationPanel({
               setV2ResumeRunId(null);
               return;
             }
-            const retryDelayMs = getComposerBootTransientRetryDelayMs({
+            const retryPlan = getComposerBootTransientRetryPlan({
               attempt: transientAttempt,
+              bootReason,
+              elapsedMs: Date.now() - bootStartedAt,
               error: e,
               runtimeUp: runtimeUpRef.current,
               runtimeBaseUrl: coreApi?.runtimeBaseUrl,
-              isManualRetry,
             });
-            if (retryDelayMs != null) {
+            if (retryPlan != null) {
               transientAttempt += 1;
-              await sleepCancellable(retryDelayMs);
-              if (cancelled) return;
+              currentAttemptTimeoutMs = retryPlan.nextAttemptTimeoutMs;
+              await sleepCancellable(retryPlan.delayMs);
+              if (cancelled || sessionKeyLockedRef.current) return;
               if (reqGen !== historyRequestGenRef.current) {
                 superseded = true;
                 return;
@@ -9421,6 +9431,11 @@ function ChatConversationPanel({
           bootRetryInFlightRef.current = false;
           if (!superseded && !historySettled) {
             historySettled = true;
+            // 若本次 boot 已在 runtimeUp===true 下实际尝试过并失败，则清除挂起的 deferred 恢复边沿，
+            // 避免刚耗尽重试又被同一波 runtimeUp 边沿立刻二次拉起。
+            if (hadAttemptUnderRuntimeUpTrue) {
+              pendingRuntimeRecoveryScopeRef.current = null;
+            }
             setComposerBootFailure(composerAuthScope);
             setComposerMetaAccess(null);
           }
@@ -9446,7 +9461,7 @@ function ChatConversationPanel({
       clearPendingRetrySleep();
       bootRetryInFlightRef.current = false;
     };
-  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, clearScopedBootGlobalError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, bootRetryNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot, authSessionFingerprint, composerScope, composerAuthScope]);
+  }, [panelId, coreApi, isActive, sessionKeyLocked, onConversationMetaUpdate, onError, clearScopedBootGlobalError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, bootRetryNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot, authSessionFingerprint, composerScope, composerAuthScope]);
 
   /**
    * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
@@ -14008,7 +14023,7 @@ function ChatConversationPanel({
   // Start the local read after access is established, even if history is still loading.
   // Keep the editor read-only until the read completes so a late draft cannot replace input.
   useEffect(() => {
-    if (draftRestoredRef.current || !composerConversationAccessible || !panelId ||
+    if (draftRestoredRef.current || draftReadFailedRef.current || !composerConversationAccessible || !panelId ||
         !isActive || (!coreApi?.getComposerDraft && !coreApi?.getComposerDraftMeta)) return;
     let cancelled = false;
     const readInitialDraft = async () => {
@@ -14051,9 +14066,13 @@ function ChatConversationPanel({
         }
       }
       const draft = restoreComposerDraft(rawDraft);
-      if (draft && !isComposerDraftEmpty(draft) &&
-          !composerRef.current?.getText?.().trim() &&
-          pendingAttachmentsForDraftRef.current.length === 0) {
+      const hasTypedBeforeRestore =
+        Boolean(composerRef.current?.getText?.().trim()) ||
+        pendingAttachmentsForDraftRef.current.length > 0;
+      const diskDraftNonEmpty = Boolean(draft && !isComposerDraftEmpty(draft));
+      let typedConflictsWithDisk = false;
+      let typedDraftValue = null;
+      if (diskDraftNonEmpty && !hasTypedBeforeRestore) {
         syncingDraftFromPeerRef.current = true;
         try {
           refDataByKeyRef.current = new Map(draft.refs.map(ref => [ref.key, ref]));
@@ -14073,6 +14092,19 @@ function ChatConversationPanel({
         } finally {
           syncingDraftFromPeerRef.current = false;
         }
+      } else if (hasTypedBeforeRestore) {
+        typedDraftValue = buildCurrentDraftValueRef.current?.(false) ?? null;
+        if (diskDraftNonEmpty && typedDraftValue != null) {
+          let typedKey = "";
+          let diskKey = "";
+          try {
+            typedKey = JSON.stringify(typedDraftValue);
+            diskKey = JSON.stringify(draft);
+          } catch (_e) {}
+          if (typedKey && diskKey && typedKey !== diskKey) {
+            typedConflictsWithDisk = true;
+          }
+        }
       }
       const latestPeer = getLatestFlushedComposerDraft(panelId, draftAccountScopeRef.current);
       if (latestPeer && latestPeer.updatedAt > draftChangedAtRef.current) {
@@ -14081,10 +14113,37 @@ function ChatConversationPanel({
         diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, latestPeer.updatedAt);
       }
       draftRestoredRef.current = true;
+      draftReadFailedRef.current = false;
       draftPersistEnabledRef.current = true;
       setComposerDraftScope(composerScope);
-      // R1 + P1-1 + P1-2: 恢复时经串行锁与 epoch 校验读取全部冲突副本（含崩溃前即时落盘与历史 localStorage 安全迁移）。
+      setDraftSaveNotice((prev) => (prev?.reason === "draft-read-io-error" ? null : prev));
       const restoreAccountScope = draftAccountScopeRef.current;
+      if (typedConflictsWithDisk && typedDraftValue != null && draft != null) {
+        // 初读 IO 失败期间用户已键入内容，重试读取后又发现磁盘上存在不同草稿：双方同时入冲突备份，绝不静默覆盖任一方。
+        void stashComposerDraftConflictBackups({
+          conversationId: panelId,
+          accountScope: restoreAccountScope,
+          items: [
+            { value: typedDraftValue, updatedAt: allocateComposerDraftTimestamp(), sourceLabel: draftSourceLabel },
+            { value: draft, updatedAt: diskUpdatedAt || 0, sourceLabel: "磁盘原有草稿" },
+          ],
+          coreApi,
+        }).then((stashRes) => {
+          if (cancelled || panelIdRef.current !== panelId || isConversationLockedRef.current || sessionKeyLockedRef.current) return;
+          if (Array.isArray(stashRes?.entries)) setConflictBackupsState(stashRes.entries);
+          reportDraftSaveFailureRef.current?.(stashRes?.ok ? "draft-conflict" : stashRes?.reason || "draft-io-error", 0, {
+            preview: extractComposerDraftPreviewText(draft),
+            sourceLabel: "磁盘原有草稿",
+          });
+        });
+        return;
+      }
+      if (hasTypedBeforeRestore && !diskDraftNonEmpty && typedDraftValue != null) {
+        // 初读 IO 失败期间用户已输入且磁盘草稿为空：恢复持久化后立即将当前输入落盘，避免丢失。
+        draftChangedAtRef.current = allocateComposerDraftTimestamp(draftChangedAtRef.current);
+        void flushComposerDraftRef.current?.(false);
+      }
+      // R1 + P1-1 + P1-2: 恢复时经串行锁与 epoch 校验读取全部冲突副本（含崩溃前即时落盘与历史 localStorage 安全迁移）。
       void loadComposerDraftConflictBackups(panelId, coreApi, restoreAccountScope).then((loadRes) => {
         if (
           cancelled ||
@@ -14122,12 +14181,17 @@ function ChatConversationPanel({
       });
     }).catch(() => {
       if (!cancelled && composerAccessRef.current.scope === composerScope) {
-        // A failed read is not an empty draft. Permit typing without replacing disk data.
+        // 初读 IO 失败≠空草稿：保持 draftPersistEnabledRef=false 防止静默覆盖磁盘原草稿，
+        // 允许继续输入但必须显式提示用户“自动保存已暂停”并提供「重试读取草稿」入口。
+        draftReadFailedRef.current = true;
+        draftPersistEnabledRef.current = false;
         setComposerDraftScope(composerScope);
+        setDraftNoticeCollapsed(false);
+        reportDraftSaveFailureRef.current?.("draft-read-io-error");
       }
     });
     return () => { cancelled = true; };
-  }, [composerConversationAccessible, composerScope, panelId, isActive, coreApi, replacePendingAttachments]);
+  }, [composerConversationAccessible, composerScope, panelId, isActive, coreApi, replacePendingAttachments, draftReadRetryNonce, draftSourceLabel]);
 
   // B4: 同账号锁屏（含 k_user 锁屏或 receiptAccess.locked）后解锁时重新从磁盘加载冲突备份，
   // 确保锁屏期清零内存不导致解锁后冲突副本消失，同时在 k_user 仍为空时绝不提前回载泄露！
@@ -14267,7 +14331,6 @@ function ChatConversationPanel({
     }
     bootRetryInFlightRef.current = true;
     bootTriggerReasonRef.current = "manual";
-    inFlightBootReadRef.current = null;
     pendingRuntimeRecoveryScopeRef.current = null;
     loadedRef.current = false;
     setBootRetryNonce((n) => n + 1);
@@ -14306,7 +14369,6 @@ function ChatConversationPanel({
     if (plan.action === "retry") {
       bootRetryInFlightRef.current = true;
       bootTriggerReasonRef.current = "runtime-recovery";
-      inFlightBootReadRef.current = null;
       loadedRef.current = false;
       setBootRetryNonce((n) => n + 1);
     }
@@ -14823,7 +14885,13 @@ function ChatConversationPanel({
 
   const handleRetryOrKeepDraftSave = useCallback(async () => {
     const accountScope = draftAccountScopeRef.current;
-    if (!panelId || !draftPersistEnabledRef.current) return;
+    if (!panelId) return;
+    if (draftSaveNotice?.reason === "draft-read-io-error" && !draftPersistEnabledRef.current) {
+      draftReadFailedRef.current = false;
+      setDraftReadRetryNonce((n) => n + 1);
+      return;
+    }
+    if (!draftPersistEnabledRef.current) return;
     // B4: 若上一次合并仅因备份删除失败而停在 draft-io-error，直接复用幂等备份清理而不破坏任何未合并副本。
     const pendingCleanup =
       pendingMergedBackupCleanupRef.current &&
@@ -16466,7 +16534,9 @@ function ChatConversationPanel({
                         >
                           {draftSaveNotice.reason === "draft-timestamp-conflict"
                             ? "保留当前版本并覆盖"
-                            : "重试保存"}
+                            : draftSaveNotice.reason === "draft-read-io-error"
+                              ? "重试读取草稿"
+                              : "重试保存"}
                         </button>
                       )}
                       <button

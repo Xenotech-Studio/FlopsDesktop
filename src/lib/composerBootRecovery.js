@@ -1,22 +1,21 @@
 /**
- * Pure state-transition, error classification, bounded retry, and presentation
- * helpers for recovering a conversation panel's composer when initial boot
- * (`getConversation`) fails (e.g. during a transient upstream network blip or
- * local Core disconnect).
+ * Pure state-transition, error classification, bounded retry/timeout budget,
+ * and presentation helpers for recovering a conversation panel's composer when
+ * initial boot (`getConversation`) fails (e.g. during a transient upstream
+ * network blip or local Core disconnect).
  *
  * Security & data-safety invariants:
  *  - Only read-only conversation boot (`getConversation` with `markRead: false` /
  *    `getConversationMeta`) may be retried; never triggers write operations
  *    (send, draft persist/delete, markRead).
  *  - Never blindly retries permanent client/auth errors (400/401/403/404/409/422,
- *    token/session expiration, forbidden, conversation ID mismatch) or unknown
- *    business errors (fail-closed).
+ *    rate limits 429, token/session expiration, forbidden, conversation ID
+ *    mismatch) or unknown business errors (fail-closed).
  *  - Never bypasses authentication (`hasSession`), conversation deletion,
  *    encryption lock (`isLocked`), or `composerAuthScope` isolation.
  *  - Auto-retry on Core recovery fires at most once per
- *    `runtimeUp: false|null -> true` edge for the active panel only, preventing
- *    infinite retry loops on persistent failures and background request storms
- *    across inactive tabs.
+ *    `runtimeUp: false|null -> true` edge for the active panel only, and executes
+ *    a single read-only attempt (no nested retry loops).
  */
 
 import {
@@ -30,29 +29,42 @@ export const COMPOSER_BOOT_ERROR_KINDS = Object.freeze({
   LOCAL_CORE_UNREACHABLE: "local-core-unreachable",
   LOCAL_CORE_UNKNOWN: "local-core-unknown",
   TRANSIENT_UPSTREAM: "transient-upstream",
+  RATE_LIMITED: "rate-limited",
   PERMANENT: "permanent",
   UNKNOWN: "unknown",
 });
 
 /**
- * Bounded backoff delays (ms) for automatic retries of transient upstream /
- * unconfirmed-Core errors during read-only conversation boot.
- * At most 2 automatic retries (3 total attempts), total backoff 900ms, 0ms on
- * normal happy-path loads.
+ * Bounded backoff delays (ms) for automatic retries of transient upstream
+ * errors during initial read-only conversation boot:
+ * - At most 2 automatic retries (3 total attempts), total backoff 900ms.
+ * - 0ms overhead on normal happy-path first-attempt loads.
  */
 export const COMPOSER_BOOT_TRANSIENT_BACKOFF_MS = Object.freeze([250, 650]);
 
+/** Per-attempt timeout for read-only conversation boot (covers normal 1-3s + 5s primary->relay fallback). */
+export const COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS = 12000;
+
+/** Hard wall-clock budget for an entire initial boot sequence including backoff + retries. */
+export const COMPOSER_BOOT_TOTAL_BUDGET_MS = 20000;
+
+/** Minimum remaining wall-clock budget required to start another retry attempt. */
+export const COMPOSER_BOOT_MIN_RETRY_ATTEMPT_MS = 2500;
+
 const PERMANENT_HTTP_STATUS_RE =
-  /(?:runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(400|401|403|404|405|409|410|422)\b|^\s*(400|401|403|404|405|409|410|422)\b/i;
+  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(400|401|403|404|405|409|410|422)\b|^\s*(400|401|403|404|405|409|410|422)\b/i;
+
+const RATE_LIMIT_STATUS_RE =
+  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)429\b|^\s*429\b|\btoo\s+many\s+requests\b|\brate[\s_-]+limit(?:ed|ing)?\b|请求过于频繁|限流/i;
 
 const PERMANENT_AUTH_TEXT_RE =
-  /\b(unauthorized|forbidden|invalid[\s_-]+token|token[\s_-]+expired|session[\s_-]+expired|login[\s_-]+expired|not[\s_-]+authenticated|not[\s_-]+logged[\s_-]+in|no[\s_-]+active[\s_-]+session|missing[\s_-]+session|permission[\s_-]+denied|access[\s_-]+denied)\b|未登录|登录已过期|登录状态已失效|无权访问|权限不足/i;
+  /\b(unauthorized|forbidden|invalid[\s_-]+token|invalid[\s_-]+credentials|could\s+not\s+validate\s+credentials|token[\s_-]+expired|session[\s_-]+expired|login[\s_-]+expired|not[\s_-]+authenticated|not[\s_-]+logged[\s_-]+in|no[\s_-]+active[\s_-]+session|missing[\s_-]+session|permission[\s_-]+denied|access[\s_-]+denied)\b|未登录|登录已过期|登录状态已失效|无权访问|权限不足/i;
 
 const PERMANENT_CLIENT_TEXT_RE =
   /conversation\s+not\s+found|conversationid\s+is\s+required|invalid\s+conversation|对话标识不匹配/i;
 
 const TRANSIENT_HTTP_STATUS_RE =
-  /(?:runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(408|429|502|503|504)\b|^\s*(408|429|502|503|504)\b|\b(502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i;
+  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(408|502|503|504)\b|^\s*(408|502|503|504)\b|\b(502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i;
 
 const TRANSIENT_NETWORK_TEXT_RE =
   /cannot\s+connect\s+to\s+remote\s+server|remote\s+server\s+response\s+ended\s+early|remote\s+server\s+connection\s+interrupted|remote\s+server\s+timed\s+out|remote\s+end\s+closed\s+connection|incompleteread|remotedisconnected|badstatusline|runtime\s+request\s+timed\s+out|read\s+operation\s+timed\s+out|\btimed\s+out\b|\btimeouterror\b|\b(etimedout|esockettimedout|econnreset|econnaborted|epipe|enetunreach|ehostunreach|enotfound|eai_again|err_network|err_timed_out|err_name_not_resolved)\b|\berr_connection_[a-z_]+\b|socket\s+hang\s+up|fetch\s+failed|network\s*error|connection\s+reset|winerror\s+(10051|10053|10054|10060|10061|10065)|unexpected_eof_while_reading|eof\s+occurred\s+in\s+violation\s+of\s+protocol|urlopen\s+error|upstream\s+timeout|gateway\s+timeout|service\s+unavailable|bad\s+gateway/i;
@@ -84,8 +96,8 @@ export function normalizeComposerBootErrorText(raw) {
 
 /**
  * Accurately classify a read-only conversation boot error into local Core
- * unreachable, local Core unknown, transient upstream network error, permanent
- * client/auth error, or unknown (fail-closed).
+ * unreachable, local Core unknown, rate-limited (429), transient upstream
+ * network error, permanent client/auth error, or unknown (fail-closed).
  */
 export function classifyComposerBootError(
   rawError,
@@ -132,6 +144,16 @@ export function classifyComposerBootError(
     };
   }
 
+  // 429 Too Many Requests must NEVER be fast-retried (amplifies rate-limiting).
+  if (status === 429 || RATE_LIMIT_STATUS_RE.test(text)) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.RATE_LIMITED,
+      retryableTransient: false,
+      isAuthError: false,
+      endpoint: "",
+    };
+  }
+
   if (runtimeUp === false) {
     return {
       kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
@@ -141,8 +163,7 @@ export function classifyComposerBootError(
     };
   }
 
-  const isTransientStatus =
-    status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  const isTransientStatus = status === 408 || status === 502 || status === 503 || status === 504;
   const isTransientText =
     TRANSIENT_HTTP_STATUS_RE.test(text) || TRANSIENT_NETWORK_TEXT_RE.test(text);
 
@@ -173,27 +194,63 @@ export function classifyComposerBootError(
 }
 
 /**
- * Determine whether a read-only conversation boot failure should schedule an
- * automatic bounded backoff retry.
+ * Determine whether an initial read-only conversation boot failure should
+ * schedule a bounded backoff retry, and compute the next attempt's timeout
+ * strictly within the total wall-clock budget.
  *
- * Returns delay in milliseconds, or `null` when no automatic retry is allowed.
+ * Returns `{ delayMs, nextAttemptTimeoutMs }` or `null` when no automatic retry
+ * is permitted.
  */
-export function getComposerBootTransientRetryDelayMs({
+export function getComposerBootTransientRetryPlan({
   attempt = 0,
+  bootReason = "initial",
+  elapsedMs = 0,
   error,
   runtimeUp = true,
   runtimeBaseUrl = DEFAULT_LOCAL_CORE_URL,
-  isManualRetry = false,
   backoffScheduleMs = COMPOSER_BOOT_TRANSIENT_BACKOFF_MS,
+  attemptTimeoutMs = COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS,
+  totalBudgetMs = COMPOSER_BOOT_TOTAL_BUDGET_MS,
+  minAttemptWindowMs = COMPOSER_BOOT_MIN_RETRY_ATTEMPT_MS,
 } = {}) {
-  if (isManualRetry) return null;
+  // Strictly only initial boot may run automatic transient backoff retries.
+  // Both manual retry ("manual") and runtimeUp recovery edge ("runtime-recovery")
+  // execute a single clean read-only attempt to avoid nested retry amplification.
+  if (bootReason !== "initial") return null;
   if (!Array.isArray(backoffScheduleMs) || attempt < 0 || attempt >= backoffScheduleMs.length) {
     return null;
   }
   const classification = classifyComposerBootError(error, { runtimeUp, runtimeBaseUrl });
   if (!classification.retryableTransient) return null;
-  const delay = Number(backoffScheduleMs[attempt]);
-  return Number.isFinite(delay) && delay >= 0 ? delay : null;
+  // While runtimeUp is unknown (null), allow at most 1 quick retry so a subsequent
+  // null -> true recovery edge can perform 1 clean attempt without stacking 3+3 retries.
+  if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNKNOWN && attempt >= 1) {
+    return null;
+  }
+  const delayMs = Number(backoffScheduleMs[attempt]);
+  if (!Number.isFinite(delayMs) || delayMs < 0) return null;
+  const spent = Number.isFinite(Number(elapsedMs)) && Number(elapsedMs) >= 0 ? Number(elapsedMs) : 0;
+  const remainingAfterDelay = totalBudgetMs - spent - delayMs;
+  if (remainingAfterDelay < minAttemptWindowMs) {
+    return null;
+  }
+  return {
+    delayMs,
+    nextAttemptTimeoutMs: Math.max(
+      minAttemptWindowMs,
+      Math.min(attemptTimeoutMs, Math.floor(remainingAfterDelay)),
+    ),
+  };
+}
+
+/**
+ * Convenience wrapper returning only the delay in ms (or null).
+ */
+export function getComposerBootTransientRetryDelayMs(options = {}) {
+  const { isManualRetry = false, bootReason, ...rest } = options || {};
+  const resolvedReason = bootReason || (isManualRetry ? "manual" : "initial");
+  const plan = getComposerBootTransientRetryPlan({ ...rest, bootReason: resolvedReason });
+  return plan ? plan.delayMs : null;
 }
 
 export function isComposerBootFailureVisible({
@@ -336,6 +393,12 @@ export function formatComposerBootFailureMessage({
     return detail
       ? `本地内核状态暂未确认，输入框暂时只读（草稿已保留），恢复后将自动重试（${detail}）`
       : "本地内核状态暂未确认，输入框暂时只读（草稿已保留），恢复后将自动重试";
+  }
+
+  if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.RATE_LIMITED) {
+    return detail
+      ? `请求过于频繁（限流），输入框暂时只读（草稿已保留），请稍后点击重试加载（${detail}）`
+      : "请求过于频繁（限流），输入框暂时只读（草稿已保留），请稍后点击重试加载";
   }
 
   if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.TRANSIENT_UPSTREAM) {
