@@ -233,3 +233,27 @@ test("UI placement and main-process wiring keep animation preference restrained,
   assert.equal(regMatches.length, 3, "browserView.js registers only its 3 desktop chrome/overlay surfaces");
   assert.ok(!fs.readFileSync(path.join(root, "main/cobrowserPrivateEmbedded.js"), "utf8").includes("registerMotionWebContents"));
 });
+
+test("E2E scenario planner covers both OS modes on no-preference host and explicitly reports unsimulatable no-preference on reduced-motion host", () => {
+  const { planMotionE2eAfterHostRun } = require(path.join(root, "scripts/test-motion-preference-electron.cjs"));
+
+  const onNoPrefHost = planMotionE2eAfterHostRun({ hostActualOsMode: "no-preference", requireBothOsModes: true });
+  assert.equal(onNoPrefHost.hostOsMode, "no-preference");
+  assert.equal(onNoPrefHost.runForcedReduce, true);
+  assert.deepEqual(onNoPrefHost.verifiedModes, ["no-preference", "reduce"]);
+  assert.deepEqual(onNoPrefHost.unsimulatable, []);
+  assert.equal(onNoPrefHost.shouldFailForCoverage, false);
+
+  const onReducedHost = planMotionE2eAfterHostRun({ hostActualOsMode: "reduce", requireBothOsModes: false });
+  assert.equal(onReducedHost.hostOsMode, "reduce");
+  assert.equal(onReducedHost.runForcedReduce, false);
+  assert.deepEqual(onReducedHost.verifiedModes, ["reduce"]);
+  assert.equal(onReducedHost.unsimulatable.length, 1);
+  assert.equal(onReducedHost.unsimulatable[0].osMode, "no-preference");
+  assert.match(onReducedHost.unsimulatable[0].reason, /force-prefers-reduced-motion/);
+  assert.equal(onReducedHost.shouldFailForCoverage, false);
+
+  const onReducedHostStrict = planMotionE2eAfterHostRun({ hostActualOsMode: "reduce", requireBothOsModes: true });
+  assert.equal(onReducedHostStrict.shouldFailForCoverage, true);
+  assert.equal(onReducedHostStrict.unsimulatable[0].osMode, "no-preference");
+});

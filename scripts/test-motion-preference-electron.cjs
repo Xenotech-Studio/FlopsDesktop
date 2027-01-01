@@ -6,11 +6,21 @@
  *   - "system" (跟随系统) — passes OS prefers-reduced-motion through untouched
  *   - "reduce" (减少动画) — forces reduced motion even when OS prefers-reduced-motion=no-preference
  *
- * Runs TWO isolated Electron child processes with finite timeouts:
- *   1. OS environment: prefers-reduced-motion = no-preference
- *   2. OS environment: prefers-reduced-motion = reduce (--force-prefers-reduced-motion, simulating Windows / macOS Reduce Motion)
+ * Host OS environment strategy (no weakened assertions, never mutates OS settings):
+ *   1. Always runs `host-native` first (no Chromium motion switch) and inspects the REAL host OS
+ *      `prefers-reduced-motion` state (asserting `systemPreferences.getAnimationSettings().prefersReducedMotion`
+ *      agrees with an untouched third-party WebContentsView's `matchMedia('(prefers-reduced-motion: reduce)')`).
+ *      All assertions in `host-native` are strictly evaluated against that real host OS state.
+ *   2. If the real host OS is `no-preference`, also runs `forced-reduce` (`--force-prefers-reduced-motion`)
+ *      and strictly asserts `actualOs=reduce`, covering BOTH `no-preference` and `reduce` environments.
+ *   3. If the real host OS is ALREADY `reduce` (e.g., Windows with system animations disabled, or macOS
+ *      with Reduce Motion enabled), `host-native` genuinely verifies real-host `OS=reduce` without flags,
+ *      and the script EXPLICITLY reports `OS=no-preference` as UNSIMULATABLE on this host (Chromium provides
+ *      `--force-prefers-reduced-motion` for `reduce`, but no switch to force OS `no-preference` without
+ *      mutating host OS settings). Pass `--require-both-os-modes` (or `FLOPS_MOTION_E2E_REQUIRE_BOTH=1`)
+ *      to fail if both OS modes cannot be exercised on the current host.
  *
- * In EACH OS environment, verifies:
+ * In every executed Electron environment, strictly verifies:
  *   - Legacy settings.json (no motionPreference field) defaults to "all", persists updates, survives restart
  *   - Real SettingsTab component (light & dark themes): restrained placement at bottom of general preferences below 外观,
  *     3 radio pills (保留所有动画 / 跟随系统 / 减少动画), clicking triggers real IPC core:settings:setMotionPreference
@@ -18,90 +28,59 @@
  *       * Composer compaction ring (.composer-context-ring-activity, .context-ring-compact-spinner)
  *       * Startup 3 dots (.chat-startup, .chat-startup__bubble span)
  *       * Chat skeleton (.chat-skeleton-line, .chat-skeleton-browser-surface)
- *       * Flowdoc editor skeleton (.flowdoc-editor-skeleton--pulse .flowdoc-editor-skeleton__bar) [submodule CSS!]
- *       * PaperEditor busy overlay (.paper-html-busy-overlay-text) accessibility visibility guard [submodule CSS!]
+ *       * Flowdoc editor skeleton (.flowdoc-editor-skeleton--pulse .flowdoc-editor-skeleton__bar) [submodule CSS]
+ *       * PaperEditor busy overlay (.paper-html-busy-overlay-text) accessibility visibility guard [submodule CSS]
  *       * Desktop update capsule (.desktop-update-ring__arrow--down)
  *       * Reply recommendations (.reply-recommendations__dot)
  *       * Aux workspace tab handoff slide (.aux-workspace-pane .browser-tab[data-handoff-slide="animating"]) + JS matchMedia
- *   - Third-party WebContentsView isolation (never altered by desktop motion preference)
+ *   - Third-party WebContentsView isolation (always matches actual OS mode across all 3 desktop preference modes)
  *   - Light/dark nativeTheme.themeSource coexistence
  *   - DevTools open/close resilience
- *   - Windows-style main-process fallback (isReducedMotionEffectiveForMode + systemPreferences.getAnimationSettings)
  */
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { spawnSync } = require("node:child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 
-if (process.env.FLOPS_MOTION_E2E_CHILD !== "1") {
-  const electronPath = require("electron");
-  for (const osMode of ["no-preference", "reduce"]) {
-    const res = spawnSync(electronPath, [__filename], {
-      cwd: ROOT,
-      env: {
-        ...process.env,
-        FLOPS_MOTION_E2E_CHILD: "1",
-        FLOPS_MOTION_E2E_OS_MODE: osMode,
-      },
-      encoding: "utf8",
-      timeout: 35000,
-    });
-    if (res.stdout) process.stdout.write(res.stdout);
-    if (res.stderr) process.stderr.write(res.stderr);
-    assert.equal(
-      res.status,
-      0,
-      `Electron child failed for OS mode "${osMode}" (status=${res.status}, signal=${res.signal})`,
-    );
+/**
+ * Pure scenario planner used by the orchestrator (exported for unit tests).
+ * Never weakens expectations: maps observed real-host OS reduced-motion state to
+ * exact runnable scenarios and any unsimulatable OS mode.
+ */
+function planMotionE2eAfterHostRun({ hostActualOsMode, requireBothOsModes = false }) {
+  const normalizedHost = hostActualOsMode === "reduce" ? "reduce" : "no-preference";
+  if (normalizedHost === "no-preference") {
+    return {
+      hostOsMode: "no-preference",
+      runForcedReduce: true,
+      verifiedModes: ["no-preference", "reduce"],
+      unsimulatable: [],
+      shouldFailForCoverage: false,
+    };
   }
-  console.log("PASS: real Electron 45 E2E verified both OS no-preference and OS reduce environments.");
-  process.exit(0);
+  const reason =
+    "Host OS currently reports prefers-reduced-motion=reduce (e.g. Windows system animations disabled / macOS Reduce Motion enabled); Chromium provides --force-prefers-reduced-motion to simulate reduce, but no CLI switch to emulate OS no-preference without mutating host OS settings.";
+  return {
+    hostOsMode: "reduce",
+    runForcedReduce: false,
+    verifiedModes: ["reduce"],
+    unsimulatable: [{ osMode: "no-preference", reason }],
+    shouldFailForCoverage: Boolean(requireBothOsModes),
+  };
 }
 
-// ==================== Electron Child Process ====================
-
-const {
-  app,
-  BrowserWindow,
-  WebContentsView,
-  ipcMain,
-  nativeTheme,
-  systemPreferences,
-} = require("electron");
-
-const OS_MODE = process.env.FLOPS_MOTION_E2E_OS_MODE === "reduce" ? "reduce" : "no-preference";
-if (OS_MODE === "reduce") {
-  app.commandLine.appendSwitch("force-prefers-reduced-motion");
-}
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `flops-motion-e2e-${OS_MODE}-`));
-const userDataDir = path.join(tmpDir, "userData");
-fs.mkdirSync(userDataDir, { recursive: true });
-app.setPath("userData", userDataDir);
-
-// Seed legacy settings.json WITHOUT motionPreference to verify old-user upgrade default ("all")
-fs.writeFileSync(
-  path.join(userDataDir, "settings.json"),
-  JSON.stringify({ appearance: "light", destroyWindowOnClose: false }, null, 2),
-  "utf8",
-);
-
-const settings = require(path.join(ROOT, "main/settings.js"));
-const { createMotionPreferenceController } = require(path.join(ROOT, "main/motionPreference.js"));
-
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function buildFixtureBundle() {
+function buildFixtureBundle(outDir) {
   const webpack = require("webpack");
-  const entryPath = path.join(tmpDir, "entry.jsx");
+  const entryPath = path.join(outDir, "entry.jsx");
   const outFile = "bundle.js";
 
   const stubModule = (name, code) => {
-    const p = path.join(tmpDir, `${name}.js`);
+    const p = path.join(outDir, `${name}.js`);
     fs.writeFileSync(p, code, "utf8");
     return p;
   };
@@ -274,7 +253,7 @@ createRoot(document.getElementById("root")).render(<Harness />);
       mode: "development",
       devtool: false,
       entry: entryPath,
-      output: { path: tmpDir, filename: outFile },
+      output: { path: outDir, filename: outFile },
       resolve: {
         extensions: [".jsx", ".js", ".mjs", ".json"],
         modules: [path.join(ROOT, "node_modules"), "node_modules"],
@@ -336,25 +315,166 @@ createRoot(document.getElementById("root")).render(<Harness />);
       compiler.close(() => {});
       if (err) return reject(err);
       if (stats.hasErrors()) return reject(new Error(stats.toString("errors-only")));
-      resolve(path.join(tmpDir, outFile));
+      resolve(path.join(outDir, outFile));
     });
   });
 }
 
-async function run() {
-  const bundlePath = await buildFixtureBundle();
+async function runParentOrchestrator() {
+  const electronPath = require("electron");
+  const requireBothOsModes =
+    process.argv.includes("--require-both-os-modes") ||
+    process.env.FLOPS_MOTION_E2E_REQUIRE_BOTH === "1";
+
+  const sharedTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-motion-e2e-shared-"));
+  try {
+    const bundlePath = await buildFixtureBundle(sharedTmpDir);
+
+    const runScenario = (scenario) => {
+      const reportPath = path.join(sharedTmpDir, `report-${scenario}.json`);
+      const res = spawnSync(electronPath, [__filename], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          FLOPS_MOTION_E2E_CHILD: "1",
+          FLOPS_MOTION_E2E_SCENARIO: scenario,
+          FLOPS_MOTION_E2E_BUNDLE: bundlePath,
+          FLOPS_MOTION_E2E_REPORT: reportPath,
+        },
+        encoding: "utf8",
+        timeout: 45000,
+      });
+      if (res.stdout) process.stdout.write(res.stdout);
+      if (res.stderr) process.stderr.write(res.stderr);
+      assert.equal(
+        res.status,
+        0,
+        `Electron child failed for scenario "${scenario}" (status=${res.status}, signal=${res.signal})`,
+      );
+      assert.ok(fs.existsSync(reportPath), `Electron child did not write report for scenario "${scenario}"`);
+      return JSON.parse(fs.readFileSync(reportPath, "utf8"));
+    };
+
+    // 1. Always run against the real host OS state first (zero Chromium motion flags unless test-only simulate env is set)
+    const hostReport = runScenario("host-native");
+    const plan = planMotionE2eAfterHostRun({
+      hostActualOsMode: hostReport.actualOsMode,
+      requireBothOsModes,
+    });
+
+    const executedReports = [hostReport];
+
+    // 2. When host OS is no-preference, also exercise OS=reduce via --force-prefers-reduced-motion
+    if (plan.runForcedReduce) {
+      const reduceReport = runScenario("forced-reduce");
+      assert.equal(
+        reduceReport.actualOsMode,
+        "reduce",
+        "forced-reduce child must report actualOsMode='reduce'",
+      );
+      executedReports.push(reduceReport);
+    }
+
+    for (const item of plan.unsimulatable) {
+      console.log(`UNSIMULATABLE [OS=${item.osMode}]: ${item.reason}`);
+    }
+
+    const verifiedLabel = executedReports
+      .map((r) => `${r.actualOsMode}(${r.scenario})`)
+      .join(",");
+    const unsimulatableLabel =
+      plan.unsimulatable.length > 0
+        ? plan.unsimulatable.map((u) => u.osMode).join(",")
+        : "none";
+    console.log(
+      `SUMMARY: hostOs=${plan.hostOsMode} verified=${verifiedLabel} unsimulatable=${unsimulatableLabel}`,
+    );
+
+    if (plan.shouldFailForCoverage) {
+      console.error(
+        `FAIL: --require-both-os-modes was requested, but [${unsimulatableLabel}] cannot be simulated on hostOs=${plan.hostOsMode}.`,
+      );
+      process.exit(1);
+    }
+
+    if (plan.unsimulatable.length === 0) {
+      console.log("PASS: real Electron 45 E2E verified both OS no-preference and OS reduce environments.");
+    } else {
+      console.log(
+        `PASS (partial host coverage): real Electron 45 E2E verified ${verifiedLabel}; explicitly reported unsimulatable [${unsimulatableLabel}] on this host.`,
+      );
+    }
+  } finally {
+    try {
+      fs.rmSync(sharedTmpDir, { recursive: true, force: true });
+    } catch (_e) {}
+  }
+}
+
+async function runElectronChild() {
+  const {
+    app,
+    BrowserWindow,
+    WebContentsView,
+    ipcMain,
+    nativeTheme,
+    systemPreferences,
+  } = require("electron");
+
+  const SCENARIO = process.env.FLOPS_MOTION_E2E_SCENARIO === "forced-reduce"
+    ? "forced-reduce"
+    : "host-native";
+  const SIMULATE_HOST_REDUCE =
+    SCENARIO === "host-native" && process.env.FLOPS_MOTION_E2E_SIMULATE_HOST_REDUCE === "1";
+
+  if (SCENARIO === "forced-reduce" || SIMULATE_HOST_REDUCE) {
+    app.commandLine.appendSwitch("force-prefers-reduced-motion");
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `flops-motion-e2e-${SCENARIO}-`));
+  const userDataDir = path.join(tmpDir, "userData");
+  fs.mkdirSync(userDataDir, { recursive: true });
+  app.setPath("userData", userDataDir);
+
+  // Seed legacy settings.json WITHOUT motionPreference to verify old-user upgrade default ("all")
+  fs.writeFileSync(
+    path.join(userDataDir, "settings.json"),
+    JSON.stringify({ appearance: "light", destroyWindowOnClose: false }, null, 2),
+    "utf8",
+  );
+
+  const settings = require(path.join(ROOT, "main/settings.js"));
+  const { createMotionPreferenceController } = require(path.join(ROOT, "main/motionPreference.js"));
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  await app.whenReady();
+
+  const bundlePath = process.env.FLOPS_MOTION_E2E_BUNDLE || (await buildFixtureBundle(tmpDir));
 
   // 1. Verify legacy settings.json defaults to "all"
   const initialSettings = settings.readWindowCloseSetting();
-  assert.equal(initialSettings.motionPreference, "all", "Legacy settings.json without motionPreference must default to 'all'");
+  assert.equal(
+    initialSettings.motionPreference,
+    "all",
+    "Legacy settings.json without motionPreference must default to 'all'",
+  );
   assert.equal(initialSettings.appearance, "light");
 
-  // Verify OS systemPreferences reflects our test environment
+  // 2. Inspect actual OS animation preference (strictly require reduce when forced-reduce!)
   const animSettings = systemPreferences.getAnimationSettings?.();
-  if (OS_MODE === "reduce") {
-    assert.equal(Boolean(animSettings?.prefersReducedMotion), true, "OS reduce env must report prefersReducedMotion=true");
-  } else {
-    assert.equal(Boolean(animSettings?.prefersReducedMotion), false, "OS no-preference env must report prefersReducedMotion=false");
+  assert.equal(
+    typeof animSettings?.prefersReducedMotion,
+    "boolean",
+    "systemPreferences.getAnimationSettings().prefersReducedMotion must be a boolean",
+  );
+  const actualOsReduced = Boolean(animSettings.prefersReducedMotion);
+  const actualOsMode = actualOsReduced ? "reduce" : "no-preference";
+  if (SCENARIO === "forced-reduce" || SIMULATE_HOST_REDUCE) {
+    assert.equal(
+      actualOsReduced,
+      true,
+      `Scenario "${SCENARIO}" with --force-prefers-reduced-motion must report prefersReducedMotion=true`,
+    );
   }
 
   const motionCtrl = createMotionPreferenceController({
@@ -402,7 +522,7 @@ contextBridge.exposeInMainWorld("testApi", {
   const mainHtml = path.join(tmpDir, "main.html");
   fs.writeFileSync(
     mainHtml,
-    `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script src="file://${bundlePath}"></script></body></html>`,
+    `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script src="${pathToFileURL(bundlePath).href}"></script></body></html>`,
     "utf8",
   );
 
@@ -567,22 +687,29 @@ contextBridge.exposeInMainWorld("testApi", {
 
   const assertDesktopMotionState = (snap, { expectReduced, expectedMode }) => {
     assert.equal(snap.main.motionModeAttr, expectedMode);
-    assert.equal(snap.main.prefersReduce, expectReduced, `main prefersReduce mismatch for mode=${expectedMode} OS=${OS_MODE}`);
-    assert.equal(snap.aux.prefersReduce, expectReduced, `aux prefersReduce mismatch for mode=${expectedMode} OS=${OS_MODE}`);
+    assert.equal(
+      snap.main.prefersReduce,
+      expectReduced,
+      `main prefersReduce mismatch for mode=${expectedMode} scenario=${SCENARIO} actualOs=${actualOsMode}`,
+    );
+    assert.equal(
+      snap.aux.prefersReduce,
+      expectReduced,
+      `aux prefersReduce mismatch for mode=${expectedMode} scenario=${SCENARIO} actualOs=${actualOsMode}`,
+    );
     assert.equal(
       motionCtrl.isReducedMotionEffective(),
       expectReduced,
-      `main-process effective reduced motion mismatch for mode=${expectedMode} OS=${OS_MODE}`,
+      `main-process effective reduced motion mismatch for mode=${expectedMode} scenario=${SCENARIO} actualOs=${actualOsMode}`,
     );
 
-    // Third-party webpage MUST ALWAYS match OS_MODE, regardless of desktop preference!
-    const expectThirdPartyReduce = OS_MODE === "reduce";
+    // Third-party webpage MUST ALWAYS match actual OS state (and agree with systemPreferences), regardless of desktop preference!
     assert.equal(
       snap.thirdParty.prefersReduce,
-      expectThirdPartyReduce,
-      `third-party webpage prefersReduce must stay ${expectThirdPartyReduce} under mode=${expectedMode}`,
+      actualOsReduced,
+      `third-party webpage prefersReduce must match actualOs=${actualOsMode} (${actualOsReduced}) under mode=${expectedMode}`,
     );
-    assert.equal(snap.thirdParty.anim, expectThirdPartyReduce ? "none" : "spin");
+    assert.equal(snap.thirdParty.anim, actualOsReduced ? "none" : "spin");
 
     if (expectReduced) {
       assert.equal(snap.main.composerRingAnim, "none");
@@ -622,18 +749,18 @@ contextBridge.exposeInMainWorld("testApi", {
     }
   };
 
-  // State 1: Initial default "all" (even when OS_MODE === "reduce"!)
+  // State 1: Initial default "all" (even when actualOsMode === "reduce"!)
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
 
   // State 2: Switch to "跟随系统" (system)
   await clickMotionLabel("跟随系统");
   assert.equal(settings.readWindowCloseSetting().motionPreference, "system");
   assertDesktopMotionState(await readProbeState(), {
-    expectReduced: OS_MODE === "reduce",
+    expectReduced: actualOsReduced,
     expectedMode: "system",
   });
 
-  // State 3: Switch to "减少动画" (reduce) — MUST reduce even when OS_MODE === "no-preference"!
+  // State 3: Switch to "减少动画" (reduce) — MUST reduce even when actualOsMode === "no-preference"!
   await clickMotionLabel("减少动画");
   assert.equal(settings.readWindowCloseSetting().motionPreference, "reduce");
   assertDesktopMotionState(await readProbeState(), { expectReduced: true, expectedMode: "reduce" });
@@ -660,7 +787,7 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(snapLight.main.prefersDark, false);
   assertDesktopMotionState(snapLight, { expectReduced: false, expectedMode: "all" });
 
-  // DevTools open & close resilience under "all" (especially important under OS_MODE === "reduce")
+  // DevTools open & close resilience under "all" (especially important under actualOsMode === "reduce")
   mainWin.webContents.openDevTools({ mode: "detach" });
   await wait(550);
   assertDesktopMotionState(await readProbeState(), { expectReduced: false, expectedMode: "all" });
@@ -700,13 +827,38 @@ contextBridge.exposeInMainWorld("testApi", {
   assert.equal(restartSnap.ringAnim, "none");
 
   restartedCtrl.destroy();
-  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) {}
-  console.log(`PASS [OS=${OS_MODE}]: default/all, system, reduce, main+aux windows, 3rd-party isolation, light/dark coexistence, DevTools, restart persistence.`);
+
+  const report = {
+    scenario: SCENARIO,
+    actualOsMode,
+    actualOsReduced,
+    platform: process.platform,
+  };
+  if (process.env.FLOPS_MOTION_E2E_REPORT) {
+    fs.writeFileSync(process.env.FLOPS_MOTION_E2E_REPORT, JSON.stringify(report, null, 2), "utf8");
+  }
+
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch (_e) {}
+  console.log(
+    `PASS [scenario=${SCENARIO}, actualOs=${actualOsMode}]: default/all, system, reduce, main+aux windows, 3rd-party isolation, light/dark coexistence, DevTools, restart persistence.`,
+  );
   app.exit(0);
 }
 
-app.whenReady().then(run).catch((err) => {
-  console.error(err);
-  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) {}
-  app.exit(1);
-});
+module.exports = {
+  planMotionE2eAfterHostRun,
+};
+
+if (process.env.FLOPS_MOTION_E2E_CHILD === "1" && process.versions.electron) {
+  runElectronChild().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+} else if (require.main === module) {
+  runParentOrchestrator().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
