@@ -462,7 +462,7 @@ function App() {
     setGlobalError((prev) => dismissGlobalError(prev, targetId));
   }, []);
   const handlePanelError = useCallback((input) => {
-    if (!input) {
+    if (!input || (typeof input === "string" && !input.trim())) {
       setGlobalError((prev) => clearGlobalErrorBySource(prev, "panel"));
       return;
     }
@@ -477,6 +477,7 @@ function App() {
         { message: input.message, source, ...(scope ? { scope } : null) },
         ++globalErrorSeqRef.current,
       );
+      if (!entry) return;
       setGlobalError(entry);
       return;
     }
@@ -484,6 +485,7 @@ function App() {
       { message: input, source: "panel" },
       ++globalErrorSeqRef.current,
     );
+    if (!entry) return;
     setGlobalError(entry);
   }, []);
   const [modelConfigReadController] = useState(createIdempotentReadController);

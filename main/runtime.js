@@ -652,6 +652,11 @@ async function recoverRuntime() {
   return state.ok && await waitForRuntimeReady(60, 200);
 }
 
+function isLocalCoreConnectionRefusedError(error) {
+  const code = String(error?.code || "").toUpperCase();
+  return code === "ECONNREFUSED" || code === "WSAECONNREFUSED";
+}
+
 async function requestRuntimeWithAutoStart(pathname, init) {
   if (!pathname.startsWith('/core/runtime/') && !pathname.startsWith('/core/network/')) {
     require('./businessNetwork').requireReady();
@@ -662,9 +667,14 @@ async function requestRuntimeWithAutoStart(pathname, init) {
   } catch (_error) {
     // 主动取消不能触发自动启动或重试。
     init?.signal?.throwIfAborted();
-    // Core 回了 HTTP 响应（业务错误，如 404 device not found）= 它活着，
+    // Core 回了 HTTP 响应（业务错误，如 404/502/504）= 它活着，
     // 拉起 + 重试只会把一次失败放大成多次请求。
     if (_error?.coreError) {
+      throw _error;
+    }
+    // 本地超时说明 TCP 已连上 Core（或正在等上游）：绝不走自动拉起或重放，
+    // 否则 12s 超时会翻倍成 24s 打穿调用方预算，还会重放非幂等 POST / mark_read=True GET。
+    if (_error?.code === "ETIMEDOUT") {
       throw _error;
     }
     // 用户刚在设置页停掉了 Core：这里有几十处调用点，任何一处自动重启都会让
@@ -676,6 +686,11 @@ async function requestRuntimeWithAutoStart(pathname, init) {
       recoveryInFlight = recoverRuntime().finally(() => { recoveryInFlight = null; });
     }
     if (!await recoveryInFlight) {
+      throw _error;
+    }
+    // 仅当首包被本机内核 TCP 拒连（ECONNREFUSED / WSAECONNREFUSED，请求字节从未送达 Core）
+    // 才可安全重放；对 ECONNRESET / socket hang up 等已建连后断流，绝不盲目重放非幂等请求。
+    if (!isLocalCoreConnectionRefusedError(_error)) {
       throw _error;
     }
     init?.signal?.throwIfAborted();

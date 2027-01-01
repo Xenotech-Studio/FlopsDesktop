@@ -115,11 +115,82 @@ function loadModule(absPath, overrides = {}) {
   return mod.exports;
 }
 
+let activeMessagesSpy = null;
+let activeComposerRefHook = null;
+
 function loadRealPanelWithRealComposer() {
   // Stub ONLY unrelated heavy sibling panes and audio/mic side-effect stores.
   // Keep REAL ChatConversationPanel, REAL DesktopChatComposerPill, REAL MiniSlateComposer,
   // and REAL composerBootRecovery!
+  const RealDesktopChatComposerPill = loadModule(
+    path.join(ROOT, "src", "components", "DesktopChatComposerPill.jsx"),
+    {
+      "src/components/ComposerAttachWithFlowdoc.jsx": {
+        __esModule: true,
+        default: ({ disabled }) =>
+          React.createElement("button", {
+            type: "button",
+            className: "attach-button",
+            disabled: Boolean(disabled),
+          }),
+      },
+      "src/components/ComposerExecutorPill.jsx": { __esModule: true, default: () => null },
+      "src/components/ModelPicker.jsx": { __esModule: true, default: () => null },
+      "src/components/ThinkingStrengthPicker.jsx": { __esModule: true, default: () => null },
+      "src/components/AgentPicker.jsx": { __esModule: true, default: () => null },
+      "src/components/ContextRingHoverCard.jsx": { __esModule: true, default: () => null },
+      "src/components/UsageHoverTooltip.jsx": { __esModule: true, default: ({ children }) => children || null },
+      "src/lib/remoteMicStore.jsx": {
+        __esModule: true,
+        useRemoteMic: () => ({
+          remoteMic: null,
+          remoteMicError: "",
+          cancelRemoteInvite: () => {},
+          disconnectRemoteMic: () => {},
+          inviteRemoteMic: async () => {},
+          listPhoneMics: async () => [],
+        }),
+        useRemoteMicRegistry: () => new Proxy({}, { get: () => () => {} }),
+        useRemoteMicControl: () => new Proxy({}, { get: () => () => {} }),
+      },
+      "src/lib/localDictationStore.jsx": {
+        __esModule: true,
+        useLocalDictation: () => ({
+          dictationState: "idle",
+          dictationActive: false,
+          dictationLocked: false,
+          dictationSpeaking: false,
+          dictationError: "",
+          onMicClick: async () => {},
+          stopLocalDictation: () => {},
+          unlockDictation: () => {},
+          selectedMicId: "",
+          setSelectedMicId: () => {},
+        }),
+        useLocalDictationRegistry: () => new Proxy({}, { get: () => () => {} }),
+        useLocalDictationControl: () => new Proxy({}, { get: () => () => {} }),
+      },
+      "src/lib/composerPerfDebug.js": {
+        __esModule: true,
+        setStreamingActive: () => {},
+        setContextSnapshot: () => {},
+        noteComposerOnChange: () => {},
+        setComposerImeComposing: () => {},
+        markComposerInputLatency: () => {},
+        noteComposerLayoutMeasure: () => {},
+        wrapComposerOp: (_n, fn) => fn,
+      },
+    },
+  ).default;
+
   const overrides = {
+    "src/components/DesktopChatComposerPill.jsx": {
+      __esModule: true,
+      default: (props) => {
+        if (activeComposerRefHook) activeComposerRefHook(props.composerRef);
+        return React.createElement(RealDesktopChatComposerPill, props);
+      },
+    },
     "src/components/CobrowserPane.jsx": { __esModule: true, default: () => null },
     "src/components/CobrowserPrivatePane.jsx": {
       __esModule: true,
@@ -141,7 +212,10 @@ function loadRealPanelWithRealComposer() {
     "src/cocoder-ui-core/components/CocoderPane.jsx": { __esModule: true, default: () => null },
     "src/cocoder-ui-core/components/CocoderFileTree.jsx": { __esModule: true, default: () => null },
     "src/cocoder-ui-core/components/CocoderAddRootModal.jsx": { __esModule: true, default: () => null },
-    "src/components/ChatConversationMessages.jsx": { __esModule: true, default: () => null },
+    "src/components/ChatConversationMessages.jsx": {
+      __esModule: true,
+      default: (props) => (activeMessagesSpy ? activeMessagesSpy(props) : null),
+    },
     "src/components/WelcomeQuickBar.jsx": { __esModule: true, default: () => null },
     "src/components/ComposerAttachWithFlowdoc.jsx": {
       __esModule: true,
@@ -1124,12 +1198,12 @@ test("8. Core runtimeUp null -> true (unknown -> online) recovers automatically,
     let healthy = false;
     const coreApi = {
       getConversationMeta: async (id) => {
-        if (!healthy) throw new Error("Runtime request timed out after 5000ms");
+        if (!healthy) throw new Error("Remote server timed out");
         return { conversation: { id, messages: [] } };
       },
       getConversation: async (id) => {
         calls += 1;
-        if (!healthy) throw new Error("Runtime request timed out after 5000ms");
+        if (!healthy) throw new Error("Remote server timed out");
         return { conversation: { id, messages: [] } };
       },
       getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: makeDraftDoc("unknown-core-draft") }),
@@ -1563,13 +1637,25 @@ test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout
     "Must stop retrying once remaining wall-clock budget is below minimum attempt window",
   );
 
-  // 11b. Real bridge/runtimeClient + IPC status-preservation contract for bodyless-status 401/403/404/429/503
+  // 11b. Real main/runtime.js + Real main/ipcHandlers.js + Real ChatConversationPanel over isolated loopback server
   let responseSpec = { status: 401, error: "Could not validate credentials" };
   let hits = 0;
+  let healthHits = 0;
   let lastReqUrl = "";
+  const hungResponses = [];
   const mockCore = httpMod.createServer((req, res) => {
+    if (req.url === "/health") {
+      healthHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
     hits += 1;
     lastReqUrl = req.url || "";
+    if (responseSpec.hang) {
+      hungResponses.push(res);
+      return;
+    }
     if (responseSpec.recoverOnSecond && hits >= 2) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ conversation: { id: responseSpec.convId, messages: [] } }));
@@ -1582,16 +1668,10 @@ test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout
   await new Promise((resolve) => mockCore.listen(0, "127.0.0.1", resolve));
   const { port } = mockCore.address();
   const isolatedRuntimeUrl = `http://127.0.0.1:${port}`;
-  const prevUrl = process.env.FLOPS_RUNTIME_URL;
-  process.env.FLOPS_RUNTIME_URL = isolatedRuntimeUrl;
-  const rcPath = require.resolve(path.join(ROOT, "bridge", "runtimeClient.js"));
-  delete require.cache[rcPath];
-  const runtimeClient = require(rcPath);
-  if (prevUrl === undefined) delete process.env.FLOPS_RUNTIME_URL;
-  else process.env.FLOPS_RUNTIME_URL = prevUrl;
 
-  // Load REAL main/ipcHandlers.js handler with a minimal electron stub (no Electron process needed)
+  // Load REAL main/runtime.js (NO stubbing of requestRuntimeWithAutoStart!) and REAL main/ipcHandlers.js
   const Module = require("node:module");
+  const os = require("node:os");
   const origLoad = Module._load;
   const electronStub = {
     screen: {},
@@ -1599,8 +1679,51 @@ test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout
     BrowserWindow: { getAllWindows: () => [] },
     nativeTheme: { themeSource: "system", shouldUseDarkColors: false, on: () => {} },
     session: { defaultSession: { webRequest: { onBeforeRequest: () => {} } }, fromPartition: () => ({ webRequest: { onBeforeRequest: () => {} } }) },
-    app: { isPackaged: false, getPath: () => ROOT, getVersion: () => "0.0.0-test", on: () => {} },
+    app: { isPackaged: false, getPath: () => os.tmpdir(), getVersion: () => "0.0.0-test", on: () => {} },
   };
+  let runtimeSpawns = 0;
+  function loadRealMainRuntime(runtimeUrl) {
+    const prevEnvUrl = process.env.FLOPS_RUNTIME_URL;
+    process.env.FLOPS_RUNTIME_URL = runtimeUrl;
+    const rcPath = require.resolve(path.join(ROOT, "bridge", "runtimeClient.js"));
+    delete require.cache[rcPath];
+    const abs = path.join(ROOT, "main", "runtime.js");
+    const src = fs.readFileSync(abs, "utf8");
+    const m = new Module(abs, null);
+    m.filename = abs;
+    m.paths = Module._nodeModulePaths(path.dirname(abs));
+    const originalRequire = m.require.bind(m);
+    m.require = (request) => {
+      if (request === "electron") return electronStub;
+      if (request === "./businessNetwork") return { requireReady() {} };
+      if (request === "./browserView") return { clearRuntimeSession: () => {} };
+      if (request === "./tray") return { updateTrayState: () => {} };
+      if (request === "child_process") {
+        return {
+          ...require("node:child_process"),
+          spawn: () => {
+            runtimeSpawns += 1;
+            throw new Error("unexpected runtime spawn");
+          },
+        };
+      }
+      return originalRequire(request);
+    };
+    Module._load = function (request, parent, isMain) {
+      if (request === "electron") return electronStub;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      m._compile(src, abs);
+      return m.exports;
+    } finally {
+      Module._load = origLoad;
+      if (prevEnvUrl === undefined) delete process.env.FLOPS_RUNTIME_URL;
+      else process.env.FLOPS_RUNTIME_URL = prevEnvUrl;
+    }
+  }
+  const realRuntime = loadRealMainRuntime(isolatedRuntimeUrl);
+
   let registerIpcHandlers;
   const ipcHandlersPath = require.resolve(path.join(ROOT, "main", "ipcHandlers.js"));
   Module._load = function (request, parent, isMain) {
@@ -1615,17 +1738,6 @@ test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout
   }
 
   const registeredHandlers = new Map();
-  const noopRuntime = new Proxy(
-    {
-      requestRuntimeWithAutoStart: (pathname, init) => runtimeClient.requestRuntime(pathname, init),
-      requestRuntimeStatusOnly: async () => ({ ok: true, runtime_up: true }),
-      startCoreServiceFromUi: async () => ({ ok: true }),
-      restartCoreServiceFromUi: async () => ({ ok: true }),
-      stopCoreServiceFromUi: async () => ({ ok: true }),
-      ensureServiceProcess: async () => ({ ok: true }),
-    },
-    { get: (target, prop) => (prop in target ? target[prop] : () => {}) },
-  );
   registerIpcHandlers({
     ipcMain: {
       handle: (channel, fn) => registeredHandlers.set(channel, fn),
@@ -1634,7 +1746,7 @@ test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout
     },
     app: electronStub.app,
     getMainWindow: () => null,
-    runtime: noopRuntime,
+    runtime: realRuntime,
     settings: new Proxy({}, { get: () => () => ({}) }),
     launchAgent: new Proxy({}, { get: () => () => ({}) }),
     getAppIconOptions: () => [],
@@ -1728,7 +1840,65 @@ test("11. Real IPC status preservation (401/403/404/429/503) & realistic timeout
         root.unmount();
       });
     });
+
+    // 11c. Real main/runtime.js ETIMEDOUT with healthy /health MUST NEVER replay (no 2x timeout doubling, no mark_read=true replay)
+    // and ChatConversationPanel MUST classify local Core timeout as local-core-unreachable (NOT upstream "网络波动")!
+    hits = 0;
+    healthHits = 0;
+    responseSpec = { hang: true };
+    const t0 = Date.now();
+    await assert.rejects(
+      () => realGetConversationHandler({}, { conversationId: "conv-markread-timeout", timeoutMs: 1000 }),
+      (err) => err && err.code === "ETIMEDOUT",
+    );
+    const markReadElapsed = Date.now() - t0;
+    assert.equal(hits, 1, "Real main/runtime.js must NOT replay mark_read=true GET on ETIMEDOUT even when /health is alive");
+    assert.ok(markReadElapsed < 1700, `ETIMEDOUT must not double timeout budget (got ${markReadElapsed}ms)`);
+    assert.equal(healthHits, 0);
+    assert.equal(runtimeSpawns, 0);
+
+    // Full component flow with real main/runtime.js + real main/ipcHandlers.js hitting local Core timeout
+    hits = 0;
+    await withDom(async ({ container }) => {
+      const root = createRoot(container);
+      const coreApi = {
+        runtimeBaseUrl: isolatedRuntimeUrl,
+        getConversation: (id, opts) => invokeRealGetConversationIpc(id, { ...opts, timeoutMs: 1000 }),
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+        getComposerDraft: async () => null,
+      };
+      await act(async () => {
+        root.render(
+          React.createElement(
+            ChatConversationPanel,
+            createPanelProps({
+              panelId: "conv-local-core-timeout",
+              runtimeUp: true,
+              coreApi,
+              onOpenExecutorSettings: () => {},
+            }),
+          ),
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 1450));
+      });
+      await flush(6);
+      assert.equal(hits, 1, "Local Core loopback ETIMEDOUT must execute strictly 1 attempt (zero runtime replay, zero upstream spin)");
+      const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+      assert.ok(banner, "Banner must render on local Core timeout");
+      assert.equal(banner.getAttribute("data-boot-error-kind"), "local-core-unreachable");
+      assert.match(banner.textContent, new RegExp(`本机 Flops Core 内核响应超时（127\\.0\\.0\\.1:${port}）`));
+      assert.doesNotMatch(banner.textContent, /网络波动/, "Local Core timeout must NOT be misclassified as upstream network blip");
+      assert.ok(container.querySelector('[data-testid="composer-boot-core-status-btn"]'), "Local Core timeout must offer Executor status button");
+      await act(async () => {
+        root.unmount();
+      });
+    });
   } finally {
+    for (const r of hungResponses) {
+      try { r.destroy(); } catch (_e) {}
+    }
     await new Promise((resolve) => mockCore.close(resolve));
   }
 });
@@ -1932,6 +2102,347 @@ test("13. Initial draft read IO failure warns user instead of silently dropping 
     assert.equal(container.querySelector('[data-testid="composer-draft-warning"]'), null);
     assert.match(container.querySelector('[data-slate-editor="true"]')?.textContent || "", /recovered-disk-draft/);
 
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("14. Same-conversation stale hydrateFromServerConversation completing after inboxReload never overwrites newer messages", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+  activeMessagesSpy = ({ messages }) =>
+    React.createElement(
+      "div",
+      { "data-testid": "captured-messages" },
+      JSON.stringify(Array.isArray(messages) ? messages : []),
+    );
+
+  try {
+    await withDom(async ({ win, container }) => {
+      const root = createRoot(container);
+      const staleHydrateDeferred = createDeferred();
+      let getConvSeq = 0;
+
+      const coreApi = {
+        getConversationMeta: async (id) => ({ conversation: { id, messages: [] } }),
+        getConversation: async (id) => {
+          getConvSeq += 1;
+          if (getConvSeq === 1) {
+            return {
+              conversation: {
+                id,
+                messages: [{ id: "m1", role: "user", content: "initial-v1" }],
+              },
+            };
+          }
+          if (getConvSeq === 2) {
+            // Triggered by flopsInboxConversationHistoryChanged -> slow hydrateFromServerConversation
+            return staleHydrateDeferred.promise;
+          }
+          // Triggered by inboxReload boot -> newer canonical messages
+          return {
+            conversation: {
+              id,
+              messages: [
+                { id: "m1", role: "user", content: "initial-v1" },
+                { id: "m2", role: "assistant", content: "newer-boot-v2" },
+              ],
+            },
+          };
+        },
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+        getComposerDraft: async () => null,
+      };
+
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-same", runtimeUp: true, coreApi })));
+      });
+      await flush(8);
+      assert.equal(getConvSeq, 1);
+      assert.match(container.querySelector('[data-testid="captured-messages"]')?.textContent || "", /initial-v1/);
+
+      // 1. Start slow hydrateFromServerConversation on SAME conversation conv-same
+      await act(async () => {
+        win.dispatchEvent(new win.CustomEvent("flopsInboxConversationHistoryChanged", { detail: { conversationId: "conv-same" } }));
+      });
+      await flush(4);
+      assert.equal(getConvSeq, 2, "History-changed event should start hydrateFromServerConversation");
+
+      // 2. While hydrate #2 is still in-flight, inboxReload triggers a newer boot on SAME conv-same
+      await act(async () => {
+        win.dispatchEvent(new win.CustomEvent("flopsInboxConversationRun", { detail: { conversationId: "conv-same", running: true } }));
+      });
+      await flush(8);
+      assert.equal(getConvSeq, 3, "inboxReload must execute newer boot GET");
+      assert.match(
+        container.querySelector('[data-testid="captured-messages"]')?.textContent || "",
+        /newer-boot-v2/,
+        "Newer boot messages should be rendered",
+      );
+
+      // 3. Stale hydrate #2 finally resolves with older payload -> MUST be discarded!
+      await act(async () => {
+        staleHydrateDeferred.resolve({
+          conversation: {
+            id: "conv-same",
+            messages: [{ id: "m-old", role: "assistant", content: "stale-hydrate-overwrite" }],
+          },
+        });
+      });
+      await flush(8);
+
+      const finalText = container.querySelector('[data-testid="captured-messages"]')?.textContent || "";
+      assert.match(finalText, /newer-boot-v2/, "Newer boot messages must remain intact");
+      assert.doesNotMatch(finalText, /stale-hydrate-overwrite/, "Stale hydrate must NEVER overwrite newer boot messages on the same conversation");
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    activeMessagesSpy = null;
+  }
+});
+
+test("15. Draft read IO failure: collapsed text accuracy, void-only skill-pill conflict detection, and fail-closed gating when conflict backup fails", { timeout: 10000 }, async () => {
+  let capturedComposerRef = null;
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+  activeComposerRefHook = (ref) => {
+    capturedComposerRef = ref;
+  };
+
+  try {
+    await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let draftReadFails = true;
+    let backupWriteFails = true;
+    const store = new Map();
+    const mainDraftWrites = [];
+    const diskOriginalDraft = makeDraftDoc("precious-disk-original-draft");
+
+    const coreApi = {
+      getConversationMeta: async (id) => ({ conversation: { id, messages: [] } }),
+      getConversation: async (id) => ({ conversation: { id, messages: [] } }),
+      getComposerDraftMeta: async (key) => {
+        if (key === "conv-draft-void") {
+          if (draftReadFails) return { ok: false, reason: "io-error" };
+          return { ok: true, updatedAt: Date.now() - 5000, draft: diskOriginalDraft };
+        }
+        return { ok: true, updatedAt: 0, draft: store.get(key) ?? null };
+      },
+      getComposerDraft: async (key) => store.get(key) ?? null,
+      setComposerDraft: async (key, value) => {
+        if (key === "conv-draft-void") {
+          mainDraftWrites.push(value);
+          return { ok: true };
+        }
+        if (backupWriteFails) return { ok: false, reason: "io-error" };
+        store.set(key, value);
+        return { ok: true };
+      },
+      saveComposerDraft: async (key, value) => {
+        if (key === "conv-draft-void") {
+          mainDraftWrites.push(value);
+          return { ok: true };
+        }
+        if (backupWriteFails) return { ok: false, reason: "io-error" };
+        store.set(key, value);
+        return { ok: true };
+      },
+    };
+
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-draft-void", runtimeUp: true, coreApi })));
+    });
+    await flush(10);
+
+    // 1. Collapsed warning for draft-read-io-error must NOT falsely claim "已保留并自动重试"
+    const dismissBtn = container.querySelector('[data-testid="composer-draft-warning-dismiss"]');
+    assert.ok(dismissBtn);
+    await act(async () => {
+      dismissBtn.click();
+    });
+    await flush(3);
+    const collapsed = container.querySelector('[data-testid="composer-draft-warning-collapsed"]');
+    assert.ok(collapsed);
+    assert.equal(collapsed.getAttribute("data-reason"), "draft-read-io-error");
+    assert.match(collapsed.textContent, /读取本地草稿失败（已暂停自动保存）/);
+    assert.doesNotMatch(collapsed.textContent, /自动重试/, "Collapsed read-IO warning must NOT claim automatic retry");
+
+    // Re-expand warning
+    await act(async () => {
+      collapsed.click();
+    });
+    await flush(3);
+
+    // 2. Insert a void-only skill-pill while draft-read-io-error is active, AND force getText() to return ""
+    //    to prove conflict detection relies on structured Slate document / isComposerDraftEmpty (NOT plain getText() alone)!
+    assert.ok(capturedComposerRef?.current?.setDraftDocument, "Real MiniSlateComposer ref must expose setDraftDocument");
+    const voidSkillDoc = [
+      {
+        type: "paragraph",
+        children: [
+          { text: "" },
+          { type: "skill-pill", slug: "code-review", children: [{ text: "" }] },
+          { text: "" },
+        ],
+      },
+    ];
+    await act(async () => {
+      capturedComposerRef.current.setDraftDocument(voidSkillDoc);
+    });
+    await flush(4);
+    const origGetText = capturedComposerRef.current.getText;
+    capturedComposerRef.current.getText = () => "";
+    assert.equal(
+      (capturedComposerRef.current.getText?.() || "").trim(),
+      "",
+      "Sanity check: plain getText() is empty while void skill-pill exists in document",
+    );
+
+    // 3. Disk read recovers with different disk draft, BUT conflict backup write FAILS!
+    // MUST detect void-only conflict, refuse to enable auto-persistence, keep draft-read-io-error, and NEVER overwrite disk draft!
+    draftReadFails = false;
+    backupWriteFails = true;
+    await act(async () => {
+      container.querySelector('[data-testid="composer-draft-warning-action"]').click();
+    });
+    await flush(10);
+
+    assert.equal(mainDraftWrites.length, 0, "Failed conflict backup must NEVER enable persistence or overwrite main disk draft");
+    const warningAfterBackupFail = container.querySelector('[data-testid="composer-draft-warning"]');
+    assert.ok(warningAfterBackupFail, "Warning must remain visible when conflict backup fails");
+    assert.equal(warningAfterBackupFail.getAttribute("data-reason"), "draft-read-io-error");
+
+    // Even if user edits again while backup failed, persistence must still be OFF so disk draft is untouched
+    await act(async () => {
+      capturedComposerRef.current.setDraftDocument([
+        {
+          type: "paragraph",
+          children: [
+            { text: "" },
+            { type: "skill-pill", slug: "code-review", children: [{ text: "" }] },
+            { text: " extra" },
+          ],
+        },
+      ]);
+    });
+    capturedComposerRef.current.getText = origGetText;
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 350));
+    });
+    await flush(6);
+    assert.equal(mainDraftWrites.length, 0, "Auto-save must stay paused after conflict backup failure");
+
+    // 4. Now backup storage recovers -> click retry again -> transitions cleanly to draft-conflict preserving BOTH drafts!
+    backupWriteFails = false;
+    await act(async () => {
+      container.querySelector('[data-testid="composer-draft-warning-action"]').click();
+    });
+    await flush(10);
+
+    const conflictWarning = container.querySelector('[data-testid="composer-draft-warning"]');
+    assert.ok(conflictWarning);
+    assert.equal(conflictWarning.getAttribute("data-reason"), "draft-conflict");
+    assert.match(conflictWarning.textContent, /precious-disk-original-draft/, "Disk draft must be preserved in conflict preview");
+    assert.equal(mainDraftWrites.length, 0, "Resolving to conflict state must not silently overwrite main disk draft");
+    // Verify BOTH the void skill-pill draft and disk draft are stored in backup entries
+    const storedJson = JSON.stringify(Array.from(store.values()));
+    assert.match(storedJson, /code-review/, "Conflict backups must preserve the void skill-pill draft");
+    assert.match(storedJson, /precious-disk-original-draft/, "Conflict backups must preserve the original disk draft");
+
+    await act(async () => {
+      root.unmount();
+    });
+    });
+  } finally {
+    activeComposerRefHook = null;
+  }
+});
+
+test("16. P2-D error classification: e.status preservation, Error: 401/429/503 regex, and runtimeUp=null empty-error fail-closed", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+  const { COMPOSER_BOOT_ERROR_KINDS, classifyComposerBootError } = loadModule(
+    path.join(ROOT, "src", "lib", "composerBootRecovery.js"),
+  );
+
+  // Unit assertions for Error: 401 / 429 / 503 and runtimeUp=null empty error
+  const c401 = classifyComposerBootError("Error: 401", { runtimeUp: true });
+  assert.equal(c401.kind, COMPOSER_BOOT_ERROR_KINDS.PERMANENT);
+  assert.equal(c401.isAuthError, true);
+  assert.equal(c401.retryableTransient, false);
+
+  const c429 = classifyComposerBootError("Error: 429", { runtimeUp: true });
+  assert.equal(c429.kind, COMPOSER_BOOT_ERROR_KINDS.RATE_LIMITED);
+  assert.equal(c429.retryableTransient, false);
+
+  const c503 = classifyComposerBootError("Error: 503", { runtimeUp: true });
+  assert.equal(c503.kind, COMPOSER_BOOT_ERROR_KINDS.TRANSIENT_UPSTREAM);
+  assert.equal(c503.retryableTransient, true);
+
+  const cNullEmpty = classifyComposerBootError("", { runtimeUp: null });
+  assert.equal(cNullEmpty.kind, COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNKNOWN);
+  assert.equal(cNullEmpty.retryableTransient, false, "runtimeUp=null with empty error must fail-closed (no blind retry)");
+
+  // Real component: e.status preserved even when e.message has NO status number
+  for (const [status, msg, expectedKind, expectedPattern] of [
+    [401, "Session rejected", "permanent", /登录状态已失效|无权访问/],
+    [429, "Quota exceeded", "rate-limited", /请求过于频繁/],
+  ]) {
+    await withDom(async ({ container }) => {
+      const root = createRoot(container);
+      let calls = 0;
+      const coreApi = {
+        getConversation: async () => {
+          calls += 1;
+          const err = new Error(msg);
+          err.status = status;
+          throw err;
+        },
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+        getComposerDraft: async () => null,
+      };
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: `conv-status-${status}`, runtimeUp: true, coreApi })));
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 350));
+      });
+      await flush(4);
+      assert.equal(calls, 1, `Structured status=${status} must not be blindly retried`);
+      const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+      assert.ok(banner);
+      assert.equal(banner.getAttribute("data-boot-error-kind"), expectedKind);
+      assert.match(banner.textContent, expectedPattern);
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  }
+
+  // Real component: runtimeUp=null + empty error message -> strictly 1 attempt (zero blind retries)
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const coreApi = {
+      getConversation: async () => {
+        calls += 1;
+        throw new Error("");
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-null-empty", runtimeUp: null, coreApi })));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 400));
+    });
+    await flush(4);
+    assert.equal(calls, 1, "runtimeUp=null with empty error must NOT blindly retry");
+    const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+    assert.ok(banner);
+    assert.equal(banner.getAttribute("data-boot-error-kind"), "local-core-unknown");
     await act(async () => {
       root.unmount();
     });

@@ -7197,7 +7197,7 @@ function ChatConversationPanel({
       /* B1: 首发刚发出、parent 还没把 panelId 同步成新 cid 时，用 ref 兜底 */
       const cid = String(panelId || "").trim() || assignedCidRef.current || "";
       if (!cid || !coreApi || typeof coreApi.getConversation !== "function") return false;
-      const reqGen = historyRequestGenRef.current;
+      const reqGen = ++historyRequestGenRef.current;
       try {
         // [getconv-perf] 临时埋点：把 644ms 后台 getConv 拆成两段——(a) await 往返(IPC→Core→远端 flops→Core 解密)
         // 与 (b) await 之后的纯前端转换+setMessages。背景 hydrate 在 eotReported 之后跑，markEotStage 全 no-op，
@@ -7218,7 +7218,11 @@ function ChatConversationPanel({
           messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
           ...(options.markRead === false ? { markRead: false } : {}),
         });
-        if (reqGen !== historyRequestGenRef.current || (panelIdRef.current && panelIdRef.current !== cid)) {
+        if (
+          reqGen !== historyRequestGenRef.current ||
+          sessionKeyLockedRef.current ||
+          (panelIdRef.current && panelIdRef.current !== cid)
+        ) {
           return false;
         }
         onStreamingChange?.(cid, false, { type: 'snapshot', ticket: activityTicket, conversation: res?.conversation });
@@ -9201,6 +9205,8 @@ function ChatConversationPanel({
       return () => {};
     }
 
+    const bootGen = ++historyRequestGenRef.current;
+    cowriterLayoutApplyGenRef.current += 1;
     let historySettled = false;
     let superseded = false;
     let hadAttemptUnderRuntimeUpTrue = false;
@@ -9212,6 +9218,7 @@ function ChatConversationPanel({
     if (coreApi.getConversationMeta) {
       void coreApi.getConversationMeta(panelId).then(({ conversation }) => {
         if (!cancelled && !superseded && !historySettled && !sessionKeyLockedRef.current &&
+            bootGen === historyRequestGenRef.current &&
             composerAccessRef.current.scope === composerScope &&
             conversation?.id === panelId && !conversation.locked_reason) {
           setComposerMetaAccess(composerAuthScope);
@@ -9232,7 +9239,10 @@ function ChatConversationPanel({
         let currentAttemptTimeoutMs = COMPOSER_BOOT_ATTEMPT_TIMEOUT_MS;
         while (!cancelled) {
           if (cancelled || sessionKeyLockedRef.current) return;
-          const reqGen = historyRequestGenRef.current;
+          if (bootGen !== historyRequestGenRef.current) {
+            superseded = true;
+            return;
+          }
           if (runtimeUpRef.current === true) {
             hadAttemptUnderRuntimeUpTrue = true;
           }
@@ -9249,7 +9259,7 @@ function ChatConversationPanel({
               timeoutMs: currentAttemptTimeoutMs,
             });
             if (cancelled || sessionKeyLockedRef.current) return;
-            if (reqGen !== historyRequestGenRef.current) {
+            if (bootGen !== historyRequestGenRef.current) {
               superseded = true;
               return;
             }
@@ -9259,7 +9269,7 @@ function ChatConversationPanel({
                 notFoundAttempt += 1;
                 await sleepCancellable(notFoundDelayMs);
                 if (cancelled || sessionKeyLockedRef.current) return;
-                if (reqGen !== historyRequestGenRef.current) {
+                if (bootGen !== historyRequestGenRef.current) {
                   superseded = true;
                   return;
                 }
@@ -9348,7 +9358,7 @@ function ChatConversationPanel({
               }
             }
             if (cancelled || sessionKeyLockedRef.current) return;
-            if (reqGen !== historyRequestGenRef.current) {
+            if (bootGen !== historyRequestGenRef.current) {
               superseded = true;
               return;
             }
@@ -9374,7 +9384,7 @@ function ChatConversationPanel({
             return;
           } catch (e) {
             if (cancelled || sessionKeyLockedRef.current) return;
-            if (reqGen !== historyRequestGenRef.current) {
+            if (bootGen !== historyRequestGenRef.current) {
               superseded = true;
               return;
             }
@@ -9401,7 +9411,7 @@ function ChatConversationPanel({
               currentAttemptTimeoutMs = retryPlan.nextAttemptTimeoutMs;
               await sleepCancellable(retryPlan.delayMs);
               if (cancelled || sessionKeyLockedRef.current) return;
-              if (reqGen !== historyRequestGenRef.current) {
+              if (bootGen !== historyRequestGenRef.current) {
                 superseded = true;
                 return;
               }
@@ -9410,10 +9420,18 @@ function ChatConversationPanel({
               }
             }
             const errMsg = e?.message || String(e);
+            const rawStatus = Number(e?.status ?? e?.statusCode);
+            const errStatus =
+              Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+                ? rawStatus
+                : null;
+            const errCode = typeof e?.code === "string" ? e.code : "";
             setComposerBootError({
               scope: composerAuthScope,
               message: normalizeComposerBootErrorText(errMsg),
               rawMessage: errMsg,
+              status: errStatus,
+              code: errCode,
             });
             // 当本面板输入框上方 boot 失败条已承接提示与手动重试时，不再同时向顶部 GlobalErrorBanner
             // 重复报错，避免同一次失败双弹且恢复后顶栏残留。
@@ -14066,9 +14084,30 @@ function ChatConversationPanel({
         }
       }
       const draft = restoreComposerDraft(rawDraft);
+      const liveDocSnapshot = composerRef.current?.getDocumentSnapshot?.();
+      const liveText = composerRef.current?.getText?.() ?? "";
+      const liveDraftCandidate =
+        liveDocSnapshot != null
+          ? createComposerDraft({
+              document: liveDocSnapshot,
+              refs: Array.from(refDataByKeyRef.current.values()),
+              attachments: pendingAttachmentsForDraftRef.current,
+            })
+          : liveText.trim() || refDataByKeyRef.current.size > 0 || pendingAttachmentsForDraftRef.current.length > 0
+            ? createComposerDraft({
+                document: [{ type: "paragraph", children: [{ text: liveText }] }],
+                refs: Array.from(refDataByKeyRef.current.values()),
+                attachments: pendingAttachmentsForDraftRef.current,
+              })
+            : null;
+      const typedDraftCandidate =
+        buildCurrentDraftValueRef.current?.(false) ??
+        (liveDraftCandidate && !isComposerDraftEmpty(liveDraftCandidate) ? liveDraftCandidate : null);
       const hasTypedBeforeRestore =
-        Boolean(composerRef.current?.getText?.().trim()) ||
-        pendingAttachmentsForDraftRef.current.length > 0;
+        Boolean(typedDraftCandidate && !isComposerDraftEmpty(typedDraftCandidate)) ||
+        Boolean(liveText.trim()) ||
+        pendingAttachmentsForDraftRef.current.length > 0 ||
+        refDataByKeyRef.current.size > 0;
       const diskDraftNonEmpty = Boolean(draft && !isComposerDraftEmpty(draft));
       let typedConflictsWithDisk = false;
       let typedDraftValue = null;
@@ -14093,7 +14132,7 @@ function ChatConversationPanel({
           syncingDraftFromPeerRef.current = false;
         }
       } else if (hasTypedBeforeRestore) {
-        typedDraftValue = buildCurrentDraftValueRef.current?.(false) ?? null;
+        typedDraftValue = typedDraftCandidate;
         if (diskDraftNonEmpty && typedDraftValue != null) {
           let typedKey = "";
           let diskKey = "";
@@ -14112,14 +14151,32 @@ function ChatConversationPanel({
         lastFlushedDraftAtRef.current = latestPeer.updatedAt;
         diskBaselineStampRef.current = Math.max(diskBaselineStampRef.current, latestPeer.updatedAt);
       }
-      draftRestoredRef.current = true;
-      draftReadFailedRef.current = false;
-      draftPersistEnabledRef.current = true;
-      setComposerDraftScope(composerScope);
-      setDraftSaveNotice((prev) => (prev?.reason === "draft-read-io-error" ? null : prev));
       const restoreAccountScope = draftAccountScopeRef.current;
       if (typedConflictsWithDisk && typedDraftValue != null && draft != null) {
-        // 初读 IO 失败期间用户已键入内容，重试读取后又发现磁盘上存在不同草稿：双方同时入冲突备份，绝不静默覆盖任一方。
+        // 初读 IO 失败期间用户已键入（含纯 void skill/ref 节点），重试读取后又发现磁盘上存在不同草稿：
+        // 必须等双方冲突备份真正落盘成功（stashRes.ok === true）后才开放持久化，否则保持
+        // draftPersistEnabledRef=false 防止备份失败后覆盖磁盘原有草稿。
+        draftPersistEnabledRef.current = false;
+        const handleStashFailure = () => {
+          if (
+            cancelled ||
+            composerAccessRef.current.scope !== composerScope ||
+            panelIdRef.current !== panelId ||
+            isConversationLockedRef.current ||
+            sessionKeyLockedRef.current
+          ) {
+            return;
+          }
+          draftRestoredRef.current = false;
+          draftReadFailedRef.current = true;
+          draftPersistEnabledRef.current = false;
+          setComposerDraftScope(composerScope);
+          setDraftNoticeCollapsed(false);
+          reportDraftSaveFailureRef.current?.("draft-read-io-error", 0, {
+            preview: extractComposerDraftPreviewText(draft),
+            sourceLabel: "磁盘原有草稿",
+          });
+        };
         void stashComposerDraftConflictBackups({
           conversationId: panelId,
           accountScope: restoreAccountScope,
@@ -14128,16 +14185,42 @@ function ChatConversationPanel({
             { value: draft, updatedAt: diskUpdatedAt || 0, sourceLabel: "磁盘原有草稿" },
           ],
           coreApi,
-        }).then((stashRes) => {
-          if (cancelled || panelIdRef.current !== panelId || isConversationLockedRef.current || sessionKeyLockedRef.current) return;
-          if (Array.isArray(stashRes?.entries)) setConflictBackupsState(stashRes.entries);
-          reportDraftSaveFailureRef.current?.(stashRes?.ok ? "draft-conflict" : stashRes?.reason || "draft-io-error", 0, {
-            preview: extractComposerDraftPreviewText(draft),
-            sourceLabel: "磁盘原有草稿",
+        })
+          .then((stashRes) => {
+            if (
+              cancelled ||
+              composerAccessRef.current.scope !== composerScope ||
+              panelIdRef.current !== panelId ||
+              isConversationLockedRef.current ||
+              sessionKeyLockedRef.current
+            ) {
+              return;
+            }
+            if (!stashRes?.ok) {
+              handleStashFailure();
+              return;
+            }
+            draftRestoredRef.current = true;
+            draftReadFailedRef.current = false;
+            draftPersistEnabledRef.current = true;
+            setComposerDraftScope(composerScope);
+            setDraftSaveNotice((prev) => (prev?.reason === "draft-read-io-error" ? null : prev));
+            if (Array.isArray(stashRes.entries)) setConflictBackupsState(stashRes.entries);
+            reportDraftSaveFailureRef.current?.("draft-conflict", 0, {
+              preview: extractComposerDraftPreviewText(draft),
+              sourceLabel: "磁盘原有草稿",
+            });
+          })
+          .catch(() => {
+            handleStashFailure();
           });
-        });
         return;
       }
+      draftRestoredRef.current = true;
+      draftReadFailedRef.current = false;
+      draftPersistEnabledRef.current = true;
+      setComposerDraftScope(composerScope);
+      setDraftSaveNotice((prev) => (prev?.reason === "draft-read-io-error" ? null : prev));
       if (hasTypedBeforeRestore && !diskDraftNonEmpty && typedDraftValue != null) {
         // 初读 IO 失败期间用户已输入且磁盘草稿为空：恢复持久化后立即将当前输入落盘，避免丢失。
         draftChangedAtRef.current = allocateComposerDraftTimestamp(draftChangedAtRef.current);
@@ -14160,8 +14243,14 @@ function ChatConversationPanel({
           setConflictBackupsState([]);
           return;
         }
-        // 若主槽位为空（且无待发纯附件），自动载入最新一份到编辑器，其余全部保留在冲突列表中可切换/合并！
-        if (!composerRef.current?.getText?.().trim() && pendingAttachmentsForDraftRef.current.length === 0 && backups[0]?.value != null) {
+        // 若主槽位为空（含无纯附件与无纯 void skill/ref 节点），自动载入最新一份到编辑器，其余全部保留在冲突列表中可切换/合并！
+        if (
+          buildCurrentDraftValueRef.current?.(false) == null &&
+          !composerRef.current?.getText?.().trim() &&
+          pendingAttachmentsForDraftRef.current.length === 0 &&
+          refDataByKeyRef.current.size === 0 &&
+          backups[0]?.value != null
+        ) {
           applyDraftLocallyForResolutionRef.current?.(backups[0].value);
         }
         const curKey = getCurrentDraftSnapshotKeyRef.current?.();
@@ -14281,30 +14370,38 @@ function ChatConversationPanel({
     composerBootFailure,
     composerHistoryReady,
   });
-  const activeComposerBootRawError =
-    composerBootError?.scope === composerAuthScope
-      ? composerBootError.rawMessage || composerBootError.message || ""
-      : "";
+  const activeComposerBootError = useMemo(
+    () =>
+      composerBootError?.scope === composerAuthScope
+        ? {
+            rawMessage: composerBootError.rawMessage || composerBootError.message || "",
+            message: composerBootError.message || composerBootError.rawMessage || "",
+            status: composerBootError.status ?? null,
+            code: composerBootError.code || "",
+          }
+        : null,
+    [composerBootError, composerAuthScope],
+  );
   const composerBootErrorClassification = useMemo(
     () =>
       showComposerBootFailureBanner
-        ? classifyComposerBootError(activeComposerBootRawError, {
+        ? classifyComposerBootError(activeComposerBootError, {
             runtimeUp,
             runtimeBaseUrl: coreApi?.runtimeBaseUrl,
           })
         : { kind: COMPOSER_BOOT_ERROR_KINDS.UNKNOWN, retryableTransient: false, isAuthError: false, endpoint: "" },
-    [showComposerBootFailureBanner, activeComposerBootRawError, runtimeUp, coreApi?.runtimeBaseUrl],
+    [showComposerBootFailureBanner, activeComposerBootError, runtimeUp, coreApi?.runtimeBaseUrl],
   );
   const composerBootFailureBannerText = useMemo(
     () =>
       showComposerBootFailureBanner
         ? formatComposerBootFailureMessage({
-            errorMessage: activeComposerBootRawError,
+            error: activeComposerBootError,
             runtimeUp,
             runtimeBaseUrl: coreApi?.runtimeBaseUrl,
           })
         : "",
-    [showComposerBootFailureBanner, activeComposerBootRawError, runtimeUp, coreApi?.runtimeBaseUrl],
+    [showComposerBootFailureBanner, activeComposerBootError, runtimeUp, coreApi?.runtimeBaseUrl],
   );
   const showComposerBootCoreStatusAction = Boolean(
     showComposerBootFailureBanner &&
@@ -16480,7 +16577,9 @@ function ChatConversationPanel({
                       draftSaveNotice.reason === "draft-conflict-ime-blocked" ||
                       draftSaveNotice.reason === "draft-timestamp-conflict"
                         ? `存在未解决的草稿冲突（已保留全部${Math.max(2, conflictBackupsState.length)}份）· 点击展开`
-                        : "草稿尚未安全保存（已保留并自动重试）· 点击展开"}
+                        : draftSaveNotice.reason === "draft-read-io-error"
+                          ? "读取本地草稿失败（已暂停自动保存）· 点击展开"
+                          : "草稿尚未安全保存（已保留并自动重试）· 点击展开"}
                     </span>
                   </button>
                 ) : composerCanEdit && !isConversationLocked && draftSaveNotice ? (

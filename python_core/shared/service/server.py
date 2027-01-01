@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import atexit
-import http.client
 import inspect
 import json
 import os
@@ -82,23 +81,27 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[s
     payload = dict(payload)
     response_headers = payload.pop("_response_headers", {})
     data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
-    handler.send_response(status)
-    _set_cors_headers(handler)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(data)))
-    if _normalize_api_path(urllib.parse.urlparse(handler.path).path) in (
-        "/core/chat/protected_reply", "/v1/chat/protected_reply",
-        "/core/chat/reply_continuation", "/v1/chat/reply_continuation",
-        "/core/chat/request_capture_records", "/v1/chat/request_capture_records",
-    ):
-        handler.send_header("Cache-Control", "no-store")
-    if isinstance(response_headers, dict):
-        for name in ("X-Flops-Compaction-Modes", "X-Flops-Compaction-Request-Status"):
-            value = str(response_headers.get(name) or "").strip()
-            if value:
-                handler.send_header(name, value)
-    handler.end_headers()
-    handler.wfile.write(data)
+    try:
+        handler.send_response(status)
+        _set_cors_headers(handler)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(data)))
+        if _normalize_api_path(urllib.parse.urlparse(handler.path).path) in (
+            "/core/chat/protected_reply", "/v1/chat/protected_reply",
+            "/core/chat/reply_continuation", "/v1/chat/reply_continuation",
+            "/core/chat/request_capture_records", "/v1/chat/request_capture_records",
+        ):
+            handler.send_header("Cache-Control", "no-store")
+        if isinstance(response_headers, dict):
+            for name in ("X-Flops-Compaction-Modes", "X-Flops-Compaction-Request-Status"):
+                value = str(response_headers.get(name) or "").strip()
+                if value:
+                    handler.send_header(name, value)
+        handler.end_headers()
+        handler.wfile.write(data)
+    except ConnectionError:
+        # Local loopback client closed the socket while reading our response.
+        return
 
 
 def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
@@ -122,6 +125,10 @@ def build_handler(
     shutdown_token = uuid.uuid4().hex
 
     class RuntimeHandler(BaseHTTPRequestHandler):
+        def send_response(self, code: int, message: Optional[str] = None) -> None:
+            self._response_started = True
+            super().send_response(code, message)
+
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
             _set_cors_headers(self)
@@ -420,16 +427,23 @@ def build_handler(
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
-            except http.client.RemoteDisconnected as exc:
+            except ConnectionError as exc:
+                if getattr(self, "_response_started", False):
+                    return
                 _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
             except Exception as exc:  # pragma: no cover
+                if getattr(self, "_response_started", False):
+                    return
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
             parsed_url = urllib.parse.urlparse(self.path)
             path = _normalize_api_path(parsed_url.path)
             length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = self.rfile.read(length) if length > 0 else b"{}"
+            except ConnectionError:
+                return
 
             if path.startswith("/core/flowdoc/doc/") and path.endswith("/snapshot"):
                 parts = path.rstrip("/").split("/")
@@ -440,7 +454,13 @@ def build_handler(
                         _json_response(self, 200, result)
                     except RuntimeErrorResponse as exc:
                         _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+                    except ConnectionError as exc:
+                        if getattr(self, "_response_started", False):
+                            return
+                        _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
                     except Exception as exc:  # pragma: no cover
+                        if getattr(self, "_response_started", False):
+                            return
                         _json_response(self, 500, {"ok": False, "error": str(exc)})
                     return
 
@@ -935,10 +955,12 @@ def build_handler(
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
-            except http.client.RemoteDisconnected as exc:
+            except ConnectionError as exc:
+                if getattr(self, "_response_started", False):
+                    return
                 _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
             except Exception as exc:  # pragma: no cover
-                if isinstance(exc, ConnectionError):
+                if getattr(self, "_response_started", False):
                     return
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
@@ -975,9 +997,13 @@ def build_handler(
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
-            except http.client.RemoteDisconnected as exc:
+            except ConnectionError as exc:
+                if getattr(self, "_response_started", False):
+                    return
                 _json_response(self, 502, {"ok": False, "error": f"Remote server connection interrupted: {exc}"})
             except Exception as exc:  # pragma: no cover
+                if getattr(self, "_response_started", False):
+                    return
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A003

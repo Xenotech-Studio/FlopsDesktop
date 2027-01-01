@@ -453,6 +453,102 @@ test("并发后台任务查询与健康检查同时连接重置时，不重复�
   }
 });
 
+test("requestRuntimeWithAutoStart：ETIMEDOUT 即使 /health 正常也绝不重放 GET(mark_read=true) 或 POST", async () => {
+  let healthProbes = 0;
+  let getHits = 0;
+  let postHits = 0;
+  let launches = 0;
+  const openRes = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      healthProbes += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    openRes.push(res);
+    if (req.method === "GET") getHits += 1;
+    if (req.method === "POST") postHits += 1;
+    // 故意挂起不回包，触发本地 ETIMEDOUT
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const runtime = loadRuntimeOnPort(server.address().port, {
+      "./businessNetwork": { requireReady() {} },
+      child_process: { spawn: () => { launches += 1; throw new Error("unexpected launch"); } },
+    });
+    const t0 = Date.now();
+    await assert.rejects(
+      () => runtime.requestRuntimeWithAutoStart("/core/chat/conversations/c1?messages_limit=60", { timeoutMs: 300 }),
+      (err) => err && err.code === "ETIMEDOUT",
+    );
+    const getElapsed = Date.now() - t0;
+    assert.strictEqual(getHits, 1, "ETIMEDOUT 绝不能重放带副作用的 mark_read=true GET");
+    assert.ok(getElapsed < 550, `ETIMEDOUT 不得翻倍超时预算，实测 ${getElapsed}ms`);
+
+    const t1 = Date.now();
+    await assert.rejects(
+      () =>
+        runtime.requestRuntimeWithAutoStart("/core/chat/conversations/c1/title", {
+          method: "POST",
+          body: JSON.stringify({ title: "no-replay" }),
+          timeoutMs: 300,
+        }),
+      (err) => err && err.code === "ETIMEDOUT",
+    );
+    const postElapsed = Date.now() - t1;
+    assert.strictEqual(postHits, 1, "ETIMEDOUT 绝不能重放非幂等 POST");
+    assert.ok(postElapsed < 550, `POST ETIMEDOUT 不得翻倍耗时，实测 ${postElapsed}ms`);
+    assert.strictEqual(healthProbes, 0, "ETIMEDOUT 应直接透传，不得在健康 Core 上触发恢复重放");
+    assert.strictEqual(launches, 0);
+  } finally {
+    for (const r of openRes) {
+      try { r.destroy(); } catch (_e) {}
+    }
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("requestRuntimeWithAutoStart：ECONNRESET 即使 /health 正常也绝不重放 POST 或 GET(mark_read=true)", async () => {
+  let getHits = 0;
+  let postHits = 0;
+  let launches = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "GET") getHits += 1;
+    if (req.method === "POST") postHits += 1;
+    res.destroy();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const runtime = loadRuntimeOnPort(server.address().port, {
+      "./businessNetwork": { requireReady() {} },
+      child_process: { spawn: () => { launches += 1; throw new Error("unexpected launch"); } },
+    });
+    await assert.rejects(
+      () => runtime.requestRuntimeWithAutoStart("/core/chat/conversations/c1?messages_limit=60"),
+      (err) => err && err.code === "ECONNRESET",
+    );
+    await assert.rejects(
+      () =>
+        runtime.requestRuntimeWithAutoStart("/core/chat/conversations/c1/title", {
+          method: "POST",
+          body: JSON.stringify({ title: "no-replay" }),
+        }),
+      (err) => err && err.code === "ECONNRESET",
+    );
+    assert.strictEqual(getHits, 1, "ECONNRESET 绝不能重放 mark_read=true GET");
+    assert.strictEqual(postHits, 1, "ECONNRESET 绝不能重放非幂等 POST");
+    assert.strictEqual(launches, 0);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("runtime status distinguishes slow details, unresponsive health and a stopped listener", async () => {
   let details = "slow";
   let health = true;

@@ -10,7 +10,7 @@
  *    (send, draft persist/delete, markRead).
  *  - Never blindly retries permanent client/auth errors (400/401/403/404/409/422,
  *    rate limits 429, token/session expiration, forbidden, conversation ID
- *    mismatch) or unknown business errors (fail-closed).
+ *    mismatch), local Core timeouts/refusals, or empty/unknown errors (fail-closed).
  *  - Never bypasses authentication (`hasSession`), conversation deletion,
  *    encryption lock (`isLocked`), or `composerAuthScope` isolation.
  *  - Auto-retry on Core recovery fires at most once per
@@ -21,6 +21,7 @@
 import {
   DEFAULT_LOCAL_CORE_URL,
   classifyLocalCoreConnectionError,
+  parseLocalCoreEndpoint,
 } from "./globalErrorBannerState.js";
 
 const MAX_BOOT_ERROR_TEXT_LEN = 140;
@@ -52,10 +53,10 @@ export const COMPOSER_BOOT_TOTAL_BUDGET_MS = 20000;
 export const COMPOSER_BOOT_MIN_RETRY_ATTEMPT_MS = 2500;
 
 const PERMANENT_HTTP_STATUS_RE =
-  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(400|401|403|404|405|409|410|422)\b|^\s*(400|401|403|404|405|409|410|422)\b/i;
+  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror[\s:]+)(400|401|403|404|405|409|410|422)\b|^\s*(400|401|403|404|405|409|410|422)\b/i;
 
 const RATE_LIMIT_STATUS_RE =
-  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)429\b|^\s*429\b|\btoo\s+many\s+requests\b|\brate[\s_-]+limit(?:ed|ing)?\b|请求过于频繁|限流/i;
+  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror[\s:]+)429\b|^\s*429\b|\btoo\s+many\s+requests\b|\brate[\s_-]+limit(?:ed|ing)?\b|请求过于频繁|限流/i;
 
 const PERMANENT_AUTH_TEXT_RE =
   /\b(unauthorized|forbidden|invalid[\s_-]+token|invalid[\s_-]+credentials|could\s+not\s+validate\s+credentials|token[\s_-]+expired|session[\s_-]+expired|login[\s_-]+expired|not[\s_-]+authenticated|not[\s_-]+logged[\s_-]+in|no[\s_-]+active[\s_-]+session|missing[\s_-]+session|permission[\s_-]+denied|access[\s_-]+denied)\b|未登录|登录已过期|登录状态已失效|无权访问|权限不足/i;
@@ -64,15 +65,42 @@ const PERMANENT_CLIENT_TEXT_RE =
   /conversation\s+not\s+found|conversationid\s+is\s+required|invalid\s+conversation|对话标识不匹配/i;
 
 const TRANSIENT_HTTP_STATUS_RE =
-  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(408|502|503|504)\b|^\s*(408|502|503|504)\b|\b(502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i;
+  /(?:\[http\s+|runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror[\s:]+)(408|502|503|504)\b|^\s*(408|502|503|504)\b|\b(502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i;
 
 const TRANSIENT_NETWORK_TEXT_RE =
-  /cannot\s+connect\s+to\s+remote\s+server|remote\s+server\s+response\s+ended\s+early|remote\s+server\s+connection\s+interrupted|remote\s+server\s+timed\s+out|remote\s+end\s+closed\s+connection|incompleteread|remotedisconnected|badstatusline|runtime\s+request\s+timed\s+out|read\s+operation\s+timed\s+out|\btimed\s+out\b|\btimeouterror\b|\b(etimedout|esockettimedout|econnreset|econnaborted|epipe|enetunreach|ehostunreach|enotfound|eai_again|err_network|err_timed_out|err_name_not_resolved)\b|\berr_connection_[a-z_]+\b|socket\s+hang\s+up|fetch\s+failed|network\s*error|connection\s+reset|winerror\s+(10051|10053|10054|10060|10061|10065)|unexpected_eof_while_reading|eof\s+occurred\s+in\s+violation\s+of\s+protocol|urlopen\s+error|upstream\s+timeout|gateway\s+timeout|service\s+unavailable|bad\s+gateway/i;
+  /cannot\s+connect\s+to\s+remote\s+server|remote\s+server\s+response\s+ended\s+early|remote\s+server\s+connection\s+interrupted|remote\s+server\s+timed\s+out|remote\s+end\s+closed\s+connection|incompleteread|remotedisconnected|badstatusline|read\s+operation\s+timed\s+out|\btimed\s+out\b|\btimeouterror\b|\b(etimedout|esockettimedout|econnreset|econnaborted|epipe|enetunreach|ehostunreach|enotfound|eai_again|err_network|err_timed_out|err_name_not_resolved)\b|\berr_connection_[a-z_]+\b|socket\s+hang\s+up|fetch\s+failed|network\s*error|connection\s+reset|winerror\s+(10051|10053|10054|10060|10061|10065)|unexpected_eof_while_reading|eof\s+occurred\s+in\s+violation\s+of\s+protocol|urlopen\s+error|upstream\s+timeout|gateway\s+timeout|service\s+unavailable|bad\s+gateway/i;
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function classifyLocalCoreTimeoutError(text, { runtimeBaseUrl = DEFAULT_LOCAL_CORE_URL } = {}) {
+  if (!text) return null;
+  const endpointSpec = parseLocalCoreEndpoint(runtimeBaseUrl);
+  if (!endpointSpec) return null;
+  const portPattern = escapeRegExp(endpointSpec.port);
+  const withUrlRe = new RegExp(
+    `Runtime\\s+request\\s+timed\\s+out\\s+after\\s+\\d+ms\\s*:\\s*https?:\\/\\/(127\\.0\\.0\\.1|localhost|\\[::1\\]|::1):(${portPattern})(?=$|[/?#\\s),.;\\]])`,
+    "i",
+  );
+  const urlMatch = text.match(withUrlRe);
+  if (urlMatch) {
+    return { endpoint: `${urlMatch[1]}:${urlMatch[2]}` };
+  }
+  // Bare local runtimeClient timeout without URL suffix (never matches remote "Remote server timed out")
+  if (/\bRuntime\s+request\s+timed\s+out\b/i.test(text) && !/https?:\/\//i.test(text)) {
+    return { endpoint: `${endpointSpec.host}:${endpointSpec.port}` };
+  }
+  return null;
+}
 
 function extractRawBootErrorMessage(rawError) {
   if (rawError == null) return "";
   if (typeof rawError === "string") return rawError.trim();
   if (typeof rawError === "object") {
+    if (typeof rawError.rawMessage === "string" && rawError.rawMessage.trim()) {
+      return rawError.rawMessage.trim();
+    }
     if (typeof rawError.message === "string") return rawError.message.trim();
     if (typeof rawError.error === "string") return rawError.error.trim();
   }
@@ -96,8 +124,9 @@ export function normalizeComposerBootErrorText(raw) {
 
 /**
  * Accurately classify a read-only conversation boot error into local Core
- * unreachable, local Core unknown, rate-limited (429), transient upstream
- * network error, permanent client/auth error, or unknown (fail-closed).
+ * unreachable (refusal or local loopback timeout), local Core unknown,
+ * rate-limited (429), transient upstream network error, permanent client/auth
+ * error, or unknown (fail-closed).
  */
 export function classifyComposerBootError(
   rawError,
@@ -112,7 +141,19 @@ export function classifyComposerBootError(
       kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
       retryableTransient: false,
       isAuthError: false,
+      isLocalCoreTimeout: false,
       endpoint: localCoreMatch.endpoint,
+    };
+  }
+
+  const localCoreTimeoutMatch = classifyLocalCoreTimeoutError(text, { runtimeBaseUrl });
+  if (localCoreTimeoutMatch) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
+      retryableTransient: false,
+      isAuthError: false,
+      isLocalCoreTimeout: true,
+      endpoint: localCoreTimeoutMatch.endpoint,
     };
   }
 
@@ -140,6 +181,7 @@ export function classifyComposerBootError(
         matchedPermanentCode === 401 ||
         matchedPermanentCode === 403 ||
         isAuthText,
+      isLocalCoreTimeout: false,
       endpoint: "",
     };
   }
@@ -150,6 +192,7 @@ export function classifyComposerBootError(
       kind: COMPOSER_BOOT_ERROR_KINDS.RATE_LIMITED,
       retryableTransient: false,
       isAuthError: false,
+      isLocalCoreTimeout: false,
       endpoint: "",
     };
   }
@@ -159,6 +202,7 @@ export function classifyComposerBootError(
       kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
       retryableTransient: false,
       isAuthError: false,
+      isLocalCoreTimeout: false,
       endpoint: "",
     };
   }
@@ -170,8 +214,10 @@ export function classifyComposerBootError(
   if (runtimeUp === null) {
     return {
       kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNKNOWN,
-      retryableTransient: isTransientStatus || isTransientText || !text,
+      // Fail-closed: empty or unrecognized error must NOT be blindly retried even when runtimeUp is null.
+      retryableTransient: isTransientStatus || isTransientText,
       isAuthError: false,
+      isLocalCoreTimeout: false,
       endpoint: "",
     };
   }
@@ -181,6 +227,7 @@ export function classifyComposerBootError(
       kind: COMPOSER_BOOT_ERROR_KINDS.TRANSIENT_UPSTREAM,
       retryableTransient: true,
       isAuthError: false,
+      isLocalCoreTimeout: false,
       endpoint: "",
     };
   }
@@ -189,6 +236,7 @@ export function classifyComposerBootError(
     kind: COMPOSER_BOOT_ERROR_KINDS.UNKNOWN,
     retryableTransient: false,
     isAuthError: false,
+    isLocalCoreTimeout: false,
     endpoint: "",
   };
 }
@@ -367,18 +415,25 @@ export function planRuntimeRecoveryRetry({
 }
 
 export function formatComposerBootFailureMessage({
+  error,
   errorMessage,
   runtimeUp,
   runtimeBaseUrl = DEFAULT_LOCAL_CORE_URL,
 }) {
-  const detail = normalizeComposerBootErrorText(errorMessage);
-  const classification = classifyComposerBootError(errorMessage, {
+  const effectiveError = error ?? errorMessage;
+  const detail = normalizeComposerBootErrorText(extractRawBootErrorMessage(effectiveError));
+  const classification = classifyComposerBootError(effectiveError, {
     runtimeUp,
     runtimeBaseUrl,
   });
 
   if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE) {
     const endpointNote = classification.endpoint ? `（${classification.endpoint}）` : "";
+    if (classification.isLocalCoreTimeout) {
+      return detail
+        ? `本机 Flops Core 内核响应超时${endpointNote}，输入框暂时只读（草稿已保留）：${detail}`
+        : `本机 Flops Core 内核响应超时${endpointNote}，输入框暂时只读（草稿已保留），请查看内核状态或重试加载`;
+    }
     if (runtimeUp === false) {
       return detail
         ? `本地内核暂未就绪${endpointNote}，输入框暂时只读（草稿已保留），恢复后将自动重试（${detail}）`

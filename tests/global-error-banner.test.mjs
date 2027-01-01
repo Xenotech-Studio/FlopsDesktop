@@ -1109,3 +1109,109 @@ test(
     assert.equal(dismissClicks, 1);
   }),
 );
+
+test(
+  "handlePanelError whitespace guard in src/index.js never wipes unrelated GlobalErrorBanner alerts",
+  withDomEnv(async ({ root, rootEl }) => {
+    const indexSrc = fs.readFileSync(path.join(repoRoot, "src", "index.js"), "utf8");
+    const handleMatch = indexSrc.match(/const handlePanelError = useCallback\(([\s\S]*?)\n  \}, \[\]\);/);
+    assert.ok(handleMatch, "Expected handlePanelError in src/index.js");
+    assert.match(handleMatch[1], /typeof input === "string" && !input\.trim\(\)/, "Whitespace-only string must only clear panel source");
+    assert.match(handleMatch[1], /if \(!entry\) return;/, "Empty/whitespace object payload must not call setGlobalError(null)");
+
+    const GlobalErrorBanner = loadGlobalErrorBannerComponent();
+    let api = null;
+
+    function WhitespaceGuardHost() {
+      const [globalError, setGlobalError] = useState(null);
+      const seqRef = useRef(0);
+
+      // Mirror exact handlePanelError implementation from src/index.js
+      const handlePanelError = useCallback((input) => {
+        if (!input || (typeof input === "string" && !input.trim())) {
+          setGlobalError((prev) => clearGlobalErrorBySource(prev, "panel"));
+          return;
+        }
+        if (typeof input === "object" && !Array.isArray(input)) {
+          const source = input.source === "panel-boot" ? "panel-boot" : "panel";
+          const scope = typeof input.scope === "string" && input.scope.trim() ? input.scope.trim() : null;
+          if (input.clear === true) {
+            setGlobalError((prev) => clearGlobalErrorBySource(prev, source, scope));
+            return;
+          }
+          const entry = createGlobalErrorEntry(
+            {
+              message: input.message,
+              source,
+              ...(scope ? { scope } : null),
+            },
+            ++seqRef.current,
+          );
+          if (!entry) return;
+          setGlobalError(entry);
+          return;
+        }
+        const entry = createGlobalErrorEntry({ message: input, source: "panel" }, ++seqRef.current);
+        if (!entry) return;
+        setGlobalError(entry);
+      }, []);
+
+      api = {
+        setModelConfigError: () =>
+          setGlobalError(
+            createGlobalErrorEntry(
+              {
+                message: "模型配置获取失败",
+                source: RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG,
+                retryActionId: RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG,
+              },
+              ++seqRef.current,
+            ),
+          ),
+        handlePanelError,
+      };
+
+      return globalError
+        ? React.createElement(GlobalErrorBanner, {
+            message: globalError.message,
+            onDismiss: () => setGlobalError((prev) => dismissGlobalError(prev, globalError.id)),
+            dataAttributes: { "data-global-error-source": globalError.source },
+          })
+        : null;
+    }
+
+    await act(async () => {
+      root.render(React.createElement(WhitespaceGuardHost));
+    });
+    await act(async () => {
+      api.setModelConfigError();
+    });
+    assert.ok(rootEl.querySelector('[data-global-error-source="model-config"]'));
+
+    // Whitespace-only strings and empty-message objects must NOT wipe unrelated model-config alert!
+    for (const payload of [
+      "   ",
+      "\n\t",
+      { message: "   ", source: "panel" },
+      { message: "", source: "panel-boot", scope: "conv-1" },
+    ]) {
+      await act(async () => {
+        api.handlePanelError(payload);
+      });
+      assert.ok(
+        rootEl.querySelector('[data-global-error-source="model-config"]'),
+        `Unrelated model-config alert must survive handlePanelError(${JSON.stringify(payload)})`,
+      );
+    }
+
+    // Conversely, a panel-sourced error IS cleared by whitespace string without touching other sources
+    await act(async () => {
+      api.handlePanelError("普通面板报错");
+    });
+    assert.ok(rootEl.querySelector('[data-global-error-source="panel"]'));
+    await act(async () => {
+      api.handlePanelError("   ");
+    });
+    assert.equal(rootEl.querySelector('[role="alert"]'), null);
+  }),
+);
