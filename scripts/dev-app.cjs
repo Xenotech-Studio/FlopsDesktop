@@ -56,9 +56,12 @@ async function launchDevApp({ supervised = false, isStopping = () => false } = {
   if (switches.includes('--cobrowser-presentation-diagnostics')) {
     console.log(`[dev] CoBrowser presentation diagnostics enabled by ${PRESENTATION_DIAGNOSTICS_ENV}=1`);
   }
+  const env = { ...process.env };
+  // Electron checks for the variable's presence, including an empty value on Windows.
+  delete env.ELECTRON_RUN_AS_NODE;
   return spawn(executable, [root, ...switches], {
     cwd: root, detached: supervised,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
+    env,
     stdio: supervised ? ['pipe', 'pipe', 'inherit'] : 'inherit',
   });
 }
