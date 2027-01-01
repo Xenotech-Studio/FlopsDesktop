@@ -521,7 +521,16 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       <ReplyCompletedTime timestamp={completedAtForTurn} />
     ) : null;
     const hasAudioSegments = Array.isArray(msg.metadata?.audio?.segments) && msg.metadata.audio.segments.length > 0;
-    const hasAudioAction = hasAudioSegments || Boolean(audioLiveStreaming);
+    const msgIdStr = String(msg._msg_id || '');
+    const runIdStr = String(msg.run_id || '');
+    const canSynthesizeAudio = Boolean(
+      showEndToolbar &&
+        !msg.local_unverified &&
+        (msgIdStr || runIdStr) &&
+        copyableReplyText &&
+        copyableReplyText.trim().length > 0,
+    );
+    const hasAudioAction = hasAudioSegments || Boolean(audioLiveStreaming) || canSynthesizeAudio;
     const showEndUsage = Boolean(showTokenUsageInChat && isLastAssistantInThread && segmentTiny);
     const hasAnyEndToolbarItem = Boolean(
       copyableReplyText ||
@@ -531,6 +540,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       completedTimeNode ||
       showEndUsage,
     );
+
+    let textBlockCounter = 0;
 
     return (
       <div
@@ -545,28 +556,41 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             <>
               <div className="tool-cards-wrap">
                 {msg.blocks.map((block, blockIdx) => {
+                  const textBlockIdx = block.type === 'text' ? textBlockCounter++ : -1;
                   const showContinueAgentHere = isLastAssistantInThread && canContinueAgentTail;
+                  const isToolbarTextBlock =
+                    block.type === 'text' && blockIdx === lastTextBlockIdx && toolbarInLastText;
                   const regenOpts =
-                    block.type === 'text' && blockIdx === lastTextBlockIdx && toolbarInLastText
-                      ? {
-                          onRegenerate: onRegenerateForThis,
-                          disabled: regenDisabled,
-                          showCopyButton: showEndToolbar,
-                          showRegenerateButton: canRegenerate && showEndToolbar,
-                          showContinueAgentButton: showContinueAgentHere && showEndToolbar,
-                          onContinueAgent:
-                            showContinueAgentHere && typeof requestContinueAgent === 'function'
-                              ? requestContinueAgent
-                              : undefined,
-                          continueAgentDisabled: continueDisabled,
-                          // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上。
-                          // 传整个 audio 对象（含 encrypted 标记），加密对话由按钮内解密后再播。
-                          audio: showEndToolbar ? msg.metadata?.audio : undefined,
-                          // 实时流式朗读本条 → 按钮显示 ⏹ / 点击打断（与上面 audio 同口径挂末段文本工具栏）。
-                          audioLiveStreaming: showEndToolbar ? audioLiveStreaming : false,
-                          onAudioStopLive: handleStopLiveVoice,
-                          toolbarAfterActions: completedTimeNode,
-                        }
+                    block.type === 'text'
+                      ? isToolbarTextBlock
+                        ? {
+                            onRegenerate: onRegenerateForThis,
+                            disabled: regenDisabled,
+                            showCopyButton: showEndToolbar,
+                            showRegenerateButton: canRegenerate && showEndToolbar,
+                            showContinueAgentButton: showContinueAgentHere && showEndToolbar,
+                            onContinueAgent:
+                              showContinueAgentHere && typeof requestContinueAgent === 'function'
+                                ? requestContinueAgent
+                                : undefined,
+                            continueAgentDisabled: continueDisabled,
+                            audio: showEndToolbar ? msg.metadata?.audio : undefined,
+                            audioMessageId: msgIdStr,
+                            audioRunId: runIdStr,
+                            audioBlockIdx: textBlockIdx,
+                            audioCanSynthesize: canSynthesizeAudio,
+                            audioLiveStreaming: showEndToolbar ? audioLiveStreaming : false,
+                            onAudioStopLive: handleStopLiveVoice,
+                            toolbarAfterActions: completedTimeNode,
+                          }
+                        : {
+                            audio: msg.metadata?.audio,
+                            audioMessageId: msgIdStr,
+                            audioRunId: runIdStr,
+                            audioBlockIdx: textBlockIdx,
+                            audioCanSynthesize: false,
+                            audioLiveStreaming: false,
+                          }
                       : null;
                   const usageHintForBlock =
                     block.type === 'text' &&
@@ -632,6 +656,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     continueAgentDisabled={continueDisabled}
                     audio={msg.metadata?.audio}
                     audioConversationId={conversationId}
+                    audioMessageId={msgIdStr}
+                    audioRunId={runIdStr}
+                    audioBlockIdx={Math.max(0, textBlockCounter - 1)}
+                    audioCanSynthesize={canSynthesizeAudio}
                     audioLiveStreaming={audioLiveStreaming}
                     onAudioStopLive={handleStopLiveVoice}
                     toolbarAfterActions={completedTimeNode}
@@ -667,6 +695,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   continueAgentDisabled={continueDisabled}
                   audio={showEndToolbar ? msg.metadata?.audio : undefined}
                   audioConversationId={conversationId}
+                  audioMessageId={msgIdStr}
+                  audioRunId={runIdStr}
+                  audioBlockIdx={0}
+                  audioCanSynthesize={canSynthesizeAudio}
                   audioLiveStreaming={showEndToolbar && audioLiveStreaming}
                   onAudioStopLive={handleStopLiveVoice}
                   toolbarAfterActions={completedTimeNode}

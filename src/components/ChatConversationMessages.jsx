@@ -242,6 +242,10 @@ function ChatConversationMessagesInner({
               continueAgentDisabled={regenOpts?.continueAgentDisabled}
               audio={regenOpts?.audio}
               audioConversationId={panelId}
+              audioMessageId={regenOpts?.audioMessageId || ""}
+              audioRunId={regenOpts?.audioRunId || ""}
+              audioBlockIdx={regenOpts?.audioBlockIdx ?? 0}
+              audioCanSynthesize={Boolean(regenOpts?.audioCanSynthesize)}
               audioLiveStreaming={regenOpts?.audioLiveStreaming ?? false}
               onAudioStopLive={regenOpts?.onAudioStopLive}
               toolbarAfterActions={regenOpts?.toolbarAfterActions}

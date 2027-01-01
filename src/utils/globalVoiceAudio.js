@@ -1,4 +1,5 @@
 import { createConversationAudioReporter } from './conversationAudio.js';
+import { messageAudioController } from '../flops-chat-ui/tts/messageAudioController.js';
 
 /**
  * Desktop 全局 TTS 音频订阅者（单例）。
@@ -46,6 +47,10 @@ export class GlobalVoiceAudio {
     this._focusedConv = '';     // speak_start 时用它判定本 burst 是否出声（锁存进 _audible）
     this._currentConv = null;   // 最近 speak_start 的对话（PCM 归属）
     this._currentRunId = null;
+    this._currentSegIdx = 0;
+    this._burstStartCtxTime = null;
+    this._syncUnits = [];
+    this._syncRafId = 0;
     // 出声锁存：在 speak_start 时判定一次「本 burst 是否属于当时聚焦的对话」，之后一路播到
     // speak_end，中途切 tab（改 _focusedConv）不再影响——这样切走不打断已在播的语音。
     this._audible = false;
@@ -245,9 +250,42 @@ export class GlobalVoiceAudio {
   _haltPlayback() {
     this._audible = false;
     this._burstEnded = true;
+    this._stopSyncLoop();
+    this._burstStartCtxTime = null;
+    this._syncUnits = [];
     this._stopActiveSources();
     this._setPlaying(false);
     this._stopConversationAudioIndicator();
+    messageAudioController.clearLiveStreaming();
+  }
+
+  _stopSyncLoop() {
+    if (this._syncRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._syncRafId);
+    }
+    this._syncRafId = 0;
+  }
+
+  _startSyncLoop() {
+    if (this._syncRafId || typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      if (!this._playing || !this._audible || !this._audioCtx) {
+        this._syncRafId = 0;
+        return;
+      }
+      if (this._burstStartCtxTime != null && this._currentConv && this._currentRunId) {
+        const timeMs = Math.max(0, Math.round((this._audioCtx.currentTime - this._burstStartCtxTime) * 1000));
+        messageAudioController.updateLiveStreaming({
+          conversationId: this._currentConv,
+          runId: this._currentRunId,
+          segIdx: this._currentSegIdx,
+          timeMs,
+          units: this._syncUnits,
+        });
+      }
+      this._syncRafId = requestAnimationFrame(tick);
+    };
+    this._syncRafId = requestAnimationFrame(tick);
   }
 
   _startConversationAudioIndicator() {
@@ -280,6 +318,10 @@ export class GlobalVoiceAudio {
     if (!playing && this._stopFallbackTimer) {
       clearTimeout(this._stopFallbackTimer);
       this._stopFallbackTimer = null;
+    }
+    if (!playing) {
+      this._stopSyncLoop();
+      messageAudioController.clearLiveStreaming();
     }
     const conv = playing ? String(this._currentConv || '') : '';
     const run = playing ? this._currentRunId : null;
@@ -385,10 +427,14 @@ export class GlobalVoiceAudio {
       // 换 run/对话：清掉旧排程（改口 / 切对话），避免叠音
       if (this._currentRunId && msg.run_id && msg.run_id !== this._currentRunId) {
         this._stopActiveSources();
+        this._syncUnits = [];
       }
       this._stopConversationAudioIndicator();
       this._currentConv = String(msg.conversation_id || '');
       this._currentRunId = msg.run_id || null;
+      this._currentSegIdx = Number.isFinite(Number(msg.seg)) ? Number(msg.seg) : 0;
+      this._burstStartCtxTime = null;
+      this._syncUnits = this._syncUnits.filter((u) => Number(u.seg ?? 0) !== this._currentSegIdx);
       // 麦克风开启期间新产生的朗读：直接屏蔽丢弃，不排程也不置播放态，关麦后不补播。
       if (this.isMicActive()) {
         this._audible = false;
@@ -402,6 +448,14 @@ export class GlobalVoiceAudio {
       // 「点亮回放按钮」与「是否出声」解耦：只要本端被选为出声渠道在朗读某 run，就点亮该 run 的
       // 按钮（显示 ⏹/可打断），跟当前聚焦哪个 tab 无关——否则焦点没对上时按钮不显示播放态。
       this._setPlaying(Boolean(this._currentConv) && Boolean(this._currentRunId));
+      return;
+    }
+    if (msg.type === 'speak_sync') {
+      const units = Array.isArray(msg.units) ? msg.units : [];
+      if (units.length > 0 && this._audible && String(msg.conversation_id || '') === String(this._currentConv || '')) {
+        this._syncUnits = [...this._syncUnits, ...units];
+        this._startSyncLoop();
+      }
       return;
     }
     if (msg.type === 'channel_status') {
@@ -459,6 +513,10 @@ export class GlobalVoiceAudio {
     const now = ctx.currentTime;
     if (this._playhead < now + 0.05) this._playhead = now + 0.05;
     const startAt = this._playhead;
+    if (this._burstStartCtxTime == null) {
+      this._burstStartCtxTime = startAt;
+      if (this._syncUnits.length > 0) this._startSyncLoop();
+    }
     this._activeSources.add(src);
     this._startConversationAudioIndicator();
     src.onended = () => {

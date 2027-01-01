@@ -63,6 +63,8 @@ import {
   CocoderRefContext,
   CocoderWorkspaceContext,
   ModelVisionContext,
+  TtsPlaybackContext,
+  messageAudioController,
   // show_visual 图卡回注：事件名/上限/溯源前缀都取共享契约，与 Web 宿主逐字一致
   WIDGET_ECHO_EVENT,
   WIDGET_ECHO_ACK_EVENT,
@@ -1149,6 +1151,12 @@ function ChatConversationPanel({
           : m
       )));
     });
+  }, [panelId]);
+
+  useEffect(() => {
+    return () => {
+      if (panelId) messageAudioController.stopForConversation(panelId);
+    };
   }, [panelId]);
   /** 继续生成：本轮流式接到最后一条 assistant 内（不另起底部气泡），与 web Chat.jsx 同款 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
@@ -12030,6 +12038,96 @@ function ChatConversationPanel({
     }
   }, [panelId, session?.server_base_url, coreApi, getAuthHeaders]);
 
+  const ttsPlaybackContextValue = useMemo(() => {
+    const srv = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+    return {
+      conversationId: panelId || "",
+      synthesizeMessage: async ({ conversationId: cid, msgId, runId }) => {
+        if (!srv) throw new Error("服务端地址不可用");
+        const targetCid = String(cid || panelId || "").trim();
+        const body = {
+          conversation_id: targetCid,
+          ...(msgId ? { msg_id: String(msgId) } : {}),
+          ...(runId ? { run_id: String(runId) } : {}),
+        };
+        const isEnc = Boolean(
+          targetCid && (await coreApi?.getConversationMeta?.(targetCid))?.conversation?.encrypted,
+        );
+        if (isEnc) {
+          const wire = await getCurrentConversationKConvWire();
+          if (!wire) throw new Error("加密对话尚未解锁，请解锁后再朗读");
+          body.k_conv_wire = wire;
+        }
+        const resp = await fetch(`${srv}/api/tts/messages/synthesize`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          let detail = `语音合成失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp.json();
+      },
+      synthesizeSelection: async ({ conversationId: cid, text }) => {
+        if (!srv) throw new Error("服务端地址不可用");
+        const targetCid = String(cid || panelId || "").trim();
+        const resp = await fetch(`${srv}/api/tts/selection/synthesize`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({
+            text: String(text || ""),
+            ...(targetCid ? { conversation_id: targetCid } : {}),
+          }),
+        });
+        if (!resp.ok) {
+          let detail = `选区朗读失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp.json();
+      },
+      fetchBlob: async (url) => {
+        if (!srv) throw new Error("服务端地址不可用");
+        const resp = await fetch(`${srv}/api/tts/blob?url=${encodeURIComponent(url)}`, {
+          headers: getAuthHeaders(),
+        });
+        if (!resp.ok) throw new Error(`音频代理拉取失败（HTTP ${resp.status}）`);
+        return new Uint8Array(await resp.arrayBuffer());
+      },
+      onAudioCached: ({ msgId, runId, audio }) => {
+        if (!audio || !Array.isArray(audio.segments) || audio.segments.length === 0) return;
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (!m || m.role !== "assistant") return m;
+            const matchById = msgId && String(m._msg_id ?? "") === String(msgId);
+            const matchByRun = runId && String(m.run_id ?? "") === String(runId);
+            return matchById || matchByRun
+              ? { ...m, metadata: { ...(m.metadata || {}), audio } }
+              : m;
+          }),
+        );
+      },
+      onQuoteSelection: (refPayload) => {
+        if (refPayload) insertRefIntoComposer(refPayload);
+      },
+    };
+  }, [
+    panelId,
+    session?.server_base_url,
+    coreApi,
+    getAuthHeaders,
+    getCurrentConversationKConvWire,
+    insertRefIntoComposer,
+  ]);
+
   const cowriterExternalTreeManager = useMemo(() => {
     if (!cowriterVisible) return null;
     return new DocTreeManager({
@@ -15814,6 +15912,7 @@ function ChatConversationPanel({
           <div className="chat-area-scroll-inner" ref={chatContentRef}>
             {messageWindowMeta?.hasOlder ? <ChatSkeleton variant="older" /> : null}
             <ModelVisionContext.Provider value={visionSupported}>
+            <TtsPlaybackContext.Provider value={ttsPlaybackContextValue}>
             <ChatConversationMessages
               showAgentLoopDebug={showAgentLoopDebug}
               chatBottomRef={chatBottomRef}
@@ -15876,6 +15975,7 @@ function ChatConversationPanel({
               onOpenSubagentView={handleOpenSubagentView}
               onOpenConversation={onOpenConversation}
             />
+            </TtsPlaybackContext.Provider>
             </ModelVisionContext.Provider>
             <ProtectedReplyThread conversationId={panelId} accountId={protectedAccount}
               enabled={Boolean(isActive && panelId && session && !bootLoading && !conversationDeleted)}
