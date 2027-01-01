@@ -12710,6 +12710,8 @@ function ChatConversationPanel({
     });
   }, [cocoderVisible, effectiveCocoderActiveFileKey, panelId, cocoderHandoffNonce, showAuxCollabNotice]);
 
+  const cobrowserVisibleRef = useRef(cobrowserVisible);
+  cobrowserVisibleRef.current = cobrowserVisible;
   // Publish active non-cobrowser left-pane tab strip bounds so dragging back from aux windows docks cleanly!
   useEffect(() => {
     const auxApi = coreApi?.auxWorkspace;
@@ -12737,6 +12739,9 @@ function ChatConversationPanel({
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", syncStrip);
+      if (!cobrowserVisibleRef.current) {
+        void auxApi.updateDropSurfaces({ tabStripRect: null }).catch(() => {});
+      }
     };
   }, [coreApi, isActive, surfaceVisible, cocoderVisible, cowriterVisible, coplannerVisible]);
 
@@ -13025,6 +13030,7 @@ function ChatConversationPanel({
   if (!cocoderTabClickSuppressorRef.current) {
     cocoderTabClickSuppressorRef.current = createTabDragClickSuppressor();
   }
+  const cocoderSuppressedTabKeyRef = useRef("");
   const cocoderDraggingTabElRef = useRef(null);
   const cocoderReorderIndicatorRef = useRef(null);
   const clearCocoderPointerVisuals = useCallback(() => {
@@ -13064,12 +13070,8 @@ function ChatConversationPanel({
             deviceName: cocoderDeviceLabels[file.deviceId] || "",
           });
       if (extracted.ok && extracted.dirty && !cocoderSafeMode) {
-        void checkCocoderCloseSafety(cocoderPaneShellRef.current, {
-          safeMode: false,
-          offline: isOffline,
-          file,
-          deviceName: cocoderDeviceLabels[file.deviceId] || "",
-        }).catch(() => {});
+        // Do NOT trigger synthetic Ctrl+S here at 5px drag start (user may only be reordering
+        // tabs or dragging into chat as a reference). Only flush on an actual blocked tear-off drop.
         extracted = {
           ok: false,
           blocked: true,
@@ -13108,6 +13110,7 @@ function ChatConversationPanel({
           : { fileKind: file?.kind || "special" },
         handoffState: extracted.ok ? extracted.handoff : null,
         canLosslessTransfer: extracted.ok,
+        blockedCode: extracted.ok ? "" : (extracted.reason || ""),
         blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
         refDescriptor,
       };
@@ -13201,15 +13204,46 @@ function ChatConversationPanel({
           if (toIdx < 0 || toIdx === fromIdx || toIdx === fromIdx + 1) return;
           reorderCocoderFiles(fromIdx, toIdx);
         },
-        onSuppressClickStart: () => cocoderTabClickSuppressorRef.current?.markDragStart?.(),
+        onDropBlocked: (res) => {
+          if (res?.reason === "cocoder_autosave_pending") {
+            const file = cocoderOpenFiles.find((f) => f.key === fileKey);
+            const isOffline = Boolean(file && cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(file.deviceId));
+            if (file && file.kind === "file" && !isOffline && !cocoderSafeMode) {
+              void checkCocoderCloseSafety(cocoderPaneShellRef.current, {
+                safeMode: false,
+                offline: false,
+                file,
+                deviceName: cocoderDeviceLabels[file.deviceId] || "",
+              }).catch(() => {});
+            }
+          }
+        },
+        onSuppressClickStart: () => {
+          cocoderSuppressedTabKeyRef.current = fileKey;
+          cocoderTabClickSuppressorRef.current?.markDragStart?.();
+        },
         onSuppressClickEnd: () => cocoderTabClickSuppressorRef.current?.markDragEnd?.(),
       });
     },
-    [coreApi, panelId, buildCocoderAuxDragPayload, reorderCocoderFiles, clearCocoderPointerVisuals],
+    [
+      coreApi,
+      panelId,
+      buildCocoderAuxDragPayload,
+      reorderCocoderFiles,
+      clearCocoderPointerVisuals,
+      cocoderOpenFiles,
+      cocoderOfflineDeviceIds,
+      cocoderSafeMode,
+      cocoderDeviceLabels,
+    ],
   );
 
   const handleCocoderWrapperClickCapture = useCallback((e) => {
-    if (!e.target?.closest?.("[data-cocoder-tab]")) return;
+    const tabEl = e.target?.closest?.("[data-cocoder-tab]");
+    if (!tabEl) return;
+    if (e.target?.closest?.(".cowriter-doc-tab-segment-dismiss")) return;
+    const key = String(tabEl.getAttribute("data-cocoder-tab") || "").trim();
+    if (!key || key !== cocoderSuppressedTabKeyRef.current) return;
     if (cocoderTabClickSuppressorRef.current?.isSuppressed?.()) {
       e.preventDefault();
       e.stopPropagation();

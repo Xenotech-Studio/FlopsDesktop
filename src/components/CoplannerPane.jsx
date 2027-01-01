@@ -359,6 +359,19 @@ export default function CoplannerPane({
                       onPointerDown={
                         usePointerAuxDrag
                           ? (e, clickSuppressor) => {
+                              // Snapshot editing state synchronously on pointerdown BEFORE the browser's
+                              // default button focus shift can blur an active FlowTask canvas input.
+                              const extractedAtDown = Boolean(editingProject)
+                                ? {
+                                    ok: false,
+                                    blocked: true,
+                                    reason: "coplanner_editing_in_progress",
+                                    userMessage: "请先关闭项目设置弹窗后再跨窗迁移。",
+                                  }
+                                : extractFlowtaskHandoff(paneRef.current, {
+                                    projectId: pid,
+                                    title: nameById[pid] || pid,
+                                  });
                               pointerDragRef.current?.begin(e, {
                                 getSourceTabStripRect: () => serializeClientRect(tabBarRef.current),
                                 getSourceContainerRect: () => serializeClientRect(paneRef.current),
@@ -372,12 +385,15 @@ export default function CoplannerPane({
                                     ? {
                                         ok: false,
                                         blocked: true,
+                                        reason: "coplanner_editing_in_progress",
                                         userMessage: "请先关闭项目设置弹窗后再跨窗迁移。",
                                       }
-                                    : extractFlowtaskHandoff(paneRef.current, {
-                                        projectId: pid,
-                                        title: nameById[pid] || pid,
-                                      });
+                                    : !extractedAtDown.ok
+                                      ? extractedAtDown
+                                      : extractFlowtaskHandoff(paneRef.current, {
+                                          projectId: pid,
+                                          title: nameById[pid] || pid,
+                                        });
                                   return {
                                     kind: "coplanner",
                                     itemId: pid,
@@ -387,6 +403,7 @@ export default function CoplannerPane({
                                     meta: { projectId: pid, editing: !extracted.ok },
                                     handoffState: extracted.ok ? extracted.handoff : null,
                                     canLosslessTransfer: extracted.ok,
+                                    blockedCode: extracted.ok ? "" : (extracted.reason || "coplanner_editing_in_progress"),
                                     blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
                                   };
                                 },

@@ -67,11 +67,17 @@ Write-Output ([FgWinCheck]::GetForegroundWindow().ToInt64())
 }
 
 function captureDesktopRegion(x, y, w, h, outPath) {
+  const disp = screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y) }) || screen.getPrimaryDisplay();
+  const sf = Number.isFinite(Number(disp?.scaleFactor)) && Number(disp.scaleFactor) > 0 ? Number(disp.scaleFactor) : 1;
+  const px = Math.round(x * sf);
+  const py = Math.round(y * sf);
+  const pw = Math.max(1, Math.round(w * sf));
+  const ph = Math.max(1, Math.round(h * sf));
   const ps = `
 Add-Type -AssemblyName System.Drawing
-$bmp = New-Object System.Drawing.Bitmap(${w}, ${h})
+$bmp = New-Object System.Drawing.Bitmap(${pw}, ${ph})
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen(${x}, ${y}, 0, 0, $bmp.Size)
+$g.CopyFromScreen(${px}, ${py}, 0, 0, $bmp.Size)
 $g.Dispose()
 $bmp.Save('${outPath.replace(/'/g, "''")}')
 $bmp.Dispose()
@@ -156,15 +162,20 @@ contextBridge.exposeInMainWorld("flopsCore", {
       <button id="btn-cowriter" type="button" class="cowriter-doc-tab-segment-main" role="tab" style="flex:1;height:100%;border:0;background:transparent">Spec.md</button>
     </div>
     <div id="cocoder-wrap" style="display:flex">
-      <div id="tab-cocoder" class="cowriter-doc-tab-segment" draggable="true" data-cocoder-tab="dev-1:/app.js" style="width:140px;height:28px;background:#fff;color:#111;border-radius:999px;display:flex;align-items:center">
+      <div id="tab-cocoder" class="cowriter-doc-tab-segment" draggable="true" data-cocoder-tab="dev-1:/app.js" style="width:120px;height:28px;background:#fff;color:#111;border-radius:999px;display:flex;align-items:center">
         <button id="btn-cocoder" type="button" class="cowriter-doc-tab-segment-main" role="tab" style="flex:1;height:100%;border:0;background:transparent">app.js</button>
+      </div>
+      <div id="tab-cocoder-dirty" class="cowriter-doc-tab-segment" draggable="true" data-cocoder-tab="dev-1:/dirty.js" style="width:110px;height:28px;background:#fff;color:#111;border-radius:999px;display:flex;align-items:center">
+        <button id="btn-cocoder-dirty" type="button" class="cowriter-doc-tab-segment-main" role="tab" style="flex:1;height:100%;border:0;background:transparent">dirty.js</button>
       </div>
     </div>
   </div>
   <script>
     ${ptrDragSrc}
+    window.__blockedNotices = [];
     const ctrl = createCobrowserPointerTabDragController({
       getAuxApi: () => window.flopsCore.auxWorkspace,
+      onBlocked: (msg) => window.__blockedNotices.push(msg),
     });
     const strip = document.getElementById("strip");
     window.__dragStarted = [];
@@ -224,17 +235,27 @@ contextBridge.exposeInMainWorld("flopsCore", {
     cocoderWrap.addEventListener("pointerdown", (e) => {
       const tabEl = e.target.closest("[data-cocoder-tab]");
       if (!tabEl) return;
+      const key = tabEl.getAttribute("data-cocoder-tab");
+      const isDirtyBlocked = key === "dev-1:/dirty.js";
       ctrl.begin(e, {
         captureEl: tabEl,
         getSourceTabStripRect: () => serializeClientRect(strip),
         getSourceContainerRect: () => ({ x: 0, y: 0, width: 560, height: 420 }),
         getPreviewSize: () => ({ width: 560, height: 420 }),
-        buildStartPayload: () => ({
-          kind: "cocoder", itemId: "dev-1:/app.js", ownerConversationId: "conv-1",
-          title: "app.js", url: "", meta: { fileKind: "file", deviceId: "dev-1", path: "/app.js", name: "app.js" },
-          canLosslessTransfer: true,
-        }),
-        onDragActiveChange: (a) => { if (a) window.__dragStarted.push("cocoder"); },
+        buildStartPayload: () => (isDirtyBlocked
+          ? {
+              kind: "cocoder", itemId: key, ownerConversationId: "conv-1",
+              title: "dirty.js", url: "", meta: { fileKind: "file", dirty: true, safeMode: false },
+              canLosslessTransfer: false,
+              blockedCode: "cocoder_autosave_pending",
+              blockedReason: "文件有尚未落盘的自动保存改动，请等待约 1 秒保存完成或开启保护模式后再拖出，以避免双窗并发写盘冲突。",
+            }
+          : {
+              kind: "cocoder", itemId: "dev-1:/app.js", ownerConversationId: "conv-1",
+              title: "app.js", url: "", meta: { fileKind: "file", deviceId: "dev-1", path: "/app.js", name: "app.js" },
+              canLosslessTransfer: true,
+            }),
+        onDragActiveChange: (a) => { if (a) window.__dragStarted.push(isDirtyBlocked ? "cocoder-dirty" : "cocoder"); },
       });
     }, true);
 
@@ -361,11 +382,6 @@ contextBridge.exposeInMainWorld("flopsCore", {
 
     // Real desktop pixel proof!
     const dragCap = path.join(profile, `drag-${kind}.png`);
-    const pvBounds = pvWin.getBounds();
-    const capX = Math.max(0, pvBounds.x);
-    const capY = Math.max(0, pvBounds.y);
-    const baseAtPv = path.join(profile, `base-pv-${kind}.png`);
-    // Capture with preview, then compare after release (or compare against baseline at 140,140 which overlaps preview)
     captureDesktopRegion(140, 140, 620, 460, dragCap);
     const diff = diffPngs(baseCap, dragCap);
     assert.ok(diff.diffRatio > 0.25, `${kind} visible semi-transparent pixels on Windows desktop (diffRatio=${diff.diffRatio})`);
@@ -424,7 +440,32 @@ contextBridge.exposeInMainWorld("flopsCore", {
     await dragKindAndVerify({ kind: "cowriter", btnSelector: "#btn-cowriter", expectedAddrHidden: true, itemKey: "cowriter:conv-1::doc-1" });
     await dragKindAndVerify({ kind: "cocoder", btnSelector: "#btn-cocoder", expectedAddrHidden: true, itemKey: "cocoder:conv-1::dev-1:/app.js" });
 
-    console.log("PASS: aux-drag-preview-windows-electron (4/4 kinds visible translucent preview + cursor-follow + tear-off migration)");
+    // Verify ineligible / dirty tear-off shows ZERO preview, creates ZERO aux window, and delivers onBlocked notice!
+    const dirtyPt = await mainWin.webContents.executeJavaScript(`
+      (() => {
+        const r = document.getElementById("btn-cocoder-dirty").getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()
+    `);
+    const auxCountBeforeBlocked = auxMgr.getGlobalSnapshot().auxWindows.length;
+    curScreenPt = { x: 120 + dirtyPt.x, y: 120 + dirtyPt.y };
+    mainWin.webContents.sendInputEvent({ type: "mouseDown", x: dirtyPt.x, y: dirtyPt.y, button: "left", clickCount: 1 });
+    await wait(50);
+    curScreenPt = { x: 120 + dirtyPt.x + 20, y: 120 + dirtyPt.y + 180 };
+    mainWin.webContents.sendInputEvent({ type: "mouseMove", x: dirtyPt.x + 20, y: dirtyPt.y + 180, button: "left", modifiers: ["leftButtonDown"] });
+    await wait(120);
+    assert.equal(pvCtrl.isVisible(), false, "blocked dirty tab must NOT show tear-off preview");
+    mainWin.webContents.sendInputEvent({ type: "mouseUp", x: dirtyPt.x + 20, y: dirtyPt.y + 180, button: "left", clickCount: 1 });
+    const notices = await until(
+      () => mainWin.webContents.executeJavaScript("window.__blockedNotices.length > 0 ? window.__blockedNotices : null"),
+      4000,
+      "blocked dirty tab delivers onBlocked notice",
+    );
+    assert.match(notices[0], /自动保存改动/, `unexpected blocked notice: ${notices[0]}`);
+    assert.equal(auxMgr.getGlobalSnapshot().auxWindows.length, auxCountBeforeBlocked, "blocked dirty tab creates ZERO aux windows");
+    console.log(`PASS_SCENARIO(blocked-dirty-notice): notice="${notices[0]}"`);
+
+    console.log("PASS: aux-drag-preview-windows-electron (4/4 kinds visible translucent preview + cursor-follow + tear-off migration + blocked notice)");
     clearTimeout(watchdog);
     auxMgr.destroyAll();
     mainWin.destroy();

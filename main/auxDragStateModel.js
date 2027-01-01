@@ -554,13 +554,17 @@ function resolvePointerDragDropAction({
 
   if (phase === DRAG_PHASES.DETACHED_PREVIEW) {
     if (!eligibleForWindowPreview) {
-      return { action: "cancel", reason: "ineligible-for-transfer" };
+      return { action: "blocked", reason: "ineligible-for-transfer" };
     }
     return {
       action: "tear-off-new-aux",
       bounds: normalizeRect(previewBounds),
       screenPoint: screenPoint || null,
     };
+  }
+
+  if (phase === DRAG_PHASES.INELIGIBLE_OUTSIDE) {
+    return { action: "blocked", reason: "ineligible-for-transfer" };
   }
 
   return { action: "cancel", reason: "no-valid-drop-target" };

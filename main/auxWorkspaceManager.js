@@ -1494,6 +1494,7 @@ function createAuxWorkspaceManager() {
     const handoffState = payload?.handoffState && typeof payload.handoffState === "object" ? payload.handoffState : null;
     let eligible = payload?.canLosslessTransfer !== false;
     let blockedReason = String(payload?.blockedReason || "").trim();
+    let blockedCode = String(payload?.blockedCode || "").trim();
     let liveSummary = null;
 
     if (SUPPORTED_COLLAB_KINDS.has(kind) && itemId) {
@@ -1511,6 +1512,7 @@ function createAuxWorkspaceManager() {
       if (!v.ok) {
         eligible = false;
         blockedReason = blockedReason || v.userMessage || v.reason;
+        blockedCode = blockedCode || String(v.reason || "").trim();
         if (kind === "cobrowser") {
           liveSummary = deps?.browserView?.getAuxWindowSummary?.(itemId) || null;
         }
@@ -1566,6 +1568,7 @@ function createAuxWorkspaceManager() {
       handoffState,
       eligible,
       blockedReason,
+      blockedCode,
       refDescriptor,
       sourceTabStripClientRect: srcStrip,
       previewSize: scaledPreviewSize,
@@ -1913,6 +1916,25 @@ function createAuxWorkspaceManager() {
         try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
       }
       return { ...detached, action: detached.ok ? "tear-off-new-aux" : "blocked" };
+    }
+
+    if (decision.action === "blocked") {
+      try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}
+      const userMessage = String(cur.blockedReason || "").trim();
+      const reason = String(cur.blockedCode || decision.reason || "ineligible-for-transfer").trim();
+      if (userMessage) {
+        if (cur.sourceWindowId !== MAIN_HOST_ID) {
+          notifyAuxWindow(cur.sourceWindowId, userMessage);
+        }
+        return {
+          ok: false,
+          blocked: true,
+          action: "blocked",
+          reason,
+          userMessage,
+        };
+      }
+      return { ok: true, action: "cancel", reason };
     }
 
     try { dragPreview?.hide({ clearImage: true }); } catch (_e) {}

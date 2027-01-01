@@ -353,6 +353,7 @@ export function createCobrowserPointerTabDragController({
       onReorderCommit: options.onReorderCommit || null,
       onSuppressClickStart: options.onSuppressClickStart || null,
       onSuppressClickEnd: options.onSuppressClickEnd || null,
+      onDropBlocked: options.onDropBlocked || null,
       getSourceTabStripRect: options.getSourceTabStripRect || null,
       getPreviewSize: options.getPreviewSize || null,
       computeReorderSlot: options.computeReorderSlot || null,
@@ -581,8 +582,13 @@ export function createCobrowserPointerTabDragController({
             } catch (_e) {}
             return;
           }
-          if (res.blocked && res.userMessage && typeof onBlocked === "function") {
-            onBlocked(res.userMessage);
+          if (res.blocked && res.userMessage) {
+            try {
+              session.onDropBlocked?.(res);
+            } catch (_e) {}
+            if (typeof onBlocked === "function") {
+              onBlocked(res.userMessage, res);
+            }
           }
         })
         .catch(() => {});
