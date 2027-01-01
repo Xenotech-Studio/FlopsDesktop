@@ -8210,7 +8210,7 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
   letter-spacing: -0.01em;
 }
 
-.composer-pill:has(.composer-field--slate[contenteditable="false"]) {
+.composer-pill:has(.composer-field--slate [data-slate-editor="true"][contenteditable="false"]) {
   opacity: 0.65;
   cursor: not-allowed;
 }
@@ -11534,6 +11534,76 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
 .composer-draft-warning__btn{padding:3px 8px;border-radius:6px;border:1px solid var(--border-subtle,rgba(127,127,127,.28));background:transparent;color:var(--text-primary);font-size:12px;cursor:pointer}
 .composer-draft-warning__btn--primary{border-color:rgba(217,119,6,.55);background:rgba(245,158,11,.18);font-weight:500}
 .composer-draft-warning__btn:hover{filter:brightness(1.06)}
+
+.composer-boot-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(159, 18, 57, 0.28);
+  background: rgba(254, 242, 242, 0.96);
+  color: #9f1239;
+  font-size: 12px;
+  line-height: 1.45;
+  flex-wrap: wrap;
+}
+
+.composer-boot-error-banner__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.composer-boot-error-banner__text {
+  min-width: 0;
+}
+
+.composer-boot-error-banner__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+}
+
+.composer-boot-error-banner__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(159, 18, 57, 0.28);
+  background: rgba(255, 255, 255, 0.72);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.composer-boot-error-banner__btn:hover:not(:disabled) {
+  background: rgba(159, 18, 57, 0.1);
+  border-color: rgba(159, 18, 57, 0.4);
+}
+
+.composer-boot-error-banner__btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.composer-boot-error-banner__btn:disabled {
+  opacity: 0.62;
+  cursor: progress;
+}
 
 /* 顶部全局错误/告警条：与下方 .conversation-bar 左右留白对齐，显式 no-drag，窄窗可折行且按钮不裁切 */
 .error-message.app-global-error-banner {

@@ -314,6 +314,13 @@ import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import SendQueueItemMeta from "./SendQueueItemMeta.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
 import {
+  canRetryComposerBoot,
+  formatComposerBootFailureMessage,
+  isComposerBootFailureVisible,
+  normalizeComposerBootErrorText,
+  planRuntimeRecoveryRetry,
+} from "../lib/composerBootRecovery.js";
+import {
   registerChatDropSurface,
   publishMainChatDropSurface,
   isChatSurfaceDomBlocked,
@@ -1295,6 +1302,10 @@ function ChatConversationPanel({
       setDraftNoticeCollapsed(false);
       setConflictBackupsState([]);
       setPendingDiscardConfirm(false);
+      setComposerBootFailure(null);
+      setComposerBootError(null);
+      bootRetryInFlightRef.current = false;
+      pendingRuntimeRecoveryScopeRef.current = null;
       scrubComposerDraftCoordinatorMemory(reason === "logout" ? "" : draftAccountScopeRef.current);
     }
   }, []);
@@ -1320,6 +1331,11 @@ function ChatConversationPanel({
   const [composerMetaAccess, setComposerMetaAccess] = useState(null);
   const [composerHistoryAccess, setComposerHistoryAccess] = useState(null);
   const [composerBootFailure, setComposerBootFailure] = useState(null);
+  const [composerBootError, setComposerBootError] = useState(null);
+  const [bootRetryNonce, setBootRetryNonce] = useState(0);
+  const bootRetryInFlightRef = useRef(false);
+  const prevRuntimeUpRef = useRef(runtimeUp);
+  const pendingRuntimeRecoveryScopeRef = useRef(null);
   const [composerDraftScope, setComposerDraftScope] = useState(null);
   const prevAuthSessionRef = useRef(authSessionFingerprint);
   const [sessionKeyLocked, setSessionKeyLocked] = useState(false);
@@ -9028,6 +9044,10 @@ function ChatConversationPanel({
     setDraftSaveNotice(null);
     setDraftNoticeCollapsed(false);
     setConflictBackupsState([]);
+    setComposerBootFailure(null);
+    setComposerBootError(null);
+    bootRetryInFlightRef.current = false;
+    pendingRuntimeRecoveryScopeRef.current = null;
     setComposerDraftScope(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
@@ -9071,27 +9091,40 @@ function ChatConversationPanel({
     const isInboxReload = inboxReloadRef.current;
     inboxReloadRef.current = false;
     if (loadedRef.current && prevAuthSessionRef.current === authSessionFingerprint &&
-        composerHistoryAccess === composerAuthScope) return () => {};
-    if (!session || !panelId || !coreApi || typeof coreApi.getConversation !== "function") return () => {};
+        composerHistoryAccess === composerAuthScope) {
+      bootRetryInFlightRef.current = false;
+      return () => {};
+    }
+    if (!session || !panelId || !coreApi || typeof coreApi.getConversation !== "function") {
+      bootRetryInFlightRef.current = false;
+      return () => {};
+    }
     // #3 后台 tab 懒 boot：未激活且从未 boot 过的面板，推迟到首次被切到（isActive 变 true）。
     // 面板仍保持挂载，但不在开 app / 多 tab 恢复时一起拉 conversation + 挂文档，避免几十个请求齐发。
     // 切到该 tab 时 isActive 翻 true → 本 effect 依赖变化重跑 → 此时 boot。
-    if (!isActive) return () => {};
+    if (!isActive) {
+      bootRetryInFlightRef.current = false;
+      return () => {};
+    }
     /* B1: 刚由本面板 send 创建的会话，messages 已带乐观 user + 进行中流式；server GET 会拿不到 user 还在 dedup 的瞬态，直接跳过 */
     if (assignedCidRef.current === panelId && assignedConversationAuthRef.current === authSessionFingerprint) {
       loadedRef.current = true;
+      bootRetryInFlightRef.current = false;
       setBootLoading(false);
       setShowDocLayoutReady(true);
       return () => {};
     }
 
     let historySettled = false;
-    setComposerBootFailure(null);
+    let superseded = false;
+    bootRetryInFlightRef.current = true;
+    setComposerBootFailure((prev) => (prev === composerAuthScope ? prev : null));
+    setComposerBootError((prev) => (prev?.scope === composerAuthScope ? prev : null));
     setComposerHistoryAccess(null);
     setComposerMetaAccess(null);
     if (coreApi.getConversationMeta) {
       void coreApi.getConversationMeta(panelId).then(({ conversation }) => {
-        if (!cancelled && !historySettled && composerAccessRef.current.scope === composerScope &&
+        if (!cancelled && !superseded && !historySettled && composerAccessRef.current.scope === composerScope &&
             conversation?.id === panelId && !conversation.locked_reason) {
           setComposerMetaAccess(composerAuthScope);
         }
@@ -9118,7 +9151,11 @@ function ChatConversationPanel({
               messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
               markRead: false,
             });
-            if (cancelled || reqGen !== historyRequestGenRef.current) return;
+            if (cancelled) return;
+            if (reqGen !== historyRequestGenRef.current) {
+              superseded = true;
+              return;
+            }
             onStreamingChange?.(panelId, false, { type: 'snapshot', ticket: activityTicket, conversation: res?.conversation });
             if (res && res.notFound === true) {
               if (attempt + 1 < maxAttempts) {
@@ -9127,6 +9164,8 @@ function ChatConversationPanel({
               }
               setMessages([]);
               setConversationDeleted(true);
+              setComposerBootFailure(null);
+              setComposerBootError(null);
               setV2ResumeRunId(null);
               setActiveRunContinuesTurn(null);
               return;
@@ -9175,6 +9214,9 @@ function ChatConversationPanel({
             localMessages = applyPendingUserInteractionToLocal(localMessages, conv, panelId);
             setMessages(localMessages);
             historySettled = true;
+            pendingRuntimeRecoveryScopeRef.current = null;
+            setComposerBootFailure(null);
+            setComposerBootError(null);
             if (!activeRidStr) setComposerHistoryAccess(composerAuthScope);
             // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
             // 提前清 bootLoading：聊天先出来，文档面板由下方 hydrate 完成后再渐进挂上。
@@ -9200,7 +9242,11 @@ function ChatConversationPanel({
                 setCowriterActiveDocId(norm.active);
               }
             }
-            if (cancelled || reqGen !== historyRequestGenRef.current) return;
+            if (cancelled) return;
+            if (reqGen !== historyRequestGenRef.current) {
+              superseded = true;
+              return;
+            }
             onConversationMetaUpdate?.(panelId, {
               title: conv?.title || "新对话",
               updated_at: conv?.updated_at || "",
@@ -9231,29 +9277,39 @@ function ChatConversationPanel({
             if (missing) {
               setMessages([]);
               setConversationDeleted(true);
+              setComposerBootFailure(null);
+              setComposerBootError(null);
               setV2ResumeRunId(null);
             } else {
-              onError?.(e?.message || String(e));
+              const errMsg = e?.message || String(e);
+              setComposerBootError({
+                scope: composerAuthScope,
+                message: normalizeComposerBootErrorText(errMsg),
+              });
+              onError?.(errMsg);
             }
             return;
           }
         }
       } finally {
         if (!cancelled) {
-          if (!historySettled) {
+          bootRetryInFlightRef.current = false;
+          if (!superseded && !historySettled) {
             historySettled = true;
             setComposerBootFailure(composerAuthScope);
             setComposerMetaAccess(null);
           }
           setBootLoading(false);
-          loadedRef.current = true;
-          setShowDocLayoutReady(true);
+          if (!superseded) {
+            loadedRef.current = true;
+            setShowDocLayoutReady(true);
+          }
           // boot 期间吞掉的 inbox 续起信号：boot 的 GET 可能发出得比那个 run 起跑还早、拉不到它（此时
           // 面板闲着、服务端在跑、tab 转圈）。与本次拉到的 active run 不同才按真值再对账一次；相同则 boot
           // 自己的 setV2ResumeRunId 已接手。
           const pendingRid = pendingInboxRunIdRef.current;
           pendingInboxRunIdRef.current = null;
-          if (pendingRid && pendingRid !== bootActiveRid) {
+          if (!superseded && pendingRid && pendingRid !== bootActiveRid) {
             void reconcileFromServerRef.current?.("boot-pending");
           }
         }
@@ -9262,8 +9318,9 @@ function ChatConversationPanel({
 
     return () => {
       cancelled = true;
+      bootRetryInFlightRef.current = false;
     };
-  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot, authSessionFingerprint, composerScope, composerAuthScope]);
+  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, bootRetryNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot, authSessionFingerprint, composerScope, composerAuthScope]);
 
   /**
    * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
@@ -13969,6 +14026,100 @@ function ChatConversationPanel({
     return () => { cancelled = true; };
   }, [composerCanEdit, isConversationLocked, sessionKeyLocked, isActive, panelId, draftAccountScope, coreApi, clearPendingDiscardConfirm]);
 
+  const showComposerBootFailureBanner = isComposerBootFailureVisible({
+    panelId,
+    hasSession: Boolean(session),
+    conversationDeleted,
+    isLocked: isConversationLocked,
+    composerAuthScope,
+    composerBootFailure,
+    composerHistoryReady,
+  });
+  const composerBootFailureBannerText = useMemo(
+    () =>
+      showComposerBootFailureBanner
+        ? formatComposerBootFailureMessage({
+            errorMessage:
+              composerBootError?.scope === composerAuthScope ? composerBootError.message : "",
+            runtimeUp,
+          })
+        : "",
+    [showComposerBootFailureBanner, composerBootError, composerAuthScope, runtimeUp],
+  );
+  const handleRetryConversationBoot = useCallback(() => {
+    if (
+      !canRetryComposerBoot({
+        isActive,
+        panelId,
+        hasSession: Boolean(session),
+        conversationDeleted,
+        isLocked: isConversationLocked,
+        bootLoading,
+        retryInFlight: bootRetryInFlightRef.current,
+        composerAuthScope,
+        composerBootFailure,
+        composerHistoryAccess,
+      })
+    ) {
+      return;
+    }
+    bootRetryInFlightRef.current = true;
+    pendingRuntimeRecoveryScopeRef.current = null;
+    loadedRef.current = false;
+    setBootRetryNonce((n) => n + 1);
+  }, [
+    isActive,
+    panelId,
+    session,
+    conversationDeleted,
+    isConversationLocked,
+    bootLoading,
+    composerAuthScope,
+    composerBootFailure,
+    composerHistoryAccess,
+  ]);
+  // 本地 Core 断连恢复（runtimeUp: false -> true）后，仅对当前激活且因 boot 失败停在只读态的面板
+  // 触发单次只读重拉（getConversation/getConversationMeta），绝不绕过鉴权/锁定/草稿隔离或重发写操作。
+  useEffect(() => {
+    const prevRuntimeUp = prevRuntimeUpRef.current;
+    prevRuntimeUpRef.current = runtimeUp;
+    const plan = planRuntimeRecoveryRetry({
+      prevRuntimeUp,
+      runtimeUp,
+      pendingRecoveryScope: pendingRuntimeRecoveryScopeRef.current,
+      isActive,
+      panelId,
+      hasSession: Boolean(session),
+      conversationDeleted,
+      isLocked: isConversationLocked,
+      bootLoading,
+      retryInFlight: bootRetryInFlightRef.current,
+      composerAuthScope,
+      composerBootFailure,
+      composerHistoryAccess,
+    });
+    pendingRuntimeRecoveryScopeRef.current = plan.nextPendingRecoveryScope;
+    if (plan.action === "retry") {
+      bootRetryInFlightRef.current = true;
+      loadedRef.current = false;
+      setBootRetryNonce((n) => n + 1);
+    }
+  }, [
+    runtimeUp,
+    isActive,
+    panelId,
+    session,
+    conversationDeleted,
+    isConversationLocked,
+    bootLoading,
+    composerAuthScope,
+    composerBootFailure,
+    composerHistoryAccess,
+  ]);
+  useLayoutEffect(() => {
+    syncComposerLayoutRef.current?.();
+  }, [showComposerBootFailureBanner, bootLoading]);
+
   const syncDraftFromPeer = useCallback(({ value, updatedAt, forceAdopt = false } = {}, { allowFocusedTakeover = false } = {}) => {
     const stamp = Number(updatedAt) || 0;
     if (!panelId || stamp <= 0 || stamp <= draftChangedAtRef.current) return;
@@ -16005,6 +16156,31 @@ function ChatConversationPanel({
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
+                {showComposerBootFailureBanner ? (
+                  <div
+                    className="composer-boot-error-banner"
+                    role="alert"
+                    data-testid="composer-boot-error-banner"
+                    data-runtime-up={runtimeUp ? "true" : "false"}
+                  >
+                    <div className="composer-boot-error-banner__body">
+                      <span className="composer-boot-error-banner__text">
+                        {composerBootFailureBannerText}
+                      </span>
+                    </div>
+                    <div className="composer-boot-error-banner__actions">
+                      <button
+                        type="button"
+                        className="composer-boot-error-banner__btn composer-boot-error-banner__btn--primary"
+                        data-testid="composer-boot-retry-btn"
+                        disabled={bootLoading}
+                        onClick={handleRetryConversationBoot}
+                      >
+                        {bootLoading ? "正在重试…" : "重试加载"}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 {composerCanEdit && !isConversationLocked && draftSaveNotice && draftNoticeCollapsed ? (
                   <button
                     type="button"
