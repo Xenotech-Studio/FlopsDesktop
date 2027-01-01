@@ -12099,13 +12099,14 @@ function ChatConversationPanel({
     const srv = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
     return {
       conversationId: panelId || "",
-      synthesizeMessage: async ({ conversationId: cid, msgId, runId }) => {
+      synthesizeMessage: async ({ conversationId: cid, msgId, runId, force = false }) => {
         if (!srv) throw new Error("服务端地址不可用");
         const targetCid = String(cid || panelId || "").trim();
         const body = {
           conversation_id: targetCid,
           ...(msgId ? { msg_id: String(msgId) } : {}),
           ...(runId ? { run_id: String(runId) } : {}),
+          ...(force ? { force: true } : {}),
         };
         const isEnc = Boolean(
           targetCid && (await coreApi?.getConversationMeta?.(targetCid))?.conversation?.encrypted,
@@ -12130,6 +12131,39 @@ function ChatConversationPanel({
         }
         return resp.json();
       },
+      synthesizeMessageStream: async ({ conversationId: cid, msgId, runId, force = false, signal }) => {
+        if (!srv) throw new Error("服务端地址不可用");
+        const targetCid = String(cid || panelId || "").trim();
+        const body = {
+          conversation_id: targetCid,
+          ...(msgId ? { msg_id: String(msgId) } : {}),
+          ...(runId ? { run_id: String(runId) } : {}),
+          ...(force ? { force: true } : {}),
+        };
+        const isEnc = Boolean(
+          targetCid && (await coreApi?.getConversationMeta?.(targetCid))?.conversation?.encrypted,
+        );
+        if (isEnc) {
+          const wire = await getCurrentConversationKConvWire();
+          if (!wire) throw new Error("加密对话尚未解锁，请解锁后再朗读");
+          body.k_conv_wire = wire;
+        }
+        const resp = await fetch(`${srv}/api/tts/messages/synthesize/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (!resp.ok) {
+          let detail = `语音合成失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp;
+      },
       synthesizeSelection: async ({ conversationId: cid, text }) => {
         if (!srv) throw new Error("服务端地址不可用");
         const targetCid = String(cid || panelId || "").trim();
@@ -12150,6 +12184,28 @@ function ChatConversationPanel({
           throw new Error(detail);
         }
         return resp.json();
+      },
+      synthesizeSelectionStream: async ({ conversationId: cid, text, signal }) => {
+        if (!srv) throw new Error("服务端地址不可用");
+        const targetCid = String(cid || panelId || "").trim();
+        const resp = await fetch(`${srv}/api/tts/selection/synthesize/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({
+            text: String(text || ""),
+            ...(targetCid ? { conversation_id: targetCid } : {}),
+          }),
+          signal,
+        });
+        if (!resp.ok) {
+          let detail = `选区朗读失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp;
       },
       fetchBlob: async (url) => {
         if (!srv) throw new Error("服务端地址不可用");

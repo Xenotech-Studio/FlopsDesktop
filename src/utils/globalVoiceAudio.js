@@ -132,6 +132,7 @@ export class GlobalVoiceAudio {
     const wasActive = this._micHolders.size > 0;
     this._micHolders.add(key);
     if (wasActive) return;
+    try { messageAudioController.stop(); } catch { /* ignore */ }
     const wasPlaying = this._playing || this._activeSources.size > 0;
     const prevConv = this._playingConv || String(this._currentConv || '');
     this._haltPlayback();
@@ -562,6 +563,16 @@ export class GlobalVoiceAudio {
     }
   }
 
+  /** 仅当本机当前确在播报实时朗读时停止（供按需历史/选区播放互斥调用，绝不误伤被压制/他端）。 */
+  stopIfPlaying() {
+    if (!this._playing && this._activeSources.size === 0) return;
+    const prevConv = this._playingConv || String(this._currentConv || '');
+    this._haltPlayback();
+    if (!this._suppressed && prevConv) {
+      this._send({ type: 'stop_playback', conversation_id: prevConv });
+    }
+  }
+
   /** 关 AudioContext（仅主动 disconnect 时；重连不关，复用）。 */
   _closeAudioCtx() {
     const ctx = this._audioCtx;
@@ -571,3 +582,6 @@ export class GlobalVoiceAudio {
 }
 
 export const globalVoiceAudio = new GlobalVoiceAudio();
+messageAudioController.registerLiveStopper(() => {
+  globalVoiceAudio.stopIfPlaying();
+});

@@ -245,6 +245,8 @@ function ChatConversationMessagesInner({
               audioMessageId={regenOpts?.audioMessageId || ""}
               audioRunId={regenOpts?.audioRunId || ""}
               audioBlockIdx={regenOpts?.audioBlockIdx ?? 0}
+              audioBlockCount={regenOpts?.audioBlockCount ?? 1}
+              audioShowButton={regenOpts?.audioShowButton}
               audioCanSynthesize={Boolean(regenOpts?.audioCanSynthesize)}
               audioLiveStreaming={regenOpts?.audioLiveStreaming ?? false}
               onAudioStopLive={regenOpts?.onAudioStopLive}
