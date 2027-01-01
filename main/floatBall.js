@@ -542,6 +542,7 @@ function ensureDeskPetQuickChatWindow() {
     },
   });
   deskPetQuickChatWindow = quick;
+  try { ctx?.registerMotionWebContents?.(quick.webContents); } catch (_e) {}
   attachDeskPetQuickChatDismissOnly(quick.webContents);
   try {
     if (process.platform === "darwin") {
@@ -843,6 +844,7 @@ function createFloatBallWindow() {
   });
 
   floatBallWindow = win;
+  try { ctx?.registerMotionWebContents?.(win.webContents); } catch (_e) {}
   attachDeskPetCloseShortcutForward(win.webContents);
   try {
     if (process.platform === "darwin") {

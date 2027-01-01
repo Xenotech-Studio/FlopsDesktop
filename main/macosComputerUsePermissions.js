@@ -772,6 +772,7 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     getMainWindow = () => null,
     getSelectedIconPath = () => null,
     effectiveAppearanceIsDark = () => Boolean(nativeTheme?.shouldUseDarkColors),
+    registerMotionWebContents = null,
     relaunchApp = null,
     platform = process.platform,
     execPath = process.execPath,
@@ -1192,6 +1193,7 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     }
 
     const wc = helperWindow.webContents;
+    try { registerMotionWebContents?.(wc); } catch (_e) {}
     try {
       wc?.setWindowOpenHandler?.(() => ({ action: "deny" }));
       wc?.on?.("will-navigate", (event, url) => {

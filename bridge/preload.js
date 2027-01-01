@@ -449,6 +449,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setKeymap: (payload) => ipcRenderer.invoke("core:settings:setKeymap", payload),
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
+  getMotionPreference: () => ipcRenderer.invoke("core:settings:getMotionPreference"),
+  setMotionPreference: (payload) => ipcRenderer.invoke("core:settings:setMotionPreference", payload),
   getCobrowserZoom: () => ipcRenderer.invoke("core:settings:getCobrowserZoom"),
   getCobrowserMemorySaver: () => ipcRenderer.invoke("core:settings:getCobrowserMemorySaver"),
   setCobrowserMemorySaver: (payload) => ipcRenderer.invoke("core:settings:setCobrowserMemorySaver", payload),

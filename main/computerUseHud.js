@@ -104,6 +104,7 @@ function createComputerUseHud(deps = {}) {
     isEnabled = () => false,
     isDestroyed = () => false,
     isDark = () => false,
+    registerMotionWebContents = null,
     isActionInFlight = () => false,
     isScopedDirectUiActive = () => false,
     hasVisualHold = () => false,
@@ -646,6 +647,7 @@ function createComputerUseHud(deps = {}) {
     borderBoundsKey = nextBorderKey;
     borderScaleFactor = nextScaleFactor;
     borderClickThroughOk = true;
+    try { registerMotionWebContents?.(win.webContents); } catch (_e) {}
     configureTopMost(win);
     try {
       onClickThroughOverlayWindowsChanged?.();
@@ -751,6 +753,7 @@ function createComputerUseHud(deps = {}) {
       stopWindow = win;
       stopBoundsKey = nextStopKey;
       stopScaleFactor = nextScaleFactor;
+      try { registerMotionWebContents?.(win.webContents); } catch (_e) {}
       configureTopMost(win);
       try {
         onClickThroughOverlayWindowsChanged?.();

@@ -46,6 +46,7 @@ function createAuxDragPreviewController({
   appRoot,
   platform = process.platform,
   effectiveAppearanceIsDark = () => false,
+  registerMotionWebContents = null,
   opacity = PREVIEW_OPACITY,
 } = {}) {
   let win = null;
@@ -279,6 +280,7 @@ function createAuxDragPreviewController({
       },
     });
 
+    try { registerMotionWebContents?.(bw.webContents); } catch (_e) {}
     bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     bw.webContents.on("will-navigate", (event, targetUrl) => {
       try {

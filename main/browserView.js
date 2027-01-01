@@ -5074,6 +5074,7 @@ function ensureDeviceBarView() {
   } catch (_e) {}
   deviceBarView.view = v;
   deviceBarView.orderDirty = true;
+  try { deps?.registerMotionWebContents?.(v.webContents); } catch (_e) {}
   v.webContents.on("did-finish-load", () => {
     deviceBarView.ready = true;
     const p = deviceBarView.pendingPresent;
@@ -5302,6 +5303,7 @@ function ensureChromeView() {
   } catch (_e) {}
   chromeView.view = v;
   chromeView.orderDirty = true;
+  try { deps?.registerMotionWebContents?.(v.webContents); } catch (_e) {}
   // ⌘R / ⇧⌘R 落在 chrome view 里（⋮ 菜单 / 设置弹窗有焦点）时也刷正在看的那一页，别让它掉到应用菜单的
   // reload role 上去刷外壳。chrome view 自己是常驻 UI 页，任何入口都不刷它。
   // ⌘W / Ctrl+W 落在 chrome view 弹窗上时也不得误关背景对话 tab 或主窗。
@@ -6201,6 +6203,7 @@ function ensureAgentActivityOverlay() {
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
   overlay.setIgnoreMouseEvents(true, { forward: true });
+  try { deps?.registerMotionWebContents?.(overlay.webContents); } catch (_e) {}
   overlay.webContents.on('console-message', (...args) => {
     const message = typeof args[1] === 'string' ? args[1] : args[2] || args[0]?.message || '';
     const text = String(message || '');

@@ -8,6 +8,11 @@ const {
   ZOOM_DEFAULT: COBROWSER_ZOOM_DEFAULT,
   normalizeZoom: normalizeCobrowserZoom,
 } = require("./cobrowserZoom");
+const {
+  MOTION_MODES,
+  MOTION_MODE_DEFAULT,
+  normalizeMotionMode,
+} = require("./motionPreference");
 
 const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
@@ -675,6 +680,7 @@ function readWindowCloseSetting() {
         showModelPriceInDropdown: true,
         appIcon: "tray-icon",
         appearance: "system",
+        motionPreference: MOTION_MODE_DEFAULT,
         cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
         cobrowserTrustedInsecureOrigins: [],
         cobrowserWebApiGrants: [],
@@ -711,6 +717,7 @@ function readWindowCloseSetting() {
       appIcon: typeof data.appIcon === "string" && data.appIcon.trim() ? data.appIcon.trim() : "tray-icon",
       keymap: data.keymap && typeof data.keymap === "object" && !Array.isArray(data.keymap) ? data.keymap : {},
       appearance: normalizeAppearanceMode(data.appearance),
+      motionPreference: normalizeMotionMode(data.motionPreference),
       cobrowserZoom: normalizeCobrowserZoom(data.cobrowserZoom),
       cobrowserTrustedInsecureOrigins: normalizeTrustedInsecureOrigins(data.cobrowserTrustedInsecureOrigins),
       cobrowserWebApiGrants: normalizeWebApiGrants(data.cobrowserWebApiGrants),
@@ -744,6 +751,7 @@ function readWindowCloseSetting() {
       showModelPriceInDropdown: true,
       appIcon: "tray-icon",
       appearance: "system",
+      motionPreference: MOTION_MODE_DEFAULT,
       cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
       cobrowserTrustedInsecureOrigins: [],
       cobrowserWebApiGrants: [],
@@ -772,6 +780,7 @@ function writeWindowCloseSetting(value) {
   try {
     const p = getSettingsPath();
     const data = { ...readWindowCloseSetting(), ...value };
+    data.motionPreference = normalizeMotionMode(data.motionPreference);
     data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
     data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -787,6 +796,9 @@ module.exports = {
   COMPOSER_DRAFTS_FILENAME,
   APPEARANCE_MODES,
   normalizeAppearanceMode,
+  MOTION_MODES,
+  MOTION_MODE_DEFAULT,
+  normalizeMotionMode,
   COBROWSER_MEMORY_SAVER_MODES,
   COBROWSER_MEMORY_SAVER_DEFAULT,
   normalizeCobrowserMemorySaverMode,

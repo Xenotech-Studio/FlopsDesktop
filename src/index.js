@@ -211,6 +211,10 @@ function normalizeAppearanceMode(value) {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
 }
 
+function normalizeMotionMode(value) {
+  return value === "all" || value === "system" || value === "reduce" ? value : "all";
+}
+
 const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 function normalizeTimeZone(value) {
   const raw = String(value || "").trim();
@@ -491,6 +495,8 @@ function App() {
   const [appIconCtlLoading, setAppIconCtlLoading] = useState(false);
   /** 界面主题：system 跟随 OS，light / dark 固定 */
   const [appearanceMode, setAppearanceMode] = useState("system");
+  /** 界面动画：默认 all（保留所有动画），另支持 system（跟随系统）与 reduce（减少动画） */
+  const [motionMode, setMotionMode] = useState("all");
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
@@ -3217,6 +3223,22 @@ function App() {
   }, [coreApi]);
 
   useEffect(() => {
+    if (!coreApi || typeof coreApi.getMotionPreference !== "function") return;
+    coreApi
+      .getMotionPreference()
+      .then((res) => {
+        if (res && typeof res.motionPreference === "string") {
+          setMotionMode(normalizeMotionMode(res.motionPreference));
+        }
+      })
+      .catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    document.documentElement.dataset.motionMode = normalizeMotionMode(motionMode);
+  }, [motionMode]);
+
+  useEffect(() => {
     const apply = (t) => {
       document.documentElement.dataset.theme = t;
       document.documentElement.style.colorScheme = t === "dark" ? "dark" : "light";
@@ -3938,6 +3960,20 @@ function App() {
       const res = await coreApi.setAppearance({ appearance: next });
       if (res && typeof res.appearance === "string") {
         setAppearanceMode(normalizeAppearanceMode(res.appearance));
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
+  async function handleMotionModeChange(mode) {
+    const next = normalizeMotionMode(mode);
+    setMotionMode(next);
+    if (!coreApi || typeof coreApi.setMotionPreference !== "function") return;
+    try {
+      const res = await coreApi.setMotionPreference({ motionPreference: next });
+      if (res && typeof res.motionPreference === "string") {
+        setMotionMode(normalizeMotionMode(res.motionPreference));
       }
     } catch (_e) {
       /* ignore */
@@ -5010,6 +5046,8 @@ function App() {
               appIconCtlLoading={appIconCtlLoading}
               appearanceMode={appearanceMode}
               onAppearanceModeChange={handleAppearanceModeChange}
+              motionMode={motionMode}
+              onMotionModeChange={handleMotionModeChange}
               appVersion={appVersion}
               onCheckForUpdates={handleCheckForUpdates}
               updateStatus={updateStatus}

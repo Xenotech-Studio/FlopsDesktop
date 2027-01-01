@@ -34,6 +34,7 @@ const { createDesktopUpdaterController } = require("./main/desktopUpdater");
 const { registerSystemVolume } = require("./main/systemVolume");
 
 const settings = require("./main/settings");
+const { createMotionPreferenceController } = require("./main/motionPreference");
 const mainWindowState = require("./main/mainWindowState");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
@@ -54,6 +55,23 @@ let nativeWorkspaceKeys;
 let macosComputerUsePermissions = null;
 let computerUse = null;
 let macosYarnDevAcceptanceHost = null;
+let motionPreferenceController = null;
+
+function registerMotionWebContents(wc) {
+  try {
+    return motionPreferenceController ? motionPreferenceController.registerWebContents(wc) : false;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function isReducedMotionEffective() {
+  try {
+    return motionPreferenceController ? motionPreferenceController.isReducedMotionEffective() : false;
+  } catch (_e) {
+    return false;
+  }
+}
 
 function getMacosYarnDevAcceptanceHost() {
   if (macosYarnDevAcceptanceHost !== null) return macosYarnDevAcceptanceHost;
@@ -1265,6 +1283,7 @@ function createWindow(options = {}) {
   // AppKit owns Command+Backquote (Symbolic HotKey #27/#220) and Chromium's
   // RenderWidgetHostViewCocoa drops system-reserved hotkeys before before-input-event.
   // Prefer the process-local AppKit NSEvent monitor; keep before-input-event as fallback.
+  registerMotionWebContents(mainWindow.webContents);
   if (!nativeWorkspaceKeys?.available) {
     installMacWorkspaceKeyRelay(mainWindow.webContents, () => mainWindow?.webContents);
   }
@@ -1479,9 +1498,15 @@ app.whenReady().then(async () => {
   nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });
   nativeWorkspaceKeys = registerNativeWorkspaceKeys({ app, getMainWindow });
   reportOtherPathInstancesBestEffort();
+  const winCloseSetting = settings.readWindowCloseSetting();
+  destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
+  motionPreferenceController = createMotionPreferenceController({
+    initialMode: settings.normalizeMotionMode(winCloseSetting.motionPreference),
+    systemPreferences,
+  });
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
   // 端口/token 才能随 env 继承给 Core。
-  browserView.configure({ getMainWindow, app, appRoot: __dirname });
+  browserView.configure({ getMainWindow, app, appRoot: __dirname, registerMotionWebContents });
   auxWorkspace.configure({
     app,
     BrowserWindow,
@@ -1500,6 +1525,8 @@ app.whenReady().then(async () => {
     appRoot: __dirname,
     getSelectedIconPath,
     effectiveAppearanceIsDark,
+    registerMotionWebContents,
+    isReducedMotionEffective,
     isAppQuitting: () => Boolean(isQuitting || isForceQuitRequested),
     isNetworkBlocked: () => businessNetwork.status().gui_effective === null,
   });
@@ -1515,6 +1542,7 @@ app.whenReady().then(async () => {
     settings,
     getMainWindow,
     effectiveAppearanceIsDark,
+    registerMotionWebContents,
     appRoot: __dirname,
     onWindowCollaborationDecision: async (payload) => {
       const p = payload && typeof payload === "object" ? payload : {};
@@ -1548,8 +1576,6 @@ app.whenReady().then(async () => {
   });
   await computerUse.startBridgeServer();
   runtime.setComputerUseBridgeProvider(() => computerUse?.getBridgeInfo?.() || null);
-  const winCloseSetting = settings.readWindowCloseSetting();
-  destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
   // 启动即把持久化的外壳主题下发到进程级 nativeTheme.themeSource，使内嵌浏览器
   // （WebContentsView）网页的 prefers-color-scheme 一开始就跟随外壳主题而非操作系统。
   // 之后的切换由 ipcHandlers 的 core:settings:setAppearance 同步。
@@ -1573,6 +1599,7 @@ app.whenReady().then(async () => {
     showMainWindow,
     openMainWindowWithNavigate,
     forwardCloseShortcutFromDeskPetToMain,
+    registerMotionWebContents,
     onTrayMenuStale: refreshRuntimeIndicator,
   });
 
@@ -1587,6 +1614,7 @@ app.whenReady().then(async () => {
     getMainWindow,
     getSelectedIconPath,
     effectiveAppearanceIsDark,
+    registerMotionWebContents,
     relaunchApp,
     appRoot: __dirname,
   });
@@ -1632,6 +1660,7 @@ app.whenReady().then(async () => {
       computerUse,
       isAuxWindow: (win) => auxWorkspace.isAuxWindow(win),
       onAppearanceChanged: () => auxWorkspace.syncTheme(),
+      onMotionPreferenceChanged: (next) => motionPreferenceController?.setMode(next),
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
@@ -1683,6 +1712,7 @@ app.whenReady().then(async () => {
     onOpenExternalSelfLoopFallback: (url) => macosBrowserOpenUrl.handleIncomingUrl(url),
     isAuxWindow: (win) => auxWorkspace.isAuxWindow(win),
     onAppearanceChanged: () => auxWorkspace.syncTheme(),
+    onMotionPreferenceChanged: (next) => motionPreferenceController?.setMode(next),
   });
   macosBrowserOpenUrl.registerIpcHandlers(ipcMain);
   floatBall.registerIpcHandlers(ipcMain);
@@ -1708,6 +1738,7 @@ app.on("will-quit", () => {
   globalShortcut.unregisterAll();
   auxWorkspace.destroyAll();
   browserView.destroyAll();
+  motionPreferenceController?.destroy();
 });
 
 app.on("before-quit", (event) => {

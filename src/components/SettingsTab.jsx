@@ -190,6 +190,8 @@ export default function SettingsTab({
   appIconCtlLoading,
   appearanceMode,
   onAppearanceModeChange,
+  motionMode = "all",
+  onMotionModeChange,
   // updates
   appVersion,
   onCheckForUpdates,
@@ -1839,6 +1841,45 @@ export default function SettingsTab({
                 <p className="settings-card-footnote">
                   参考汇率（展示用）：<strong>1 USD = {USD_TO_CNY_FIXED} CNY</strong>
                 </p>
+              </section>
+
+              <section className="settings-card settings-card--motion" data-settings-card="motion-preference">
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">界面动画</h2>
+                  <span className="settings-scope-badge settings-scope-badge--device">仅本机</span>
+                </div>
+                <p className="settings-card-desc">
+                  控制本应用界面的过渡与加载动效（仅作用于当前设备，不修改系统设置，也不影响内嵌第三方网页）。
+                </p>
+                <div className="settings-radio-pills" role="radiogroup" aria-label="界面动画偏好">
+                  <label className={`settings-radio-pill${motionMode === "all" ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="flops-motion-mode"
+                      checked={motionMode === "all"}
+                      onChange={() => onMotionModeChange?.("all")}
+                    />
+                    <span>保留所有动画</span>
+                  </label>
+                  <label className={`settings-radio-pill${motionMode === "system" ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="flops-motion-mode"
+                      checked={motionMode === "system"}
+                      onChange={() => onMotionModeChange?.("system")}
+                    />
+                    <span>跟随系统</span>
+                  </label>
+                  <label className={`settings-radio-pill${motionMode === "reduce" ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="flops-motion-mode"
+                      checked={motionMode === "reduce"}
+                      onChange={() => onMotionModeChange?.("reduce")}
+                    />
+                    <span>减少动画</span>
+                  </label>
+                </div>
               </section>
             </div>
           ) : null}

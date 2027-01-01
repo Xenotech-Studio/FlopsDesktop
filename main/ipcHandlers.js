@@ -38,6 +38,7 @@ function registerIpcHandlers(opts) {
     onOpenExternalSelfLoopFallback = null,
     isAuxWindow = null,
     onAppearanceChanged = null,
+    onMotionPreferenceChanged = null,
   } = opts;
 
   ipcMain.handle('core:network:restart', event => {
@@ -272,6 +273,18 @@ function registerIpcHandlers(opts) {
       onAppearanceChanged?.(next);
     } catch (_e) {}
     return { appearance: next };
+  });
+  ipcMain.handle("core:settings:getMotionPreference", () => {
+    const s = settings.readWindowCloseSetting();
+    return { motionPreference: settings.normalizeMotionMode(s.motionPreference) };
+  });
+  ipcMain.handle("core:settings:setMotionPreference", async (_event, payload) => {
+    const next = settings.normalizeMotionMode(payload && payload.motionPreference);
+    settings.writeWindowCloseSetting({ motionPreference: next });
+    try {
+      await onMotionPreferenceChanged?.(next);
+    } catch (_e) {}
+    return { motionPreference: next };
   });
   // Cobrowser 网页显示比例（全局）。只读：写入 + 应用到各视图走 browserView 的 view.setZoom 命令
   //（那条路同时改全局缓存、落盘、应用到所有活窗口），这里只给渲染层拿初始值渲染菜单。

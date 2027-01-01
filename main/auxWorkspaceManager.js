@@ -804,6 +804,7 @@ function createAuxWorkspaceManager() {
     } catch (_e) {}
 
     // Identical hard security boundary as active aux windows.
+    try { deps?.registerMotionWebContents?.(bw.webContents); } catch (_e) {}
     bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     bw.webContents.on("will-navigate", (event, targetUrl) => {
       if (!isAuxShellUrl(targetUrl)) {
@@ -910,6 +911,7 @@ function createAuxWorkspaceManager() {
       appRoot: deps.appRoot,
       platform: deps.platform || process.platform,
       effectiveAppearanceIsDark: deps.effectiveAppearanceIsDark,
+      registerMotionWebContents: deps.registerMotionWebContents,
     });
     return dragPreview;
   }
@@ -1903,7 +1905,10 @@ function createAuxWorkspaceManager() {
       sourceTabSize: scaledSourceTabSize,
       sourceTabOffset: scaledSourceTabOffset,
       sourceContainerSize: scaledSourceContainerSize,
-      prefersReducedMotion: Boolean(payload?.prefersReducedMotion),
+      prefersReducedMotion:
+        payload?.prefersReducedMotion !== undefined
+          ? Boolean(payload.prefersReducedMotion)
+          : Boolean(deps?.isReducedMotionEffective?.()),
       lastWindowTabInsetX: null,
       lastWindowTabInsetY: null,
       lastWindowTabWidth: null,
@@ -2759,6 +2764,7 @@ function createAuxWorkspaceManager() {
 
       // Hard security boundary (B2): aux shell webContents may NEVER navigate away
       // from allowed aux shell URLs, open popups, attach webviews, or zoom.
+      try { deps?.registerMotionWebContents?.(bw.webContents); } catch (_e) {}
       bw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       bw.webContents.on("will-navigate", (event, targetUrl) => {
         if (!isAuxShellUrl(targetUrl)) {
