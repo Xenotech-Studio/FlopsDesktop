@@ -93,6 +93,21 @@ test('only identified Desktop instances and this project’s webpack are offered
   assert.equal(reusablePid, 42);
 });
 
+test('repository Electron probes do not conflict with yarn dev', async () => {
+  const executable = '/repo/FlopsDesktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron';
+  const processes = () => [
+    { ...desktop, pid: 74690, executable: 'Electron', command: executable + ' -e mock' },
+    { ...desktop, pid: 91245, executable: 'Electron', command: executable + ' tests/aux-workspace-real-wiring-electron.cjs' },
+    { ...desktop, pid: 91250, executable: 'Electron', command: executable + ' /repo/FlopsDesktop/tests/aux-workspace-real-wiring-electron.cjs' },
+    { ...desktop, pid: 91212, executable: 'Electron', command: executable + ' /tmp/capture_pin_left.cjs' },
+    { ...desktop, pid: 25, executable: 'Electron', command: '/repo/FlopsDesktop.app/Contents/MacOS/Electron /repo/FlopsDesktop --flops-development-instance' },
+    core,
+  ];
+  const { conflicts, reusablePid } = await scan({ processes });
+  assert.deepEqual(conflicts.map(item => item.pid), [25]);
+  assert.equal(reusablePid, 42);
+});
+
 test('cancellation leaves everything running, confirmation stops only listed conflicts', async () => {
   let running = [desktop, core];
   const check = () => scan({ processes: () => running });
@@ -150,10 +165,20 @@ test('a persistent replacement requires its own confirmation', async () => {
   assert.match(prompts[1], /PID 62771/);
 });
 
+test('webpack readiness ignores another listener and accepts the matching IPv4 server', async () => {
+  const addresses = [];
+  await waitForWebpack(new AbortController().signal, 'current', async address => {
+    addresses.push(address);
+    const id = address.includes('::1') ? 'other' : 'current';
+    return new Response(null, { headers: { 'X-Flops-Dev-Server': id } });
+  });
+  assert.deepEqual(addresses, ['http://[::1]:4000', 'http://127.0.0.1:4000']);
+});
+
 test('webpack receives only one pending request during compilation', async () => {
   const controller = new AbortController();
   let requests = 0;
-  const waiting = waitForWebpack(controller.signal, async (_, { method, signal }) => {
+  const waiting = waitForWebpack(controller.signal, 'current', async (_, { method, signal }) => {
     assert.equal(method, 'HEAD');
     requests++;
     await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));

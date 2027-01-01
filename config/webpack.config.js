@@ -100,6 +100,9 @@ module.exports = {
     devServer: {
         static: path.resolve(__dirname, '../dist'),
         port: 4000,
+        ...(process.env.FLOPS_DEV_SERVER_ID && {
+            headers: { 'X-Flops-Dev-Server': process.env.FLOPS_DEV_SERVER_ID },
+        }),
         hot: true,
         open: false,
         client: {

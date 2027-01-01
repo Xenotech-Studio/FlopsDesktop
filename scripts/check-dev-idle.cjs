@@ -31,9 +31,16 @@ function listProcesses() {
 }
 
 function isDesktop({ executable, command }) {
-  if (!['Electron', 'FlopsDesktop'].includes(executable)) return false;
-  return /^\/.*\/FlopsDesktop\.app\/Contents\/MacOS\/(?:Electron|FlopsDesktop)(?: |$)/.test(command) ||
-    /^\/.*\/FlopsDesktop\/node_modules\/electron\/dist\/Electron\.app\/Contents\/MacOS\/Electron(?: |$)/.test(command);
+  if (executable === 'FlopsDesktop') {
+    return /^\/.*\/FlopsDesktop\.app\/Contents\/MacOS\/FlopsDesktop(?: |$)/.test(command);
+  }
+  if (executable !== 'Electron') return false;
+  // The repository Electron binary also runs isolated probes and test scripts.
+  // Only the application directory itself is a Desktop launch target.
+  const launch = command.match(/^\/.*?(?:\/FlopsDesktop\.app|\/FlopsDesktop\/node_modules\/electron\/dist\/Electron\.app)\/Contents\/MacOS\/Electron (\S+)/);
+  if (!launch) return false;
+  const target = launch[1];
+  return target === '.' || target === './' || /^\/.*\/FlopsDesktop\/?$/.test(target);
 }
 
 function isCore({ executable, command }) {

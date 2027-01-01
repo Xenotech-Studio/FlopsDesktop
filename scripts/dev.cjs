@@ -1,5 +1,6 @@
 'use strict';
 const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 const { createInterface } = require('node:readline');
 const { setTimeout: delay } = require('node:timers/promises');
 const { launchDevApp } = require('./dev-app.cjs');
@@ -11,15 +12,37 @@ function waitForExit(child) {
   });
 }
 
-async function waitForWebpack(signal, request = fetch) {
-  // webpack holds the HEAD request until compilation finishes. Only retry a completed attempt.
+async function waitForWebpack(signal, serverId, request = fetch) {
+  // macOS can have different listeners on the two loopback addresses.
+  // Keep just one HEAD pending while webpack compiles.
+  const addresses = ['http://[::1]:4000', 'http://127.0.0.1:4000'];
+  const started = Date.now();
+  let nextReport = started + 10000;
   while (!signal.aborted) {
-    try {
-      const response = await request('http://localhost:4000', { method: 'HEAD', signal });
-      if (response.ok) return;
-    } catch (error) {
-      if (signal.aborted) return;
-      if (error.name !== 'TypeError') throw error;
+    const failures = [];
+    for (const address of addresses) {
+      const pending = setTimeout(() => {
+        console.warn(`[dev] Still waiting for webpack HEAD ${address} after 30 seconds`);
+      }, 30000);
+      try {
+        const response = await request(address, { method: 'HEAD', signal, redirect: 'manual' });
+        if (response.ok && response.headers.get('X-Flops-Dev-Server') === serverId) {
+          console.log(`[dev] webpack ready at ${address} after ${Date.now() - started} ms`);
+          return;
+        }
+        const reason = response.ok ? 'wrong server' : `HTTP ${response.status}`;
+        failures.push(`${address} ${reason}`);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.name !== 'TypeError') throw error;
+        failures.push(`${address} ${error.cause?.code || error.message}`);
+      } finally {
+        clearTimeout(pending);
+      }
+    }
+    if (Date.now() >= nextReport) {
+      console.warn(`[dev] Waiting for webpack. ${failures.join(', ')}`);
+      nextReport = Date.now() + 30000;
     }
     await delay(250);
   }
@@ -34,7 +57,12 @@ async function runMacDev({ start = spawn, launch = launchDevApp, waitForReady = 
   const args = ['start'];
   // Webpack refreshes its status in place on a TTY, but appends a line per update in pipes.
   if (process.stderr.isTTY && process.env.TERM !== 'dumb') args.push('--progress');
-  const webpack = start('yarn', args, { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+  const serverId = randomUUID();
+  const webpack = start('yarn', args, {
+    detached: true,
+    stdio: ['ignore', 'inherit', 'inherit'],
+    env: { ...process.env, FLOPS_DEV_SERVER_ID: serverId },
+  });
   function stop() {
     if (stopping) return;
     stopping = true;
@@ -61,7 +89,7 @@ async function runMacDev({ start = spawn, launch = launchDevApp, waitForReady = 
     stop();
   });
   try {
-    await waitForReady(readiness.signal);
+    await waitForReady(readiness.signal, serverId);
     while (!stopping) {
       electron = await launch({ supervised: true, isStopping: () => stopping });
       if (!electron) break;
