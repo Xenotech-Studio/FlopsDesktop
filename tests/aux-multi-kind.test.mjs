@@ -978,8 +978,9 @@ test("EXP0 + P1-8: Restore authority supports legacy single-slot cowriter_layout
   assert.equal(legacyDefaultClosed.verdict, ITEM_VERDICT.CONFIRMED_CLOSED);
 });
 
-test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logout, and per-device offlineDevicePatch merges across conversations", async () => {
+test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logout, and real deviceId offline -> online patch unlocks cleanly", async () => {
   const {
+    buildCocoderDeviceOfflinePatch,
     stashMainReclaimHandoff,
     peekMainReclaimHandoff,
     clearMainReclaimHandoffs,
@@ -995,7 +996,34 @@ test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logo
   clearMainReclaimHandoffs();
   assert.equal(peekMainReclaimHandoff("cocoder:conv-bg::dev-1:/a.js"), null);
 
-  // Per-device offline patch merge in auxWorkspaceManager: conv B reporting dev-2 online MUST NOT wipe dev-1 offline!
+  // Real cocoderListDevices shape uses `{ deviceId, name, online }` (NO `device_id` / `id`!).
+  // 1) dev-1 goes offline -> patch emits { "dev-1": true }
+  const step1 = buildCocoderDeviceOfflinePatch({
+    cocoderDevices: [{ deviceId: "dev-1", name: "MacBook", online: false }],
+    cocoderOfflineDeviceIds: new Set(["dev-1"]),
+    prevReportedOfflineIds: new Set(),
+  });
+  assert.deepEqual(step1.patch, { "dev-1": true });
+  assert.deepEqual(Array.from(step1.nextOfflineIds), ["dev-1"]);
+
+  // 2) dev-1 reconnects online -> cocoderOfflineDeviceIds is empty Set, MUST emit { "dev-1": false }!
+  const step2 = buildCocoderDeviceOfflinePatch({
+    cocoderDevices: [{ deviceId: "dev-1", name: "MacBook", online: true }],
+    cocoderOfflineDeviceIds: new Set(),
+    prevReportedOfflineIds: step1.nextOfflineIds,
+  });
+  assert.deepEqual(step2.patch, { "dev-1": false });
+  assert.deepEqual(Array.from(step2.nextOfflineIds), []);
+
+  // 3) Even if a previously offline device disappears from cocoderDevices, prevReportedOfflineIds ensures `false` is emitted!
+  const step3 = buildCocoderDeviceOfflinePatch({
+    cocoderDevices: [],
+    cocoderOfflineDeviceIds: new Set(),
+    prevReportedOfflineIds: new Set(["dev-gone"]),
+  });
+  assert.deepEqual(step3.patch, { "dev-gone": false });
+
+  // End-to-end manager test: offline -> cross-conv non-interference -> reconnect unlock!
   const { mgr, ipcHandlers, mainEv, auxWins, auxEvFor } = makeMockHarness();
   try {
     const d1 = mgr.detachOrMoveItem({
@@ -1009,20 +1037,34 @@ test("P1-5 + P1-7: Dirty/unsynced reclaimed handoffs persist until consumed/logo
     const auxEv = auxEvFor(auxWins[0]);
     ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
 
+    // Offline via real buildCocoderDeviceOfflinePatch output
     ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
       __sessionMeta__: {
         server_base_url: "https://flops.example.test",
         access_token: "tok-1",
         user_id: "u-1",
         device_id: "dev-local",
-        deviceOfflinePatch: { "dev-1": true },
+        deviceOfflinePatch: step1.patch,
       },
     });
-    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
-      __sessionMeta__: { deviceOfflinePatch: { "dev-2": false } },
+    assert.deepEqual(ipcHandlers.get("aux:get-session-context")(auxEv).session.offlineDeviceIds, ["dev-1"]);
+
+    // Conv B reporting dev-2 online must NOT clear dev-1 offline
+    const convBOnline = buildCocoderDeviceOfflinePatch({
+      cocoderDevices: [{ deviceId: "dev-2", name: "Linux", online: true }],
+      cocoderOfflineDeviceIds: new Set(),
+      prevReportedOfflineIds: new Set(),
     });
-    const ctx = ipcHandlers.get("aux:get-session-context")(auxEv);
-    assert.deepEqual(ctx.session.offlineDeviceIds, ["dev-1"], "conv B reporting dev-2 online must NOT clear dev-1 offline");
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { deviceOfflinePatch: convBOnline.patch },
+    });
+    assert.deepEqual(ipcHandlers.get("aux:get-session-context")(auxEv).session.offlineDeviceIds, ["dev-1"]);
+
+    // dev-1 reconnects online -> step2.patch `{ "dev-1": false }` unlocks aux window!
+    ipcHandlers.get("aux:set-conversation-titles")(mainEv, {
+      __sessionMeta__: { deviceOfflinePatch: step2.patch },
+    });
+    assert.deepEqual(ipcHandlers.get("aux:get-session-context")(auxEv).session.offlineDeviceIds, []);
   } finally {
     mgr.destroyAll();
   }

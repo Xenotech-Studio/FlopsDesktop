@@ -23,6 +23,7 @@ import { filterMainVisibleItemsByKind } from "./auxTabDisplayFilter.mjs";
 import {
   applyCocoderDomHandoff,
   applyCowriterDocHandoffBeforeMount,
+  buildCocoderDeviceOfflinePatch,
   checkCocoderCloseSafety,
   consumeMainReclaimHandoff,
   extractCocoderDomHandoff,
@@ -12611,30 +12612,22 @@ function ChatConversationPanel({
   }, [cowriterAllHostedInAux, coplannerAllHostedInAux, cocoderAllHostedInAux, pickFallbackLayoutMode]);
 
   // Sync per-device offline status to main process ONLY after cocoderDevices has loaded
-  // (prevents an unloaded conversation from overwriting another conversation's offline device set!).
+  // (prevents an unloaded conversation from overwriting another conversation's offline device set,
+  // and reads real `d.deviceId` + tracks previously reported offline IDs so reconnect ALWAYS unlocks!).
   const lastOfflineSyncSigRef = useRef("");
+  const reportedOfflineDeviceIdsRef = useRef(new Set());
   useEffect(() => {
     if (!cocoderDevicesLoaded || !coreApi?.auxWorkspace?.setConversationTitles) return;
-    const deviceIds = new Set();
-    for (const d of cocoderDevices || []) {
-      const id = String(d?.device_id || d?.id || "").trim();
-      if (id) deviceIds.add(id);
-    }
-    for (const id of cocoderOfflineDeviceIds || []) {
-      const clean = String(id || "").trim();
-      if (clean) deviceIds.add(clean);
-    }
-    if (deviceIds.size === 0) return;
-    const deviceOfflinePatch = {};
-    const sorted = Array.from(deviceIds).sort();
-    for (const id of sorted) {
-      deviceOfflinePatch[id] = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(id));
-    }
-    const sig = sorted.map((id) => `${id}:${deviceOfflinePatch[id] ? 1 : 0}`).join("\0");
-    if (sig === lastOfflineSyncSigRef.current) return;
+    const { patch, sig, nextOfflineIds } = buildCocoderDeviceOfflinePatch({
+      cocoderDevices,
+      cocoderOfflineDeviceIds,
+      prevReportedOfflineIds: reportedOfflineDeviceIdsRef.current,
+    });
+    if (!patch || !sig || sig === lastOfflineSyncSigRef.current) return;
     lastOfflineSyncSigRef.current = sig;
+    reportedOfflineDeviceIdsRef.current = nextOfflineIds;
     void coreApi.auxWorkspace
-      .setConversationTitles({ __sessionMeta__: { deviceOfflinePatch } })
+      .setConversationTitles({ __sessionMeta__: { deviceOfflinePatch: patch } })
       .catch(() => {});
   }, [cocoderDevicesLoaded, cocoderDevices, coreApi, cocoderOfflineDeviceIds]);
 

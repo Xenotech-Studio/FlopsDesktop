@@ -556,9 +556,11 @@ async function run() {
     setAuxHostBridge(b) { hostBridge = b; },
   };
 
+  const registeredHandlers = new Map();
   const makeSafeIpcMain = () => ({
     handle: (ch, fn) => {
       try { ipcMain.removeHandler(ch); } catch (_e) {}
+      registeredHandlers.set(ch, fn);
       ipcMain.handle(ch, fn);
     },
     on: (ch, fn) => {
@@ -566,6 +568,39 @@ async function run() {
       ipcMain.on(ch, fn);
     },
   });
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 0: Real `<App />` first-screen boot regression (verifies src/index.js zero ReferenceError/white-screen!)
+  // ═══════════════════════════════════════════════════════════════════════
+  const appBootErrors = [];
+  const appBootWin = new BrowserWindow({
+    x: 20,
+    y: 20,
+    width: 720,
+    height: 520,
+    show: false,
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
+  });
+  appBootWin.webContents.on("console-message", (_ev, lvl, msg) => {
+    if (lvl >= 3) appBootErrors.push(String(msg || ""));
+  });
+  appBootWin.webContents.on("page-error", (_ev, err) => {
+    appBootErrors.push(String(err || ""));
+  });
+  await appBootWin.loadURL("http://localhost:4000/");
+  await waitUntil(async () => {
+    return appBootWin.webContents.executeJavaScript(`(() => {
+      const root = document.getElementById('root');
+      return Boolean(root && root.childElementCount > 0);
+    })()`);
+  }, 12000);
+  assert.deepEqual(
+    appBootErrors.filter((m) => /ReferenceError|projectMenuItems|TypeError/i.test(m)),
+    [],
+    `Real <App /> boot threw fatal JS error: ${JSON.stringify(appBootErrors)}`,
+  );
+  appBootWin.destroy();
+  console.log("[E2E] 0. Real <App /> first-screen boot verified (zero ReferenceError, zero white-screen).");
 
   const mgr = createAuxWorkspaceManager();
   mgr.configure({
@@ -684,10 +719,17 @@ async function run() {
   assert.equal(closeDirtyCode.reason, "unsaved_changes_safe_mode");
   console.log("[E2E] 1c. Dirty CoCoder safeMode close blocked as expected.");
 
-  // Simulate executor going OFFLINE -> real <CocoderFileView> MUST lock with .cocoder-view--offline!
+  // Simulate executor going OFFLINE and RECONNECTING ONLINE through the REAL main-process
+  // `aux:set-conversation-titles` (`__sessionMeta__.deviceOfflinePatch`) -> `aux:session-context`
+  // pipeline using real `cocoderListDevices` `{ deviceId, name, online }` payload semantics!
   const setTitlesEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
-  // Directly trigger session update through aux:set-conversation-titles equivalent by updating offlineDeviceIds via webContents event:
-  auxBw.webContents.send("aux:session-context", { ...sessionPayload, offlineDeviceIds: ["dev-1"] });
+  const setTitlesHandler = registeredHandlers.get("aux:set-conversation-titles");
+  assert.equal(typeof setTitlesHandler, "function", "aux:set-conversation-titles must be registered");
+
+  // 1) Offline: real `{ deviceId: "dev-1", online: false }` -> deviceOfflinePatch `{ "dev-1": true }`
+  await setTitlesHandler(setTitlesEv, {
+    __sessionMeta__: { ...sessionPayload, deviceOfflinePatch: { "dev-1": true } },
+  });
   await waitUntil(async () => {
     return auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline'))`);
   }, 6000);
@@ -696,12 +738,23 @@ async function run() {
   );
   assert.equal(closeOfflineCode.ok, false);
   assert.equal(closeOfflineCode.blocked, true);
-  console.log("[E2E] 1d. Real CoCoder offline lock (.cocoder-view--offline) & close block verified.");
-  // Bring device back online -> CocoderFileView flushes cleanly via PUT /api/cocoder/file_stream!
-  auxBw.webContents.send("aux:session-context", { ...sessionPayload, offlineDeviceIds: [] });
+  // Confirm unsaved content is still intact while locked offline
+  const textWhileOffline = await auxBw.webContents.executeJavaScript(
+    `document.querySelector('[data-aux-item-key="cocoder:conv-A::dev-1:/repo/demo.js"] .cm-content')?.innerText || ''`,
+  );
+  assert.ok(textWhileOffline.includes("UNSAVED_FROM_MAIN_E2E"), "unsaved buffer must stay intact while offline");
+  console.log("[E2E] 1d. Real CoCoder offline lock (.cocoder-view--offline) & dirty close block verified via deviceOfflinePatch.");
+
+  // 2) Reconnect online: real `{ deviceId: "dev-1", online: true }` -> deviceOfflinePatch `{ "dev-1": false }`
+  //    MUST unlock `.cocoder-view--offline` in aux window and flush unsaved content cleanly via PUT /api/cocoder/file_stream!
+  await setTitlesHandler(setTitlesEv, {
+    __sessionMeta__: { deviceOfflinePatch: { "dev-1": false } },
+  });
   await waitUntil(async () => {
     return auxBw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--cocoder .cocoder-view--offline')`);
   }, 6000);
+  await waitUntil(() => state.files["dev-1:/repo/demo.js"].includes("UNSAVED_FROM_MAIN_E2E"), 6000);
+  console.log("[E2E] 1d-reconnect. Real CoCoder offline -> online unlocked via deviceOfflinePatch:false and flushed unsaved buffer!");
   // Wait for post-reconnect flush to settle (no saving/error), then type a fresh unsaved edit in safeMode
   // so final system bw.close() verifies fresh live handoff export of unsaved aux edits!
   await waitUntil(async () => {

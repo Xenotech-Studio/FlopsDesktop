@@ -186,6 +186,45 @@ export function clearMainReclaimHandoffs() {
   clearAuxTransportPubkeyCache();
 }
 
+/**
+ * Build a per-device `{ [deviceId]: boolean }` offline patch from real `cocoderListDevices`
+ * entries (`{ deviceId, name, online, ... }`), `cocoderOfflineDeviceIds`, and any device IDs
+ * previously reported offline by this host so reconnect ALWAYS emits `false` even when the
+ * offline set becomes empty!
+ */
+export function buildCocoderDeviceOfflinePatch({
+  cocoderDevices = [],
+  cocoderOfflineDeviceIds = null,
+  prevReportedOfflineIds = null,
+} = {}) {
+  const deviceIds = new Set();
+  for (const d of cocoderDevices || []) {
+    const id = String(d?.deviceId || d?.device_id || d?.id || "").trim();
+    if (id) deviceIds.add(id);
+  }
+  for (const id of cocoderOfflineDeviceIds || []) {
+    const clean = String(id || "").trim();
+    if (clean) deviceIds.add(clean);
+  }
+  for (const id of prevReportedOfflineIds || []) {
+    const clean = String(id || "").trim();
+    if (clean) deviceIds.add(clean);
+  }
+  if (deviceIds.size === 0) {
+    return { patch: null, sig: "", nextOfflineIds: new Set() };
+  }
+  const patch = {};
+  const nextOfflineIds = new Set();
+  const sorted = Array.from(deviceIds).sort();
+  for (const id of sorted) {
+    const isOff = Boolean(cocoderOfflineDeviceIds && cocoderOfflineDeviceIds.has(id));
+    patch[id] = isOff;
+    if (isOff) nextOfflineIds.add(id);
+  }
+  const sig = sorted.map((id) => `${id}:${patch[id] ? 1 : 0}`).join("\0");
+  return { patch, sig, nextOfflineIds };
+}
+
 /* ───────────────────────── CoCoder DOM / CM6 Handoff ───────────────────────── */
 
 function cocoderFileKeyOf(file) {

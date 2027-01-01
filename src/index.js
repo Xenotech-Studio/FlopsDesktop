@@ -2539,8 +2539,8 @@ function App() {
   const detachedFlowtaskProjectsRef = useRef({});
   const selectedProjectRef = useRef(selectedProject);
   selectedProjectRef.current = selectedProject;
-  const projectMenuItemsRef = useRef(projectMenuItems);
-  projectMenuItemsRef.current = projectMenuItems;
+  const projectMenuListRef = useRef(projectMenuList);
+  projectMenuListRef.current = projectMenuList;
   const sessionRefForAux = useRef(session);
   sessionRefForAux.current = session;
 
@@ -2608,8 +2608,8 @@ function App() {
           if (snap.activateInMain !== false) {
             const cached =
               detachedFlowtaskProjectsRef.current[pid] ||
-              (Array.isArray(projectMenuItemsRef.current)
-                ? projectMenuItemsRef.current.find((p) => String(p?.id) === pid)
+              (Array.isArray(projectMenuListRef.current)
+                ? projectMenuListRef.current.find((p) => String(p?.id) === pid)
                 : null) ||
               { id: pid, name: String(handoff?.title || it.title || pid) };
             setStandaloneBrowserOpen(false);
@@ -2662,7 +2662,7 @@ function App() {
           if (!pid) continue;
           if (m.action === "deleted") {
             delete detachedFlowtaskProjectsRef.current[pid];
-            setProjectMenuItems((prev) => (Array.isArray(prev) ? prev.filter((p) => String(p?.id) !== pid) : prev));
+            setProjectMenuList((prev) => (Array.isArray(prev) ? prev.filter((p) => String(p?.id) !== pid) : prev));
             if (selectedProjectRef.current && String(selectedProjectRef.current.id) === pid) {
               setSelectedProject(null);
             }
@@ -2670,7 +2670,7 @@ function App() {
             if (detachedFlowtaskProjectsRef.current[pid]) {
               detachedFlowtaskProjectsRef.current[pid] = { ...detachedFlowtaskProjectsRef.current[pid], ...m.project };
             }
-            setProjectMenuItems((prev) =>
+            setProjectMenuList((prev) =>
               Array.isArray(prev) ? prev.map((p) => (String(p?.id) === pid ? { ...p, ...m.project } : p)) : prev,
             );
             setSelectedProject((prev) => (prev && String(prev.id) === pid ? { ...prev, ...m.project } : prev));
