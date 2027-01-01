@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import secrets
+import socket
 import sys
 import time
 import urllib.error
@@ -147,7 +148,8 @@ def request_json(
     if extra_headers:
         headers.update(extra_headers)
     headers = origin_headers(headers)
-    attempts = 2 if method.upper() == "GET" and data is None else 1
+    is_safe_bodyless_get = method.upper() == "GET" and data is None
+    attempts = 2 if is_safe_bodyless_get else 1
     for attempt in range(attempts):
         try:
             return _request_json_once(
@@ -158,6 +160,13 @@ def request_json(
             if attempt + 1 == attempts:
                 raise RuntimeErrorResponse(
                     502, f"Remote server response ended early: {exc}",
+                ) from exc
+        except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
+            if not is_safe_bodyless_get:
+                raise
+            if attempt + 1 == attempts:
+                raise RuntimeErrorResponse(
+                    502, f"Remote server connection interrupted: {exc}",
                 ) from exc
 
 
@@ -197,6 +206,8 @@ def _request_json_once(
         raise RuntimeErrorResponse(exc.code, detail or "remote request failed", detail_obj=detail_obj) from exc
     except urllib.error.URLError as exc:
         raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise RuntimeErrorResponse(504, f"Remote server timed out: {exc}") from exc
 
 
 def request_multipart(
@@ -260,3 +271,5 @@ def request_multipart(
         raise RuntimeErrorResponse(exc.code, detail or "multipart upload failed") from exc
     except urllib.error.URLError as exc:
         raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise RuntimeErrorResponse(504, f"Remote server timed out: {exc}") from exc

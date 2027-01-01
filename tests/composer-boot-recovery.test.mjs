@@ -451,11 +451,13 @@ test("1. Core transient disconnect (runtimeUp false -> true) auto-recovers activ
       },
     };
 
+    const openExecutorCalls = [];
     const props = createPanelProps({
       panelId: "conv-a",
       runtimeUp: false,
       coreApi,
       onError: (msg) => errors.push(msg),
+      onOpenExecutorSettings: () => openExecutorCalls.push("open-executor"),
     });
 
     await act(async () => {
@@ -468,17 +470,24 @@ test("1. Core transient disconnect (runtimeUp false -> true) auto-recovers activ
     const editor = container.querySelector('[data-slate-editor="true"]');
     const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
     const retryBtn = container.querySelector('[data-testid="composer-boot-retry-btn"]');
+    const coreStatusBtn = container.querySelector('[data-testid="composer-boot-core-status-btn"]');
 
     assert.ok(pill && editor, "Real DesktopChatComposerPill & MiniSlateComposer should be mounted");
     assert.equal(editor.getAttribute("contenteditable"), "false", "Composer must stay read-only while boot failed");
     assert.ok(pill.querySelector(disabledInnerSelector), "Fixed app.css selector must match read-only Slate editor");
     assert.ok(banner, "Boot failure banner must be visible");
+    assert.equal(banner.getAttribute("data-boot-error-kind"), "local-core-unreachable");
     assert.match(banner.textContent, /内核暂未就绪|草稿已保留/, "Banner should explain Core disconnect and draft safety");
     assert.ok(retryBtn && !retryBtn.disabled, "Manual retry button should be enabled once boot settles");
+    assert.ok(coreStatusBtn, "Local Core unreachable boot banner should offer Executor status navigation");
+    await act(async () => {
+      coreStatusBtn.click();
+    });
+    assert.deepEqual(openExecutorCalls, ["open-executor"]);
     assert.equal(getConvCalls.length, 1);
     assert.equal(getConvCalls[0].opts?.markRead, false, "Boot GET must stay read-only (markRead: false)");
     assert.equal(writeCalls.length, 0, "Failed boot must not perform any write operations");
-    assert.ok(errors.length >= 1, "onError should still receive the boot failure");
+    assert.equal(errors.length, 0, "Boot failure handled by composer banner must not duplicate into top GlobalErrorBanner");
 
     // Core recovers: runtimeUp flips false -> true while staying on conv-a
     coreOnline = true;
@@ -560,7 +569,7 @@ test("2. Deferred runtimeUp false -> true recovery while stale failing boot is s
   });
 });
 
-test("3. Persistent failure has no infinite retry loop, supports single-flight manual retry, and heals when Core recovers", async () => {
+test("3. Persistent transient failure stops after bounded retries (no infinite loop), supports single-flight manual retry, and heals when service recovers", { timeout: 10000 }, async () => {
   const { ChatConversationPanel } = loadRealPanelWithRealComposer();
 
   await withDom(async ({ container }) => {
@@ -592,16 +601,35 @@ test("3. Persistent failure has no infinite retry loop, supports single-flight m
     await act(async () => {
       root.render(React.createElement(ChatConversationPanel, props));
     });
-    await flush(10);
+    // During initial transient backoff retries (~250ms + 650ms), no error banner should flash prematurely
+    await flush(3);
+    assert.equal(
+      container.querySelector('[data-testid="composer-boot-error-banner"]'),
+      null,
+      "Banner must not pop up while bounded transient retries are still in progress",
+    );
 
-    assert.equal(getConvCount, 1, "Persistent failure while runtimeUp=true must not auto-loop");
+    // Wait past bounded retry schedule (250 + 650 = 900ms) -> settles at 3 total attempts (1 initial + 2 retries), no infinite loop
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1100));
+    });
+    await flush(6);
+
+    assert.equal(getConvCount, 3, "Persistent transient failure must stop after bounded retries (3 total attempts)");
     const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
-    assert.ok(banner, "Error banner must be shown");
+    assert.ok(banner, "Error banner must be shown after bounded retries exhaust");
+    assert.equal(banner.getAttribute("data-boot-error-kind"), "transient-upstream");
+    assert.match(banner.textContent, /网络波动/, "Upstream failure must be distinguished from local Core failure");
     assert.match(banner.textContent, /503 upstream timeout/, "Banner must show concise failure reason");
     assert.match(banner.textContent, /草稿已保留/, "Banner must assure draft is preserved");
+    assert.equal(
+      container.querySelector('[data-testid="composer-boot-core-status-btn"]'),
+      null,
+      "Upstream network error must NOT offer local Core status navigation",
+    );
     assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "false");
 
-    // Manual retry with double-click while in-flight -> single-flight, button disabled with loading label
+    // Manual retry with double-click while in-flight -> single-flight (1 attempt), button disabled with loading label
     mode = "deferred-fail";
     const retryBtn = container.querySelector('[data-testid="composer-boot-retry-btn"]');
     await act(async () => {
@@ -609,18 +637,18 @@ test("3. Persistent failure has no infinite retry loop, supports single-flight m
       retryBtn.click();
     });
     await flush(2);
-    assert.equal(getConvCount, 2, "Double-clicking retry must only dispatch one single-flight GET");
+    assert.equal(getConvCount, 4, "Double-clicking retry must only dispatch one single-flight GET");
     const retryBtnDuringFlight = container.querySelector('[data-testid="composer-boot-retry-btn"]');
     assert.ok(retryBtnDuringFlight, "Banner stays visible without flicker while retrying");
     assert.equal(retryBtnDuringFlight.disabled, true, "Retry button must be disabled while in-flight");
     assert.match(retryBtnDuringFlight.textContent, /正在重试/);
 
-    // Reject manual retry -> returns to idle failed state, still no loop
+    // Reject manual retry -> returns to idle failed state immediately, still no auto-loop
     await act(async () => {
       pendingDeferred.reject(new Error("still 503"));
     });
     await flush(8);
-    assert.equal(getConvCount, 2, "Failed manual retry must not trigger auto-loop");
+    assert.equal(getConvCount, 4, "Failed manual retry must not trigger auto-loop");
     assert.equal(container.querySelector('[data-testid="composer-boot-retry-btn"]')?.disabled, false);
     assert.match(container.querySelector('[data-testid="composer-boot-error-banner"]')?.textContent || "", /still 503/);
 
@@ -631,7 +659,7 @@ test("3. Persistent failure has no infinite retry loop, supports single-flight m
     });
     await flush(10);
 
-    assert.equal(getConvCount, 3);
+    assert.equal(getConvCount, 5);
     assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
     assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
 
@@ -928,4 +956,520 @@ test("5. Real app.css disabled selector does NOT false-match normal editable Sla
       root.unmount();
     });
   });
+});
+
+test("6. Transient upstream blip auto-recovers silently with zero banners, and normal happy path adds zero retry latency", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+
+  // 6a. Normal happy path: 1 attempt, fast settle (no backoff overhead)
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const coreApi = {
+      getConversationMeta: async (id) => ({ conversation: { id, messages: [] } }),
+      getConversation: async (id) => {
+        calls += 1;
+        return { conversation: { id, messages: [] } };
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    const t0 = Date.now();
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: "conv-fast", runtimeUp: true, coreApi })));
+    });
+    await flush(4);
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(calls, 1, "Happy path must make exactly 1 GET");
+    assert.ok(elapsedMs < 250, `Normal first paint must not incur retry backoff delay (elapsed=${elapsedMs}ms)`);
+    assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
+    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // 6b. Transient upstream blip on attempt 1 -> auto-recovers on attempt 2 with ZERO banners and ZERO writes
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const writes = [];
+    const globalErrors = [];
+
+    const coreApi = {
+      getConversationMeta: async (id) => {
+        if (calls < 2) throw new Error("Cannot connect to remote server: <urlopen error timed out>");
+        return { conversation: { id, messages: [] } };
+      },
+      getConversation: async (id, opts) => {
+        calls += 1;
+        assert.equal(opts?.markRead, false);
+        if (calls === 1) {
+          throw new Error("Error invoking remote method 'core:chat:getConversation': Error: Cannot connect to remote server: <urlopen error timed out>");
+        }
+        return { conversation: { id, title: "Recovered", messages: [] } };
+      },
+      getComposerDraftMeta: async () => ({
+        ok: true,
+        updatedAt: Date.now() - 1000,
+        draft: makeDraftDoc("transient-blip-draft"),
+      }),
+      getComposerDraft: async () => makeDraftDoc("transient-blip-draft"),
+      saveComposerDraft: async (...a) => writes.push(a),
+      sendMessage: async (...a) => writes.push(a),
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChatConversationPanel,
+          createPanelProps({
+            panelId: "conv-blip",
+            runtimeUp: true,
+            coreApi,
+            onError: (e) => globalErrors.push(e),
+          }),
+        ),
+      );
+    });
+    // Mid-backoff check: neither top error nor composer banner should flash
+    await flush(3);
+    assert.equal(calls, 1);
+    assert.equal(globalErrors.length, 0, "Must not pop top GlobalErrorBanner during transient retry");
+    assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null, "Must not pop composer banner during transient retry");
+
+    // Past 250ms first backoff -> attempt 2 succeeds
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 420));
+    });
+    await flush(6);
+
+    assert.equal(calls, 2, "Transient upstream failure must auto-retry and recover on attempt 2");
+    assert.equal(globalErrors.length, 0);
+    assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
+    const ed = container.querySelector('[data-slate-editor="true"]');
+    assert.equal(ed?.getAttribute("contenteditable"), "true");
+    assert.match(ed?.textContent || "", /transient-blip-draft/);
+    assert.equal(writes.length, 0, "Auto-retry must never invoke write operations");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("7. Permanent errors (401/403/404) fail immediately with ZERO blind retries and accurate classification", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+
+  for (const [label, errMsg, expectedPattern] of [
+    ["401", "Error invoking remote method 'core:chat:getConversation': Error: Runtime request failed: 401", /登录状态已失效|无权访问/],
+    ["403", "Error invoking remote method 'core:chat:getConversation': Error: HTTP 403 Forbidden", /登录状态已失效|无权访问/],
+    ["404", "Error invoking remote method 'core:chat:getConversation': Error: Runtime request failed: 404", /对话加载失败/],
+  ]) {
+    await withDom(async ({ container }) => {
+      const root = createRoot(container);
+      let calls = 0;
+      const coreApi = {
+        getConversationMeta: async () => {
+          throw new Error(errMsg);
+        },
+        getConversation: async () => {
+          calls += 1;
+          throw new Error(errMsg);
+        },
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+        getComposerDraft: async () => null,
+      };
+
+      await act(async () => {
+        root.render(React.createElement(ChatConversationPanel, createPanelProps({ panelId: `conv-${label}`, runtimeUp: true, coreApi })));
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 350));
+      });
+      await flush(4);
+
+      assert.equal(calls, 1, `Permanent ${label} error must NOT be blindly retried`);
+      const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+      assert.ok(banner, `Banner must render immediately for permanent ${label}`);
+      assert.equal(banner.getAttribute("data-boot-error-kind"), "permanent");
+      assert.match(banner.textContent, expectedPattern);
+      assert.equal(container.querySelector('[data-testid="composer-boot-core-status-btn"]'), null);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  }
+});
+
+test("8. Core runtimeUp null -> true (unknown -> online) recovers automatically, and local ECONNREFUSED is distinguished even while runtimeUp=true", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+
+  // 8a. runtimeUp: null -> true recovery
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    let healthy = false;
+    const coreApi = {
+      getConversationMeta: async (id) => {
+        if (!healthy) throw new Error("Runtime request timed out after 5000ms");
+        return { conversation: { id, messages: [] } };
+      },
+      getConversation: async (id) => {
+        calls += 1;
+        if (!healthy) throw new Error("Runtime request timed out after 5000ms");
+        return { conversation: { id, messages: [] } };
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: makeDraftDoc("unknown-core-draft") }),
+      getComposerDraft: async () => makeDraftDoc("unknown-core-draft"),
+    };
+
+    const props = createPanelProps({
+      panelId: "conv-null",
+      runtimeUp: null,
+      coreApi,
+      onOpenExecutorSettings: () => {},
+    });
+
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, props));
+    });
+    // Wait for bounded retries to exhaust while runtimeUp stays null
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1100));
+    });
+    await flush(6);
+
+    assert.equal(calls, 3);
+    const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+    assert.ok(banner, "Banner must appear after bounded retries while runtimeUp=null");
+    assert.equal(banner.getAttribute("data-runtime-up"), "unknown");
+    assert.equal(banner.getAttribute("data-boot-error-kind"), "local-core-unknown");
+    assert.match(banner.textContent, /本地内核状态暂未确认.*恢复后将自动重试/);
+    assert.ok(container.querySelector('[data-testid="composer-boot-core-status-btn"]'));
+
+    // Now Core status recovers: null -> true -> MUST auto-retry once and heal!
+    healthy = true;
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, runtimeUp: true }));
+    });
+    await flush(10);
+
+    assert.equal(calls, 4, "runtimeUp null -> true must automatically trigger one read-only recovery retry");
+    assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
+    const ed = container.querySelector('[data-slate-editor="true"]');
+    assert.equal(ed?.getAttribute("contenteditable"), "true");
+    assert.match(ed?.textContent || "", /unknown-core-draft/);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // 8b. ECONNREFUSED 127.0.0.1:18300 while runtimeUp still reports true -> zero upstream spin, classified local-core-unreachable
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const coreApi = {
+      runtimeBaseUrl: "http://127.0.0.1:18300",
+      getConversationMeta: async () => {
+        throw new Error("Error invoking remote method 'core:chat:getConversationMeta': Error: connect ECONNREFUSED 127.0.0.1:18300");
+      },
+      getConversation: async () => {
+        calls += 1;
+        throw new Error("Error invoking remote method 'core:chat:getConversation': Error: connect ECONNREFUSED 127.0.0.1:18300");
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChatConversationPanel,
+          createPanelProps({
+            panelId: "conv-core-refused",
+            runtimeUp: true,
+            coreApi,
+            onOpenExecutorSettings: () => {},
+          }),
+        ),
+      );
+    });
+    await flush(8);
+
+    assert.equal(calls, 1, "Local Core ECONNREFUSED must NOT spin upstream transient retries");
+    const banner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+    assert.ok(banner);
+    assert.equal(banner.getAttribute("data-boot-error-kind"), "local-core-unreachable");
+    assert.match(banner.textContent, /无法连接本机 Flops Core 内核（127\.0\.0\.1:18300）/);
+    assert.ok(container.querySelector('[data-testid="composer-boot-core-status-btn"]'));
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("9. Rapid tab switching coalesces in-flight read without duplicate calls and cancels pending backoff timers cleanly", { timeout: 10000 }, async () => {
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+
+  // 9a. Rapid B -> C -> B while B's getConversation is in-flight coalesces into 1 request
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const inflight = createDeferred();
+    const coreApi = {
+      getConversationMeta: async () => new Promise(() => {}),
+      getConversation: async () => {
+        calls += 1;
+        return inflight.promise;
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    const props = createPanelProps({ panelId: "conv-rapid", isActive: true, runtimeUp: true, coreApi });
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, props));
+    });
+    await flush(2);
+    assert.equal(calls, 1);
+
+    // Switch away (isActive: false) then immediately back (isActive: true)
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, isActive: false }));
+    });
+    await flush(1);
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, isActive: true }));
+    });
+    await flush(2);
+    assert.equal(calls, 1, "Rapid switch away & back while identical read-only boot is in-flight must coalesce instead of duplicating");
+
+    await act(async () => {
+      inflight.resolve({ conversation: { id: "conv-rapid", messages: [] } });
+    });
+    await flush(8);
+    assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // 9b. Switching away during backoff sleep cancels retry timer so no background request fires
+  await withDom(async ({ container }) => {
+    const root = createRoot(container);
+    let calls = 0;
+    const coreApi = {
+      getConversationMeta: async () => {
+        throw new Error("Cannot connect to remote server: timeout");
+      },
+      getConversation: async () => {
+        calls += 1;
+        throw new Error("Cannot connect to remote server: timeout");
+      },
+      getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: null }),
+      getComposerDraft: async () => null,
+    };
+
+    const props = createPanelProps({ panelId: "conv-cancel-backoff", isActive: true, runtimeUp: true, coreApi });
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, props));
+    });
+    await flush(2);
+    assert.equal(calls, 1);
+
+    // Switch away during the 250ms backoff sleep
+    await act(async () => {
+      root.render(React.createElement(ChatConversationPanel, { ...props, isActive: false }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    await flush(4);
+    assert.equal(calls, 1, "Backoff retry timer must be cancelled immediately on switch-away");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("10. Real GlobalErrorBanner + ChatConversationPanel + bridge/runtimeClient over isolated loopback server: single prompt, no duplicate, recovery never clobbers unrelated global errors", { timeout: 10000 }, async () => {
+  const httpMod = require("node:http");
+  const { ChatConversationPanel } = loadRealPanelWithRealComposer();
+  const GlobalErrorBanner = loadModule(path.join(ROOT, "src", "components", "GlobalErrorBanner.jsx")).default;
+  const {
+    RETRYABLE_GLOBAL_ERROR_SOURCES,
+    clearGlobalErrorBySource,
+    createGlobalErrorEntry,
+    dismissGlobalError,
+    resolveGlobalErrorPresentation,
+  } = loadModule(path.join(ROOT, "src", "lib", "globalErrorBannerState.js"));
+
+  let upstreamMode = "fail502"; // "fail502" | "ok"
+  let serverHits = 0;
+  const mockCore = httpMod.createServer((req, res) => {
+    if (req.url && req.url.startsWith("/core/chat/conversations/conv-e2e")) {
+      serverHits += 1;
+      if (upstreamMode === "fail502") {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Cannot connect to remote server: <urlopen error timed out>" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ conversation: { id: "conv-e2e", title: "Live Chain", messages: [] } }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: "Not found" }));
+  });
+
+  await new Promise((resolve) => mockCore.listen(0, "127.0.0.1", resolve));
+  const { port } = mockCore.address();
+  const isolatedRuntimeUrl = `http://127.0.0.1:${port}`;
+
+  // Load real bridge/runtimeClient pointed at isolated ephemeral server (never touches live 18300!)
+  const prevUrl = process.env.FLOPS_RUNTIME_URL;
+  process.env.FLOPS_RUNTIME_URL = isolatedRuntimeUrl;
+  const rcPath = require.resolve(path.join(ROOT, "bridge", "runtimeClient.js"));
+  delete require.cache[rcPath];
+  const runtimeClient = require(rcPath);
+  if (prevUrl === undefined) delete process.env.FLOPS_RUNTIME_URL;
+  else process.env.FLOPS_RUNTIME_URL = prevUrl;
+
+  try {
+    await withDom(async ({ container }) => {
+      const root = createRoot(container);
+      let harness = null;
+
+      const coreApi = {
+        runtimeBaseUrl: isolatedRuntimeUrl,
+        getConversation: async (id, opts) => {
+          const qs = opts?.markRead === false ? "?messages_limit=60&mark_read=false" : "?messages_limit=60";
+          try {
+            return await runtimeClient.requestRuntime(`/core/chat/conversations/${encodeURIComponent(id)}${qs}`, {
+              timeoutMs: 2000,
+            });
+          } catch (e) {
+            // Simulate exact Electron IPC error wrapping
+            throw new Error(`Error invoking remote method 'core:chat:getConversation': Error: ${e.message}`);
+          }
+        },
+        getComposerDraftMeta: async () => ({ ok: true, updatedAt: 0, draft: makeDraftDoc("e2e-preserved-draft") }),
+        getComposerDraft: async () => makeDraftDoc("e2e-preserved-draft"),
+      };
+
+      function RealBannerAndPanelHost() {
+        const [globalError, setGlobalError] = React.useState(null);
+        const seqRef = React.useRef(0);
+
+        const handlePanelError = React.useCallback((input) => {
+          if (!input) {
+            setGlobalError((prev) => clearGlobalErrorBySource(prev, "panel"));
+            return;
+          }
+          if (typeof input === "object" && !Array.isArray(input)) {
+            const source = input.source === "panel-boot" ? "panel-boot" : "panel";
+            const scope = typeof input.scope === "string" && input.scope.trim() ? input.scope.trim() : null;
+            if (input.clear === true) {
+              setGlobalError((prev) => clearGlobalErrorBySource(prev, source, scope));
+              return;
+            }
+            setGlobalError(createGlobalErrorEntry({ message: input.message, source, ...(scope ? { scope } : null) }, ++seqRef.current));
+            return;
+          }
+          setGlobalError(createGlobalErrorEntry({ message: input, source: "panel" }, ++seqRef.current));
+        }, []);
+
+        harness = {
+          setUnrelatedGlobalError: () =>
+            setGlobalError(
+              createGlobalErrorEntry(
+                {
+                  message: "模型配置加载超时",
+                  source: RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG,
+                  retryActionId: RETRYABLE_GLOBAL_ERROR_SOURCES.MODEL_CONFIG,
+                },
+                ++seqRef.current,
+              ),
+            ),
+        };
+
+        const presentation = globalError
+          ? resolveGlobalErrorPresentation(globalError, { runtimeBaseUrl: isolatedRuntimeUrl, onCoreStatusPage: false })
+          : null;
+
+        return React.createElement(
+          "div",
+          null,
+          globalError
+            ? React.createElement(GlobalErrorBanner, {
+                message: presentation?.displayMessage || globalError.message,
+                onDismiss: () => setGlobalError((prev) => dismissGlobalError(prev, globalError.id)),
+                dataAttributes: { "data-global-error-source": globalError.source },
+              })
+            : null,
+          React.createElement(
+            ChatConversationPanel,
+            createPanelProps({
+              panelId: "conv-e2e",
+              runtimeUp: true,
+              coreApi,
+              onError: handlePanelError,
+            }),
+          ),
+        );
+      }
+
+      await act(async () => {
+        root.render(React.createElement(RealBannerAndPanelHost));
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 1100));
+      });
+      await flush(6);
+
+      // Persistent 502 from real runtimeClient -> ONLY ONE prompt (composer banner), ZERO duplicate top GlobalErrorBanner
+      assert.equal(serverHits, 3, "Real runtimeClient chain should run initial + 2 bounded retries");
+      assert.equal(container.querySelector(".app-global-error-banner"), null, "Top GlobalErrorBanner must NOT duplicate composer boot failure");
+      const composerBanner = container.querySelector('[data-testid="composer-boot-error-banner"]');
+      assert.ok(composerBanner, "Single retryable composer boot banner must be visible");
+      assert.equal(composerBanner.getAttribute("data-boot-error-kind"), "transient-upstream");
+      assert.match(composerBanner.textContent, /网络波动/);
+
+      // Inject an UNRELATED GlobalErrorBanner (model-config) while conv-e2e is failed
+      await act(async () => {
+        harness.setUnrelatedGlobalError();
+      });
+      assert.ok(container.querySelector('[data-global-error-source="model-config"]'));
+
+      // Upstream recovers -> user clicks manual retry -> composer heals, UNRELATED model-config banner MUST remain intact!
+      upstreamMode = "ok";
+      await act(async () => {
+        container.querySelector('[data-testid="composer-boot-retry-btn"]').click();
+      });
+      await flush(10);
+
+      assert.equal(container.querySelector('[data-testid="composer-boot-error-banner"]'), null);
+      assert.equal(container.querySelector('[data-slate-editor="true"]')?.getAttribute("contenteditable"), "true");
+      assert.match(container.querySelector('[data-slate-editor="true"]')?.textContent || "", /e2e-preserved-draft/);
+      assert.ok(
+        container.querySelector('[data-global-error-source="model-config"]'),
+        "Successful conversation boot recovery must NEVER clear unrelated GlobalErrorBanner errors!",
+      );
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    await new Promise((resolve) => mockCore.close(resolve));
+  }
 });

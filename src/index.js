@@ -461,13 +461,27 @@ function App() {
   const dismissGlobalErrorEntry = useCallback((targetId) => {
     setGlobalError((prev) => dismissGlobalError(prev, targetId));
   }, []);
-  const handlePanelError = useCallback((message) => {
-    if (!message) {
+  const handlePanelError = useCallback((input) => {
+    if (!input) {
       setGlobalError((prev) => clearGlobalErrorBySource(prev, "panel"));
       return;
     }
+    if (typeof input === "object" && !Array.isArray(input)) {
+      const source = input.source === "panel-boot" ? "panel-boot" : "panel";
+      const scope = typeof input.scope === "string" && input.scope.trim() ? input.scope.trim() : null;
+      if (input.clear === true) {
+        setGlobalError((prev) => clearGlobalErrorBySource(prev, source, scope));
+        return;
+      }
+      const entry = createGlobalErrorEntry(
+        { message: input.message, source, ...(scope ? { scope } : null) },
+        ++globalErrorSeqRef.current,
+      );
+      setGlobalError(entry);
+      return;
+    }
     const entry = createGlobalErrorEntry(
-      { message, source: "panel" },
+      { message: input, source: "panel" },
       ++globalErrorSeqRef.current,
     );
     setGlobalError(entry);

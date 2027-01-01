@@ -211,7 +211,9 @@ export function createGlobalErrorEntry(input, id = 1) {
         ? "重试"
         : "";
 
-  return {
+  const rawScope = isObj && typeof input.scope === "string" ? input.scope.trim() : "";
+
+  const entry = {
     id,
     message,
     source,
@@ -219,6 +221,10 @@ export function createGlobalErrorEntry(input, id = 1) {
     retryActionId: retryable ? requestedRetryAction : null,
     retryLabel,
   };
+  if (rawScope) {
+    entry.scope = rawScope;
+  }
+  return entry;
 }
 
 /**
@@ -232,12 +238,14 @@ export function dismissGlobalError(current, targetId = null) {
 }
 
 /**
- * Clear the global error only if it belongs to `source` (prevents unrelated
- * operations from wiping an active error from another source).
+ * Clear the global error only if it belongs to `source` (and optional `scope`),
+ * preventing unrelated operations or other conversations from wiping an active error.
  */
-export function clearGlobalErrorBySource(current, source) {
+export function clearGlobalErrorBySource(current, source, scope = null) {
   if (!current || !source) return current;
-  return current.source === source ? null : current;
+  if (current.source !== source) return current;
+  if (scope != null && current.scope !== scope) return current;
+  return null;
 }
 
 /**

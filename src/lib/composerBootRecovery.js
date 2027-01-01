@@ -1,20 +1,77 @@
 /**
- * Pure state-transition and presentation helpers for recovering a conversation
- * panel's composer when initial boot (`getConversation`) fails (e.g. during a
- * transient local Core disconnect or per-conversation read error).
+ * Pure state-transition, error classification, bounded retry, and presentation
+ * helpers for recovering a conversation panel's composer when initial boot
+ * (`getConversation`) fails (e.g. during a transient upstream network blip or
+ * local Core disconnect).
  *
  * Security & data-safety invariants:
- *  - Only read-only conversation boot (`getConversation` / `getConversationMeta`)
- *    may be retried; never triggers write operations (send, draft persist/delete,
- *    markRead).
+ *  - Only read-only conversation boot (`getConversation` with `markRead: false` /
+ *    `getConversationMeta`) may be retried; never triggers write operations
+ *    (send, draft persist/delete, markRead).
+ *  - Never blindly retries permanent client/auth errors (400/401/403/404/409/422,
+ *    token/session expiration, forbidden, conversation ID mismatch) or unknown
+ *    business errors (fail-closed).
  *  - Never bypasses authentication (`hasSession`), conversation deletion,
  *    encryption lock (`isLocked`), or `composerAuthScope` isolation.
- *  - Auto-retry fires at most once per `runtimeUp: false -> true` recovery edge
- *    for the active panel only, preventing infinite retry loops on persistent
- *    failures and background request storms across inactive tabs.
+ *  - Auto-retry on Core recovery fires at most once per
+ *    `runtimeUp: false|null -> true` edge for the active panel only, preventing
+ *    infinite retry loops on persistent failures and background request storms
+ *    across inactive tabs.
  */
 
+import {
+  DEFAULT_LOCAL_CORE_URL,
+  classifyLocalCoreConnectionError,
+} from "./globalErrorBannerState.js";
+
 const MAX_BOOT_ERROR_TEXT_LEN = 140;
+
+export const COMPOSER_BOOT_ERROR_KINDS = Object.freeze({
+  LOCAL_CORE_UNREACHABLE: "local-core-unreachable",
+  LOCAL_CORE_UNKNOWN: "local-core-unknown",
+  TRANSIENT_UPSTREAM: "transient-upstream",
+  PERMANENT: "permanent",
+  UNKNOWN: "unknown",
+});
+
+/**
+ * Bounded backoff delays (ms) for automatic retries of transient upstream /
+ * unconfirmed-Core errors during read-only conversation boot.
+ * At most 2 automatic retries (3 total attempts), total backoff 900ms, 0ms on
+ * normal happy-path loads.
+ */
+export const COMPOSER_BOOT_TRANSIENT_BACKOFF_MS = Object.freeze([250, 650]);
+
+const PERMANENT_HTTP_STATUS_RE =
+  /(?:runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(400|401|403|404|405|409|410|422)\b|^\s*(400|401|403|404|405|409|410|422)\b/i;
+
+const PERMANENT_AUTH_TEXT_RE =
+  /\b(unauthorized|forbidden|invalid[\s_-]+token|token[\s_-]+expired|session[\s_-]+expired|login[\s_-]+expired|not[\s_-]+authenticated|not[\s_-]+logged[\s_-]+in|no[\s_-]+active[\s_-]+session|missing[\s_-]+session|permission[\s_-]+denied|access[\s_-]+denied)\b|未登录|登录已过期|登录状态已失效|无权访问|权限不足/i;
+
+const PERMANENT_CLIENT_TEXT_RE =
+  /conversation\s+not\s+found|conversationid\s+is\s+required|invalid\s+conversation|对话标识不匹配/i;
+
+const TRANSIENT_HTTP_STATUS_RE =
+  /(?:runtime request failed:\s*|http\s*(?:status\s*)?|\bstatus[\s:=]+|\berror\s+)(408|429|502|503|504)\b|^\s*(408|429|502|503|504)\b|\b(502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i;
+
+const TRANSIENT_NETWORK_TEXT_RE =
+  /cannot\s+connect\s+to\s+remote\s+server|remote\s+server\s+response\s+ended\s+early|remote\s+server\s+connection\s+interrupted|remote\s+server\s+timed\s+out|remote\s+end\s+closed\s+connection|incompleteread|remotedisconnected|badstatusline|runtime\s+request\s+timed\s+out|read\s+operation\s+timed\s+out|\btimed\s+out\b|\btimeouterror\b|\b(etimedout|esockettimedout|econnreset|econnaborted|epipe|enetunreach|ehostunreach|enotfound|eai_again|err_network|err_timed_out|err_name_not_resolved)\b|\berr_connection_[a-z_]+\b|socket\s+hang\s+up|fetch\s+failed|network\s*error|connection\s+reset|winerror\s+(10051|10053|10054|10060|10061|10065)|unexpected_eof_while_reading|eof\s+occurred\s+in\s+violation\s+of\s+protocol|urlopen\s+error|upstream\s+timeout|gateway\s+timeout|service\s+unavailable|bad\s+gateway/i;
+
+function extractRawBootErrorMessage(rawError) {
+  if (rawError == null) return "";
+  if (typeof rawError === "string") return rawError.trim();
+  if (typeof rawError === "object") {
+    if (typeof rawError.message === "string") return rawError.message.trim();
+    if (typeof rawError.error === "string") return rawError.error.trim();
+  }
+  return String(rawError).trim();
+}
+
+function extractRawBootErrorStatus(rawError) {
+  if (!rawError || typeof rawError !== "object") return null;
+  const candidate = Number(rawError.status ?? rawError.statusCode);
+  return Number.isInteger(candidate) && candidate >= 100 && candidate <= 599 ? candidate : null;
+}
 
 export function normalizeComposerBootErrorText(raw) {
   const text = String(raw || "")
@@ -23,6 +80,120 @@ export function normalizeComposerBootErrorText(raw) {
   if (!text) return "";
   if (text.length <= MAX_BOOT_ERROR_TEXT_LEN) return text;
   return `${text.slice(0, MAX_BOOT_ERROR_TEXT_LEN - 1)}…`;
+}
+
+/**
+ * Accurately classify a read-only conversation boot error into local Core
+ * unreachable, local Core unknown, transient upstream network error, permanent
+ * client/auth error, or unknown (fail-closed).
+ */
+export function classifyComposerBootError(
+  rawError,
+  { runtimeUp = true, runtimeBaseUrl = DEFAULT_LOCAL_CORE_URL } = {},
+) {
+  const text = extractRawBootErrorMessage(rawError);
+  const status = extractRawBootErrorStatus(rawError);
+  const localCoreMatch = classifyLocalCoreConnectionError(text, { runtimeBaseUrl });
+
+  if (localCoreMatch) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
+      retryableTransient: false,
+      isAuthError: false,
+      endpoint: localCoreMatch.endpoint,
+    };
+  }
+
+  // Permanent HTTP / auth / client errors must NEVER be blindly retried even if
+  // runtimeUp is unknown.
+  const isAuthStatus = status === 401 || status === 403;
+  const isPermanentStatus =
+    status != null && status >= 400 && status < 500 && status !== 408 && status !== 429;
+  const isAuthText = PERMANENT_AUTH_TEXT_RE.test(text);
+  const permanentStatusMatch = text.match(PERMANENT_HTTP_STATUS_RE);
+  const matchedPermanentCode = permanentStatusMatch
+    ? Number(permanentStatusMatch[1] || permanentStatusMatch[2])
+    : null;
+  if (
+    isPermanentStatus ||
+    matchedPermanentCode != null ||
+    isAuthText ||
+    PERMANENT_CLIENT_TEXT_RE.test(text)
+  ) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.PERMANENT,
+      retryableTransient: false,
+      isAuthError:
+        isAuthStatus ||
+        matchedPermanentCode === 401 ||
+        matchedPermanentCode === 403 ||
+        isAuthText,
+      endpoint: "",
+    };
+  }
+
+  if (runtimeUp === false) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE,
+      retryableTransient: false,
+      isAuthError: false,
+      endpoint: "",
+    };
+  }
+
+  const isTransientStatus =
+    status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  const isTransientText =
+    TRANSIENT_HTTP_STATUS_RE.test(text) || TRANSIENT_NETWORK_TEXT_RE.test(text);
+
+  if (runtimeUp === null) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNKNOWN,
+      retryableTransient: isTransientStatus || isTransientText || !text,
+      isAuthError: false,
+      endpoint: "",
+    };
+  }
+
+  if (isTransientStatus || isTransientText) {
+    return {
+      kind: COMPOSER_BOOT_ERROR_KINDS.TRANSIENT_UPSTREAM,
+      retryableTransient: true,
+      isAuthError: false,
+      endpoint: "",
+    };
+  }
+
+  return {
+    kind: COMPOSER_BOOT_ERROR_KINDS.UNKNOWN,
+    retryableTransient: false,
+    isAuthError: false,
+    endpoint: "",
+  };
+}
+
+/**
+ * Determine whether a read-only conversation boot failure should schedule an
+ * automatic bounded backoff retry.
+ *
+ * Returns delay in milliseconds, or `null` when no automatic retry is allowed.
+ */
+export function getComposerBootTransientRetryDelayMs({
+  attempt = 0,
+  error,
+  runtimeUp = true,
+  runtimeBaseUrl = DEFAULT_LOCAL_CORE_URL,
+  isManualRetry = false,
+  backoffScheduleMs = COMPOSER_BOOT_TRANSIENT_BACKOFF_MS,
+} = {}) {
+  if (isManualRetry) return null;
+  if (!Array.isArray(backoffScheduleMs) || attempt < 0 || attempt >= backoffScheduleMs.length) {
+    return null;
+  }
+  const classification = classifyComposerBootError(error, { runtimeUp, runtimeBaseUrl });
+  if (!classification.retryableTransient) return null;
+  const delay = Number(backoffScheduleMs[attempt]);
+  return Number.isFinite(delay) && delay >= 0 ? delay : null;
 }
 
 export function isComposerBootFailureVisible({
@@ -97,11 +268,14 @@ export function planRuntimeRecoveryRetry({
     return { action: "none", nextPendingRecoveryScope: null };
   }
 
-  if (!runtimeUp) {
+  if (runtimeUp !== true) {
     return { action: "none", nextPendingRecoveryScope: null };
   }
 
-  const runtimeJustRecovered = prevRuntimeUp === false && runtimeUp === true;
+  // Both confirmed-offline (`false`) and unconfirmed/unknown (`null`) -> online (`true`)
+  // are valid recovery edges.
+  const runtimeJustRecovered =
+    (prevRuntimeUp === false || prevRuntimeUp === null) && runtimeUp === true;
   const hasDeferredForScope = Boolean(
     pendingRecoveryScope && pendingRecoveryScope === composerAuthScope,
   );
@@ -135,13 +309,47 @@ export function planRuntimeRecoveryRetry({
   return { action: "none", nextPendingRecoveryScope: null };
 }
 
-export function formatComposerBootFailureMessage({ errorMessage, runtimeUp }) {
+export function formatComposerBootFailureMessage({
+  errorMessage,
+  runtimeUp,
+  runtimeBaseUrl = DEFAULT_LOCAL_CORE_URL,
+}) {
   const detail = normalizeComposerBootErrorText(errorMessage);
-  if (!runtimeUp) {
+  const classification = classifyComposerBootError(errorMessage, {
+    runtimeUp,
+    runtimeBaseUrl,
+  });
+
+  if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNREACHABLE) {
+    const endpointNote = classification.endpoint ? `（${classification.endpoint}）` : "";
+    if (runtimeUp === false) {
+      return detail
+        ? `本地内核暂未就绪${endpointNote}，输入框暂时只读（草稿已保留），恢复后将自动重试（${detail}）`
+        : `本地内核暂未就绪${endpointNote}，输入框暂时只读（草稿已保留），恢复后将自动重试`;
+    }
     return detail
-      ? `本地内核暂未就绪，输入框暂时只读（草稿已保留），恢复后将自动重试（${detail}）`
-      : "本地内核暂未就绪，输入框暂时只读（草稿已保留），恢复后将自动重试";
+      ? `无法连接本机 Flops Core 内核${endpointNote}，输入框暂时只读（草稿已保留）：${detail}`
+      : `无法连接本机 Flops Core 内核${endpointNote}，输入框暂时只读（草稿已保留），请查看内核状态或重试加载`;
   }
+
+  if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.LOCAL_CORE_UNKNOWN) {
+    return detail
+      ? `本地内核状态暂未确认，输入框暂时只读（草稿已保留），恢复后将自动重试（${detail}）`
+      : "本地内核状态暂未确认，输入框暂时只读（草稿已保留），恢复后将自动重试";
+  }
+
+  if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.TRANSIENT_UPSTREAM) {
+    return detail
+      ? `网络波动导致对话加载失败，输入框暂时只读（草稿已保留）：${detail}`
+      : "网络波动导致对话加载失败，输入框暂时只读（草稿已保留），请点击重试加载";
+  }
+
+  if (classification.kind === COMPOSER_BOOT_ERROR_KINDS.PERMANENT && classification.isAuthError) {
+    return detail
+      ? `登录状态已失效或无权访问，输入框暂时只读（草稿已保留）：${detail}`
+      : "登录状态已失效或无权访问，输入框暂时只读（草稿已保留）";
+  }
+
   return detail
     ? `对话加载失败，输入框暂时只读（草稿已保留）：${detail}`
     : "对话加载失败，输入框暂时只读（草稿已保留），请点击重试加载";

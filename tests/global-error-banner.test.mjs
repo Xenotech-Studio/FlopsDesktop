@@ -216,6 +216,17 @@ test("clearGlobalErrorBySource and dismissGlobalError never clobber unrelated or
   assert.equal(clearGlobalErrorBySource(panelErr, "model-config"), panelErr);
   assert.equal(clearGlobalErrorBySource(panelErr, "panel"), null);
 
+  // Scoped panel-boot clear must ONLY clear the matching scope and never touch unrelated errors
+  const bootErrA = createGlobalErrorEntry(
+    { message: "boot failed A", source: "panel-boot", scope: "scope-a" },
+    12,
+  );
+  assert.equal(bootErrA.scope, "scope-a");
+  assert.equal(clearGlobalErrorBySource(bootErrA, "panel-boot", "scope-b"), bootErrA);
+  assert.equal(clearGlobalErrorBySource(bootErrA, "panel-boot", "scope-a"), null);
+  assert.equal(clearGlobalErrorBySource(panelErr, "panel-boot", "scope-a"), panelErr);
+  assert.equal(clearGlobalErrorBySource(modelErr, "panel-boot", "scope-a"), modelErr);
+
   assert.equal(dismissGlobalError(panelErr, 10), panelErr);
   assert.equal(dismissGlobalError(panelErr, 11), null);
   assert.equal(dismissGlobalError(panelErr), null);
