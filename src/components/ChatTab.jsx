@@ -2459,7 +2459,12 @@ export default function ChatTab({
       {selectedProject ? (
         <div className="chat-project-workspace">
           <div className="project-workspace-split">
-            <div className="project-workspace-split__main">
+            <div
+              className="project-workspace-split__main"
+              data-aux-standalone-flowtask-main="true"
+              data-aux-owner-conv="__flowtask__"
+              data-aux-owner-project={selectedProjectId ? String(selectedProjectId) : undefined}
+            >
               {auxHostedProjectWindowId ? (
                 <div
                   className="aux-empty-card"

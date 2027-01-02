@@ -105,9 +105,25 @@ function startStaticServer(bundlePath) {
   const jsBuf = fs.readFileSync(bundlePath);
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
-      if (req.url === "/harness.js") {
+      const url = (req.url || "").split("?")[0];
+      if (url === "/harness.js") {
         res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
         res.end(jsBuf);
+        return;
+      }
+      if (url === "/api/base/bases/base-1/dashboards/dash-1") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "dash-1", name: "统计仪表盘", config: { layout: [], components: [] } }));
+        return;
+      }
+      if (url === "/api/base/bases/base-1/apps/app-1") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ app: { id: "app-1", name: "自定义小应用", config: { icon: "", settings: { disableBackSwipe: false }, source: "<div>App</div>" } } }));
+        return;
+      }
+      if (url.startsWith("/api/base/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, results: {} }));
         return;
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -234,6 +250,9 @@ async function run() {
       mgr.resetForLogout?.();
     };
 
+    mainWin.webContents.on("console-message", (_ev, level, message) => {
+      if (level >= 3) console.error(`[E2E:${buildMode}:console]`, message);
+    });
     await mainWin.loadURL(origin);
     mainWin.webContents.focus();
     await waitUntil(() => mainWin.webContents.executeJavaScript("Boolean(window.__E2E_HARNESS__)"), 8000);
@@ -600,19 +619,125 @@ async function run() {
     assert.equal(psCleared.ok, true, "after closing ProjectSelectModal, FlowTask must immediately unblock");
     console.log(`[E2E:${buildMode}] 4c. REAL ProjectSelectModal (prod Terser-safe) + detail-slot EditableText + multi-project EditProjectModal PASSED.`);
 
+    // -------------------------------------------------------------------------
+    // 5. Audit 21685e64 Closure:
+    //    5a. REAL FlowBase DashboardView dirty -> block (even blurred) -> Save -> unblock!
+    //    5b. REAL FlowBase AppView AppIconPicker + AppInfoPanel dirty -> block -> Save -> unblock!
+    //    5c. REAL Standalone FlowTask (.chat-project-workspace -> .project-workspace-split__main)
+    //        chat dock textarea focus does NOT block; standalone ChoreRegionCalendarModal does NOT leak to conv-B!
+    //    5d. REAL AddProjectMemberModal(proj-2) does NOT block proj-1, DOES block proj-2!
+    //    5e. REAL Yjs (Y.Doc + withYjs + withYHistory) cross-window handoff preserves CRDT text,
+    //        explicitly declares undoHistoryPreserved=false, and renders non-blocking FlowDocToast!
+    // -------------------------------------------------------------------------
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBFlowbaseSubMode("dashboard")`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`(document.body.textContent || '').includes('还没有组件')`));
+    await mainWin.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('添加第一个组件'))?.click()`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-flowbase-dirty="true"]'))`));
+    await mainWin.webContents.executeJavaScript(`document.activeElement?.blur?.()`);
+    const dashBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "flowbase", isActiveDoc: true })`);
+    assert.equal(dashBlocked.ok, false, "dirty DashboardView without focus MUST block");
+    assert.equal(dashBlocked.blockerKind, "flowbase_dirty");
+    assert.match(dashBlocked.userMessage, /仪表盘.*保存/);
+    const dashAuxFallback = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectAuxFallbackDoc("flowbase")`);
+    assert.equal(dashAuxFallback.ok, false, "aux fallback guard MUST also catch dirty DashboardView");
+    // Click Save -> PATCH returns 200 -> immediately unblocks!
+    await mainWin.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '保存')?.click()`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`!document.querySelector('[data-aux-flowbase-dirty="true"]')`));
+    const dashSaved = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "flowbase", isActiveDoc: true })`);
+    assert.equal(dashSaved.ok, true, "after DashboardView saves, handoff must immediately unblock");
+
+    // 5b. REAL AppView (AppIconPicker + AppInfoPanel dirty -> Save -> unblock!)
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBFlowbaseSubMode("appview")`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).some((b) => (b.textContent || '').includes('信息') || (b.title || '').includes('信息'))`));
+    await mainWin.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('信息') || (b.title || '').includes('信息'))?.click()`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`(document.body.textContent || '').includes('小应用信息')`));
+    await mainWin.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '选择图标')?.click()`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-modal-kind="flowbase_icon_picker"]'))`));
+    const iconBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "flowbase", isActiveDoc: true })`);
+    assert.equal(iconBlocked.ok, false, "AppIconPicker must block");
+    await mainWin.webContents.executeJavaScript(`document.querySelector('[data-aux-modal-kind="flowbase_icon_picker"]')?.parentElement?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`!document.querySelector('[data-aux-modal-kind="flowbase_icon_picker"]')`));
+    await mainWin.webContents.executeJavaScript(`document.querySelector('[role="switch"]')?.click(); document.activeElement?.blur?.();`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-flowbase-dirty="true"]'))`));
+    const appDirtyBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "flowbase", isActiveDoc: true })`);
+    assert.equal(appDirtyBlocked.ok, false, "dirty AppInfoPanel without focus MUST block");
+    assert.equal(appDirtyBlocked.blockerKind, "flowbase_dirty");
+    assert.match(appDirtyBlocked.userMessage, /小应用信息.*保存/);
+    await mainWin.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '保存')?.click()`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`!document.querySelector('[data-aux-flowbase-dirty="true"]')`));
+    const appSaved = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "flowbase", isActiveDoc: true })`);
+    assert.equal(appSaved.ok, true, "after AppInfoPanel saves, handoff must immediately unblock");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBFlowbaseSubMode("")`);
+
+    // 5c. REAL Standalone FlowTask (.chat-project-workspace scoping + ProjectChatDock focus + cross-conv isolation)
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setStandaloneFtOpen(true)`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.getElementById('standalone-chat-dock-input'))`));
+    const dockFocusRes = await mainWin.webContents.executeJavaScript(`(() => {
+      document.getElementById('standalone-chat-dock-input').focus();
+      return window.__E2E_HARNESS__.inspectStandaloneFlowtask("proj-1");
+    })()`);
+    assert.equal(dockFocusRes.ok, true, "focusing sibling ProjectChatDock textarea MUST NOT false-block standalone FlowTask detach");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setStandaloneCalOpen(true)`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.body.querySelector('.chore-region-calendar-modal'))`));
+    const standaloneCalCheck = await mainWin.webContents.executeJavaScript(`({
+      self: window.__E2E_HARNESS__.inspectStandaloneFlowtask("proj-1"),
+      convB: window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: true }),
+    })`);
+    assert.equal(standaloneCalCheck.self.ok, false, "standalone FlowTask must be blocked by its own ChoreRegionCalendarModal");
+    assert.equal(standaloneCalCheck.convB.ok, true, "standalone __flowtask__ modal must NOT leak into conv-B proj-1");
+    await mainWin.webContents.executeJavaScript(`(() => {
+      window.__E2E_HARNESS__.setStandaloneCalOpen(false);
+      window.__E2E_HARNESS__.setStandaloneFtOpen(false);
+    })()`);
+
+    // 5d. REAL AddProjectMemberModal(proj-2) inside CoplannerProjectTreeSidebar wrapper -> does NOT block proj-1, DOES block proj-2!
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBAddMemberProj2Open(true)`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-modal-kind="add_member_modal"]'))`));
+    const addMemberCheck = await mainWin.webContents.executeJavaScript(`({
+      ownerProj: document.querySelector('[data-aux-modal-kind="add_member_modal"]')?.getAttribute('data-aux-owner-project'),
+      proj1: window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: true }),
+      proj2: window.__E2E_HARNESS__.inspectTask("conv-B", "proj-2", { isActiveProject: false }),
+    })`);
+    assert.equal(addMemberCheck.ownerProj, "proj-2");
+    assert.equal(addMemberCheck.proj1.ok, true, "proj-2 AddProjectMemberModal MUST NOT false-block proj-1");
+    assert.equal(addMemberCheck.proj2.ok, false, "proj-2 AddProjectMemberModal MUST block proj-2");
+    assert.equal(addMemberCheck.proj2.blockerKind, "add_member_modal");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBAddMemberProj2Open(false)`);
+
+    // 5e. REAL Yjs (Y.Doc + withYjs + withYHistory) cross-window undo boundary + real non-blocking FlowDocToast UI!
+    const yjsRes = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.runRealYjsUndoBoundaryCheck()`);
+    assert.equal(yjsRes.exportedOk, true);
+    assert.equal(yjsRes.hasYjsSession, true);
+    assert.equal(yjsRes.undoHistoryPreserved, false, "must explicitly declare undoHistoryPreserved=false");
+    assert.equal(yjsRes.textPreserved, true, "CRDT text content must be 100% preserved across windows");
+    assert.ok(yjsRes.undoBefore >= 1, "source window had local undo entries");
+    assert.equal(yjsRes.undoAfter, 0, "target window Y.UndoManager starts fresh from snapshot");
+    assert.match(yjsRes.uiNotice, /撤销历史/);
+    assert.equal(yjsRes.uiNoticeSecond, "", "UI notice must be one-shot consumed");
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.body.querySelector('.flowdoc-toast-host[role="status"]'))`));
+    const toastText = await mainWin.webContents.executeJavaScript(`document.body.querySelector('.flowdoc-toast-host[role="status"]')?.textContent || ''`);
+    assert.match(toastText, /撤销历史/);
+    // Toast is strictly non-blocking (role="status") -> dragging FlowDoc MUST STILL SUCCEED!
+    const docAfterToast = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { isActiveDoc: true })`);
+    assert.equal(docAfterToast.ok, true, "non-blocking Yjs undo notice toast must NOT trigger modal blocker");
+    console.log(`[E2E:${buildMode}] 5. REAL DashboardView + AppInfoPanel dirty + Standalone FlowTask + AddProjectMemberModal + Yjs undo boundary UI toast PASSED.`);
+
     console.log(`PASS [${buildMode}]: REAL Electron 45 + React + createPortal + Chromium input E2E verified all FlowDoc/FlowTask modal guards!`);
   } finally {
+    try { server.closeAllConnections?.(); } catch {}
     try { server.close(); } catch {}
     for (const bw of BrowserWindow.getAllWindows()) {
       try { if (!bw.isDestroyed()) bw.destroy(); } catch {}
     }
-    app.quit();
   }
 }
 
-app.whenReady().then(() => {
-  run().catch((err) => {
+app.whenReady().then(async () => {
+  try {
+    await run();
+    app.exit(0);
+  } catch (err) {
     console.error("AUX_FALSE_MODAL_GUARD_ELECTRON_E2E_FAIL:", err);
     app.exit(1);
-  });
+  }
 });

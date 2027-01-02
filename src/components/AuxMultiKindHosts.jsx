@@ -42,6 +42,7 @@ import {
   buildCocoderDeviceStatusSnapshot,
   checkCocoderCloseSafety,
   checkCowriterCloseSafety,
+  consumeDocSessionUndoResetNotice,
   clearAuxTransportPubkeyCache,
   clearCocoderCleanBaselines,
   clearMainReclaimHandoffs,
@@ -526,6 +527,26 @@ export function AuxCocoderItemHost({
           hasPendingDirtyHandoff: Boolean(pendingConsumeDirtyRef.current || handoffStateRef.current?.dirty),
         });
       },
+      exportHandoffSync: () => {
+        if (deletedProjectRef.current) {
+          return { ok: true, handoff: { kind: "coplanner", projectId, deleted: true } };
+        }
+        if (editingProject) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "coplanner_editing_in_progress",
+            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
+          };
+        }
+        return extractFlowtaskHandoff(containerRef.current, {
+          conversationId: ownerConvId,
+          projectId,
+          title: projectMeta?.name || item.title || projectId,
+          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
+          isActiveProject: active,
+        });
+      },
       exportHandoff: async () => {
         if (draftRecoveryRef.current) {
           return {
@@ -769,6 +790,9 @@ export function AuxFlowDocItemHost({
     [session?.user_id, session?.nickname],
   );
 
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
   // Consume Yjs CRDT + outgoing queue handoff BEFORE mounting CowriterDocPane so frame 0 has edits
   // AND offline/unsent updates are queued into the new FastapiWSProvider to flush on connect!
   useEffect(() => {
@@ -779,7 +803,11 @@ export function AuxFlowDocItemHost({
       .then((res) => {
         if (!alive) return;
         if (res?.ok && res.handoff) {
-          applyCowriterDocHandoffBeforeMount(docId, convId, res.handoff);
+          const seeded = applyCowriterDocHandoffBeforeMount(docId, convId, res.handoff);
+          if (seeded) {
+            const undoNotice = consumeDocSessionUndoResetNotice(docId, convId);
+            if (undoNotice) onNotifyRef.current?.(undoNotice);
+          }
           if (Number.isFinite(res.handoff.scrollTop) && res.handoff.scrollTop > 0) {
             pendingScrollRef.current = res.handoff.scrollTop;
           }
@@ -926,7 +954,7 @@ export function AuxFlowDocItemHost({
     el?.addEventListener?.("compositionstart", onCompStart, true);
     el?.addEventListener?.("compositionend", clearIme, true);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(scheduleSync) : null;
-    if (mo && el) mo.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "data-editable-title-dirty", "data-editable-title-saving", "data-editable-title-editing", "data-aux-ime-composing"] });
+    if (mo && el) mo.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "data-editable-title-dirty", "data-editable-title-saving", "data-editable-title-editing", "data-aux-ime-composing", "data-aux-flowbase-dirty", "data-aux-flowbase-saving", "data-aux-flowbase-inline-edit", "data-aux-modal-kind"] });
     if (mo && typeof document !== "undefined" && document.body) {
       mo.observe(document.body, { childList: true });
     }
@@ -960,18 +988,20 @@ export function AuxFlowDocItemHost({
 
   useEffect(() => {
     if (!registerHandlers || !item?.itemKey) return undefined;
+    const runExportSync = () =>
+      extractCowriterDocHandoff(docId, convId, containerRef.current, {
+        docKind: item.meta?.docKind || "",
+        title: item.title || "",
+        isActiveDoc: active,
+      });
     return registerHandlers(item.itemKey, {
       beforeClose: async () =>
         checkCowriterCloseSafety(docId, convId, containerRef.current, {
           docKind: item.meta?.docKind || "",
           isActiveDoc: active,
         }),
-      exportHandoff: async () =>
-        extractCowriterDocHandoff(docId, convId, containerRef.current, {
-          docKind: item.meta?.docKind || "",
-          title: item.title || "",
-          isActiveDoc: active,
-        }),
+      exportHandoffSync: runExportSync,
+      exportHandoff: async () => runExportSync(),
     });
   }, [registerHandlers, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId, active]);
 
@@ -1279,6 +1309,26 @@ export function AuxFlowTaskItemHost({
           };
         }
         return { ok: true };
+      },
+      exportHandoffSync: () => {
+        if (deletedProjectRef.current) {
+          return { ok: true, handoff: { kind: "coplanner", projectId, deleted: true } };
+        }
+        if (editingProject) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "coplanner_editing_in_progress",
+            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
+          };
+        }
+        return extractFlowtaskHandoff(containerRef.current, {
+          conversationId: ownerConvId,
+          projectId,
+          title: projectMeta?.name || item.title || projectId,
+          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
+          isActiveProject: active,
+        });
       },
       exportHandoff: async () => {
         if (deletedProjectRef.current) {

@@ -12,10 +12,21 @@
 import { EditorView } from "@codemirror/view";
 import { base64ToBytes, wrapKConvForWire } from "../flops-chat-ui/crypto/index.js";
 import {
+  consumeDocSessionUndoResetNotice,
   exportDocSessionUpdate,
   inspectDocSessionSyncState,
   seedDocSessionUpdate,
 } from "../flowdoc/cowriterDocSession.js";
+
+/**
+ * Explicit cross-window boundary notice for FlowDoc Yjs CRDT documents:
+ * CRDT document state & unsynced offline queues transfer losslessly, while each
+ * window's local Y.UndoManager undo/redo stack restarts from the handed-off snapshot.
+ */
+export const FLOWDOC_CROSS_WINDOW_UNDO_NOTICE =
+  "文档已迁入当前窗口：正文与未同步改动已保留，但跨窗口后本窗口撤销历史（Ctrl/Cmd+Z）将从当前状态重新累计。";
+
+export { consumeDocSessionUndoResetNotice };
 
 const MAIN_HANDOFF_CLEAN_TTL_MS = 5 * 60 * 1000;
 const pendingMainReclaimHandoffs = new Map(); // itemKey -> { handoff, storedAt, persistent }
@@ -1172,6 +1183,14 @@ export function formatFlowdocBlockerMessage(blocker, action = "move") {
       return `文档标题正在保存中，请稍候片刻后再${verb}。`;
     case "title_editing":
       return `正在编辑文档标题，请先按 Enter 保存或按 Esc 取消后再${verb}。`;
+    case "flowbase_saving": {
+      const targetName = blocker.label ? `「${blocker.label}」` : "多维表";
+      return `${targetName}正在保存更改，请稍候片刻后再${verb}。`;
+    }
+    case "flowbase_dirty": {
+      const targetName = blocker.label ? `「${blocker.label}」` : "多维表";
+      return `${targetName}有尚未保存的更改，请先点击「保存」后再${verb}。`;
+    }
     case "flowbase_dialog":
       if (blocker.label) {
         return `「${blocker.label}」弹窗尚未关闭，请先保存或关闭后再${verb}。`;
@@ -1321,16 +1340,44 @@ function findFlowdocInlineOrTitleBlocker(scopeEl, containerEl, ownerDoc, { docKi
     }
   }
 
-  // 4) FlowBase (non-Yjs) field/config dialog + inline cell/rename edits.
+  // 4) FlowBase (non-Yjs) field/config dialog + unsaved dashboard/app dirty state + inline cell/rename edits.
   // STRICTLY gated to FlowBase so rich-text .toolbar (position:fixed + <select>) is NEVER misclassified!
   const isFlowbase =
     String(docKind || "").trim().toLowerCase() === "flowbase" ||
     Boolean(scopeEl.classList?.contains?.("flowbase-view")) ||
-    Boolean(scopeEl.querySelector?.(".flowbase-view, .flowbase-scroll"));
+    Boolean(
+      scopeEl.querySelector?.(
+        ".flowbase-view, .flowbase-scroll, [data-aux-flowbase-dirty], [data-aux-flowbase-saving], [data-aux-flowbase-inline-edit]",
+      ),
+    );
 
   if (isFlowbase) {
     const fixedDlg = findFlowbaseFixedDialogInside(scopeEl);
     if (fixedDlg) return fixedDlg;
+
+    const fbSaving = queryAllMatching(scopeEl, '[data-aux-flowbase-saving="true"]');
+    for (const el of fbSaving) {
+      if (!isNavigationTreeDrawer(el) && isDomNodeVisible(el)) {
+        return {
+          blocked: true,
+          kind: "flowbase_saving",
+          label: String(el.getAttribute?.("data-aux-flowbase-dirty-label") || "").trim() || "多维表",
+          element: el,
+        };
+      }
+    }
+
+    const fbDirty = queryAllMatching(scopeEl, '[data-aux-flowbase-dirty="true"]');
+    for (const el of fbDirty) {
+      if (!isNavigationTreeDrawer(el) && isDomNodeVisible(el)) {
+        return {
+          blocked: true,
+          kind: "flowbase_dirty",
+          label: String(el.getAttribute?.("data-aux-flowbase-dirty-label") || "").trim() || "多维表",
+          element: el,
+        };
+      }
+    }
 
     const explicitInline = queryAllMatching(scopeEl, '[data-aux-flowbase-inline-edit="true"]');
     for (const el of explicitInline) {
@@ -1500,6 +1547,7 @@ export function extractCowriterDocHandoff(
   }
   const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-view, .flowbase-scroll");
   const scrollTop = scroller ? Math.round(scroller.scrollTop || 0) : 0;
+  const hasYjsSession = Boolean(yjsExport);
   return {
     ok: true,
     handoff: {
@@ -1508,6 +1556,11 @@ export function extractCowriterDocHandoff(
       docKind: cleanKind,
       title: String(title || ""),
       scrollTop,
+      hasYjsSession,
+      // Honest cross-window contract: Yjs CRDT content + offline queue transfer losslessly,
+      // while local Y.UndoManager undo/redo history does NOT transfer across BrowserWindow instances.
+      undoHistoryPreserved: false,
+      ...(hasYjsSession ? { undoResetNotice: FLOWDOC_CROSS_WINDOW_UNDO_NOTICE } : {}),
       ...(yjsExport?.updateBase64 ? { yjsUpdateBase64: yjsExport.updateBase64 } : {}),
       pendingQueueBase64: Array.isArray(yjsExport?.pendingQueueBase64) ? yjsExport.pendingQueueBase64 : [],
       pendingQueueCount: Number(yjsExport?.pendingQueueCount || 0),
@@ -1522,7 +1575,15 @@ export function applyCowriterDocHandoffBeforeMount(docId, conversationId, handof
   const hasUpdate = Boolean(handoff.yjsUpdateBase64);
   const hasQueue = Array.isArray(handoff.pendingQueueBase64) && handoff.pendingQueueBase64.length > 0;
   if (!hasUpdate && !hasQueue) return false;
-  return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64 || "", handoff.pendingQueueBase64 || []);
+  const undoResetNotice =
+    typeof handoff.undoResetNotice === "string" && handoff.undoResetNotice.trim()
+      ? handoff.undoResetNotice.trim()
+      : handoff.hasYjsSession || hasUpdate
+        ? FLOWDOC_CROSS_WINDOW_UNDO_NOTICE
+        : "";
+  return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64 || "", handoff.pendingQueueBase64 || [], {
+    undoResetNotice,
+  });
 }
 
 export async function checkCowriterCloseSafety(
@@ -1797,6 +1858,17 @@ function scanOwnedPortaledFlowtaskModals(ownerDoc, roots, target, { failClosedOn
   return null;
 }
 
+function narrowStandaloneFlowtaskContainer(containerEl, conversationId = "") {
+  if (!containerEl || typeof containerEl.querySelector !== "function") return containerEl;
+  const isWorkspaceShell = Boolean(containerEl.classList?.contains?.("chat-project-workspace"));
+  const isStandaloneConv = String(conversationId || "").trim() === "__flowtask__";
+  if (!isWorkspaceShell && !isStandaloneConv) return containerEl;
+  const mainSlot =
+    containerEl.querySelector('[data-aux-standalone-flowtask-main="true"]') ||
+    (isWorkspaceShell ? containerEl.querySelector(".project-workspace-split__main") : null);
+  return mainSlot || containerEl;
+}
+
 export function inspectFlowtaskEditingState(
   containerEl,
   {
@@ -1807,7 +1879,8 @@ export function inspectFlowtaskEditingState(
     includePortals = true,
   } = {},
 ) {
-  const roots = [containerEl, ...(Array.isArray(extraContainers) ? extraContainers : [])].filter(
+  const scopedPrimary = narrowStandaloneFlowtaskContainer(containerEl, conversationId);
+  const roots = [scopedPrimary, ...(Array.isArray(extraContainers) ? extraContainers : [])].filter(
     (el) => el && typeof el.querySelector === "function",
   );
   if (!roots.length) {
@@ -2014,9 +2087,10 @@ export function extractFlowtaskHandoff(
       userMessage: formatFlowtaskBlockerMessage(st, "move"),
     };
   }
+  const scopedContainer = narrowStandaloneFlowtaskContainer(containerEl, conversationId);
   let resolvedTaskId = String(selectedTaskId || "").trim();
-  if (!resolvedTaskId && containerEl && typeof containerEl.querySelector === "function") {
-    const selectedNode = containerEl.querySelector(".react-flow__node.selected[data-id]");
+  if (!resolvedTaskId && scopedContainer && typeof scopedContainer.querySelector === "function") {
+    const selectedNode = scopedContainer.querySelector(".react-flow__node.selected[data-id]");
     if (selectedNode) {
       resolvedTaskId = String(selectedNode.getAttribute("data-id") || "").trim();
     }
@@ -2031,4 +2105,67 @@ export function extractFlowtaskHandoff(
       ...(resolvedTaskId ? { selectedTaskId: resolvedTaskId } : {}),
     },
   };
+}
+
+/**
+ * Canonical aux-window pre-blur / HTML5 drag fallback guard shared by AuxWorkspaceWindowRoot.
+ * Eliminates rule drift between main window and auxiliary window (e.g., idle EditableTitle focus,
+ * FlowBase dirty/inline/dialogs, ImageCropOverlay, and fail-closed orphan editing portals).
+ */
+export function inspectAuxSlotPreBlurGuard(slotEl, item, { action = "transfer" } = {}) {
+  if (!item || typeof item !== "object") return { ok: true };
+  const kind = String(item.kind || "").trim().toLowerCase();
+  const ownerConv = String(item.ownerConversationId || "").trim();
+  const itemId = String(item.itemId || "").trim();
+  if (kind === "cowriter") {
+    const docKind = String(item.meta?.docKind || "").trim().toLowerCase();
+    if (docKind === "webpage") {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cowriter_webpage_iframe_not_supported",
+        userMessage: "内嵌网页类型 FlowDoc 文档暂不支持跨窗迁移（无法保留 iframe 实时状态），已阻止拖出。",
+      };
+    }
+    const isActiveDoc = Boolean(slotEl && isDomNodeVisible(slotEl));
+    const blocker = inspectCowriterBlockingState(slotEl, {
+      docId: itemId,
+      conversationId: ownerConv,
+      docKind,
+      isActiveDoc,
+    });
+    if (blocker.blocked) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cowriter_active_modal_blocked",
+        blockerKind: blocker.kind,
+        blockerLabel: blocker.label,
+        uncertainOwner: Boolean(blocker.uncertainOwner),
+        userMessage: formatFlowdocBlockerMessage(blocker, action),
+      };
+    }
+    return { ok: true };
+  }
+  if (kind === "coplanner") {
+    const isActiveProject = Boolean(slotEl && isDomNodeVisible(slotEl));
+    const st = inspectFlowtaskEditingState(slotEl, {
+      conversationId: ownerConv,
+      projectId: itemId,
+      isActiveProject,
+    });
+    if (st.editing) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "coplanner_editing_in_progress",
+        blockerKind: st.blockerKind,
+        blockerLabel: st.blockerLabel,
+        uncertainOwner: Boolean(st.uncertainOwner),
+        userMessage: formatFlowtaskBlockerMessage(st, action),
+      };
+    }
+    return { ok: true };
+  }
+  return { ok: true };
 }

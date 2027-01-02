@@ -1,26 +1,42 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { createEditor } from "slate";
+import * as Y from "yjs";
+import { createEditor, Transforms } from "slate";
 import { withReact, Slate, Editable } from "slate-react";
+import { withYjs, withYHistory, YjsEditor } from "@slate-yjs/core";
 
 import CowriterFlowDocTreeSidebar from "../../src/components/CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "../../src/components/CoplannerProjectTreeSidebar.jsx";
 import EditableTitle from "../../src/components/EditableTitle.jsx";
 import FeishuSyncModal from "../../src/components/FeishuSyncModal.jsx";
+import FlowDocToast from "../../src/components/FlowDocToast.jsx";
 import TreeDeleteDialog from "../../src/components/TreeDeleteDialog.jsx";
 import VisualEditPanel from "../../src/flowdoc-editor-core/Editor/components/VisualEditPanel.jsx";
 import EquationPopover from "../../src/flowdoc-editor-core/Editor/components/EquationPopover.jsx";
 import ImageCropOverlay from "../../src/flowdoc-editor-core/Editor/components/ImageCropOverlay.jsx";
+import DashboardView from "../../src/flowdoc-editor-core/flowbase/DashboardView.jsx";
+import AppView from "../../src/flowdoc-editor-core/flowbase/AppView.jsx";
+import { setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from "../../src/flowdoc-editor-core/flowbase/flowBaseAuth.js";
 import EditProjectModal from "../../src/flowtask-core/components/EditProjectModal/EditProjectModal.jsx";
+import AddProjectMemberModal from "../../src/flowtask-core/components/AddProjectMemberModal/AddProjectMemberModal.jsx";
 import ProjectSelectModal from "../../src/flowtask-core/components/ProjectSelectModal/ProjectSelectModal.jsx";
 import ChoreRegionCalendarModal from "../../src/flowtask-core/components/FlowChart/ChoreRegionCalendarModal.jsx";
 import { TaskInspectorBottomPanel } from "../../src/flowtask-core/sidebar/TaskInspectorSidebar.jsx";
+import { configureFlowTaskCore } from "../../src/flowtask-core/core/deps.jsx";
 import {
+  __resetDocSessionPool,
+  acquireDocSession,
+  makeDocSessionKey,
+} from "../../src/flowdoc/cowriterDocSession.js";
+import {
+  applyCowriterDocHandoffBeforeMount,
   checkCowriterCloseSafety,
+  consumeDocSessionUndoResetNotice,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
   formatFlowdocBlockerMessage,
+  inspectAuxSlotPreBlurGuard,
   inspectCowriterBlockingState,
   inspectCowriterPreBlurBlocker,
   inspectFlowtaskEditingState,
@@ -29,6 +45,25 @@ import {
   createCobrowserPointerTabDragController,
   serializeClientRect,
 } from "../../src/lib/cobrowserPointerTabDrag.mjs";
+
+setFlowBaseAuthProvider(() => ({ Authorization: "Bearer e2e-token" }));
+setFlowBaseApiBaseUrl("");
+configureFlowTaskCore({
+  fetchUserCandidates: async () => [{ userId: "u-new", name: "新成员" }],
+  fetchProjectUsers: async () => [],
+  requestUserInfo: (_uid, cb) => cb?.({ user_id: "u1", name: "测试用户" }),
+});
+
+const E2E_FB_TABLES = [
+  {
+    id: "tbl-1",
+    name: "主表",
+    schema: [
+      { id: "f_title", name: "名称", type: "text" },
+      { id: "f_num", name: "数量", type: "number" },
+    ],
+  },
+];
 
 function noop() {}
 
@@ -45,17 +80,22 @@ function HarnessApp() {
   const [convBCropOpen, setConvBCropOpen] = useState(false);
   const [convBRichToolbarOpen, setConvBRichToolbarOpen] = useState(false);
   const [convBFlowbaseOpen, setConvBFlowbaseOpen] = useState(false);
+  const [convBFlowbaseSubMode, setConvBFlowbaseSubMode] = useState(""); // "" | "dashboard" | "appview"
   const [convBTreeDeleteDocId, setConvBTreeDeleteDocId] = useState("");
   const [convBTitle, setConvBTitle] = useState("初始文档标题");
   const [titleSaveDelayMs, setTitleSaveDelayMs] = useState(0);
   const [committedEquationTex, setCommittedEquationTex] = useState("x^2");
+  const [toastState, setToastState] = useState({ isOpen: false, message: "", type: "info", duration: 4500 });
 
   // FlowTask real modals/overlays state
   const [convAChoreCalOpen, setConvAChoreCalOpen] = useState(false);
   const [convBEditProj2Open, setConvBEditProj2Open] = useState(false);
+  const [convBAddMemberProj2Open, setConvBAddMemberProj2Open] = useState(false);
   const [convBProjSelectOpen, setConvBProjSelectOpen] = useState(false);
   const [convBInspectorOpen, setConvBInspectorOpen] = useState(false);
   const [auxTaskHidden, setAuxTaskHidden] = useState(false);
+  const [standaloneFtOpen, setStandaloneFtOpen] = useState(false);
+  const [standaloneCalOpen, setStandaloneCalOpen] = useState(false);
   const [convBTask, setConvBTask] = useState({
     id: "task-1",
     title: "现有任务标题",
@@ -246,13 +286,73 @@ function HarnessApp() {
       setConvBCropOpen,
       setConvBRichToolbarOpen,
       setConvBFlowbaseOpen,
+      setConvBFlowbaseSubMode,
       setConvBTreeDeleteDocId,
       setTitleSaveDelayMs,
       setConvAChoreCalOpen,
       setConvBEditProj2Open,
+      setConvBAddMemberProj2Open,
       setConvBProjSelectOpen,
       setConvBInspectorOpen,
       setAuxTaskHidden,
+      setStandaloneFtOpen,
+      setStandaloneCalOpen,
+      inspectStandaloneFlowtask: (projectId = "proj-1") => {
+        const ws = document.querySelector(".chat-project-workspace");
+        return extractFlowtaskHandoff(ws, { conversationId: "__flowtask__", projectId });
+      },
+      inspectAuxFallbackDoc: (docKind = "rich") => {
+        return inspectAuxSlotPreBlurGuard(convBCowriterRef.current, {
+          kind: "cowriter",
+          itemId: "doc-B",
+          ownerConversationId: "conv-B",
+          meta: { docKind },
+        });
+      },
+      runRealYjsUndoBoundaryCheck: () => {
+        __resetDocSessionPool();
+        const key = makeDocSessionKey("doc-yjs-e2e", "conv-B");
+        const srcEntry = acquireDocSession(key, "", () => null);
+        const sharedA = srcEntry.ydoc.get("content", Y.XmlText);
+        const edA = withYHistory(withYjs(withReact(createEditor()), sharedA));
+        YjsEditor.connect(edA);
+        Transforms.insertNodes(edA, { type: "paragraph", children: [{ text: "Hello Yjs Cross-Window" }] }, { at: [0] });
+        YjsEditor.flushLocalChanges(edA);
+        edA.undoManager?.stopCapturing?.();
+        const undoBefore = edA.undoManager?.undoStack?.length || 0;
+        const textA = edA.children.map((n) => (n.children || []).map((c) => c.text || "").join("")).join("\n");
+        const ext = extractCowriterDocHandoff("doc-yjs-e2e", "conv-B", null, { docKind: "rich", title: "Yjs Doc" });
+        YjsEditor.disconnect(edA);
+
+        __resetDocSessionPool();
+        const seeded = applyCowriterDocHandoffBeforeMount("doc-yjs-e2e", "conv-B", ext.handoff);
+        const dstEntry = acquireDocSession(key, "", () => null);
+        const sharedB = dstEntry.ydoc.get("content", Y.XmlText);
+        const edB = withYHistory(withYjs(withReact(createEditor()), sharedB));
+        YjsEditor.connect(edB);
+        const textB = edB.children.map((n) => (n.children || []).map((c) => c.text || "").join("")).join("\n");
+        const undoAfter = edB.undoManager?.undoStack?.length || 0;
+        YjsEditor.disconnect(edB);
+        const uiNotice = consumeDocSessionUndoResetNotice("doc-yjs-e2e", "conv-B");
+        const uiNoticeSecond = consumeDocSessionUndoResetNotice("doc-yjs-e2e", "conv-B");
+        if (uiNotice) {
+          setToastState({ isOpen: true, message: uiNotice, type: "info", duration: 4500 });
+        }
+        __resetDocSessionPool();
+        return {
+          exportedOk: ext.ok,
+          hasYjsSession: Boolean(ext.handoff?.hasYjsSession),
+          undoHistoryPreserved: ext.handoff?.undoHistoryPreserved,
+          seeded,
+          textA,
+          textB,
+          textPreserved: textA === textB && textB.includes("Hello Yjs Cross-Window"),
+          undoBefore,
+          undoAfter,
+          uiNotice,
+          uiNoticeSecond,
+        };
+      },
       mountOrphanVisualPortal: () => {
         const host = document.createElement("div");
         document.body.appendChild(host);
@@ -508,6 +608,16 @@ function HarnessApp() {
                 </table>
               </div>
             ) : null}
+            {convBFlowbaseSubMode === "dashboard" ? (
+              <div className="flowbase-view" style={{ height: 340 }}>
+                <DashboardView baseId="base-1" dashboardId="dash-1" tables={E2E_FB_TABLES} />
+              </div>
+            ) : null}
+            {convBFlowbaseSubMode === "appview" ? (
+              <div className="flowbase-view" style={{ height: 340 }}>
+                <AppView baseId="base-1" appId="app-1" tables={E2E_FB_TABLES} />
+              </div>
+            ) : null}
             {convBTreeDeleteDocId ? (
               <TreeDeleteDialog
                 key={convBTreeDeleteDocId}
@@ -566,6 +676,19 @@ function HarnessApp() {
                 />
               </div>
             ) : null}
+            {convBAddMemberProj2Open ? (
+              <div className="ftc-root" data-aux-owner-project="proj-2">
+                <AddProjectMemberModal
+                  visible
+                  existingMembers={[]}
+                  projectName="项目二"
+                  projectId="proj-2"
+                  requestUserInfo={(_uid, cb) => cb?.({ user_id: _uid, name: "新成员" })}
+                  onClose={() => setConvBAddMemberProj2Open(false)}
+                  onConfirm={() => setConvBAddMemberProj2Open(false)}
+                />
+              </div>
+            ) : null}
             {convBProjSelectOpen ? (
               <ProjectSelectModal
                 visible
@@ -601,6 +724,42 @@ function HarnessApp() {
           </div>
         </div>
       </div>
+
+      {standaloneFtOpen ? (
+        <div className="chat-project-workspace">
+          <div className="project-workspace-split">
+            <div
+              className="project-workspace-split__main"
+              data-aux-standalone-flowtask-main="true"
+              data-aux-owner-conv="__flowtask__"
+              data-aux-owner-project="proj-1"
+            >
+              {standaloneCalOpen ? (
+                <ChoreRegionCalendarModal
+                  open
+                  parentId="pg-standalone"
+                  regionTitle="独立项目日历"
+                  tasks={[{ id: "pg-standalone", title: "独立项目日历", type: "periodic_group", project_id: "proj-1", childrenId: [] }]}
+                  ownerConversationId="__flowtask__"
+                  ownerProjectId="proj-1"
+                  onClose={() => setStandaloneCalOpen(false)}
+                />
+              ) : null}
+            </div>
+            <div className="project-chat-dock">
+              <textarea id="standalone-chat-dock-input" defaultValue="伴随对话输入中" />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <FlowDocToast
+        isOpen={toastState.isOpen}
+        message={toastState.message}
+        type={toastState.type}
+        duration={toastState.duration}
+        onClose={() => setToastState((t) => ({ ...t, isOpen: false }))}
+      />
 
       <div id="notice-log" data-count={blockedNotices.length}>
         {blockedNotices[blockedNotices.length - 1] || ""}

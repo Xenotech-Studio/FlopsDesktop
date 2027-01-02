@@ -54,6 +54,7 @@ import {
 } from '../flowdoc/cowriterDocItemSnapshot.js';
 import {
   acquireDocSession,
+  consumeDocSessionUndoResetNotice,
   makeDocSessionKey,
   retainDocSession,
 } from '../flowdoc/cowriterDocSession.js';
@@ -902,6 +903,18 @@ function CowriterConnectedDocSession({
 
   /** 引用计数：挂载期间保住会话，卸载后延迟销毁（见池里的 DISPOSE_DELAY_MS） */
   useEffect(() => retainDocSession(docSessionKey), [docSessionKey]);
+
+  /** 跨窗口迁入后给出非阻塞提示：CRDT 正文无损，但 Y.UndoManager 本地撤销历史将从当前状态重新累计 */
+  useEffect(() => {
+    if (!id || NON_YJS_DOC_KINDS.includes(docKind)) return;
+    const undoNotice = consumeDocSessionUndoResetNotice(id, conversationId);
+    if (!undoNotice || typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('flowdoc-toast', {
+        detail: { message: undoNotice, type: 'info', duration: 4500 },
+      }),
+    );
+  }, [id, conversationId, docKind]);
 
   useEffect(() => {
     if (!yjsEligible || !httpRoot) return undefined;
@@ -1806,7 +1819,7 @@ export default function CowriterDocPane({
   const [tabsCollapsed, setTabsCollapsed] = useState(false);
   /** collapsed 状态下 paper 胶囊左对齐 active tab 左边的像素偏移；null = 未测量/不适用 */
   const [paperHeaderLeftPx, setPaperHeaderLeftPx] = useState(null);
-  const [flowdocToast, setFlowdocToast] = useState({ isOpen: false, message: '', type: 'info' });
+  const [flowdocToast, setFlowdocToast] = useState({ isOpen: false, message: '', type: 'info', duration: 2200 });
   const [textPresetMenuPos, setTextPresetMenuPos] = useState(null);
   const textPresetMenuRef = useRef(null);
   /** 顶部 tab 右键菜单：null 或 {docId, label, x, y}（视口坐标，已 clamp） */
@@ -2207,7 +2220,8 @@ export default function CowriterDocPane({
       const message = typeof detail.message === 'string' ? detail.message : '';
       if (!message) return;
       const type = typeof detail.type === 'string' ? detail.type : 'info';
-      setFlowdocToast({ isOpen: true, message, type });
+      const duration = typeof detail.duration === 'number' && detail.duration > 0 ? detail.duration : 2200;
+      setFlowdocToast({ isOpen: true, message, type, duration });
     };
     window.addEventListener('flowdoc-toast', handleFlowdocToast);
     return () => window.removeEventListener('flowdoc-toast', handleFlowdocToast);
@@ -2998,6 +3012,7 @@ export default function CowriterDocPane({
         isOpen={flowdocToast.isOpen}
         message={flowdocToast.message}
         type={flowdocToast.type}
+        duration={flowdocToast.duration}
         onClose={dismissFlowdocToast}
       />
       {textPresetMenuPos ? (
@@ -3337,6 +3352,7 @@ export default function CowriterDocPane({
                 role="dialog"
                 aria-modal="true"
                 aria-label="配置网页"
+                data-aux-modal-kind="webpage_config"
                 data-aux-owner-conv={conversationId || undefined}
                 data-aux-owner-doc={webPageConfig.docId || undefined}
                 onClick={(e) => e.stopPropagation()}

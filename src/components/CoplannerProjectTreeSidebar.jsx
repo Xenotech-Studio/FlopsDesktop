@@ -448,7 +448,10 @@ export default function CoplannerProjectTreeSidebar({
         </div>
       ) : null}
       {editingProject ? (
-        <div className="ftc-root">
+        <div
+          className="ftc-root"
+          data-aux-owner-project={editingProject?.id != null ? String(editingProject.id) : undefined}
+        >
           <EditProjectModal
             visible
             project={editingProject}

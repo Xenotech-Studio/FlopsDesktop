@@ -10,13 +10,22 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { createCobrowserPointerTabDragController } from "../src/lib/cobrowserPointerTabDrag.mjs";
 import {
+  FLOWDOC_CROSS_WINDOW_UNDO_NOTICE,
+  applyCowriterDocHandoffBeforeMount,
   checkCowriterCloseSafety,
+  consumeDocSessionUndoResetNotice,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
   formatFlowtaskBlockerMessage,
+  inspectAuxSlotPreBlurGuard,
   inspectCowriterBlockingState,
   inspectFlowtaskEditingState,
 } from "../src/lib/auxWorkspaceHandoff.js";
+import {
+  __resetDocSessionPool,
+  acquireDocSession,
+  makeDocSessionKey,
+} from "../src/flowdoc/cowriterDocSession.js";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -970,5 +979,167 @@ test("Review regressions: strict cross-conversation/project portal ownership, in
     shell.removeAttribute("data-aux-ime-composing");
 
     assert.equal(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true }).ok, true);
+  }
+});
+
+test("Audit 21685e64 regressions: FlowBase Dashboard/AppInfo dirty, standalone FlowTask scoping, AddProjectMemberModal project owner, aux fallback guard, and Yjs undo boundary notice", async () => {
+  // 1) FlowBase DashboardView & AppInfoPanel dirty / saving state (even without focused input!)
+  {
+    const dom = new JSDOM(`<!doctype html><html><body>
+      <div id="doc-shell" data-aux-owner-conv="conv-B">
+        <div class="cowriter-doc-session-layer" data-aux-owner-conv="conv-B" data-aux-owner-doc="doc-B">
+          <div class="flowbase-view">
+            <div id="dash" data-aux-flowbase-dirty="true" data-aux-flowbase-dirty-label="仪表盘"></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.document = dom.window.document;
+    globalThis.window = dom.window;
+    const shell = dom.window.document.getElementById("doc-shell");
+    const dash = dom.window.document.getElementById("dash");
+
+    const dirtyRes = extractCowriterDocHandoff("doc-B", "conv-B", shell, { docKind: "flowbase", isActiveDoc: true });
+    assert.equal(dirtyRes.ok, false);
+    assert.equal(dirtyRes.blockerKind, "flowbase_dirty");
+    assert.match(dirtyRes.userMessage, /仪表盘.*保存/);
+
+    dash.setAttribute("data-aux-flowbase-saving", "true");
+    const savingRes = extractCowriterDocHandoff("doc-B", "conv-B", shell, { docKind: "flowbase", isActiveDoc: true });
+    assert.equal(savingRes.ok, false);
+    assert.equal(savingRes.blockerKind, "flowbase_saving");
+    assert.match(savingRes.userMessage, /仪表盘.*正在保存/);
+
+    dash.removeAttribute("data-aux-flowbase-saving");
+    dash.removeAttribute("data-aux-flowbase-dirty");
+    assert.equal(extractCowriterDocHandoff("doc-B", "conv-B", shell, { docKind: "flowbase", isActiveDoc: true }).ok, true);
+
+    // AppInfoPanel dirty works even when docKind=""
+    dash.setAttribute("data-aux-flowbase-dirty", "true");
+    dash.setAttribute("data-aux-flowbase-dirty-label", "小应用信息");
+    const appDirtyRes = extractCowriterDocHandoff("doc-B", "conv-B", shell, { docKind: "", isActiveDoc: true });
+    assert.equal(appDirtyRes.ok, false);
+    assert.match(appDirtyRes.userMessage, /小应用信息.*保存/);
+  }
+
+  // 2) Standalone FlowTask (.chat-project-workspace) auto-narrows to .project-workspace-split__main
+  //    so focusing ProjectChatDock textarea NEVER false-blocks detaching the project,
+  //    AND standalone portals carry data-aux-owner-conv="__flowtask__" without leaking to conv-B!
+  {
+    const dom = new JSDOM(`<!doctype html><html><body>
+      <div class="chat-project-workspace">
+        <div class="project-workspace-split">
+          <div class="project-workspace-split__main" data-aux-standalone-flowtask-main="true" data-aux-owner-conv="__flowtask__" data-aux-owner-project="proj-1">
+            <div class="flow-chart"></div>
+          </div>
+          <div class="project-chat-dock">
+            <textarea id="dock-input">typing chat message</textarea>
+          </div>
+        </div>
+      </div>
+      <aside id="conv-B-ft" data-aux-owner-conv="conv-B" data-aux-active-project="proj-1"></aside>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.document = dom.window.document;
+    globalThis.window = dom.window;
+    const ws = dom.window.document.querySelector(".chat-project-workspace");
+    const dockInput = dom.window.document.getElementById("dock-input");
+    const convBFt = dom.window.document.getElementById("conv-B-ft");
+
+    dockInput.focus();
+    const standaloneRes = extractFlowtaskHandoff(ws, { conversationId: "__flowtask__", projectId: "proj-1" });
+    assert.equal(standaloneRes.ok, true, "focusing ProjectChatDock textarea must NOT block standalone FlowTask detach");
+
+    // Portaled calendar owned by standalone "__flowtask__" blocks standalone, does NOT leak to conv-B proj-1!
+    const cal = dom.window.document.createElement("div");
+    cal.className = "chore-region-calendar-modal";
+    cal.setAttribute("role", "dialog");
+    cal.setAttribute("aria-modal", "true");
+    cal.setAttribute("data-aux-modal-kind", "chore_calendar_modal");
+    cal.setAttribute("data-aux-owner-conv", "__flowtask__");
+    cal.setAttribute("data-aux-owner-project", "proj-1");
+    dom.window.document.body.appendChild(cal);
+
+    assert.equal(extractFlowtaskHandoff(ws, { conversationId: "__flowtask__", projectId: "proj-1" }).ok, false);
+    assert.equal(extractFlowtaskHandoff(convBFt, { conversationId: "conv-B", projectId: "proj-1" }).ok, true);
+    cal.remove();
+  }
+
+  // 3) AddProjectMemberModal with data-aux-owner-project="proj-2" MUST NOT block proj-1, MUST block proj-2
+  {
+    const dom = new JSDOM(`<!doctype html><html><body>
+      <aside id="ft" data-aux-owner-conv="conv-B" data-aux-active-project="proj-1">
+        <div class="ftc-root" data-aux-owner-project="proj-2">
+          <div class="add-member-modal" role="dialog" aria-modal="true" data-aux-modal-kind="add_member_modal" data-aux-owner-project="proj-2">
+            <h3>添加成员到「项目二」</h3>
+          </div>
+        </div>
+      </aside>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.document = dom.window.document;
+    globalThis.window = dom.window;
+    const ft = dom.window.document.getElementById("ft");
+    assert.equal(extractFlowtaskHandoff(ft, { conversationId: "conv-B", projectId: "proj-1", isActiveProject: true }).ok, true);
+    const p2 = extractFlowtaskHandoff(ft, { conversationId: "conv-B", projectId: "proj-2", isActiveProject: false });
+    assert.equal(p2.ok, false);
+    assert.equal(p2.blockerKind, "add_member_modal");
+  }
+
+  // 4) Canonical inspectAuxSlotPreBlurGuard: idle focused EditableTitle does NOT false-block; FlowBase dirty/inline/imageCrop/orphan portal ALL block!
+  {
+    const dom = new JSDOM(`<!doctype html><html><body>
+      <div id="aux-slot" class="aux-kind-slot aux-kind-slot--cowriter" data-aux-owner-conv="conv-B" data-aux-owner-doc="doc-B">
+        <h1 id="t" class="doc-title-display" contenteditable="true" data-editable-title-managed="true" data-editable-title-editing="true">标题</h1>
+      </div>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.document = dom.window.document;
+    globalThis.window = dom.window;
+    const slot = dom.window.document.getElementById("aux-slot");
+    const t = dom.window.document.getElementById("t");
+    t.focus();
+    const item = { kind: "cowriter", itemId: "doc-B", ownerConversationId: "conv-B", meta: { docKind: "rich" } };
+    assert.equal(inspectAuxSlotPreBlurGuard(slot, item).ok, true, "aux fallback guard must NOT over-block idle focused EditableTitle");
+
+    t.setAttribute("data-editable-title-dirty", "true");
+    assert.equal(inspectAuxSlotPreBlurGuard(slot, item).ok, false);
+    t.removeAttribute("data-editable-title-dirty");
+
+    const dirtyDiv = dom.window.document.createElement("div");
+    dirtyDiv.setAttribute("data-aux-flowbase-dirty", "true");
+    dirtyDiv.setAttribute("data-aux-flowbase-dirty-label", "仪表盘");
+    slot.appendChild(dirtyDiv);
+    const fbGuard = inspectAuxSlotPreBlurGuard(slot, { ...item, meta: { docKind: "flowbase" } });
+    assert.equal(fbGuard.ok, false);
+    assert.match(fbGuard.userMessage, /仪表盘.*保存/);
+    dirtyDiv.remove();
+
+    const crop = dom.window.document.createElement("div");
+    crop.setAttribute("data-aux-modal-kind", "image_crop");
+    slot.appendChild(crop);
+    assert.equal(inspectAuxSlotPreBlurGuard(slot, item).ok, false);
+    crop.remove();
+  }
+
+  // 5) Yjs cross-window undo boundary: explicit undoHistoryPreserved=false + one-shot UI notice
+  {
+    __resetDocSessionPool();
+    const srcKey = makeDocSessionKey("doc-undo", "conv-1");
+    const session = acquireDocSession(srcKey, "", () => null);
+    session.ydoc.getText("content").insert(0, "CRDT text preserved");
+
+    const exported = extractCowriterDocHandoff("doc-undo", "conv-1", null, { docKind: "rich", title: "Undo Test" });
+    assert.equal(exported.ok, true);
+    assert.equal(exported.handoff.hasYjsSession, true);
+    assert.equal(exported.handoff.undoHistoryPreserved, false, "must explicitly declare undoHistoryPreserved: false");
+    assert.equal(exported.handoff.undoResetNotice, FLOWDOC_CROSS_WINDOW_UNDO_NOTICE);
+
+    // Target window starts with fresh pool, seeds from handoff, and consumes one-shot UI notice
+    __resetDocSessionPool();
+    const seeded = applyCowriterDocHandoffBeforeMount("doc-undo", "conv-1", exported.handoff);
+    assert.equal(seeded, true);
+    const dstSession = acquireDocSession(srcKey, "", () => null);
+    assert.equal(dstSession.ydoc.getText("content").toString(), "CRDT text preserved");
+    assert.equal(consumeDocSessionUndoResetNotice("doc-undo", "conv-1"), FLOWDOC_CROSS_WINDOW_UNDO_NOTICE);
+    assert.equal(consumeDocSessionUndoResetNotice("doc-undo", "conv-1"), "", "notice must be consumed once");
+    __resetDocSessionPool();
   }
 });
