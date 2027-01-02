@@ -1310,7 +1310,7 @@ test("H1b + H2 + H3 + M1 + M2 + L1 regression checks (browserView/fullscreen rep
   assert.equal(/cancelPendingSlot\s*\??\.\s*\(|cancelPendingSlot\s*\(/.test(reclaimFnBody), false, "reclaimWindowToMain must not wipe pending 503 restore slots");
 });
 
-test("C4c + M2: AuxWorkspaceWindowRoot pre-blur guard catches unattributed portaled modals without calling heavy FlowDoc exportHandoff on plain tab clicks", async () => {
+test("C4c + M2: AuxWorkspaceWindowRoot delegates cowriter/coplanner pre-blur guard to inspectAuxSlotPreBlurGuard (FlowBase, portals, idle title, unmounted, & HTML5 drag fallback)", async () => {
   await withDom(async ({ win, doc }) => {
     const { default: AuxWorkspaceWindowRoot } = loadJsxModule(
       path.join(ROOT, "src/components/AuxWorkspaceWindowRoot.jsx"),
@@ -1319,6 +1319,7 @@ test("C4c + M2: AuxWorkspaceWindowRoot pre-blur guard catches unattributed porta
     let stateCb = null;
     let cowriterExportCalls = 0;
     const ptrDragStarts = [];
+    let flowdocHostMode = "idle-title"; // "idle-title" | "dirty-title" | "flowbase-dirty" | "clean"
 
     function FakeFlowDocHost({ item, registerHandlers }) {
       React.useEffect(() => {
@@ -1330,7 +1331,60 @@ test("C4c + M2: AuxWorkspaceWindowRoot pre-blur guard catches unattributed porta
           },
         });
       }, [registerHandlers, item?.itemKey, item?.itemId]);
-      return React.createElement("div", { className: "fake-flowdoc-host" }, "Doc Body");
+      const wrapSlot = (child) =>
+        React.createElement(
+          "div",
+          {
+            className: "aux-kind-slot aux-kind-slot--cowriter",
+            "data-aux-kind": "cowriter",
+            "data-aux-item-key": item.itemKey,
+          },
+          child,
+        );
+      if (flowdocHostMode === "flowbase-dirty") {
+        return wrapSlot(
+          React.createElement(
+            "div",
+            {
+              className: "flowbase-view",
+              "data-aux-flowbase-dirty": "true",
+              "data-aux-flowbase-dirty-label": "多维表仪表盘",
+            },
+            "FlowBase Dirty",
+          ),
+        );
+      }
+      if (flowdocHostMode === "dirty-title") {
+        return wrapSlot(
+          React.createElement(
+            "div",
+            { className: "fake-flowdoc-host" },
+            React.createElement("input", {
+              className: "doc-title-display",
+              "data-editable-title-managed": "true",
+              "data-editable-title-editing": "true",
+              "data-editable-title-dirty": "true",
+              defaultValue: "Edited Title",
+            }),
+          ),
+        );
+      }
+      if (flowdocHostMode === "idle-title") {
+        return wrapSlot(
+          React.createElement(
+            "div",
+            { className: "fake-flowdoc-host" },
+            React.createElement("input", {
+              id: "idle-title-input",
+              className: "doc-title-display",
+              "data-editable-title-managed": "true",
+              "data-editable-title-editing": "true",
+              defaultValue: "Unchanged Title",
+            }),
+          ),
+        );
+      }
+      return wrapSlot(React.createElement("div", { className: "fake-flowdoc-host" }, "Doc Body"));
     }
 
     win.flopsAuxWindow = {
@@ -1366,6 +1420,25 @@ test("C4c + M2: AuxWorkspaceWindowRoot pre-blur guard catches unattributed porta
     };
 
     const root = createRoot(doc.getElementById("root"));
+    const pushState = async (items, activeItemKey) => {
+      await act(async () => {
+        stateCb?.({
+          auxWindowId: "aux-1",
+          activeConversationId: "conv-A",
+          displayedConversationId: "conv-A",
+          displayedConversationTitle: "对话 A",
+          displayMode: "active",
+          showConversationBar: false,
+          conversations: [{ conversationId: "conv-A", title: "对话 A", itemCount: items.length, active: true }],
+          items,
+          allHostedItemKeys: items.map((i) => i.itemKey),
+          activeItemKey,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
     await act(async () => {
       root.render(
         React.createElement(AuxWorkspaceWindowRoot, {
@@ -1374,54 +1447,186 @@ test("C4c + M2: AuxWorkspaceWindowRoot pre-blur guard catches unattributed porta
       );
     });
 
-    await act(async () => {
-      stateCb?.({
-        auxWindowId: "aux-1",
-        activeConversationId: "conv-A",
-        displayedConversationId: "conv-A",
-        displayedConversationTitle: "对话 A",
-        displayMode: "active",
-        showConversationBar: false,
-        conversations: [{ conversationId: "conv-A", title: "对话 A", itemCount: 1, active: true }],
-        items: [
-          { itemKey: "cowriter:conv-A::doc-1", kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-A", title: "Spec Doc", url: "", meta: { docKind: "rich" } },
-        ],
-        allHostedItemKeys: ["cowriter:conv-A::doc-1"],
-        activeItemKey: "cowriter:conv-A::doc-1",
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    const baseItems = [
+      // Stale meta.editing=true on mounted doc verifies authoritative inspectAuxSlotPreBlurGuard doesn't falsely block!
+      { itemKey: "cowriter:conv-A::doc-1", kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-A", title: "Spec Doc", url: "", meta: { docKind: "rich", editing: true } },
+      // Unmounted webpage FlowDoc tab (never activated -> slotEl === null)
+      { itemKey: "cowriter:conv-A::doc-web", kind: "cowriter", itemId: "doc-web", ownerConversationId: "conv-A", title: "Web Doc", url: "", meta: { docKind: "webpage" } },
+    ];
+    await pushState(baseItems, "cowriter:conv-A::doc-1");
 
-    const tabEl = doc.querySelector('[data-item-key="cowriter:conv-A::doc-1"]');
-    assert.ok(tabEl);
-    tabEl.getBoundingClientRect = () => ({ left: 10, top: 10, width: 120, height: 32, right: 130, bottom: 42 });
     const PointerEv = win.PointerEvent || win.MouseEvent;
+    const dragTab = async (itemKey) => {
+      const tabEl = doc.querySelector(`[data-item-key="${itemKey}"]`);
+      assert.ok(tabEl, `tab ${itemKey} should exist`);
+      tabEl.getBoundingClientRect = () => ({ left: 10, top: 10, width: 120, height: 32, right: 130, bottom: 42 });
+      await act(async () => {
+        tabEl.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
+        await Promise.resolve();
+        win.dispatchEvent(new PointerEv("pointermove", { bubbles: true, cancelable: true, buttons: 1, clientX: 60, clientY: 80, screenX: 160, screenY: 180 }));
+        win.dispatchEvent(new PointerEv("pointerup", { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 60, clientY: 80, screenX: 160, screenY: 180 }));
+      });
+    };
 
-    // 1. M2: Plain click (pointerdown -> pointerup without drag) on FlowDoc tab MUST NOT run heavy exportHandoff!
+    // 1. M2: Plain click on FlowDoc tab MUST NOT trigger heavy Yjs exportHandoff!
+    const tab1 = doc.querySelector('[data-item-key="cowriter:conv-A::doc-1"]');
+    tab1.getBoundingClientRect = () => ({ left: 10, top: 10, width: 120, height: 32, right: 130, bottom: 42 });
     await act(async () => {
-      tabEl.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
+      tab1.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
       win.dispatchEvent(new PointerEv("pointerup", { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
     });
     assert.equal(cowriterExportCalls, 0, "M2: plain FlowDoc tab click must NOT trigger heavy Yjs exportHandoff");
 
-    // 2. C4c: Unattributed portaled .visual-edit-panel in document.body blocks FlowDoc drag synchronously at pointerdown!
-    const portal = doc.createElement("div");
-    portal.className = "visual-edit-panel";
-    portal.textContent = "Edit Image";
-    doc.body.appendChild(portal);
-    await act(async () => {
-      tabEl.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
-      await Promise.resolve();
-      win.dispatchEvent(new PointerEv("pointermove", { bubbles: true, cancelable: true, buttons: 1, clientX: 60, clientY: 80, screenX: 160, screenY: 180 }));
-      win.dispatchEvent(new PointerEv("pointerup", { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 60, clientY: 80, screenX: 160, screenY: 180 }));
-    });
+    // 2. Idle focused EditableTitle (managed+editing WITHOUT dirty) MUST NOT falsely block pointer drag!
+    doc.getElementById("idle-title-input")?.focus();
+    await dragTab("cowriter:conv-A::doc-1");
     assert.equal(ptrDragStarts.length, 1);
-    assert.equal(ptrDragStarts[0].canLosslessTransfer, false, "C4c: unattributed .visual-edit-panel portal must block drag");
-    assert.equal(ptrDragStarts[0].blockedCode, "cowriter_active_modal_blocked");
+    assert.equal(ptrDragStarts[0].canLosslessTransfer, true, "idle focused EditableTitle must NOT falsely block drag");
+
+    // 3. FlowBase dirty state MUST block pointer drag via inspectAuxSlotPreBlurGuard!
+    flowdocHostMode = "flowbase-dirty";
+    await pushState(
+      [
+        { itemKey: "cowriter:conv-A::doc-1", kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-A", title: "Base Doc", url: "", meta: { docKind: "flowbase" } },
+        baseItems[1],
+      ],
+      "cowriter:conv-A::doc-1",
+    );
+    await dragTab("cowriter:conv-A::doc-1");
+    assert.equal(ptrDragStarts.length, 2);
+    assert.equal(ptrDragStarts[1].canLosslessTransfer, false, "FlowBase dirty state MUST block drag");
+    assert.equal(ptrDragStarts[1].blockedCode, "cowriter_active_modal_blocked");
+
+    // 4. Unmounted webpage FlowDoc tab (slotEl === null) MUST still be blocked by inspectAuxSlotPreBlurGuard!
+    await dragTab("cowriter:conv-A::doc-web");
+    assert.equal(ptrDragStarts.length, 3);
+    assert.equal(ptrDragStarts[2].canLosslessTransfer, false, "unmounted webpage FlowDoc MUST be blocked");
+    assert.equal(ptrDragStarts[2].blockedCode, "cowriter_webpage_iframe_not_supported");
+
+    // 5. Unattributed real FlowDoc portaled modal (.flowdoc-visual-panel) MUST block pointer drag!
+    flowdocHostMode = "clean";
+    await pushState(baseItems, "cowriter:conv-A::doc-1");
+    const portal = doc.createElement("div");
+    portal.className = "flowdoc-visual-panel";
+    portal.textContent = "Visual Edit";
+    doc.body.appendChild(portal);
+    await dragTab("cowriter:conv-A::doc-1");
+    assert.equal(ptrDragStarts.length, 4);
+    assert.equal(ptrDragStarts[3].canLosslessTransfer, false, "unattributed .flowdoc-visual-panel portal must block drag");
+    assert.equal(ptrDragStarts[3].blockedCode, "cowriter_active_modal_blocked");
     portal.remove();
 
     await act(async () => { root.unmount(); });
+
+    // 6. HTML5 drag fallback (no aux.ptrDragStart): verify real pre-blur capture on FlowBase dirty + idle title + unmounted webpage!
+    const html5DragStarts = [];
+    let html5StateCb = null;
+    flowdocHostMode = "flowbase-dirty";
+    win.flopsAuxWindow = {
+      platform: "darwin",
+      getState: async () => ({ ok: false }),
+      ready: async () => ({ ok: true }),
+      onState: (cb) => { html5StateCb = cb; return () => {}; },
+      onThemeChanged: () => () => {},
+      onDragState: () => () => {},
+      onSessionContext: () => () => {},
+      onPreloadKind: () => () => {},
+      onNotify: () => () => {},
+      onBeforeCloseItem: () => () => {},
+      onExportItemHandoff: () => () => {},
+      onHandoffPlay: () => () => {},
+      listBookmarks: async () => ({ bookmarks: [] }),
+      getProxyState: async () => ({ state: { mode: "direct", buttonEnabled: false } }),
+      getZoom: async () => ({ zoom: 1 }),
+      getSessionContext: async () => ({ ok: false }),
+      setViewportBounds: async () => ({ ok: true }),
+      reclaimWindow: async () => ({ ok: true }),
+      selectInnerTab: async () => ({ ok: true }),
+      dragStart: async (payload) => {
+        html5DragStarts.push(payload);
+        return { ok: true, dragSession: { dragId: `h5-${html5DragStarts.length}` } };
+      },
+      dragComplete: async () => ({ ok: true }),
+      dragCancel: async () => ({ ok: true }),
+    };
+
+    const root2 = createRoot(doc.getElementById("root"));
+    const pushHtml5State = async (items, activeItemKey) => {
+      await act(async () => {
+        html5StateCb?.({
+          auxWindowId: "aux-1",
+          activeConversationId: "conv-A",
+          displayedConversationId: "conv-A",
+          displayedConversationTitle: "对话 A",
+          displayMode: "active",
+          showConversationBar: false,
+          conversations: [{ conversationId: "conv-A", title: "对话 A", itemCount: items.length, active: true }],
+          items,
+          allHostedItemKeys: items.map((i) => i.itemKey),
+          activeItemKey,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await act(async () => {
+      root2.render(
+        React.createElement(AuxWorkspaceWindowRoot, {
+          loadMultiKindHosts: async () => ({ AuxFlowDocItemHost: FakeFlowDocHost }),
+        }),
+      );
+    });
+
+    const html5Items = [
+      { itemKey: "cowriter:conv-A::doc-1", kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-A", title: "Base Doc", url: "", meta: { docKind: "flowbase" } },
+      { itemKey: "cowriter:conv-A::doc-web", kind: "cowriter", itemId: "doc-web", ownerConversationId: "conv-A", title: "Web Doc", url: "", meta: { docKind: "webpage" } },
+    ];
+    await pushHtml5State(html5Items, "cowriter:conv-A::doc-1");
+
+    const fireHtml5Drag = async (itemKey, betweenDownAndStart = null) => {
+      const tabEl = doc.querySelector(`[data-item-key="${itemKey}"]`);
+      assert.ok(tabEl);
+      await act(async () => {
+        tabEl.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1 }));
+        if (typeof betweenDownAndStart === "function") betweenDownAndStart();
+        const ev = new win.Event("dragstart", { bubbles: true, cancelable: true });
+        ev.dataTransfer = { setData() {}, effectAllowed: "" };
+        tabEl.dispatchEvent(ev);
+        await Promise.resolve();
+      });
+    };
+
+    // 6a) HTML5 drag fallback captures FlowBase dirty pre-blur BEFORE DOM clears on blur!
+    await fireHtml5Drag("cowriter:conv-A::doc-1", () => {
+      const fb = doc.querySelector(".flowbase-view");
+      if (fb) fb.removeAttribute("data-aux-flowbase-dirty");
+    });
+    assert.equal(html5DragStarts.length, 1);
+    assert.equal(html5DragStarts[0].canLosslessTransfer, false, "HTML5 drag fallback MUST preserve pre-blur FlowBase dirty block");
+    assert.equal(html5DragStarts[0].blockedCode, "cowriter_active_modal_blocked");
+
+    // 6b) HTML5 drag fallback blocks unmounted webpage FlowDoc tab!
+    await fireHtml5Drag("cowriter:conv-A::doc-web");
+    assert.equal(html5DragStarts.length, 2);
+    assert.equal(html5DragStarts[1].canLosslessTransfer, false, "HTML5 drag fallback MUST block unmounted webpage FlowDoc");
+    assert.equal(html5DragStarts[1].blockedCode, "cowriter_webpage_iframe_not_supported");
+
+    // 6c) HTML5 drag fallback does NOT falsely block idle focused EditableTitle!
+    flowdocHostMode = "idle-title";
+    await pushHtml5State(
+      [
+        { itemKey: "cowriter:conv-A::doc-1", kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-A", title: "Spec Doc", url: "", meta: { docKind: "rich" } },
+        html5Items[1],
+      ],
+      "cowriter:conv-A::doc-1",
+    );
+    doc.getElementById("idle-title-input")?.focus();
+    await fireHtml5Drag("cowriter:conv-A::doc-1");
+    assert.equal(html5DragStarts.length, 3);
+    assert.equal(html5DragStarts[2].canLosslessTransfer, true, "HTML5 drag fallback must NOT falsely block idle focused EditableTitle");
+
+    await act(async () => { root2.unmount(); });
   });
 });
 

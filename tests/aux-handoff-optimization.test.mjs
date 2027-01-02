@@ -491,6 +491,7 @@ test("AuxWorkspaceWindowRoot real first-frame gating: standby stays data-free & 
       }
       if (id === "../lib/cobrowserZoom.mjs") return { ZOOM_DEFAULT: 1, nextZoom: () => 1, normalizeZoom: (z) => z || 1 };
       if (id === "../lib/auxIpcError.mjs") return { describeAuxIpcError: () => ({ isOldMain: false, message: "" }), isMissingIpcHandlerError: () => false };
+      if (id === "../lib/auxWorkspaceHandoff.js") return { inspectAuxSlotPreBlurGuard: () => ({ ok: true }) };
       return require(id);
     };
     const fn = new Function("require", "module", "exports", cjsCode);
