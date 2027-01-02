@@ -45,6 +45,8 @@ import {
   consumeDocSessionUndoResetNotice,
   clearAuxTransportPubkeyCache,
   clearCocoderCleanBaselines,
+  clearFlowBaseUnconfirmedFailures,
+  clearFlowtaskUnconfirmedFailures,
   clearMainReclaimHandoffs,
   createAuxKConvWireGetter,
   createCocoderCommitLockController,
@@ -60,10 +62,14 @@ import {
   formatFlowtaskBlockerMessage,
   inspectCowriterBlockingState,
   inspectCocoderDomState,
+  inspectFlowBaseWriteState,
   inspectFlowtaskEditingState,
+  inspectFlowtaskWriteState,
   pickLatestCocoderDeviceStatus,
   recordCocoderCleanBaseline,
   resolveCocoderDeviceOffline,
+  subscribeFlowBaseWriteState,
+  subscribeFlowtaskWriteState,
   __resetFlowBaseWriteCoordinatorForTests,
   __resetFlowtaskWriteCoordinatorForTests,
 } from "../lib/auxWorkspaceHandoff.js";
@@ -757,6 +763,25 @@ export function AuxFlowDocItemHost({
   }, []);
   const docId = String(item?.itemId || "").trim();
   const convId = String(item?.ownerConversationId || "").trim();
+  const [fbRefreshNonce, setFbRefreshNonce] = useState(0);
+  const [fbConfirmDiscardArmed, setFbConfirmDiscardArmed] = useState(false);
+  const [fbFailureInfo, setFbFailureInfo] = useState(() => {
+    const st = inspectFlowBaseWriteState({ docId });
+    return { count: st.unconfirmedFailureCount, error: st.lastFailureMessage };
+  });
+  useEffect(() => {
+    const update = () => {
+      const st = inspectFlowBaseWriteState({ docId });
+      setFbFailureInfo((prev) =>
+        prev.count === st.unconfirmedFailureCount && prev.error === st.lastFailureMessage
+          ? prev
+          : { count: st.unconfirmedFailureCount, error: st.lastFailureMessage },
+      );
+      if (st.unconfirmedFailureCount === 0) setFbConfirmDiscardArmed(false);
+    };
+    update();
+    return subscribeFlowBaseWriteState(update);
+  }, [docId]);
 
   const serverBaseUrl = String(session?.server_base_url || "").trim().replace(/\/$/, "");
   // Crucial: set remote base synchronously + in effect so uploadFileToURL (images/attachments/PDF)
@@ -1100,6 +1125,59 @@ export function AuxFlowDocItemHost({
       data-cowriter-chrome-text-preset={chromeTextPreset}
       style={{ display: active ? "flex" : "none" }}
     >
+      {fbFailureInfo.count > 0 ? (
+        <div className="aux-draft-recovery-banner" role="alert" data-aux-unconfirmed-failure-banner="flowbase">
+          <div className="aux-draft-recovery-banner__msg">
+            <AlertTriangle size={14} strokeWidth={2} aria-hidden />
+            <span>
+              多维表存在未确认保存成功的远端修改{fbFailureInfo.error ? `（${fbFailureInfo.error}）` : ""}，在确认保存、刷新同步或显式放弃前已阻止收回与关闭。
+            </span>
+          </div>
+          <div className="aux-draft-recovery-banner__actions">
+            <button
+              type="button"
+              className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
+              onClick={() => {
+                setFbConfirmDiscardArmed(false);
+                setFbRefreshNonce((n) => n + 1);
+                onNotify?.("正在从服务器刷新多维表数据以核对已落盘状态…");
+              }}
+            >
+              <RefreshCw size={12} aria-hidden /> 刷新以服务端为准
+            </button>
+            {fbConfirmDiscardArmed ? (
+              <>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                  onClick={() => {
+                    clearFlowBaseUnconfirmedFailures({ docId });
+                    setFbConfirmDiscardArmed(false);
+                    onNotify?.("已显式放弃未确认的本地失败记录（未同步到服务器），现在可收回或关闭该标签页。");
+                  }}
+                >
+                  再次点击确认放弃（不会同步到服务器）
+                </button>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn"
+                  onClick={() => setFbConfirmDiscardArmed(false)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                onClick={() => setFbConfirmDiscardArmed(true)}
+              >
+                放弃未确认改动
+              </button>
+            )}
+          </div>
+        </div>
+      ) : null}
       {handoffReady ? (
         <FlowDocItemMetaProvider
           conversationId={convId}
@@ -1107,6 +1185,7 @@ export function AuxFlowDocItemHost({
           peekItemName={peekDocItemName}
         >
           <CowriterDocPane
+            key={fbRefreshNonce}
             openDocIds={[docId]}
             activeDocId={docId}
             conversationId={convId}
@@ -1175,6 +1254,25 @@ export function AuxFlowTaskItemHost({
   const handoffConsumedRef = useRef(false);
   const projectId = String(item?.itemId || "").trim();
   const userId = session?.user_id ? String(session.user_id) : "";
+  const [taskRefreshNonce, setTaskRefreshNonce] = useState(0);
+  const [ftConfirmDiscardArmed, setFtConfirmDiscardArmed] = useState(false);
+  const [ftFailureInfo, setFtFailureInfo] = useState(() => {
+    const st = inspectFlowtaskWriteState(projectId);
+    return { count: st.unconfirmedFailureCount, error: st.lastFailureMessage };
+  });
+  useEffect(() => {
+    const update = () => {
+      const st = inspectFlowtaskWriteState(projectId);
+      setFtFailureInfo((prev) =>
+        prev.count === st.unconfirmedFailureCount && prev.error === st.lastFailureMessage
+          ? prev
+          : { count: st.unconfirmedFailureCount, error: st.lastFailureMessage },
+      );
+      if (st.unconfirmedFailureCount === 0) setFtConfirmDiscardArmed(false);
+    };
+    update();
+    return subscribeFlowtaskWriteState(update);
+  }, [projectId]);
 
   useEffect(() => {
     if (active) {
@@ -1595,9 +1693,63 @@ export function AuxFlowTaskItemHost({
         </div>
       </div>
       <div className="aux-flowtask-body">
+        {ftFailureInfo.count > 0 ? (
+          <div className="aux-draft-recovery-banner" role="alert" data-aux-unconfirmed-failure-banner="coplanner">
+            <div className="aux-draft-recovery-banner__msg">
+              <AlertTriangle size={14} strokeWidth={2} aria-hidden />
+              <span>
+                当前 FlowTask 项目存在未确认保存成功的远端修改{ftFailureInfo.error ? `（${ftFailureInfo.error}）` : ""}，在重试保存、刷新同步或显式放弃前已阻止收回与关闭。
+              </span>
+            </div>
+            <div className="aux-draft-recovery-banner__actions">
+              <button
+                type="button"
+                className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
+                onClick={() => {
+                  setFtConfirmDiscardArmed(false);
+                  setTaskRefreshNonce((n) => n + 1);
+                  onNotify?.("正在从服务器刷新项目任务以核对已落盘状态…");
+                }}
+              >
+                <RefreshCw size={12} aria-hidden /> 刷新以服务端为准
+              </button>
+              {ftConfirmDiscardArmed ? (
+                <>
+                  <button
+                    type="button"
+                    className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                    onClick={() => {
+                      clearFlowtaskUnconfirmedFailures(projectId);
+                      setFtConfirmDiscardArmed(false);
+                      onNotify?.("已显式放弃未确认的本地失败记录（未同步到服务器），现在可收回或关闭该标签页。");
+                    }}
+                  >
+                    再次点击确认放弃（不会同步到服务器）
+                  </button>
+                  <button
+                    type="button"
+                    className="aux-draft-recovery-banner__btn"
+                    onClick={() => setFtConfirmDiscardArmed(false)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                  onClick={() => setFtConfirmDiscardArmed(true)}
+                >
+                  放弃未确认改动
+                </button>
+              )}
+            </div>
+          </div>
+        ) : null}
         {isStandaloneProject ? (
           hasActivatedOnce ? (
             <ProjectWorkspaceBody
+              key={`ft-ws-${projectId}-${taskRefreshNonce}`}
               project={projectMeta || { id: projectId, name: item.title || projectId }}
               projectId={projectId}
               userId={userId}
@@ -1612,7 +1764,7 @@ export function AuxFlowTaskItemHost({
             <div className="coplanner-graph-host aux-flowtask-graph-host">
               {hasActivatedOnce ? (
                 <ProjectGraphPanel
-                  key={projectId}
+                  key={`ft-gp-${projectId}-${taskRefreshNonce}`}
                   projectId={projectId}
                   userId={userId}
                   unorganizedTopOffset={12}

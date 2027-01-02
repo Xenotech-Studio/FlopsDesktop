@@ -29,6 +29,7 @@ import {
     getNewTask,
     getCoreDeps,
     setFlowtaskInteractionActive,
+    runFlowtaskMultiStepTransaction,
 } from '../flowtask-core';
 import {
     taskApi,
@@ -539,20 +540,22 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
      *  （getNewTask 按 type 给默认形态）。负责人使用服务端创建结果。 */
     const handleAddNode = useCallback(
         async (type, flowPosition) => {
-            const x = flowPosition?.x ?? 0;
-            const y = flowPosition?.y ?? 0;
-            const newTaskBody = getNewTask(null, type, projectId, { x, y });
-            if (userId) newTaskBody.creator = userId;
-            const createdFields = createdTaskFields(await taskApi.addTask(newTaskBody));
-            const newTaskId = createdFields?.id;
-            if (!newTaskId) {
-                console.error('[ProjectGraphPanel] handleAddNode: addTask failed');
-                return;
-            }
-            const newTask = { ...getNewTask(newTaskId, type, projectId, { x, y }), ...createdFields };
-            if (userId) newTask.creator = userId;
-            setTasks((prev) => [...prev, newTask]);
-            setSelectedTask(newTask);
+            await runFlowtaskMultiStepTransaction(projectId, 'add_node', async () => {
+                const x = flowPosition?.x ?? 0;
+                const y = flowPosition?.y ?? 0;
+                const newTaskBody = getNewTask(null, type, projectId, { x, y });
+                if (userId) newTaskBody.creator = userId;
+                const createdFields = createdTaskFields(await taskApi.addTask(newTaskBody));
+                const newTaskId = createdFields?.id;
+                if (!newTaskId) {
+                    console.error('[ProjectGraphPanel] handleAddNode: addTask failed');
+                    return;
+                }
+                const newTask = { ...getNewTask(newTaskId, type, projectId, { x, y }), ...createdFields };
+                if (userId) newTask.creator = userId;
+                setTasks((prev) => [...prev, newTask]);
+                setSelectedTask(newTask);
+            });
         },
         [projectId, userId, setTasks, setSelectedTask],
     );

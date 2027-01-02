@@ -15,11 +15,13 @@
  */
 
 import {
+    FLOWTASK_CREATE_PROJECT_BUCKET,
     configureFlowTaskCore,
     getClientInstanceId,
     registerFlowtaskTaskProject,
     registerFlowtaskTasksForProject,
     lookupFlowtaskProjectByTaskId,
+    clearFlowtaskUnconfirmedFailures,
     runFlowtaskGuardedWrite,
 } from './flowtask-core';
 import { lsGet, lsSet, lsRemove } from './lib/localSettings.js';
@@ -92,6 +94,7 @@ const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) =
     // Desktop 网关仅支持按 project_id 拉取；onlyMine 视图未启用
     const query = {};
     if (projectId) query.project_id = projectId;
+    const fetchStartTs = Date.now();
 
     fetch(url('/tasks') + buildQuery(query), { headers: buildAuthHeaders() })
         .then((r) => {
@@ -103,6 +106,11 @@ const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) =
             const list = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
             registerFlowtaskTasksForProject(list, projectId);
             onResult(list);
+            // K2c: Authoritative server snapshot loaded cleanly -> reconcile failures recorded before fetchStartTs
+            // (never clears in-flight writes or failures that occurred after fetchStartTs!).
+            if (projectId) {
+                clearFlowtaskUnconfirmedFailures(projectId, { beforeTs: fetchStartTs });
+            }
         })
         .catch((err) => {
             console.error('[flowtaskCoreInit] fetchTasks failed:', err);
@@ -138,7 +146,8 @@ const addTask = async (taskBody) => {
         pid,
         {
             op: 'add_task',
-            targetKey: `add_task:${pid || 'global'}:${taskBody?.id || Date.now()}`,
+            // K2a: Use stable per-project key (NEVER Date.now()) so retry success clears prior failure!
+            targetKey: `add_task:${pid || 'global'}`,
             isSuccess: () => ({ ok: writeOk, error: writeErr }),
             onTerminalLocked: () => false,
         },
@@ -399,7 +408,9 @@ const createProject = async (projectData) => {
     let writeOk = false;
     let writeErr = '';
     return runFlowtaskGuardedWrite(
-        '',
+        // K2b: Isolate new-project creation in its own bucket so a failed createProject
+        // NEVER contaminates GLOBAL_BUCKET or locks unrelated open projects!
+        FLOWTASK_CREATE_PROJECT_BUCKET,
         {
             op: 'create_project',
             targetKey: 'create_project',

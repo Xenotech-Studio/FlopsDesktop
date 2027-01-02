@@ -1722,9 +1722,11 @@ async function run() {
   }, 6000);
   assert.equal(auxBw.isDestroyed(), false, "Option A: in-flight FlowTask update_tasks MUST block bw.close()");
 
-  // 3f-2: Release server with HTTP 500 -> even after in-flight drops to 0, unconfirmed failure MUST STILL block!
+  // 3f-2: Release server with HTTP 500 -> even after in-flight drops to 0, unconfirmed failure MUST STILL block
+  // AND the inline recovery banner must appear cleanly!
   releaseFtUpdate();
   await sleep(250);
+  await waitUntil(async () => auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-unconfirmed-failure-banner="coplanner"]'))`), 5000);
   auxBw.close();
   await waitUntil(async () => {
     const msg = await auxBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
@@ -2232,15 +2234,23 @@ async function run() {
   }, 6000);
   assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: in-flight PATCH MUST block reclaim");
 
-  // 6d-2: Server returns HTTP 500 -> even after in-flight drops to 0, reclaim MUST STILL block!
+  // 6d-2: Server returns HTTP 500 -> even after in-flight drops to 0, reclaim MUST STILL block
+  // AND the inline FlowBase recovery banner must appear (and first discard click must only arm confirmation, never clear)!
   releaseFbPatch();
   await sleep(250);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-unconfirmed-failure-banner="flowbase"]'))`), 5000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const btn = Array.from(document.querySelectorAll('[data-aux-unconfirmed-failure-banner="flowbase"] button')).find((b) => b.textContent.includes('放弃未确认改动'));
+    btn?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.querySelector('[data-aux-unconfirmed-failure-banner="flowbase"]')?.textContent?.includes('再次点击确认放弃') || false`), 4000);
+  // Still blocked until user confirms second click or refreshes/retries!
   await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
   await waitUntil(async () => {
     const msg = await aux6dBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
     return msg.includes("未确认保存成功");
   }, 6000);
-  assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: unconfirmed HTTP 500 PATCH MUST block reclaim");
+  assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: unconfirmed HTTP 500 PATCH MUST stay blocked until confirmed or retried");
 
   // 6d-3: Retry edit with HTTP 200 -> clears failure!
   state.flowbasePatchFail500 = false;

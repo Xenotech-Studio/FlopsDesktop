@@ -87,7 +87,7 @@ export default function ProjectFolderModal({
                 projectId,
                 {
                     op: 'create_folder',
-                    targetKey: `folder:${projectId}:${trimmed}`,
+                    targetKey: `create_folder:${projectId}`,
                     isSuccess: () => ({ ok: writeOk, error: writeErr }),
                 },
                 async () => {

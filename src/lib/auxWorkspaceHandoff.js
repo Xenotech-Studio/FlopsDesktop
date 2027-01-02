@@ -24,13 +24,17 @@ import {
   setDocSessionReclaimFreeze,
 } from "../flowdoc/cowriterDocSession.js";
 import {
+  clearFlowBaseUnconfirmedFailures,
   createFlowBaseCommitLockController,
   inspectFlowBaseWriteState,
+  subscribeFlowBaseWriteState,
   __resetFlowBaseWriteCoordinatorForTests,
 } from "../flowdoc-editor-core/flowbase/flowBaseWriteCoordinator.js";
 import {
+  clearFlowtaskUnconfirmedFailures,
   createFlowtaskCommitLockController,
   inspectFlowtaskWriteState,
+  subscribeFlowtaskWriteState,
   __resetFlowtaskWriteCoordinatorForTests,
 } from "../flowtask-core/core/writeCoordinator.js";
 
@@ -54,8 +58,12 @@ export {
   markDocSessionCommitLockTerminal as markCowriterDocCommitLockTerminal,
   createFlowBaseCommitLockController,
   inspectFlowBaseWriteState,
+  clearFlowBaseUnconfirmedFailures,
+  subscribeFlowBaseWriteState,
   createFlowtaskCommitLockController,
   inspectFlowtaskWriteState,
+  clearFlowtaskUnconfirmedFailures,
+  subscribeFlowtaskWriteState,
   __resetFlowBaseWriteCoordinatorForTests,
   __resetFlowtaskWriteCoordinatorForTests,
 };
@@ -2043,6 +2051,14 @@ export function evaluateFlowBaseWriteBlocker(
       userMessage: `多维表当前正处于自定义应用页面（内含应用内部运行态），为防丢失页面状态已安全保留在当前窗口，请先切回数据表或仪表盘后再${verb}。`,
     };
   }
+  if (ws.mutatedWhileLocked) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "stale_during_reclaim",
+      userMessage: "收回锁定期间多维表收到异步写入或编辑，已安全保留当前窗口以防丢失改动。",
+    };
+  }
   if (ws.inFlightCount > 0) {
     return {
       ok: false,
@@ -2070,14 +2086,6 @@ export function evaluateFlowBaseWriteBlocker(
       userMessage: `多维表${label}存在未保存的编辑或正在进行的操作，请先保存或完成后再${verb}。`,
     };
   }
-  if (ws.mutatedWhileLocked) {
-    return {
-      ok: false,
-      blocked: true,
-      reason: "stale_during_reclaim",
-      userMessage: "收回锁定期间多维表收到异步写入或编辑，已安全保留当前窗口以防丢失改动。",
-    };
-  }
   if (requireRegisteredHost && !ws.hasRegisteredHost) {
     return {
       ok: false,
@@ -2097,6 +2105,14 @@ export function evaluateFlowtaskWriteBlocker(
   const cleanAction = action === "reclaim" || action === "transfer" || action === "close" ? action : "move";
   const verb = actionVerbFor(cleanAction);
   const ws = inspectFlowtaskWriteState(projectId);
+  if (ws.mutatedWhileLocked) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "stale_during_reclaim",
+      userMessage: "收回锁定期间 FlowTask 项目收到异步写入或编辑，已安全保留当前窗口以防丢失改动。",
+    };
+  }
   if (ws.inFlightCount > 0 || ws.pendingGraphCommitCount > 0) {
     return {
       ok: false,
@@ -2131,14 +2147,6 @@ export function evaluateFlowtaskWriteBlocker(
       blockerKind: "active_interaction",
       blockerLabel: "交互编辑",
       userMessage: `当前 FlowTask 项目有正在进行的编辑或交互操作，请先完成后再${verb}。`,
-    };
-  }
-  if (ws.mutatedWhileLocked) {
-    return {
-      ok: false,
-      blocked: true,
-      reason: "stale_during_reclaim",
-      userMessage: "收回锁定期间 FlowTask 项目收到异步写入或编辑，已安全保留当前窗口以防丢失改动。",
     };
   }
   if (requireRegisteredHost && !ws.hasRegisteredHost) {
