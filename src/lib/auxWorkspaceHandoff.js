@@ -19,12 +19,15 @@ import {
 } from "../flowdoc/cowriterDocSession.js";
 
 /**
- * Explicit cross-window boundary notice for FlowDoc Yjs CRDT documents:
+ * Explicit cross-window boundary notices for FlowDoc Yjs CRDT documents:
  * CRDT document state & unsynced offline queues transfer losslessly, while each
  * window's local Y.UndoManager undo/redo stack restarts from the handed-off snapshot.
+ * Shown ONLY for non-read-only documents that actually have local edits / undo history.
  */
 export const FLOWDOC_CROSS_WINDOW_UNDO_NOTICE =
-  "文档已迁入当前窗口：正文与未同步改动已保留，但跨窗口后本窗口撤销历史（Ctrl/Cmd+Z）将从当前状态重新累计。";
+  "文档已迁入当前窗口：正文内容已保留，跨窗口后本地撤销历史（Ctrl/Cmd+Z）将从当前状态重新累计。";
+export const FLOWDOC_CROSS_WINDOW_UNDO_UNSYNCED_NOTICE =
+  "文档已迁入当前窗口：正文与未同步改动已保留，跨窗口后本地撤销历史（Ctrl/Cmd+Z）将从当前状态重新累计。";
 
 export { consumeDocSessionUndoResetNotice };
 
@@ -1548,6 +1551,13 @@ export function extractCowriterDocHandoff(
   const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-view, .flowbase-scroll");
   const scrollTop = scroller ? Math.round(scroller.scrollTop || 0) : 0;
   const hasYjsSession = Boolean(yjsExport);
+  const pendingQueueCount = Number(yjsExport?.pendingQueueCount || 0);
+  const hasLocalUndoHistory = Boolean(yjsExport && !yjsExport.readOnly && yjsExport.hasLocalUndoHistory);
+  const undoResetNotice = hasLocalUndoHistory
+    ? pendingQueueCount > 0
+      ? FLOWDOC_CROSS_WINDOW_UNDO_UNSYNCED_NOTICE
+      : FLOWDOC_CROSS_WINDOW_UNDO_NOTICE
+    : "";
   return {
     ok: true,
     handoff: {
@@ -1557,13 +1567,14 @@ export function extractCowriterDocHandoff(
       title: String(title || ""),
       scrollTop,
       hasYjsSession,
+      hasLocalUndoHistory,
       // Honest cross-window contract: Yjs CRDT content + offline queue transfer losslessly,
       // while local Y.UndoManager undo/redo history does NOT transfer across BrowserWindow instances.
       undoHistoryPreserved: false,
-      ...(hasYjsSession ? { undoResetNotice: FLOWDOC_CROSS_WINDOW_UNDO_NOTICE } : {}),
+      ...(undoResetNotice ? { undoResetNotice } : {}),
       ...(yjsExport?.updateBase64 ? { yjsUpdateBase64: yjsExport.updateBase64 } : {}),
       pendingQueueBase64: Array.isArray(yjsExport?.pendingQueueBase64) ? yjsExport.pendingQueueBase64 : [],
-      pendingQueueCount: Number(yjsExport?.pendingQueueCount || 0),
+      pendingQueueCount,
       updateCount: Number(yjsExport?.updateCount || 0),
       wsOpen: Boolean(yjsExport?.wsOpen),
     },
@@ -1578,9 +1589,7 @@ export function applyCowriterDocHandoffBeforeMount(docId, conversationId, handof
   const undoResetNotice =
     typeof handoff.undoResetNotice === "string" && handoff.undoResetNotice.trim()
       ? handoff.undoResetNotice.trim()
-      : handoff.hasYjsSession || hasUpdate
-        ? FLOWDOC_CROSS_WINDOW_UNDO_NOTICE
-        : "";
+      : "";
   return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64 || "", handoff.pendingQueueBase64 || [], {
     undoResetNotice,
   });

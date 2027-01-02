@@ -499,6 +499,31 @@ export function AuxCocoderItemHost({
   // Register real-time beforeClose and exportHandoff handlers for this itemKey.
   useEffect(() => {
     if (!registerHandlers || !item?.itemKey) return undefined;
+    const runExportSync = () => {
+      if (draftRecoveryRef.current) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "unapplied_draft_conflict",
+          userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理后再迁移或关闭窗口。",
+        };
+      }
+      if (pendingConsumeDirtyRef.current || Boolean(handoffStateRef.current?.dirty)) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "pending_dirty_handoff",
+          userMessage: "该文件仍在加载跨窗未保存草稿，请等待加载完成或处理异常后再迁移/关闭窗口。",
+        };
+      }
+      if (!containerRef.current) return { ok: true, handoff: null };
+      return extractCocoderDomHandoff(containerRef.current, {
+        safeMode: safeModeRef.current,
+        offline: isOfflineRef.current,
+        file,
+        deviceName,
+      });
+    };
     return registerHandlers(item.itemKey, {
       beforeClose: async () => {
         if (draftRecoveryRef.current) {
@@ -527,51 +552,8 @@ export function AuxCocoderItemHost({
           hasPendingDirtyHandoff: Boolean(pendingConsumeDirtyRef.current || handoffStateRef.current?.dirty),
         });
       },
-      exportHandoffSync: () => {
-        if (deletedProjectRef.current) {
-          return { ok: true, handoff: { kind: "coplanner", projectId, deleted: true } };
-        }
-        if (editingProject) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "coplanner_editing_in_progress",
-            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
-          };
-        }
-        return extractFlowtaskHandoff(containerRef.current, {
-          conversationId: ownerConvId,
-          projectId,
-          title: projectMeta?.name || item.title || projectId,
-          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
-          isActiveProject: active,
-        });
-      },
-      exportHandoff: async () => {
-        if (draftRecoveryRef.current) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "unapplied_draft_conflict",
-            userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理后再迁移或关闭窗口。",
-          };
-        }
-        if (pendingConsumeDirtyRef.current || Boolean(handoffStateRef.current?.dirty)) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "pending_dirty_handoff",
-            userMessage: "该文件仍在加载跨窗未保存草稿，请等待加载完成或处理异常后再迁移/关闭窗口。",
-          };
-        }
-        if (!containerRef.current) return { ok: true, handoff: null };
-        return extractCocoderDomHandoff(containerRef.current, {
-          safeMode: safeModeRef.current,
-          offline: isOfflineRef.current,
-          file,
-          deviceName,
-        });
-      },
+      exportHandoffSync: runExportSync,
+      exportHandoff: async () => runExportSync(),
     });
   }, [registerHandlers, item?.itemKey, file, deviceName]);
 
@@ -988,20 +970,22 @@ export function AuxFlowDocItemHost({
 
   useEffect(() => {
     if (!registerHandlers || !item?.itemKey) return undefined;
-    const runExportSync = () =>
-      extractCowriterDocHandoff(docId, convId, containerRef.current, {
-        docKind: item.meta?.docKind || "",
-        title: item.title || "",
-        isActiveDoc: active,
-      });
+    // Do NOT register exportHandoffSync on AuxFlowDocItemHost: AuxWorkspaceWindowRoot's
+    // `capturePreBlurAuxNonBrowserGuard` already runs lightweight synchronous pre-blur checks
+    // via `inspectAuxSlotPreBlurGuard` (and skips heavy Yjs full-state encoding on plain tab clicks),
+    // while `exportHandoff` exports full Yjs state on actual drop / reclaim / close.
     return registerHandlers(item.itemKey, {
       beforeClose: async () =>
         checkCowriterCloseSafety(docId, convId, containerRef.current, {
           docKind: item.meta?.docKind || "",
           isActiveDoc: active,
         }),
-      exportHandoffSync: runExportSync,
-      exportHandoff: async () => runExportSync(),
+      exportHandoff: async () =>
+        extractCowriterDocHandoff(docId, convId, containerRef.current, {
+          docKind: item.meta?.docKind || "",
+          title: item.title || "",
+          isActiveDoc: active,
+        }),
     });
   }, [registerHandlers, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId, active]);
 

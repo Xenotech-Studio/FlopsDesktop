@@ -45,6 +45,7 @@ app.setPath("userData", userDataDir);
 const buildMode = process.argv.includes("--mode=production") ? "production" : "development";
 
 function buildHarnessBundle(outDir, mode = buildMode) {
+  const paperPdfViewerLibWebpack = path.join(ROOT, "src/flowdoc-editor-core/paperPdfViewerLib.webpack.js");
   return new Promise((resolve, reject) => {
     const compiler = webpack({
       mode,
@@ -54,6 +55,7 @@ function buildHarnessBundle(outDir, mode = buildMode) {
       output: {
         path: outDir,
         filename: "harness.js",
+        publicPath: "/",
       },
       resolve: {
         modules: [path.join(ROOT, "node_modules"), "node_modules"],
@@ -65,6 +67,7 @@ function buildHarnessBundle(outDir, mode = buildMode) {
       },
       module: {
         rules: [
+          { test: /pdf\.worker\.min\.mjs$/, type: "asset/resource" },
           {
             test: /\.(js|jsx)$/,
             exclude: /node_modules/,
@@ -80,7 +83,10 @@ function buildHarnessBundle(outDir, mode = buildMode) {
           },
           {
             test: /\.css$/,
-            use: ["style-loader", "css-loader"],
+            oneOf: [
+              { resourceQuery: /raw/, type: "asset/source" },
+              { use: ["style-loader", "css-loader"] },
+            ],
           },
           {
             test: /\.(png|jpe?g|gif|webp|svg|woff2?|ttf|eot)$/i,
@@ -88,6 +94,13 @@ function buildHarnessBundle(outDir, mode = buildMode) {
           },
         ],
       },
+      plugins: [
+        new webpack.NormalModuleReplacementPlugin(/^\.\/paperPdfViewerLib\.js$/, (resolveData) => {
+          const ctx = String(resolveData.context || "").replace(/\\/g, "/");
+          if (!ctx.includes("flowdoc-editor-core")) return;
+          resolveData.request = paperPdfViewerLibWebpack;
+        }),
+      ],
     });
     compiler.run((err, stats) => {
       compiler.close(() => {});
@@ -721,6 +734,60 @@ async function run() {
     const docAfterToast = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { isActiveDoc: true })`);
     assert.equal(docAfterToast.ok, true, "non-blocking Yjs undo notice toast must NOT trigger modal blocker");
     console.log(`[E2E:${buildMode}] 5. REAL DashboardView + AppInfoPanel dirty + Standalone FlowTask + AddProjectMemberModal + Yjs undo boundary UI toast PASSED.`);
+
+    // -------------------------------------------------------------------------
+    // 6. Audit f93e55ae Closure:
+    //    6a. REAL AuxCocoderItemHost.exportHandoffSync MUST NOT throw ReferenceError!
+    //    6b. REAL AuxFlowDocItemHost MUST NOT register exportHandoffSync (honors skipHeavyClickExport)!
+    //    6c. Untouched static / read-only Yjs doc MUST NOT emit false undoResetNotice!
+    //    6d. Freshly-mounted REAL CowriterDocPane reclaim MUST render FlowDocToast in DOM (zero child-before-parent effect race)!
+    // -------------------------------------------------------------------------
+    await mainWin.webContents.executeJavaScript(`(() => {
+      window.__E2E_HARNESS__.setAuxCocoderHostOpen(true);
+      window.__E2E_HARNESS__.setAuxFlowdocHostOpen(true);
+    })()`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`
+      window.__E2E_HARNESS__.invokeRealCocoderExportSync().registered &&
+      window.__E2E_HARNESS__.inspectRealAuxFlowdocHandlers().registered
+    `));
+    const cocoderSyncRes = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.invokeRealCocoderExportSync()`);
+    assert.equal(cocoderSyncRes.registered, true);
+    assert.equal(cocoderSyncRes.hasSync, true);
+    assert.equal(cocoderSyncRes.threw, false, `AuxCocoderItemHost.exportHandoffSync must NOT throw: ${JSON.stringify(cocoderSyncRes)}`);
+    assert.equal(cocoderSyncRes.res?.ok, true, "AuxCocoderItemHost.exportHandoffSync must return ok:true for clean file");
+
+    const auxFlowdocHandlers = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectRealAuxFlowdocHandlers()`);
+    assert.equal(auxFlowdocHandlers.registered, true);
+    assert.equal(auxFlowdocHandlers.hasSync, false, "AuxFlowDocItemHost must NOT register exportHandoffSync (skipHeavyClickExport)");
+    assert.equal(auxFlowdocHandlers.hasAsync, true);
+
+    await mainWin.webContents.executeJavaScript(`(() => {
+      window.__E2E_HARNESS__.setAuxCocoderHostOpen(false);
+      window.__E2E_HARNESS__.setAuxFlowdocHostOpen(false);
+    })()`);
+
+    const roStaticCheck = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.checkReadonlyAndStaticYjsNotice()`);
+    assert.equal(roStaticCheck.roHasUndo, false, "read-only doc must NOT report local undo history");
+    assert.equal(roStaticCheck.roNotice, "", "read-only doc must NOT emit undoResetNotice");
+    assert.equal(roStaticCheck.staticHasUndo, false, "untouched static doc must NOT report local undo history");
+    assert.equal(roStaticCheck.staticNotice, "", "untouched static doc must NOT emit undoResetNotice");
+
+    // Clear any previous toast from 5e, then mount a FRESH real CowriterDocPane with seeded edited doc!
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`!document.body.querySelector('.flowdoc-toast-host[role="status"]')`), 6500);
+    const seededFresh = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.seedEditedDocForFreshPaneReclaim()`);
+    assert.equal(seededFresh.seeded, true);
+    assert.match(seededFresh.peekBefore, /撤销历史/);
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setReclaimPaneMode("fresh_doc")`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.body.querySelector('.flowdoc-toast-host[role="status"]'))`));
+    const freshToast = await mainWin.webContents.executeJavaScript(`({
+      text: document.body.querySelector('.flowdoc-toast-host[role="status"]')?.textContent || '',
+      peekAfter: window.__E2E_HARNESS__.peekUndoNotice('doc-reclaim-e2e', 'conv-R'),
+    })`);
+    assert.match(freshToast.text, /撤销历史/, "fresh-mounted real CowriterDocPane MUST render FlowDocToast in DOM!");
+    assert.doesNotMatch(freshToast.text, /未同步改动/, "synced edited doc must NOT falsely claim unsynced edits");
+    assert.equal(freshToast.peekAfter, "", "notice must be consumed once on mount");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setReclaimPaneMode("unmounted")`);
+    console.log(`[E2E:${buildMode}] 6. REAL AuxCocoderItemHost exportHandoffSync + AuxFlowDocItemHost no-heavy-sync + readOnly/static zero-toast + fresh-mount CowriterDocPane FlowDocToast PASSED.`);
 
     console.log(`PASS [${buildMode}]: REAL Electron 45 + React + createPortal + Chromium input E2E verified all FlowDoc/FlowTask modal guards!`);
   } finally {

@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createCobrowserPointerTabDragController } from "../src/lib/cobrowserPointerTabDrag.mjs";
 import {
   FLOWDOC_CROSS_WINDOW_UNDO_NOTICE,
+  FLOWDOC_CROSS_WINDOW_UNDO_UNSYNCED_NOTICE,
   applyCowriterDocHandoffBeforeMount,
   checkCowriterCloseSafety,
   consumeDocSessionUndoResetNotice,
@@ -25,6 +26,8 @@ import {
   __resetDocSessionPool,
   acquireDocSession,
   makeDocSessionKey,
+  peekDocSessionUndoResetNotice,
+  recordDocSessionUndoState,
 } from "../src/flowdoc/cowriterDocSession.js";
 
 const require = createRequire(import.meta.url);
@@ -1119,9 +1122,10 @@ test("Audit 21685e64 regressions: FlowBase Dashboard/AppInfo dirty, standalone F
     crop.remove();
   }
 
-  // 5) Yjs cross-window undo boundary: explicit undoHistoryPreserved=false + one-shot UI notice
+  // 5) Yjs cross-window undo boundary: truthful notice gating (edited vs unsynced vs untouched vs read-only)
   {
     __resetDocSessionPool();
+    // 5a) Edited synced doc -> truthful notice (does NOT falsely claim "未同步改动")
     const srcKey = makeDocSessionKey("doc-undo", "conv-1");
     const session = acquireDocSession(srcKey, "", () => null);
     session.ydoc.getText("content").insert(0, "CRDT text preserved");
@@ -1129,8 +1133,10 @@ test("Audit 21685e64 regressions: FlowBase Dashboard/AppInfo dirty, standalone F
     const exported = extractCowriterDocHandoff("doc-undo", "conv-1", null, { docKind: "rich", title: "Undo Test" });
     assert.equal(exported.ok, true);
     assert.equal(exported.handoff.hasYjsSession, true);
+    assert.equal(exported.handoff.hasLocalUndoHistory, true);
     assert.equal(exported.handoff.undoHistoryPreserved, false, "must explicitly declare undoHistoryPreserved: false");
     assert.equal(exported.handoff.undoResetNotice, FLOWDOC_CROSS_WINDOW_UNDO_NOTICE);
+    assert.doesNotMatch(exported.handoff.undoResetNotice, /未同步改动/);
 
     // Target window starts with fresh pool, seeds from handoff, and consumes one-shot UI notice
     __resetDocSessionPool();
@@ -1140,6 +1146,50 @@ test("Audit 21685e64 regressions: FlowBase Dashboard/AppInfo dirty, standalone F
     assert.equal(dstSession.ydoc.getText("content").toString(), "CRDT text preserved");
     assert.equal(consumeDocSessionUndoResetNotice("doc-undo", "conv-1"), FLOWDOC_CROSS_WINDOW_UNDO_NOTICE);
     assert.equal(consumeDocSessionUndoResetNotice("doc-undo", "conv-1"), "", "notice must be consumed once");
+
+    // 5b) Re-exporting from target window with ZERO new edits must NOT re-emit undoResetNotice!
+    const reExported = extractCowriterDocHandoff("doc-undo", "conv-1", null, { docKind: "rich", title: "Undo Test" });
+    assert.equal(reExported.ok, true);
+    assert.equal(reExported.handoff.hasLocalUndoHistory, false);
+    assert.equal(reExported.handoff.undoResetNotice || "", "");
+
+    // 5c) Untouched static doc & read-only doc MUST NOT emit undoResetNotice!
+    const roKey = makeDocSessionKey("doc-ro", "conv-1");
+    acquireDocSession(roKey, "ro-prov", () => ({
+      _readOnly: true,
+      _queue: [],
+      _updateCount: 0,
+      synced: true,
+      ws: { readyState: 1, bufferedAmount: 0 },
+      destroy() {},
+    }));
+    const roExport = extractCowriterDocHandoff("doc-ro", "conv-1", null, { docKind: "rich" });
+    assert.equal(roExport.ok, true);
+    assert.equal(roExport.handoff.hasLocalUndoHistory, false);
+    assert.equal(roExport.handoff.undoResetNotice || "", "");
+    __resetDocSessionPool();
+    applyCowriterDocHandoffBeforeMount("doc-ro", "conv-1", roExport.handoff);
+    assert.equal(peekDocSessionUndoResetNotice("doc-ro", "conv-1"), "");
+
+    // 5d) Offline unsynced doc (pendingQueueCount > 0) uses UNSYNCED notice accurately
+    const offKey = makeDocSessionKey("doc-offline", "conv-1");
+    const offSess = acquireDocSession(offKey, "off-prov", () => ({
+      _readOnly: false,
+      _queue: [new Uint8Array([1, 2, 3]).buffer],
+      _updateCount: 1,
+      synced: false,
+      ws: { readyState: 3, bufferedAmount: 0 },
+      destroy() {},
+    }));
+    offSess.ydoc.getText("content").insert(0, "offline edit");
+    const offExport = extractCowriterDocHandoff("doc-offline", "conv-1", null, { docKind: "rich" });
+    assert.equal(offExport.handoff.undoResetNotice, FLOWDOC_CROSS_WINDOW_UNDO_UNSYNCED_NOTICE);
+
+    // 5e) Explicit Editor undoManager.clear() (canUndo=false, canRedo=false) suppresses stale notice
+    recordDocSessionUndoState("doc-offline", "conv-1", { canUndo: false, canRedo: false });
+    const clearedExport = extractCowriterDocHandoff("doc-offline", "conv-1", null, { docKind: "rich" });
+    assert.equal(clearedExport.handoff.hasLocalUndoHistory, false);
+    assert.equal(clearedExport.handoff.undoResetNotice || "", "");
     __resetDocSessionPool();
   }
 });

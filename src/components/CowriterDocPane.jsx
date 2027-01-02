@@ -56,6 +56,7 @@ import {
   acquireDocSession,
   consumeDocSessionUndoResetNotice,
   makeDocSessionKey,
+  recordDocSessionUndoState,
   retainDocSession,
 } from '../flowdoc/cowriterDocSession.js';
 import {
@@ -424,6 +425,8 @@ function CowriterConnectedDocSession({
   onPickSelectionAsChatRef = null,
   /** Paper 双语阅读模式切换时上抛（用于宿主放宽文档区宽度）；签名 (wide: boolean) => void */
   onDocWideChange = null,
+  /** 跨窗口迁入后的非阻塞提示回调（由父级 CowriterDocPane 直连 FlowDocToast，避免子→父 useEffect 竞态） */
+  onUndoResetNotice = null,
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
@@ -904,16 +907,37 @@ function CowriterConnectedDocSession({
   /** 引用计数：挂载期间保住会话，卸载后延迟销毁（见池里的 DISPOSE_DELAY_MS） */
   useEffect(() => retainDocSession(docSessionKey), [docSessionKey]);
 
-  /** 跨窗口迁入后给出非阻塞提示：CRDT 正文无损，但 Y.UndoManager 本地撤销历史将从当前状态重新累计 */
+  /** 追踪真实 Editor 派发的 Y.UndoManager 历史态，供跨窗导出精准判断是否确有本地撤销栈 */
+  useEffect(() => {
+    if (!id || NON_YJS_DOC_KINDS.includes(docKind) || typeof window === 'undefined') return undefined;
+    const onHistoryState = (ev) => {
+      const detail = ev?.detail;
+      if (!detail || String(detail.docId || '') !== id) return;
+      recordDocSessionUndoState(id, conversationId, {
+        canUndo: Boolean(detail.canUndo),
+        canRedo: Boolean(detail.canRedo),
+      });
+    };
+    window.addEventListener('editorHistoryStateChanged', onHistoryState);
+    return () => window.removeEventListener('editorHistoryStateChanged', onHistoryState);
+  }, [id, conversationId, docKind]);
+
+  /** 跨窗口迁入后给出非阻塞提示：直调父级回调（避免首次挂载时子 effect 早于父 effect 注册监听导致丢 Toast） */
+  const onUndoResetNoticeRef = useRef(onUndoResetNotice);
+  onUndoResetNoticeRef.current = onUndoResetNotice;
   useEffect(() => {
     if (!id || NON_YJS_DOC_KINDS.includes(docKind)) return;
     const undoNotice = consumeDocSessionUndoResetNotice(id, conversationId);
-    if (!undoNotice || typeof window === 'undefined') return;
-    window.dispatchEvent(
-      new CustomEvent('flowdoc-toast', {
-        detail: { message: undoNotice, type: 'info', duration: 4500 },
-      }),
-    );
+    if (!undoNotice) return;
+    if (typeof onUndoResetNoticeRef.current === 'function') {
+      onUndoResetNoticeRef.current(undoNotice);
+    } else if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('flowdoc-toast', {
+          detail: { message: undoNotice, type: 'info', duration: 4500 },
+        }),
+      );
+    }
   }, [id, conversationId, docKind]);
 
   useEffect(() => {
@@ -2214,7 +2238,7 @@ export default function CowriterDocPane({
     };
   }, [tabCtxMenu]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handleFlowdocToast = (event) => {
       const detail = event?.detail || {};
       const message = typeof detail.message === 'string' ? detail.message : '';
@@ -2225,6 +2249,11 @@ export default function CowriterDocPane({
     };
     window.addEventListener('flowdoc-toast', handleFlowdocToast);
     return () => window.removeEventListener('flowdoc-toast', handleFlowdocToast);
+  }, []);
+
+  const handleUndoResetNotice = useCallback((message) => {
+    if (!message) return;
+    setFlowdocToast({ isOpen: true, message: String(message), type: 'info', duration: 4500 });
   }, []);
 
   const dismissFlowdocToast = useCallback(() => {
@@ -3004,6 +3033,7 @@ export default function CowriterDocPane({
             coreApi={coreApi}
             onPickSelectionAsChatRef={onPickSelectionAsChatRef}
             onDocWideChange={handleDocWide}
+            onUndoResetNotice={handleUndoResetNotice}
           />
           );
         })}

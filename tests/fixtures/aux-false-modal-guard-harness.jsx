@@ -8,6 +8,8 @@ import { withYjs, withYHistory, YjsEditor } from "@slate-yjs/core";
 
 import CowriterFlowDocTreeSidebar from "../../src/components/CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "../../src/components/CoplannerProjectTreeSidebar.jsx";
+import CowriterDocPane from "../../src/components/CowriterDocPane.jsx";
+import { AuxCocoderItemHost, AuxFlowDocItemHost } from "../../src/components/AuxMultiKindHosts.jsx";
 import EditableTitle from "../../src/components/EditableTitle.jsx";
 import FeishuSyncModal from "../../src/components/FeishuSyncModal.jsx";
 import FlowDocToast from "../../src/components/FlowDocToast.jsx";
@@ -28,6 +30,7 @@ import {
   __resetDocSessionPool,
   acquireDocSession,
   makeDocSessionKey,
+  peekDocSessionUndoResetNotice,
 } from "../../src/flowdoc/cowriterDocSession.js";
 import {
   applyCowriterDocHandoffBeforeMount,
@@ -96,6 +99,29 @@ function HarnessApp() {
   const [auxTaskHidden, setAuxTaskHidden] = useState(false);
   const [standaloneFtOpen, setStandaloneFtOpen] = useState(false);
   const [standaloneCalOpen, setStandaloneCalOpen] = useState(false);
+  const [auxCocoderHostOpen, setAuxCocoderHostOpen] = useState(false);
+  const [auxFlowdocHostOpen, setAuxFlowdocHostOpen] = useState(false);
+  const [reclaimPaneMode, setReclaimPaneMode] = useState("unmounted"); // "unmounted" | "fresh_doc"
+  const auxCocoderHandlersRef = useRef(null);
+  const auxFlowdocHandlersRef = useRef(null);
+  const registerCocoderHandlers = useMemo(
+    () => (_key, h) => {
+      auxCocoderHandlersRef.current = h;
+      return () => {
+        if (auxCocoderHandlersRef.current === h) auxCocoderHandlersRef.current = null;
+      };
+    },
+    [],
+  );
+  const registerFlowdocHandlers = useMemo(
+    () => (_key, h) => {
+      auxFlowdocHandlersRef.current = h;
+      return () => {
+        if (auxFlowdocHandlersRef.current === h) auxFlowdocHandlersRef.current = null;
+      };
+    },
+    [],
+  );
   const [convBTask, setConvBTask] = useState({
     id: "task-1",
     title: "现有任务标题",
@@ -297,6 +323,68 @@ function HarnessApp() {
       setAuxTaskHidden,
       setStandaloneFtOpen,
       setStandaloneCalOpen,
+      setAuxCocoderHostOpen,
+      setAuxFlowdocHostOpen,
+      setReclaimPaneMode,
+      invokeRealCocoderExportSync: () => {
+        const h = auxCocoderHandlersRef.current;
+        if (!h) return { registered: false };
+        if (typeof h.exportHandoffSync !== "function") return { registered: true, hasSync: false };
+        try {
+          const res = h.exportHandoffSync();
+          return { registered: true, hasSync: true, threw: false, res };
+        } catch (err) {
+          return { registered: true, hasSync: true, threw: true, errorName: err?.name || "", errorMessage: err?.message || String(err) };
+        }
+      },
+      inspectRealAuxFlowdocHandlers: () => {
+        const h = auxFlowdocHandlersRef.current;
+        if (!h) return { registered: false };
+        return {
+          registered: true,
+          hasSync: typeof h.exportHandoffSync === "function",
+          hasAsync: typeof h.exportHandoff === "function",
+        };
+      },
+      checkReadonlyAndStaticYjsNotice: () => {
+        __resetDocSessionPool();
+        const kRo = makeDocSessionKey("doc-ro-e2e", "conv-B");
+        acquireDocSession(kRo, "ro-key", () => ({
+          _readOnly: true,
+          _queue: [],
+          _updateCount: 0,
+          synced: true,
+          ws: { readyState: 1, bufferedAmount: 0 },
+          destroy: noop,
+        }));
+        const roExp = extractCowriterDocHandoff("doc-ro-e2e", "conv-B", null, { docKind: "rich" });
+        const kStatic = makeDocSessionKey("doc-static-e2e", "conv-B");
+        acquireDocSession(kStatic, "", () => null);
+        const staticExp = extractCowriterDocHandoff("doc-static-e2e", "conv-B", null, { docKind: "rich" });
+        __resetDocSessionPool();
+        return {
+          roNotice: roExp.handoff?.undoResetNotice || "",
+          roHasUndo: Boolean(roExp.handoff?.hasLocalUndoHistory),
+          staticNotice: staticExp.handoff?.undoResetNotice || "",
+          staticHasUndo: Boolean(staticExp.handoff?.hasLocalUndoHistory),
+        };
+      },
+      seedEditedDocForFreshPaneReclaim: () => {
+        __resetDocSessionPool();
+        const k = makeDocSessionKey("doc-reclaim-e2e", "conv-R");
+        const s = acquireDocSession(k, "", () => null);
+        const sh = s.ydoc.get("content", Y.XmlText);
+        const ed = withYHistory(withYjs(withReact(createEditor()), sh));
+        YjsEditor.connect(ed);
+        Transforms.insertNodes(ed, { type: "paragraph", children: [{ text: "Fresh mount reclaim content" }] });
+        YjsEditor.flushLocalChanges(ed);
+        const exp = extractCowriterDocHandoff("doc-reclaim-e2e", "conv-R", null, { docKind: "rich" });
+        YjsEditor.disconnect(ed);
+        __resetDocSessionPool();
+        const seeded = applyCowriterDocHandoffBeforeMount("doc-reclaim-e2e", "conv-R", exp.handoff);
+        return { seeded, peekBefore: peekDocSessionUndoResetNotice("doc-reclaim-e2e", "conv-R") };
+      },
+      peekUndoNotice: (docId, convId) => peekDocSessionUndoResetNotice(docId, convId),
       inspectStandaloneFlowtask: (projectId = "proj-1") => {
         const ws = document.querySelector(".chat-project-workspace");
         return extractFlowtaskHandoff(ws, { conversationId: "__flowtask__", projectId });
@@ -751,6 +839,63 @@ function HarnessApp() {
             </div>
           </div>
         </div>
+      ) : null}
+
+      {auxCocoderHostOpen ? (
+        <AuxCocoderItemHost
+          item={{
+            itemKey: "cocoder:conv-B:dev-1:/repo/demo.js",
+            kind: "cocoder",
+            itemId: "dev-1:/repo/demo.js",
+            ownerConversationId: "conv-B",
+            title: "demo.js",
+            meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/demo.js", name: "demo.js", safeMode: false, dirty: false },
+          }}
+          active={true}
+          session={{ server_base_url: window.location.origin, access_token: "e2e-token", user_id: "u1" }}
+          aux={{
+            consumeItemHandoff: async () => ({ ok: false }),
+            reportItemLiveState: async () => ({ ok: true }),
+          }}
+          registerHandlers={registerCocoderHandlers}
+          onNotify={noop}
+        />
+      ) : null}
+
+      {auxFlowdocHostOpen ? (
+        <AuxFlowDocItemHost
+          item={{
+            itemKey: "cowriter:conv-B::doc-aux-e2e",
+            kind: "cowriter",
+            itemId: "doc-aux-e2e",
+            ownerConversationId: "conv-B",
+            title: "Aux Doc",
+            meta: { docKind: "rich" },
+          }}
+          active={true}
+          session={{ server_base_url: window.location.origin, access_token: "e2e-token", user_id: "u1" }}
+          aux={{
+            consumeItemHandoff: async () => ({ ok: false }),
+            reportItemLiveState: async () => ({ ok: true }),
+          }}
+          registerHandlers={registerFlowdocHandlers}
+          onNotify={noop}
+        />
+      ) : null}
+
+      {reclaimPaneMode === "fresh_doc" ? (
+        <CowriterDocPane
+          openDocIds={["doc-reclaim-e2e"]}
+          activeDocId="doc-reclaim-e2e"
+          conversationId="conv-R"
+          serverBaseUrl={window.location.origin}
+          getAuthHeaders={() => ({ Authorization: "Bearer e2e-token" })}
+          token="e2e-token"
+          collabUser={{ id: "u1", name: "E2E" }}
+          onSelectDoc={noop}
+          onCloseDoc={noop}
+          paneActive={true}
+        />
       ) : null}
 
       <FlowDocToast
