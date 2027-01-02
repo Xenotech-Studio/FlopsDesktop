@@ -544,6 +544,72 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       const msg = typeof payload === "string" ? payload : String(payload.message || payload.userMessage || "").trim();
       if (msg) showNavNotice(msg);
     });
+    const frozenKeysRef = { current: new Set() };
+    const syncFrozenDomAttrs = () => {
+      try {
+        const slots = document.querySelectorAll?.(".aux-kind-slot[data-aux-item-key]") || [];
+        for (const slot of slots) {
+          const k = String(slot.getAttribute?.("data-aux-item-key") || "").trim();
+          if (k && frozenKeysRef.current.has(k)) {
+            slot.setAttribute("data-aux-reclaim-frozen", "true");
+          } else {
+            slot.removeAttribute("data-aux-reclaim-frozen");
+          }
+        }
+      } catch (_e) {}
+    };
+    const reclaimFreezeEvents = [
+      "beforeinput",
+      "keydown",
+      "keypress",
+      "paste",
+      "cut",
+      "drop",
+      "compositionstart",
+      "pointerdown",
+      "mousedown",
+      "click",
+    ];
+    let freezeListenersAttached = false;
+    const blockFrozenInteraction = (ev) => {
+      if (frozenKeysRef.current.size === 0) return;
+      const target = ev?.target;
+      const slot = target && typeof target.closest === "function"
+        ? target.closest(".aux-kind-slot[data-aux-item-key]")
+        : null;
+      if (!slot) return;
+      const k = String(slot.getAttribute?.("data-aux-item-key") || "").trim();
+      if (!k || !frozenKeysRef.current.has(k)) return;
+      try { ev.preventDefault?.(); } catch (_e) {}
+      try { ev.stopImmediatePropagation?.(); } catch (_e) {}
+    };
+    const setReclaimFreezeActive = (active, itemKeys) => {
+      if (active) {
+        const nextSet = new Set(
+          (Array.isArray(itemKeys) ? itemKeys : []).map((k) => String(k || "").trim()).filter(Boolean),
+        );
+        frozenKeysRef.current = nextSet;
+        if (nextSet.size > 0 && !freezeListenersAttached && typeof document !== "undefined") {
+          for (const type of reclaimFreezeEvents) {
+            document.addEventListener(type, blockFrozenInteraction, true);
+          }
+          freezeListenersAttached = true;
+        }
+      } else {
+        frozenKeysRef.current = new Set();
+        if (freezeListenersAttached && typeof document !== "undefined") {
+          for (const type of reclaimFreezeEvents) {
+            document.removeEventListener(type, blockFrozenInteraction, true);
+          }
+          freezeListenersAttached = false;
+        }
+      }
+      syncFrozenDomAttrs();
+    };
+    const offReclaimFreeze = aux.onReclaimFreeze?.((payload) => {
+      if (!alive || !payload || typeof payload !== "object") return;
+      setReclaimFreezeActive(Boolean(payload.active), payload.itemKeys);
+    });
     const offExportHandoff = aux.onExportItemHandoff?.(async (payload) => {
       const reqId = String(payload?.reqId || "").trim();
       const itemKey = String(payload?.itemKey || "").trim();
@@ -640,6 +706,8 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       offNotify?.();
       offBeforeClose?.();
       offExportHandoff?.();
+      offReclaimFreeze?.();
+      setReclaimFreezeActive(false, []);
       offHandoffPlay?.();
     };
   }, [aux, clearHandoffTabSlide, showNavNotice]);

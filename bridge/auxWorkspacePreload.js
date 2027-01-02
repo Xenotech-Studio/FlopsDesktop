@@ -2,6 +2,18 @@
 
 const { contextBridge, ipcRenderer } = require("electron");
 
+// Per-window monotonic causal sequence for live-state & export-handoff ordering (D1/D3).
+let auxLiveSeqCounter = 0;
+const auxItemSeqByKey = new Map();
+const auxExportReqMeta = new Map(); // reqId -> { itemKey, startSeq }
+
+function nextAuxLiveSeq(itemKey) {
+  const k = String(itemKey || "").trim();
+  const next = ++auxLiveSeqCounter;
+  if (k) auxItemSeqByKey.set(k, next);
+  return next;
+}
+
 contextBridge.exposeInMainWorld("flopsAuxWindow", {
   platform: process.platform,
   ready: (payload) => ipcRenderer.invoke("aux:ready", payload && typeof payload === "object" ? payload : {}),
@@ -164,8 +176,18 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     return () => ipcRenderer.removeListener("aux:session-context", handler);
   },
   consumeItemHandoff: (itemKey) => ipcRenderer.invoke("aux:consume-item-handoff", { itemKey }),
-  reportItemLiveState: (itemKey, patch) =>
-    ipcRenderer.invoke("aux:report-item-live-state", { itemKey, ...(patch && typeof patch === "object" ? patch : {}) }),
+  reportItemLiveState: (itemKey, patch) => {
+    const base = patch && typeof patch === "object" ? patch : {};
+    const explicitSeq = Number(base.reportSeq);
+    let reportSeq;
+    if (Number.isFinite(explicitSeq) && explicitSeq > 0) {
+      reportSeq = Math.floor(explicitSeq);
+      if (reportSeq > auxLiveSeqCounter) auxLiveSeqCounter = reportSeq;
+    } else {
+      reportSeq = nextAuxLiveSeq(itemKey);
+    }
+    return ipcRenderer.invoke("aux:report-item-live-state", { itemKey, ...base, reportSeq });
+  },
   onBeforeCloseItem: (cb) => {
     if (typeof cb !== "function") return () => {};
     const handler = (_e, data) => cb(data);
@@ -176,12 +198,46 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.send("aux:before-close-item-result", { reqId, result }),
   onExportItemHandoff: (cb) => {
     if (typeof cb !== "function") return () => {};
-    const handler = (_e, data) => cb(data);
+    const handler = (_e, data) => {
+      const reqId = String(data?.reqId || "").trim();
+      const itemKey = String(data?.itemKey || "").trim();
+      if (reqId) {
+        auxExportReqMeta.set(reqId, {
+          itemKey,
+          startSeq: auxItemSeqByKey.get(itemKey) || 0,
+        });
+      }
+      cb(data);
+    };
     ipcRenderer.on("aux:export-item-handoff", handler);
     return () => ipcRenderer.removeListener("aux:export-item-handoff", handler);
   },
-  replyExportItemHandoff: (reqId, result) =>
-    ipcRenderer.send("aux:export-item-handoff-result", { reqId, result }),
+  replyExportItemHandoff: (reqId, result) => {
+    const id = String(reqId || "").trim();
+    const meta = id ? auxExportReqMeta.get(id) : null;
+    if (id) auxExportReqMeta.delete(id);
+    const base = result && typeof result === "object" ? result : {};
+    const explicitExportSeq = Number(base.exportSeq);
+    const exportSeq =
+      Number.isFinite(explicitExportSeq) && explicitExportSeq > 0
+        ? Math.floor(explicitExportSeq)
+        : (meta?.itemKey ? nextAuxLiveSeq(meta.itemKey) : ++auxLiveSeqCounter);
+    const explicitStartSeq = Number(base.exportStartSeq);
+    const exportStartSeq =
+      Number.isFinite(explicitStartSeq) && explicitStartSeq >= 0
+        ? Math.floor(explicitStartSeq)
+        : (meta ? meta.startSeq : 0);
+    return ipcRenderer.send("aux:export-item-handoff-result", {
+      reqId,
+      result: { ...base, exportSeq, exportStartSeq },
+    });
+  },
+  onReclaimFreeze: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("aux:reclaim-freeze", handler);
+    return () => ipcRenderer.removeListener("aux:reclaim-freeze", handler);
+  },
   openExternal: (url) => ipcRenderer.invoke("aux:open-external", { url }),
   deliverWorkspaceRef: (payload) => ipcRenderer.invoke("aux:deliver-workspace-ref", payload || {}),
   openSubdocInAux: (payload) => ipcRenderer.invoke("aux:open-subdoc-in-aux", payload || {}),

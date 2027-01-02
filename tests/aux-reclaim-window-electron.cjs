@@ -424,6 +424,13 @@ async function run() {
             result: { ok: true, handoff: { kind: "cocoder", content: "STALE_V1" } },
           });
         });
+      } else if (data.phase === "final-verify") {
+        queueMicrotask(() => {
+          capturedOn.get("aux:export-item-handoff-result")(auxEv(aux2Bw), {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-tab2" } },
+          });
+        });
       } else {
         releaseTab2 = () => {
           capturedOn.get("aux:export-item-handoff-result")(auxEv(aux2Bw), {
@@ -858,8 +865,81 @@ async function run() {
   assert.equal(r6Real.reason, "stale_during_reclaim");
   assert.equal(aux6bBw.isDestroyed(), false, "real post-export re-edit MUST keep aux window alive");
   assert.ok(mgr.getGlobalSnapshot().placements[d6Real.itemKey]);
-  mgr.destroyAll();
+  if (!aux6bBw.isDestroyed()) aux6bBw.destroy();
   console.error("[PASS] Scenario 6 (Windows 6a/6b race): benign duplicate/lagged live-state reports reclaim cleanly while real post-export re-edit still fails closed");
+
+  // =========================================================================
+  // SCENARIO 7 (D1/D1b/D2a/D2b/D3/D4 + Real Preload Causal Seq + Pre-Commit Final Live Verify + Freeze):
+  //   Verifies real bridge/auxWorkspacePreload.js causal seq, pre-commit final verify catching
+  //   unfocused/CRDT async updates with zero passive heartbeat, D3 crash fallback preservation,
+  //   and aux:reclaim-freeze activation/release!
+  // =========================================================================
+  const d7 = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-d2b-real",
+    ownerConversationId: "conv-A",
+    title: "Doc D2b Real",
+    activateWindow: false,
+  });
+  const aux7Bw = mgr.getHostBrowserWindow(d7.auxWindowId);
+  aux7Bw.hide();
+  await waitUntil(() => !aux7Bw.isDestroyed() && !aux7Bw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux7Bw), { supportsMultiKindHosts: true });
+
+  // Wire real preload window.flopsAuxWindow.onExportItemHandoff inside aux7Bw!
+  await aux7Bw.webContents.executeJavaScript(`
+    window.__freezeLog = [];
+    window.__liveCrdtState = "CRDT_OFFLINE_Q1";
+    window.__exportCount = 0;
+    window.flopsAuxWindow.onReclaimFreeze((p) => { window.__freezeLog.push(p); });
+    window.flopsAuxWindow.onExportItemHandoff((p) => {
+      window.__exportCount += 1;
+      // Simulate real async FlowDoc CRDT write happening between initial export and final-verify with ZERO heartbeat!
+      if (p.phase === "final-verify") {
+        window.__liveCrdtState = "CRDT_OFFLINE_Q2_ASYNC";
+      }
+      window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+        ok: true,
+        handoff: {
+          kind: "cowriter",
+          docId: p.itemId,
+          yjsUpdateBase64: btoa(window.__liveCrdtState),
+          pendingQueueCount: p.phase === "final-verify" ? 2 : 1,
+        },
+      });
+    });
+    true;
+  `);
+
+  const r7 = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux7Bw), { activateInMain: true });
+  assert.equal(r7.ok, false, "D2b/CRDT: async CRDT drift between initial export and commit MUST fail-closed");
+  assert.equal(r7.blocked, true);
+  assert.equal(r7.reason, "stale_during_reclaim");
+  assert.equal(aux7Bw.isDestroyed(), false, "D2b/CRDT: aux7Bw MUST remain alive with newer CRDT data");
+  const s7Diag = await aux7Bw.webContents.executeJavaScript(`({ exportCount: window.__exportCount, freezeLog: window.__freezeLog })`);
+  assert.equal(s7Diag.exportCount, 2, "must execute BOTH initial export and pre-commit final-verify");
+  assert.equal(s7Diag.freezeLog.some((e) => e.active === true), true, "aux:reclaim-freeze must activate");
+  assert.equal(s7Diag.freezeLog[s7Diag.freezeLog.length - 1]?.active, false, "aux:reclaim-freeze must release in finally");
+
+  // Now verify D3 crash fallback: send an unsequenced stale clean report AFTER final-verify updated liveItemStatus to Q2,
+  // then crash aux7Bw -> mainWin MUST recover CRDT_OFFLINE_Q2_ASYNC (NOT stale clean)!
+  await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux7Bw), {
+    itemKey: d7.itemKey,
+    dirty: false,
+    blockedReason: "",
+    handoffSnapshot: { kind: "cowriter", docId: "doc-d2b-real", yjsUpdateBase64: btoa("STALE_CLEAN"), pendingQueueCount: 0 },
+  });
+  mainReceivedGlobal.length = 0;
+  aux7Bw.webContents.emit("render-process-gone", {}, { reason: "crashed" });
+  await waitUntil(() => mainReceivedGlobal.some((e) => e.data?.reclaimHandoffByKey?.[d7.itemKey]), 4000);
+  const crashEvt = mainReceivedGlobal.find((e) => e.data?.reclaimHandoffByKey?.[d7.itemKey]);
+  assert.equal(
+    crashEvt.data.reclaimHandoffByKey[d7.itemKey].yjsUpdateBase64,
+    Buffer.from("CRDT_OFFLINE_Q2_ASYNC").toString("base64"),
+    "D3: crash fallback MUST preserve newer CRDT_OFFLINE_Q2_ASYNC and never downgrade to stale unsequenced clean!",
+  );
+  mgr.destroyAll();
+  console.error("[PASS] Scenario 7 (D1-D5 + Real Preload Causal Seq + CRDT Final Verify + Freeze): all adversarial guards verified");
 
   clearTimeout(hardTimeout);
   for (const w of createdMains) {

@@ -517,10 +517,12 @@ test("aux:reclaim-window reclaims ALL tabs across conversations & modalities, pr
   });
 
   // Wire live export-item-handoff replies from aux renderer for all 3 non-browser items
-  const exportRequests = [];
+  const initialExportRequests = [];
+  const finalVerifyRequests = [];
   bw.webContents._onSend = (ch, data) => {
     if (ch === "aux:export-item-handoff") {
-      exportRequests.push(data.itemKey);
+      if (data.phase === "final-verify") finalVerifyRequests.push(data.itemKey);
+      else initialExportRequests.push(data.itemKey);
       let handoff = null;
       if (data.itemKey === pCodeA.itemKey) {
         handoff = { kind: "cocoder", dirty: true, content: "const liveDraft = 'fresh';\n", baseContentHash: "abc" };
@@ -542,7 +544,8 @@ test("aux:reclaim-window reclaims ALL tabs across conversations & modalities, pr
   assert.equal(res.partial, false);
   assert.equal(res.reclaimed.length, 6);
   assert.deepEqual(res.emptiedAuxWindowIds, [auxId]);
-  assert.deepEqual(exportRequests, [pCodeA.itemKey, pDocB.itemKey, pFt.itemKey]);
+  assert.deepEqual(initialExportRequests, [pCodeA.itemKey, pDocB.itemKey, pFt.itemKey]);
+  assert.deepEqual(finalVerifyRequests, [pCodeA.itemKey, pDocB.itemKey, pFt.itemKey]);
 
   // Aux BrowserWindow destroyed AFTER detaching all live WebContentsViews!
   assert.equal(bw.isDestroyed(), true);
@@ -667,10 +670,19 @@ test("aux:reclaim-window guards concurrent reclaim, mid-reclaim newly added item
   await h.ipcHandlers.get("aux:ready")(auxEv1, { supportsMultiKindHosts: true });
   await h.ipcHandlers.get("aux:ready")(auxEv2, { supportsMultiKindHosts: true });
 
-  // Hold export RPC open to test concurrent re-entrancy & mid-reclaim new item guard
+  // Hold initial export RPC open to test concurrent re-entrancy & mid-reclaim new item guard
   let releaseExport = null;
   bw1.webContents._onSend = (ch, data) => {
     if (ch === "aux:export-item-handoff") {
+      if (data.phase === "final-verify") {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv1, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cocoder", dirty: false } },
+          });
+        });
+        return;
+      }
       releaseExport = () => {
         h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv1, {
           reqId: data.reqId,
@@ -1120,6 +1132,13 @@ test("C2a + C2c: Mid-reclaim edit/modal invalidates stale t=0 export (stale_duri
           h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
             reqId: data.reqId,
             result: { ok: true, handoff: { kind: "cocoder", content: "v1-STALE" } },
+          });
+        });
+      } else if (data.phase === "final-verify") {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-b" } },
           });
         });
       } else {
@@ -1852,12 +1871,13 @@ test("Windows 6a/6b race regression: benign duplicate/lagged live-state reports 
     const auxEv = h.makeAuxEvent(bw);
     await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
 
-    // Seed stale 6a state on FlowTask (`editing: true`)!
+    // Seed stale 6a state on FlowTask (`editing: true`) with causal preload seq=1!
     await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
       itemKey: pFt.itemKey,
       editing: true,
       blockedReason: "coplanner_editing_in_progress",
       blockedMessage: "正在编辑节点",
+      reportSeq: 1,
     });
 
     const codeHandoff = {
@@ -1917,27 +1937,40 @@ test("Windows 6a/6b race regression: benign duplicate/lagged live-state reports 
           });
         });
       } else if (data.itemKey === pFt.itemKey) {
-        // Exact 6b race: stale pre-Enter duplicate `{ editing: true }` + async `{ title }` + lagged rAF `{ editing: false }`!
+        if (data.phase === "final-verify") {
+          queueMicrotask(() => {
+            h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+              reqId: data.reqId,
+              result: { ok: true, handoff: ftHandoff, exportStartSeq: 10, exportSeq: 11 },
+            });
+          });
+          return;
+        }
+        // Exact 6b race: stale pre-Enter duplicate `{ editing: true }` (reportSeq=2 <= exportStartSeq=2)
+        // + async `{ title }` + lagged rAF `{ editing: false }` (reportSeq=4)!
         queueMicrotask(() => {
           void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
             itemKey: pFt.itemKey,
             editing: true,
             blockedReason: "coplanner_editing_in_progress",
             blockedMessage: "正在编辑节点",
+            reportSeq: 2,
           });
           void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
             itemKey: pFt.itemKey,
             title: "Real FlowTask Project",
+            reportSeq: 3,
           });
           void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
             itemKey: pFt.itemKey,
             editing: false,
             blockedReason: "",
             blockedMessage: "",
+            reportSeq: 4,
           });
           h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
             reqId: data.reqId,
-            result: { ok: true, handoff: ftHandoff },
+            result: { ok: true, handoff: ftHandoff, exportStartSeq: 2, exportSeq: 5 },
           });
         });
       }
@@ -2100,6 +2133,204 @@ test("Windows 6a/6b race regression: benign duplicate/lagged live-state reports 
     h.mgr.destroyAll();
   }
 });
+
+test("D1-D5 + Real FlowDoc CRDT async write + Real DOM freeze: causal seq, pre-commit final live verify, non-delivery dirty fail-closed, crash fallback integrity, offline reset, and title/Date equality", async () => {
+  // D1 + D1b: Modal re-opened & content reverted to `prev` DURING export MUST NOT be skipped via `isSameAsPrev`!
+  {
+    const h = makeManagerHarness();
+    const pProj = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "proj-d1", ownerConversationId: "conv-1", title: "Proj D1" });
+    const pCode = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/d1b.js", ownerConversationId: "conv-1", title: "d1b.js", targetAuxWindowId: pProj.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    const snapV1 = { kind: "cocoder", dirty: true, content: "V1_ORIG" };
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+      itemKey: pProj.itemKey, editing: true, blockedReason: "coplanner_editing_in_progress", reportSeq: 1,
+    });
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+      itemKey: pCode.itemKey, dirty: true, blockedReason: "", handoffSnapshot: snapV1, reportSeq: 1,
+    });
+
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      queueMicrotask(() => {
+        if (data.itemKey === pProj.itemKey) {
+          // Modal reopened AFTER export started (reportSeq=2 > exportStartSeq=1) with identical payload to prev!
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pProj.itemKey, editing: true, blockedReason: "coplanner_editing_in_progress", reportSeq: 2,
+          });
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "coplanner", projectId: "proj-d1" }, exportStartSeq: 1, exportSeq: 3 },
+          });
+        } else {
+          // Content reverted back to V1_ORIG during export of V2_TEMP (reportSeq=2 > exportStartSeq=1)!
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pCode.itemKey, dirty: true, blockedReason: "", handoffSnapshot: snapV1, reportSeq: 2,
+          });
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cocoder", dirty: true, content: "V2_TEMP" }, exportStartSeq: 1, exportSeq: 3 },
+          });
+        }
+      });
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.reclaimed.length, 0);
+    assert.equal(res.blockedItems.length, 2);
+    assert.equal(bw.isDestroyed(), false, "D1/D1b: aux MUST stay alive");
+    h.mgr.destroyAll();
+  }
+
+  // D2a + D2b (including Real FlowDoc Yjs CRDT async write without ANY passive heartbeat!):
+  {
+    const Y = await import("yjs");
+    const h = makeManagerHarness();
+    const pDirty = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/dirty.js", ownerConversationId: "conv-1", title: "dirty.js" });
+    const pCrdt = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-crdt", ownerConversationId: "conv-1", title: "CRDT Doc", targetAuxWindowId: pDirty.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    // Real Y.Doc simulating FlowDoc CRDT state mutated asynchronously AFTER initial export & BEFORE commit!
+    const ydoc = new Y.Doc();
+    ydoc.getText("content").insert(0, "CRDT_V1");
+    const encodeYdoc = () => Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+    const freezeEvents = [];
+    let crdtMutated = false;
+
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:reclaim-freeze") {
+        freezeEvents.push(data);
+        return;
+      }
+      if (ch !== "aux:export-item-handoff") return;
+      queueMicrotask(() => {
+        if (data.itemKey === pDirty.itemKey) {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cocoder", dirty: true, content: "DIRTY_V1" }, exportStartSeq: 0, exportSeq: 1 },
+          });
+          if (data.phase === "initial") {
+            // D2a: Non-delivery dirty status report (NO handoffSnapshot) on already-dirty file!
+            void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+              itemKey: pDirty.itemKey, dirty: true, blockedReason: "", reportSeq: 2,
+            });
+          }
+        } else {
+          if (data.phase === "final-verify" && !crdtMutated) {
+            // D2b: Real FlowDoc CRDT async write arrives BEFORE final live verification (ZERO passive heartbeat!)
+            crdtMutated = true;
+            ydoc.getText("content").insert(7, "_ASYNC_CRDT_DELTA");
+          }
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: {
+              ok: true,
+              handoff: {
+                kind: "cowriter",
+                docId: "doc-crdt",
+                yjsUpdateBase64: encodeYdoc(),
+                pendingQueueCount: crdtMutated ? 2 : 1,
+                updateCount: crdtMutated ? 2 : 1,
+              },
+              exportStartSeq: 0,
+              exportSeq: crdtMutated ? 4 : 1,
+            },
+          });
+        }
+      });
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.reclaimed.length, 0, "BOTH D2a non-delivery dirty and D2b async CRDT write MUST fail-closed");
+    assert.equal(bw.isDestroyed(), false);
+    assert.equal(freezeEvents.some((e) => e.active === true), true, "aux:reclaim-freeze must activate during reclaim");
+    assert.equal(freezeEvents[freezeEvents.length - 1]?.active, false, "aux:reclaim-freeze must release in finally");
+    h.mgr.destroyAll();
+  }
+
+  // D3 + D4 + D5: Sequenced stale report ignored, unsequenced crash fallback preserved, stale offline reset, title/Date check!
+  {
+    const h = makeManagerHarness();
+    const pOff = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/off.js", ownerConversationId: "conv-1", title: "off.js" });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    // D4: Historical offline:true, dirty:false -> later online dirty:true export succeeds!
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+      itemKey: pOff.itemKey, dirty: false, offline: true, blockedReason: "", reportSeq: 1,
+    });
+
+    const snapOnline = { kind: "cocoder", dirty: true, offline: false, content: "ONLINE_V1", title: "off.js", stampedAt: new Date(1000) };
+    let exportCalls = 0;
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      exportCalls += 1;
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { ...snapOnline, stampedAt: new Date(1000) }, exportStartSeq: 2, exportSeq: 5 },
+        });
+        if (exportCalls === 1) {
+          // D3: Lagged older sequenced report (reportSeq=2 < exportSeq=5) MUST be dropped without tainting or overwriting!
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pOff.itemKey, dirty: false, handoffSnapshot: { kind: "cocoder", dirty: false, content: "OLD_CLEAN" }, reportSeq: 2,
+          });
+          // D4: Benign title report matching exported title ("off.js") MUST NOT falsely taint due to historical offline:true!
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pOff.itemKey, title: "off.js", reportSeq: 6,
+          });
+        }
+      });
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, true, `D3/D4: lagged seq report + benign title after offline->online must succeed: ${JSON.stringify(res)}`);
+    assert.equal(bw.isDestroyed(), true);
+    h.mgr.destroyAll();
+  }
+
+  // D5: Date mismatch & title mismatch MUST taint!
+  {
+    const h = makeManagerHarness();
+    const pD5 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-d5", ownerConversationId: "conv-1", title: "Old Title" });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    let calls = 0;
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      calls += 1;
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+          reqId: data.reqId,
+          result: {
+            ok: true,
+            handoff: { kind: "cowriter", docId: "doc-d5", title: "Old Title", modifiedAt: new Date(calls === 1 ? 1000 : 2000) },
+            exportStartSeq: 0,
+            exportSeq: calls,
+          },
+        });
+      });
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, false, "D5: Date(1000) vs Date(2000) drift on final verify MUST fail-closed");
+    assert.equal(res.blockedItems[0]?.reason, "stale_during_reclaim");
+    assert.equal(bw.isDestroyed(), false);
+    h.mgr.destroyAll();
+  }
+});
+
 
 
 
