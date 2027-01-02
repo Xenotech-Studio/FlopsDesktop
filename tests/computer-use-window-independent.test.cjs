@@ -7358,6 +7358,417 @@ test("Review 242e52d1 blockers 1-4: paused->allow observe fail/timeout cleanup, 
   }
 });
 
+test("Review 242e52d1 P0 re-verification: in-flight first window_observe/window_action survives mouse_move/other-window click, keeps same-window takeover intact, still invalidates shared screenshot and global cancel", async () => {
+  const { createComputerUseController } = require("../main/computerUse");
+
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea: { x: 0, y: 25, width: 1512, height: 957 }, scaleFactor: 2 };
+  const screenStub = {
+    getPrimaryDisplay: () => disp1,
+    getAllDisplays: () => [disp1],
+    getCursorScreenPoint: () => ({ x: 500, y: 400 }),
+    on: () => {},
+    removeListener: () => {},
+  };
+
+  class ReverifyMockWin {
+    constructor(opts = {}) {
+      this._visible = false;
+      this._destroyed = false;
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 100, height: opts.height || 100 };
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = () => {};
+    }
+    loadFile() {
+      setImmediate(() => { if (!this._destroyed) this.webContents.emit("did-finish-load"); });
+      return Promise.resolve();
+    }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    showInactive() { this._visible = true; }
+    hide() { this._visible = false; }
+    isVisible() { return this._visible; }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; this._visible = false; }
+  }
+
+  const winA = {
+    window_id: 9701,
+    pid: 8701,
+    app_name: "Google Chrome",
+    bundle_id: "com.google.Chrome",
+    title: "Target Chrome",
+    is_on_screen: true,
+    bounds: { x: 100, y: 90, width: 700, height: 500 },
+  };
+  const winList = [winA];
+
+  let eventCb = null;
+  let nextSigSeq = 0;
+  const queuedSignals = [];
+  let monitorGen = 1;
+  let controlEpoch = 1;
+  let observeGate = null;
+  let onObserveEntered = null;
+  let actionGate = null;
+  let onActionEntered = null;
+  let sharedShotGate = null;
+  let onSharedShotEntered = null;
+  let enabledFlag = true;
+
+  const ctrl = createComputerUseController({
+    platform: "darwin",
+    BrowserWindow: ReverifyMockWin,
+    screen: screenStub,
+    powerMonitor: new EventEmitter(),
+    screenshotComposeDelayMs: 0,
+    hudAutoHideMs: 250,
+    preemptStopGraceMs: 250,
+    windowFrameTrackIntervalMs: 30,
+    humanReleaseIdleMs: 50,
+    defaultPostActionObserveAfterMs: 0,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabledFlag }),
+      writeWindowCloseSetting: (patch) => {
+        if (patch && typeof patch.computerUseEnabled === "boolean") enabledFlag = patch.computerUseEnabled;
+      },
+    },
+    backendOverride: ({ onEvent }) => {
+      eventCb = onEvent;
+      return {
+        platform: "darwin",
+        hasNativeHelper: () => true,
+        supportsConcurrentDirectUi: () => true,
+        supportsWindowDirectUi: () => true,
+        getStatus: () => ({
+          nativeAvailable: true,
+          accessibility: { granted: true },
+          screenRecording: { granted: true },
+          listenerHealthy: true,
+          faultListenerLost: false,
+          secureInputActive: false,
+          sessionLocked: false,
+          controlEpoch,
+          cooldownRemainingMs: 0,
+          foregroundWindow: { pid: 9999, app_name: "FlopsDesktop", window_id: 8888 },
+        }),
+        startMonitor: async () => ({ ok: true, listenerHealthy: true }),
+        stopMonitor: async () => ({ ok: true }),
+        getForegroundWindow: async () => ({ pid: 9999, app_name: "FlopsDesktop", window_id: 8888 }),
+        cancelActive: async () => ({ ok: true, releasedInputs: [] }),
+        emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+        captureDisplay: async () => {
+          if (typeof onSharedShotEntered === "function") {
+            const cb = onSharedShotEntered;
+            onSharedShotEntered = null;
+            cb();
+          }
+          if (sharedShotGate) await sharedShotGate;
+          return {
+            ok: true,
+            base64: "iVBORw0KGgo=",
+            mime_type: "image/png",
+            logical_width: 1512,
+            logical_height: 982,
+            pixel_width: 1512,
+            pixel_height: 982,
+            scale_factor: 1,
+          };
+        },
+        readMonotonicClockInternal: () => ({ ok: true, clockSource: "darwin_clock_uptime_raw_ns", nowNs: "7000000000" }),
+        setScopedTakeoverWatch: () => ({ ok: true }),
+        drainTakeoverSignals: async ({ afterSeq = 0, activateWatch = false } = {}) => {
+          if (activateWatch) {
+            monitorGen += 1;
+            nextSigSeq = 0;
+            queuedSignals.length = 0;
+          }
+          return {
+            ok: true,
+            monitorGen,
+            nextSeq: nextSigSeq,
+            overflowed: false,
+            monitorGenMismatch: false,
+            signals: queuedSignals.filter((s) => s.seq > afterSeq),
+          };
+        },
+        listWindows: async () => ({ ok: true, axTrusted: true, screenRecordingGranted: true, filteredSensitiveCount: 0, windows: winList }),
+        queryWindowsVisibility: async ({ targets }) => ({
+          ok: true,
+          windows: targets.map((t) => ({
+            pid: t.pid,
+            window_id: t.windowId,
+            exists: true,
+            visible_on_screen: true,
+            visibility_reason: "visible",
+            bounds: winA.bounds,
+          })),
+        }),
+        captureWindow: async (p) => {
+          if (typeof onObserveEntered === "function") {
+            const cb = onObserveEntered;
+            onObserveEntered = null;
+            cb();
+          }
+          if (observeGate) await observeGate;
+          return { ok: true, base64: "iVBORw0KGgo=", mime_type: "image/png", window_id: p.windowNumber, pid: p.pid, logical_width: 700, logical_height: 500 };
+        },
+        inspectWindowAxTree: async (p) => ({
+          ok: true,
+          pid: p.pid,
+          window_id: p.windowNumber,
+          window_title: winA.title,
+          window_bounds: winA.bounds,
+          window_visible_on_screen: true,
+          window_visibility_reason: "visible",
+          direct_ui_capable: true,
+          nodes: [{
+            path: [0],
+            depth: 1,
+            role: "AXButton",
+            identifier: "btn-submit",
+            title: "Submit",
+            enabled: true,
+            focused: false,
+            secure: false,
+            frame: { x: 20, y: 20, screen_x: 120, screen_y: 110, width: 80, height: 30, visible_on_screen: true, visibility_reason: "visible" },
+            supported_actions: ["press"],
+          }],
+        }),
+        performScopedAxAction: async () => {
+          if (typeof onActionEntered === "function") {
+            const cb = onActionEntered;
+            onActionEntered = null;
+            cb();
+          }
+          if (actionGate) await actionGate;
+          return {
+            ok: true,
+            dispatched: true,
+            changed: true,
+            outcomeState: "verified",
+            sideEffectPossible: true,
+            retrySafe: false,
+            pointerAnchor: { visibleOnScreen: true, visibilityReason: "visible", screenX: 160, screenY: 125, width: 80, height: 30 },
+          };
+        },
+        cancelScopedDirectUi: async () => ({ ok: true, matched: true }),
+        destroy: () => {},
+      };
+    },
+  });
+
+  const ownerA = { account_id: "acct_p0", conversation_id: "conv_p0_A" };
+  const ownerB = { account_id: "acct_p0", conversation_id: "conv_p0_B" };
+
+  const emitMouseMove = () => {
+    controlEpoch += 1;
+    eventCb({ event: "user_preempted", preemptKind: "mouse_move", controlEpoch });
+  };
+  const emitClickOn = (pid, windowId) => {
+    nextSigSeq += 1;
+    controlEpoch += 1;
+    queuedSignals.push({
+      monitorGen,
+      seq: nextSigSeq,
+      kind: "mouse_button",
+      eventTimeTargetProven: true,
+      hitWindow: { pid, window_id: windowId, valid: true },
+      fgWindow: { pid, window_id: windowId, valid: true },
+    });
+    eventCb({ event: "user_preempted", preemptKind: "mouse_button", controlEpoch });
+  };
+
+  try {
+    // ------------------------------------------------------------------------
+    // CASE 1 (ADV_A_MOUSE_MOVE): First window_observe of a round in-flight + casual mouse_move
+    // -> blue border & stop_only HUD & visualHold MUST survive; subsequent thinking-phase
+    //    human click on bound Chrome MUST transition to paused_for_human + amber paused bar!
+    // ------------------------------------------------------------------------
+    const b1 = await ctrl.execCommand("bind_window", { pid: 8701, window_id: 9701 }, { sessionOwner: ownerA });
+    assert.equal(b1.ok, true);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0, "bind_window itself MUST NOT light blue border");
+
+    let releaseObs1;
+    observeGate = new Promise((r) => { releaseObs1 = r; });
+    const enteredObs1 = new Promise((r) => { onObserveEntered = r; });
+    const vis1 = "c".repeat(32);
+    const obs1Promise = ctrl.execCommand("window_observe", { binding_id: b1.binding_id }, {
+      sessionOwner: ownerA, runId: "p0_r1", computerUseVisualId: vis1,
+    });
+    await enteredObs1;
+    emitMouseMove();
+    releaseObs1();
+    observeGate = null;
+
+    const obs1 = await obs1Promise;
+    assert.equal(obs1.ok, true);
+    assert.equal(obs1.window_border.visible_on_screen, true, "mouse_move during first window_observe MUST NOT extinguish blue border");
+    assert.notEqual(obs1.window_border.visibility_reason, "cleared");
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 1);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), ["1"], "stop_only HUD MUST stay lit after first window_observe + mouse_move");
+
+    // Thinking phase (no op in-flight): genuine human click on bound window MUST pause!
+    emitClickOn(8701, 9701);
+    await new Promise((r) => setTimeout(r, 30));
+    const frameAfterTakeover1 = ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === b1.binding_id);
+    assert.equal(frameAfterTakeover1?.phase, "paused", "Thinking-phase human click on bound window MUST turn frame amber/paused");
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 1, "Thinking-phase human click MUST show amber paused bar");
+
+    // End Round 1: amber paused border & paused bar MUST remain preserved
+    const clr1 = ctrl.clearVisualHold({ session_owner: ownerA, run_id: "p0_r1", computer_use_visual_id: vis1 });
+    assert.equal(clr1.ok, true);
+    assert.equal(clr1.cleared, true, "visualHold MUST have been acquired and then released at round end");
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === b1.binding_id)?.phase, "paused");
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 1);
+    await ctrl.execCommand("unbind_window", { binding_id: b1.binding_id }, { sessionOwner: ownerA });
+
+    // ------------------------------------------------------------------------
+    // CASE 2 (ADV_A_OTHER_WINDOW_CLICK): First window_observe in-flight + clicking Flops chat (9999/8888)
+    // -> blue border & visualHold survive, binding stays active (NOT paused by other window!),
+    //    then round-end visual-clear cleanly extinguishes blue border; on next round, thinking-phase
+    //    same-window click STILL triggers paused_for_human!
+    // ------------------------------------------------------------------------
+    const b2 = await ctrl.execCommand("bind_window", { pid: 8701, window_id: 9701 }, { sessionOwner: ownerA });
+    assert.equal(b2.ok, true);
+
+    let releaseObs2;
+    observeGate = new Promise((r) => { releaseObs2 = r; });
+    const enteredObs2 = new Promise((r) => { onObserveEntered = r; });
+    const vis2 = "d".repeat(32);
+    const obs2Promise = ctrl.execCommand("window_observe", { binding_id: b2.binding_id }, {
+      sessionOwner: ownerA, runId: "p0_r2", computerUseVisualId: vis2,
+    });
+    await enteredObs2;
+    emitClickOn(9999, 8888); // Click Flops chat window while Chrome observe is in-flight
+    await new Promise((r) => setTimeout(r, 20));
+    releaseObs2();
+    observeGate = null;
+
+    const obs2 = await obs2Promise;
+    assert.equal(obs2.ok, true);
+    assert.equal(obs2.human_control_state, "active", "Other-window click MUST NOT pause bound Chrome");
+    assert.equal(obs2.window_border.visible_on_screen, true, "Other-window click during first window_observe MUST NOT extinguish blue border");
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 1);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), ["1"]);
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 0);
+
+    // End Round 2 -> blue border clears cleanly
+    const clr2 = ctrl.clearVisualHold({ session_owner: ownerA, run_id: "p0_r2", computer_use_visual_id: vis2 });
+    assert.equal(clr2.ok, true);
+    assert.equal(clr2.cleared, true);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
+
+    // ------------------------------------------------------------------------
+    // CASE 3: New round's FIRST window_action (reusing valid session_frame_generation) in-flight
+    // + casual mouse_move & other-window click -> blue border & hold survive, and subsequent
+    // thinking-phase same-window click pauses to paused_for_human!
+    // ------------------------------------------------------------------------
+    let releaseAct3;
+    actionGate = new Promise((r) => { releaseAct3 = r; });
+    const enteredAct3 = new Promise((r) => { onActionEntered = r; });
+    const vis3 = "e".repeat(32);
+    const act3Promise = ctrl.execCommand("window_action", {
+      binding_id: b2.binding_id,
+      expected_session_frame_generation: obs2.session_frame_generation,
+      element_ref: obs2.ui_tree.nodes[0].element_ref,
+      action: "press",
+    }, { sessionOwner: ownerA, runId: "p0_r3", computerUseVisualId: vis3 });
+    await enteredAct3;
+    emitMouseMove();
+    emitClickOn(9999, 8888);
+    await new Promise((r) => setTimeout(r, 20));
+    releaseAct3();
+    actionGate = null;
+
+    const act3 = await act3Promise;
+    assert.equal(act3.ok, true);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 1, "First window_action in-flight + mouse_move/other-window click MUST keep blue border");
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), ["1"]);
+
+    // Subsequent human click on bound window during thinking MUST pause!
+    emitClickOn(8701, 9701);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().frames.find((f) => f.binding_id === b2.binding_id)?.phase, "paused");
+    assert.equal(ctrl.getPausedBarSnapshotInternal().length, 1);
+    ctrl.clearVisualHold({ session_owner: ownerA, run_id: "p0_r3", computer_use_visual_id: vis3 });
+    await ctrl.execCommand("unbind_window", { binding_id: b2.binding_id }, { sessionOwner: ownerA });
+
+    // ------------------------------------------------------------------------
+    // CASE 4: Concurrent shared-hardware screenshot (Conv B) + independent window_observe (Conv A)
+    // both in-flight when user_preempted fires -> Conv B's shared fullscreen hold MUST be invalidated,
+    // while Conv A's independent blue border & hold MUST survive!
+    // ------------------------------------------------------------------------
+    const b4 = await ctrl.execCommand("bind_window", { pid: 8701, window_id: 9701 }, { sessionOwner: ownerA });
+    assert.equal(b4.ok, true);
+
+    let releaseObs4;
+    observeGate = new Promise((r) => { releaseObs4 = r; });
+    const enteredObs4 = new Promise((r) => { onObserveEntered = r; });
+    let releaseShot4;
+    sharedShotGate = new Promise((r) => { releaseShot4 = r; });
+    const enteredShot4 = new Promise((r) => { onSharedShotEntered = r; });
+
+    const vis4A = "f".repeat(32);
+    const vis4B = "1".repeat(31) + "a";
+    const obs4Promise = ctrl.execCommand("window_observe", { binding_id: b4.binding_id }, {
+      sessionOwner: ownerA, runId: "p0_r4A", computerUseVisualId: vis4A,
+    });
+    const shot4Promise = ctrl.execCommand("screenshot", {
+      display_id: "1", control_mode: "shared_hardware",
+    }, { sessionOwner: ownerB, runId: "p0_r4B", computerUseVisualId: vis4B });
+
+    await Promise.all([enteredObs4, enteredShot4]);
+    emitMouseMove(); // Preempts shared screenshot (visualEpoch += 1) WITHOUT bumping independentVisualEpoch!
+    releaseShot4();
+    sharedShotGate = null;
+    releaseObs4();
+    observeGate = null;
+
+    const [obs4, shot4] = await Promise.all([obs4Promise, shot4Promise]);
+    assert.equal(obs4.ok, true);
+    assert.equal(shot4.ok, true);
+    assert.equal(obs4.window_border.visible_on_screen, true, "Conv A independent blue border MUST survive");
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 1);
+    assert.notEqual(ctrl.getHudObservationInternal().border_mode, "fullscreen", "Preempted shared screenshot MUST NOT light fullscreen border");
+
+    // Verify Conv B's shared visualHold was NOT acquired (already invalidated by user_preempted),
+    // while Conv A's independent visualHold WAS acquired and clears cleanly at round end!
+    const clr4B = ctrl.clearVisualHold({ session_owner: ownerB, run_id: "p0_r4B", computer_use_visual_id: vis4B });
+    assert.equal(clr4B.cleared, false, "Preempted shared screenshot MUST NOT hold a shared visualHold");
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 1, "Clearing Conv B MUST NOT touch Conv A");
+    const clr4A = ctrl.clearVisualHold({ session_owner: ownerA, run_id: "p0_r4A", computer_use_visual_id: vis4A });
+    assert.equal(clr4A.cleared, true);
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0);
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), []);
+
+    // ------------------------------------------------------------------------
+    // CASE 5: Global cancel mid-window_observe (ws_disconnected) STILL bumps independentVisualEpoch
+    // so late-resolving window_observe MUST NOT resurrect an orphan blue border or HUD!
+    // ------------------------------------------------------------------------
+    let releaseObs5;
+    observeGate = new Promise((r) => { releaseObs5 = r; });
+    const enteredObs5 = new Promise((r) => { onObserveEntered = r; });
+    const vis5 = "2".repeat(31) + "b";
+    const obs5Promise = ctrl.execCommand("window_observe", { binding_id: b4.binding_id }, {
+      sessionOwner: ownerA, runId: "p0_r5", computerUseVisualId: vis5,
+    });
+    await enteredObs5;
+    await ctrl.cancelActiveInput("", "ws_disconnected");
+    releaseObs5();
+    observeGate = null;
+    await obs5Promise;
+    assert.equal(ctrl.getWindowFramesSnapshotInternal().tracked_frame_count, 0, "Global cancel mid-window_observe MUST block stale blue border");
+    assert.deepEqual(ctrl.getActiveHudDisplaysInternal(), [], "Global cancel mid-window_observe MUST block stale HUD");
+  } finally {
+    ctrl.destroy();
+  }
+});
+
 
 
 

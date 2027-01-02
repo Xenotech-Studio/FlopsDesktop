@@ -277,6 +277,7 @@ function createComputerUseController(deps = {}) {
   let pendingLegacyScreenshotRestore = null; // metadata-only (NEVER holds image/base64)
   let visualHoldOrderSeq = 0;
   let visualEpoch = 0;
+  let independentVisualEpoch = 0;
 
   function invalidatePendingScreenshotRestore() {
     pendingLegacyScreenshotRestore = null;
@@ -456,6 +457,7 @@ function createComputerUseController(deps = {}) {
 
   function clearAllVisualHolds(_reason = "") {
     visualEpoch += 1;
+    independentVisualEpoch += 1;
     invalidatePendingScreenshotRestore();
     clearAllNoHoldFrameTimers();
     if (activeVisualHolds.size === 0) return;
@@ -1245,13 +1247,14 @@ function createComputerUseController(deps = {}) {
       invalidatePendingScreenshotRestore();
       const isCasualMouseMove = ev.preemptKind === "mouse_move";
       const removedSharedHolds = clearSharedVisualHolds("user_preempted");
-      if (removedSharedHolds === 0 && !hasIndependentVisualHolds()) {
-        visualEpoch += 1;
-      }
+      // Shared-hardware preemption always advances shared visualEpoch (invalidating any in-flight
+      // shared screenshot/input) without touching independentVisualEpoch used by window-scoped ops.
+      visualEpoch += 1;
       hideAiCursor();
       const activeTask = activeInputTask;
       const hadActiveTask = Boolean(activeTask);
       const hasScopedInFlight = Boolean(directUiSessions?.hasInFlightOps?.());
+      const hasIndepInFlight = inFlightIndependentKeysByBinding.size > 0;
       const hasIndepHolds = hasIndependentVisualHolds();
 
       // ALWAYS drain the bounded native critical takeover ring when scoped ops are in-flight,
@@ -1268,7 +1271,7 @@ function createComputerUseController(deps = {}) {
       // - a shared hardware task was active, OR
       // - no independent window-scoped ops/holds/bound frames remain to keep alive!
       const hasBoundFrames = (sessionPointers?.getActiveFrameDisplays?.().length || 0) > 0;
-      if (hadActiveTask || (!hasScopedInFlight && !hasIndepHolds && !hasBoundFrames)) {
+      if (hadActiveTask || (!hasScopedInFlight && !hasIndepInFlight && !hasIndepHolds && !hasBoundFrames)) {
         hud.onUserPreempted();
       } else if (removedSharedHolds > 0 && canSyncActiveVisualHud()) {
         restoreHudFromRemainingVisualHolds();
@@ -2135,11 +2138,9 @@ function createComputerUseController(deps = {}) {
       bumpFrameGeneration("interrupted_by_user");
       // Shared-hardware preemption MUST NOT wipe independent window visual holds belonging to other sessions!
       const removedSharedHolds = clearSharedVisualHolds("interrupted_by_user");
-      if (removedSharedHolds === 0 && !hasIndependentVisualHolds()) {
-        visualEpoch += 1;
-      }
+      visualEpoch += 1;
       hideAiCursor();
-      const hasIndepOnPrimary = hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId());
+      const hasIndepOnPrimary = hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId()) || inFlightIndependentKeysByBinding.size > 0;
       if (hud.getObservationInternal().border_mode === "fullscreen" || !hasIndepOnPrimary) {
         hud.onUserPreempted();
       } else if (removedSharedHolds > 0 && canSyncActiveVisualHud()) {
@@ -2590,7 +2591,7 @@ function createComputerUseController(deps = {}) {
     }
 
     if (cmd === "window_observe") {
-      const startVisualEpoch = visualEpoch;
+      const startIndependentVisualEpoch = independentVisualEpoch;
       const reqBid = typeof args.binding_id === "string" ? args.binding_id.trim() : "";
       const visualHoldKey = visualHold ? visualHold.key : null;
       const hadNoHoldTimerBefore = Boolean(reqBid && noHoldFrameTimersByBindingId.has(reqBid));
@@ -2652,7 +2653,7 @@ function createComputerUseController(deps = {}) {
         if (
           !destroyed &&
           readEnabledSetting() &&
-          visualEpoch === startVisualEpoch &&
+          independentVisualEpoch === startIndependentVisualEpoch &&
           !clearedVisualHoldKeys.has(visualHold.key) &&
           targetDisp
         ) {
@@ -2703,7 +2704,7 @@ function createComputerUseController(deps = {}) {
     }
 
     if (cmd === "window_action") {
-      const startVisualEpoch = visualEpoch;
+      const startIndependentVisualEpoch = independentVisualEpoch;
       const reqBid = typeof args.binding_id === "string" ? args.binding_id.trim() : "";
       const visualHoldKey = visualHold ? visualHold.key : null;
       const hadNoHoldTimerBefore = Boolean(reqBid && noHoldFrameTimersByBindingId.has(reqBid));
@@ -2758,7 +2759,7 @@ function createComputerUseController(deps = {}) {
           if (
             !destroyed &&
             readEnabledSetting() &&
-            visualEpoch === startVisualEpoch &&
+            independentVisualEpoch === startIndependentVisualEpoch &&
             !clearedVisualHoldKeys.has(visualHold.key) &&
             targetDisp
           ) {
