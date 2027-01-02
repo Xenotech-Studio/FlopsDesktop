@@ -335,6 +335,8 @@ test('conversationAudio tab indicator tracks all 4 TTS modes (stream, selection/
     // 4) Mode 4: Live streaming (`GlobalVoiceAudio`) in conv-a, then switching focused tab to conv-b
     const live = new GlobalVoiceAudio();
     live._audioCtx = new MockAudioContext();
+    live.setConversationSpeechRate('conv-a', 50); // 1.5x
+    live.setConversationSpeechRate('conv-b', 0);  // 1.0x
     live.setFocusedConversation('conv-a');
     live._onWsMessage({
       data: JSON.stringify({
@@ -343,17 +345,46 @@ test('conversationAudio tab indicator tracks all 4 TTS modes (stream, selection/
         run_id: 'r-live-a',
         seg: 0,
         sample_rate: 24000,
+        speech_rate: 0,
       }),
     });
     live._onWsMessage({ data: new Uint8Array(2400 * 2).buffer });
     assert.equal(isConvAudible('conv-a'), true, 'live playback must mark conv-a audible');
     assert.equal(isConvAudible('conv-b'), false);
+    assert.equal(live._targetSpeechRate, 50, 'conv-a live playback must use conv-a speech rate (50)');
 
-    // Switch focused tab to conv-b while conv-a live audio continues -> conv-a MUST stay marked, NOT conv-b!
+    // Switch focused tab to conv-b while conv-a live audio continues ->
+    // conv-a MUST stay marked, NOT conv-b, and conv-b rate sync MUST NOT overwrite conv-a's 50!
     live.setFocusedConversation('conv-b');
+    live.setConversationSpeechRate('conv-b', 0);
+    assert.equal(live._targetSpeechRate, 50, 'switching to conv-b must not overwrite conv-a live speech rate');
     live._onWsMessage({ data: new Uint8Array(2400 * 2).buffer });
     assert.equal(isConvAudible('conv-a'), true, 'switching tab to conv-b must keep original conv-a audible');
     assert.equal(isConvAudible('conv-b'), false, 'newly focused conv-b must NOT be wrongly marked audible');
+
+    // Burst 0 ends & drains (e.g. tool call in progress), then SAME run_id emits Burst 1 while still on conv-b ->
+    // must continue belonging to conv-a, stay audible on conv-a Tab, and keep conv-a's 50 speech rate!
+    live._onWsMessage({ data: JSON.stringify({ type: 'speak_end' }) });
+    live._setPlaying(false);
+    live._stopConversationAudioIndicator();
+    await waitMs(conversationAudioRegistry.DEBOUNCE_MS + 40);
+    assert.equal(isConvAudible('conv-a'), false, 'drained inter-burst gap clears indicator until next burst arrives');
+
+    live._onWsMessage({
+      data: JSON.stringify({
+        type: 'speak_start',
+        conversation_id: 'conv-a',
+        run_id: 'r-live-a',
+        seg: 1,
+        sample_rate: 24000,
+        speech_rate: 0,
+      }),
+    });
+    live._onWsMessage({ data: new Uint8Array(2400 * 2).buffer });
+    assert.equal(live._audible, true, 'subsequent burst of same run_id must continue playing for conv-a');
+    assert.equal(live._targetSpeechRate, 50, 'subsequent burst of same run_id must preserve conv-a speech rate');
+    assert.equal(isConvAudible('conv-a'), true, 'subsequent burst must re-light original conv-a tab indicator');
+    assert.equal(isConvAudible('conv-b'), false, 'subsequent burst must not mark conv-b audible');
 
     // Pause live -> clears conv-a; Resume live -> restores conv-a (not conv-b!)
     live.pause();
@@ -363,10 +394,68 @@ test('conversationAudio tab indicator tracks all 4 TTS modes (stream, selection/
     assert.equal(isConvAudible('conv-a'), true, 'resuming live playback must mark conv-a audible again');
     assert.equal(isConvAudible('conv-b'), false);
 
-    // Stop live -> clears conv-a
-    live.stop();
+    // Stop live for conv-b (unrelated) must NOT stop conv-a!
+    live.stopForConversation('conv-b');
+    assert.equal(live._playing, true, 'stopForConversation(conv-b) must not disturb conv-a');
+    assert.equal(isConvAudible('conv-a'), true);
+
+    // Closing conv-a (stopForConversation('conv-a')) stops playback AND clears latched run so future bursts stay silent
+    live.stopForConversation('conv-a');
     await waitMs(conversationAudioRegistry.DEBOUNCE_MS + 40);
-    assert.equal(isConvAudible('conv-a'), false, 'stopping live playback must clear conv-a');
+    assert.equal(isConvAudible('conv-a'), false, 'closing conv-a must stop live playback and clear conv-a');
+    live._onWsMessage({
+      data: JSON.stringify({
+        type: 'speak_start',
+        conversation_id: 'conv-a',
+        run_id: 'r-live-a',
+        seg: 2,
+        sample_rate: 24000,
+      }),
+    });
+    live._onWsMessage({ data: new Uint8Array(2400 * 2).buffer });
+    assert.equal(live._audible, false, 'after closing conv-a, subsequent bursts of closed run must stay silent');
+    assert.equal(isConvAudible('conv-a'), false);
+
+    // Background brand-new run_id in conv-a while focused on conv-b must NOT intrude
+    live._onWsMessage({
+      data: JSON.stringify({
+        type: 'speak_start',
+        conversation_id: 'conv-a',
+        run_id: 'r-live-bg-new',
+        seg: 0,
+        sample_rate: 24000,
+      }),
+    });
+    assert.equal(live._audible, false, 'unrelated background run in conv-a must stay silent while focused on conv-b');
+
+    // Mic guard protects dictation capture: stops live & clears latched run
+    live.setFocusedConversation('conv-a');
+    live._onWsMessage({
+      data: JSON.stringify({
+        type: 'speak_start',
+        conversation_id: 'conv-a',
+        run_id: 'r-live-mic',
+        seg: 0,
+        sample_rate: 24000,
+      }),
+    });
+    live._onWsMessage({ data: new Uint8Array(2400 * 2).buffer });
+    assert.equal(isConvAudible('conv-a'), true);
+    live.acquireMicGuard('dictation-1');
+    await waitMs(conversationAudioRegistry.DEBOUNCE_MS + 40);
+    assert.equal(isConvAudible('conv-a'), false, 'mic guard must halt live playback');
+    live.releaseMicGuard('dictation-1');
+    live.setFocusedConversation('conv-b');
+    live._onWsMessage({
+      data: JSON.stringify({
+        type: 'speak_start',
+        conversation_id: 'conv-a',
+        run_id: 'r-live-mic',
+        seg: 1,
+        sample_rate: 24000,
+      }),
+    });
+    assert.equal(live._audible, false, 'mic guard must clear latched run so post-mic bursts do not bleed back');
 
     // 5) Error state must NEVER leave stale audible indicator
     await messageAudioController.playSelection({

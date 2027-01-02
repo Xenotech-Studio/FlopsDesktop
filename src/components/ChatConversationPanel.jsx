@@ -10446,8 +10446,9 @@ function ChatConversationPanel({
       setDraftContinuation(IDLE_DRAFT_CONTINUATION);
     }
     markChatSend();
-    // 对照 web Chat.jsx：用户主动发新消息立刻停掉旧语音（continue-agent 走 handleContinueAgent，不经此路径）。
-    globalVoiceAudio.stopPlayback();
+    // 对照 web Chat.jsx：用户主动发新消息仅停本对话旧语音，不误伤其他后台续播对话。
+    if (panelId) globalVoiceAudio.stopForConversation(panelId);
+    else globalVoiceAudio.stopPlayback();
     // 认领续发：队列里存的 content 原样重发（含图片段），不经 buildChatOutboundMessage 重拼
     const userMessage = directSubagentCheck.intercept && directSubagentCheck.ok
       ? directSubagentCheck.displayMessage
@@ -11154,8 +11155,9 @@ function ChatConversationPanel({
     // [stop timer] 起点：点击「停止生成」那一刻（onStop → 本函数入口，同步链路）。
     markStopClick();
     onError?.("");
-    // 服务端 TTS：用户主动「停止」→ 静音当前语音，保持订阅（后续 run 仍会播）。
-    globalVoiceAudio.stopPlayback();
+    // 服务端 TTS：用户主动「停止」→ 仅静音本对话当前语音，不误伤其他后台续播对话。
+    if (panelId) globalVoiceAudio.stopForConversation(panelId);
+    else globalVoiceAudio.stopPlayback();
     try {
       manualStopRef.current = true;
       // 流式帧合帧节流后，React state（currentAssistantBlocks/streamingText）可能还没赶上最新一帧
@@ -12325,19 +12327,19 @@ function ChatConversationPanel({
     };
   }, [panelId, session, coreApi]);
 
-  // 聚焦 tab 同步生效语速到共享控制器与全局实时语音
+  // 按 conversationId 注册各对话生效语速：仅同步自身或空闲态，绝不覆盖正在后台续播的其他对话语速
   useEffect(() => {
-    if (!isActive) return;
-    messageAudioController.setTargetSpeechRate(effectiveTtsSpeechRate);
-    globalVoiceAudio.setSpeechRate(effectiveTtsSpeechRate);
-  }, [isActive, effectiveTtsSpeechRate]);
+    if (!panelId) return;
+    messageAudioController.setTargetSpeechRate(effectiveTtsSpeechRate, { conversationId: panelId });
+    globalVoiceAudio.setConversationSpeechRate(panelId, effectiveTtsSpeechRate);
+  }, [panelId, effectiveTtsSpeechRate]);
 
   const handleSetConversationSpeechRate = useCallback(
     async (nextRate) => {
       if (!isTtsSpeechRate(nextRate)) return;
       setConvTtsSpeechRateOverride(nextRate);
-      messageAudioController.setTargetSpeechRate(nextRate);
-      globalVoiceAudio.setSpeechRate(nextRate);
+      messageAudioController.setTargetSpeechRate(nextRate, { conversationId: panelId });
+      globalVoiceAudio.setConversationSpeechRate(panelId, nextRate);
       const cid = String(panelId || "").trim();
       if (!cid || !session) return;
       try {

@@ -37,6 +37,7 @@ export class GlobalVoiceAudio {
     this._sampleRate = 24000;
     this._targetSpeechRate = 0;
     this._baseSpeechRate = 0;
+    this._speechRateByConv = new Map();
     this._player = null;
     this._paused = false;
     this._pausedOverflow = false;
@@ -46,6 +47,8 @@ export class GlobalVoiceAudio {
     this._currentConv = null;
     this._currentRunId = null;
     this._currentSegIdx = 0;
+    this._latchedRunConv = '';
+    this._latchedRunId = '';
     this._syncUnits = [];
     this._syncRafId = 0;
     this._audible = false;
@@ -58,6 +61,7 @@ export class GlobalVoiceAudio {
     this._playbackCbs = new Set();
     this._stopFallbackTimer = null;
     this._conversationAudioReporter = null;
+    this._reporterConvId = '';
 
     this._suppressed = false;
     this._suppressedBy = '';
@@ -110,8 +114,55 @@ export class GlobalVoiceAudio {
     this._send({ type: 'activate' });
   }
 
-  setSpeechRate(rate) {
-    this._targetSpeechRate = clampTtsSpeechRate(rate ?? 0);
+  _clearLatchedRun(convId = '') {
+    const cid = String(convId || '').trim();
+    if (!cid || this._latchedRunConv === cid) {
+      this._latchedRunConv = '';
+      this._latchedRunId = '';
+    }
+  }
+
+  _getActiveAudioConv() {
+    if (this._playing || this._paused || Boolean(this._player?.hasAudio())) {
+      return String(this._playingConv || this._currentConv || '');
+    }
+    return '';
+  }
+
+  setConversationSpeechRate(conversationId, rate) {
+    const cid = String(conversationId || '').trim();
+    const clamped = clampTtsSpeechRate(rate ?? 0);
+    if (cid) {
+      this._speechRateByConv.set(cid, clamped);
+    }
+    const activeConv = this._getActiveAudioConv();
+    if (cid && activeConv && activeConv !== cid) {
+      return;
+    }
+    if (cid && this._latchedRunConv && this._latchedRunConv !== cid) {
+      return;
+    }
+    this._targetSpeechRate = clamped;
+    if (this._player) {
+      this._player.setRate(computeRelativePlaybackRate(this._targetSpeechRate, this._baseSpeechRate));
+    }
+  }
+
+  setSpeechRate(rate, options = null) {
+    const cid =
+      options && typeof options === 'object' && options.conversationId
+        ? String(options.conversationId).trim()
+        : '';
+    if (cid) {
+      this.setConversationSpeechRate(cid, rate);
+      return;
+    }
+    const clamped = clampTtsSpeechRate(rate ?? 0);
+    this._targetSpeechRate = clamped;
+    const activeConv = this._getActiveAudioConv();
+    if (activeConv) {
+      this._speechRateByConv.set(activeConv, clamped);
+    }
     if (this._player) {
       this._player.setRate(computeRelativePlaybackRate(this._targetSpeechRate, this._baseSpeechRate));
     }
@@ -172,6 +223,7 @@ export class GlobalVoiceAudio {
     try { messageAudioController.stop(); } catch { /* ignore */ }
     const wasPlaying = this._playing || this._paused || Boolean(this._player?.hasAudio());
     const prevConv = this._playingConv || String(this._currentConv || '');
+    this._clearLatchedRun();
     this._haltPlayback();
     if (wasPlaying && !this._suppressed && prevConv) {
       this._send({ type: 'stop_playback', conversation_id: prevConv });
@@ -240,12 +292,28 @@ export class GlobalVoiceAudio {
   }
 
   stopPlayback() {
+    this._clearLatchedRun();
     this._haltPlayback();
+  }
+
+  /** 仅当目标对话正在播/暂停或处于同 run 锁存续播态时停播并清锁存，绝不误伤其他对话。 */
+  stopForConversation(conversationId) {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return;
+    this._clearLatchedRun(cid);
+    const activeConv = this._getActiveAudioConv();
+    if (activeConv === cid) {
+      this._haltPlayback();
+      if (!this._suppressed) {
+        this._send({ type: 'stop_playback', conversation_id: cid });
+      }
+    }
   }
 
   /** 彻底结束当前实时流式朗读：发 stop_playback 给后端 abort 并立刻本地落态（防陈旧 isLive 竞态）。 */
   stop() {
     const convId = this._playingConv || String(this._currentConv || '');
+    this._clearLatchedRun();
     if (convId && !this._suppressed) {
       this._send({ type: 'stop_playback', conversation_id: convId });
     }
@@ -305,8 +373,15 @@ export class GlobalVoiceAudio {
 
   _startConversationAudioIndicator() {
     if (!this._audible || this._paused || !this._currentConv) return;
+    const convId = String(this._currentConv);
+    if (this._conversationAudioReporter && this._reporterConvId !== convId) {
+      this._conversationAudioReporter.release();
+      this._conversationAudioReporter = null;
+      this._reporterConvId = '';
+    }
     if (!this._conversationAudioReporter) {
-      this._conversationAudioReporter = createConversationAudioReporter('tts', String(this._currentConv));
+      this._conversationAudioReporter = createConversationAudioReporter('tts', convId);
+      this._reporterConvId = convId;
     }
     this._conversationAudioReporter.setAudible(true);
   }
@@ -314,6 +389,7 @@ export class GlobalVoiceAudio {
   _stopConversationAudioIndicator() {
     this._conversationAudioReporter?.release();
     this._conversationAudioReporter = null;
+    this._reporterConvId = '';
   }
 
   onPlaybackChange(cb) {
@@ -458,28 +534,87 @@ export class GlobalVoiceAudio {
       return;
     }
     if (msg.type === 'speak_start') {
-      if (Number(msg.sample_rate) > 0) this._sampleRate = Number(msg.sample_rate);
-      if (msg.speech_rate != null) this._baseSpeechRate = clampTtsSpeechRate(msg.speech_rate);
-      if (this._currentRunId && msg.run_id && msg.run_id !== this._currentRunId) {
+      const incomingConv = String(msg.conversation_id || '');
+      const incomingRunId = msg.run_id != null && msg.run_id !== '' ? String(msg.run_id) : '';
+      const incomingSegIdx = Number.isFinite(Number(msg.seg)) ? Number(msg.seg) : 0;
+      const incomingSampleRate = Number(msg.sample_rate) > 0 ? Number(msg.sample_rate) : this._sampleRate;
+      const incomingBaseRate = msg.speech_rate != null ? clampTtsSpeechRate(msg.speech_rate) : this._baseSpeechRate;
+
+      if (this.isMicActive() || this._suppressed) {
+        this._clearLatchedRun();
+        this._audible = false;
+        this._burstEnded = false;
+        this._setPlaying(false);
+        this._stopConversationAudioIndicator();
+        return;
+      }
+
+      const isFocused = Boolean(incomingConv) && incomingConv === this._focusedConv;
+      const isSameLatchedRun = Boolean(
+        incomingConv &&
+        incomingRunId &&
+        this._latchedRunConv === incomingConv &&
+        this._latchedRunId === incomingRunId,
+      );
+      const shouldBeAudible = isFocused || isSameLatchedRun;
+
+      if (!shouldBeAudible) {
+        // 新 run 覆盖了同一对话上原先锁存的旧 run 时清旧锁存；其他无关后台对话不污染原锁存。
+        if (incomingConv && incomingConv === this._latchedRunConv && incomingRunId && incomingRunId !== this._latchedRunId) {
+          this._clearLatchedRun(incomingConv);
+        }
+        this._audible = false;
+        if (!this._paused && !this._player?.hasAudio()) {
+          this._setPlaying(false);
+          this._stopConversationAudioIndicator();
+        }
+        return;
+      }
+
+      // 归属原对话（聚焦启动或同 run 后续 burst 延续）：锁定本 (conv, runId) 与原对话语速。
+      if (incomingRunId) {
+        this._latchedRunConv = incomingConv;
+        this._latchedRunId = incomingRunId;
+      } else {
+        this._clearLatchedRun();
+      }
+      if (this._speechRateByConv.has(incomingConv)) {
+        this._targetSpeechRate = this._speechRateByConv.get(incomingConv);
+      }
+
+      const prevConv = String(this._currentConv || '');
+      const prevRunId = this._currentRunId != null ? String(this._currentRunId) : '';
+      const isSameRunAsCurrent = Boolean(
+        incomingConv &&
+        incomingRunId &&
+        prevConv === incomingConv &&
+        prevRunId === incomingRunId,
+      );
+
+      this._sampleRate = incomingSampleRate;
+      this._baseSpeechRate = incomingBaseRate;
+
+      if (!isSameRunAsCurrent) {
         this._paused = false;
         this._pausedOverflow = false;
         this._disposePlayer();
         this._syncUnits = [];
+        this._stopConversationAudioIndicator();
       } else if (!this._paused) {
-        this._disposePlayer();
+        // 同 run 后续 burst：若前段已播完或采样率变化则重建 player；仍在播前段则复用以衔接无截断。
+        if (this._player && (!this._playing || this._player._drainedEmitted || this._player._sampleRate !== incomingSampleRate)) {
+          this._disposePlayer();
+        }
+        if (this._player) {
+          this._player.setRate(computeRelativePlaybackRate(this._targetSpeechRate, this._baseSpeechRate));
+        }
       }
-      this._stopConversationAudioIndicator();
-      this._currentConv = String(msg.conversation_id || '');
-      this._currentRunId = msg.run_id || null;
-      this._currentSegIdx = Number.isFinite(Number(msg.seg)) ? Number(msg.seg) : 0;
+
+      this._currentConv = incomingConv;
+      this._currentRunId = incomingRunId || null;
+      this._currentSegIdx = incomingSegIdx;
       this._syncUnits = this._syncUnits.filter((u) => Number(u.seg ?? 0) !== this._currentSegIdx);
-      if (this.isMicActive()) {
-        this._audible = false;
-        this._burstEnded = false;
-        this._setPlaying(false);
-        return;
-      }
-      this._audible = Boolean(this._currentConv) && this._currentConv === this._focusedConv;
+      this._audible = true;
       this._burstEnded = false;
       if (!this._paused) {
         this._setPlaying(Boolean(this._currentConv) && Boolean(this._currentRunId));
@@ -497,12 +632,16 @@ export class GlobalVoiceAudio {
     if (msg.type === 'channel_status') {
       const suppressed = msg.active === false;
       this._setSuppressed(suppressed, msg.suppressed_by);
-      if (suppressed && (this._playing || this._paused || this._player?.hasAudio())) {
-        this._haltPlayback();
+      if (suppressed) {
+        this._clearLatchedRun();
+        if (this._playing || this._paused || this._player?.hasAudio()) {
+          this._haltPlayback();
+        }
       }
       return;
     }
     if (msg.type === 'speak_end') {
+      if (!this._audible) return;
       this._burstEnded = true;
       if (this._player) {
         this._player.markStreamEnded();
@@ -534,6 +673,7 @@ export class GlobalVoiceAudio {
   }
 
   _teardownSocket() {
+    this._clearLatchedRun();
     this._haltPlayback();
     this._currentConv = null;
     this._currentRunId = null;
@@ -549,6 +689,7 @@ export class GlobalVoiceAudio {
   }
 
   stopIfPlaying() {
+    this._clearLatchedRun();
     if (!this._playing && !this._paused && !this._player?.hasAudio()) return;
     const prevConv = this._playingConv || String(this._currentConv || '');
     this._haltPlayback();
@@ -572,6 +713,7 @@ messageAudioController.registerLiveControls({
   pause: () => globalVoiceAudio.pause(),
   resume: () => globalVoiceAudio.resume(),
   stop: () => globalVoiceAudio.stopIfPlaying(),
-  setSpeechRate: (rate) => globalVoiceAudio.setSpeechRate(rate),
+  stopForConversation: (cid) => globalVoiceAudio.stopForConversation(cid),
+  setSpeechRate: (rate, opts) => globalVoiceAudio.setSpeechRate(rate, opts),
 });
 bindMessageAudioConversationReporter(messageAudioController);

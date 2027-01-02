@@ -1520,9 +1520,9 @@ export default function ChatTab({
   );
 
   /* 全局 TTS 音频：整个 app 一条 /api/ws/audio/global（取代每 panel 各连一条）。
-     开关开且有 session → 连；上报 openTabIds 为兴趣集；只播聚焦对话（conversationId）。
+     开关开且有 session → 连；上报全部已打开对话（含欢迎槽位已认领的 welcomeAdoptedCid）为兴趣集。
      后端优先级裁决：Mobile 在场时根本不推给 Desktop，这里连着也静默。 */
-  const openTabIdsKey = visibleConvList.map((c) => c.id).join(",");
+  const openTabIdsKey = conversationList.map((c) => c.id).join(",");
   /** composer 性能诊断上下文（默认关闭时是一次廉价合并，见 lib/composerPerfDebug.js） */
   useEffect(() => {
     composerPerfDebug.setContextSnapshot({ openTabCount: visibleConvList.length });
