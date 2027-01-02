@@ -634,7 +634,7 @@ test("P1-1 + P2 regressions (real entrypoints): blocked notice delivered for ine
         kind: "coplanner", itemId: "proj-edit", ownerConversationId: "conv-1", title: "Editing Proj",
         meta: { projectId: "proj-edit", editing: true }, canLosslessTransfer: ftAtDown.ok, blockedReason: ftAtDown.userMessage,
       },
-      match: /正在编辑的任务内容/,
+      match: /正在输入的内容|正在编辑/,
     },
     {
       name: "cobrowser_newtab",

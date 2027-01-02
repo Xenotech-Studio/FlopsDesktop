@@ -765,22 +765,238 @@ export async function checkCocoderCloseSafety(
 
 const FLUSH_TIMEOUT_SENTINEL = Symbol("flowdoc_flush_timeout");
 
-export function extractCowriterDocHandoff(docId, conversationId, containerEl, { docKind = "", title = "" } = {}) {
+const FLOWDOC_PORTALED_EDIT_OVERLAYS = [
+  {
+    selector: ".flowdoc-visual-panel",
+    kind: "visual_edit",
+    label: "可视化代码编辑面板",
+  },
+  {
+    selector: ".flowdoc-equation-popover",
+    kind: "equation_edit",
+    label: "公式编辑框",
+  },
+  {
+    selector: ".cowriter-webpage-config-modal",
+    kind: "webpage_config",
+    label: "配置网页",
+  },
+  {
+    selector: ".feishu-sync-modal",
+    kind: "feishu_sync",
+    label: "飞书同步",
+  },
+];
+
+const FLOWDOC_IN_CONTAINER_DIALOG_SELECTOR =
+  '.paper-pdf-menu-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
+
+const FLOWTASK_IN_CONTAINER_MODAL_SELECTOR =
+  '.edit-project-modal, .delete-project-modal, .node-json-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .ftc-modal, .ftc-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
+
+const FLOWTASK_PORTALED_MODALS = [
+  {
+    selector: ".edit-project-modal",
+    kind: "edit_project_modal",
+    label: "项目设置",
+  },
+  {
+    selector: ".delete-project-modal",
+    kind: "delete_project_modal",
+    label: "删除项目",
+  },
+  {
+    selector: ".flow-chart-periodic-drop-dialog",
+    kind: "periodic_drop_modal",
+    label: "确认周期槽位",
+  },
+  {
+    selector: ".chore-region-calendar-modal",
+    kind: "chore_calendar_modal",
+    label: "周期日历",
+  },
+  {
+    selector: ".node-json-modal",
+    kind: "node_json_modal",
+    label: "查看节点 JSON",
+  },
+];
+
+function queryAllMatching(root, selector) {
+  if (!root || !selector) return [];
+  if (typeof root.querySelectorAll === "function") {
+    try {
+      return Array.from(root.querySelectorAll(selector));
+    } catch (_e) {
+      return [];
+    }
+  }
+  if (typeof root.querySelector === "function") {
+    try {
+      const one = root.querySelector(selector);
+      return one ? [one] : [];
+    } catch (_e) {
+      return [];
+    }
+  }
+  return [];
+}
+
+function isNavigationTreeDrawer(el) {
+  if (!el || typeof el !== "object") return false;
+  if (el.classList?.contains?.("cowriter-flowdoc-tree-panel")) return true;
+  const id = String(el.id || "");
+  if (id === "cowriter-flowdoc-tree-panel" || id === "coplanner-project-tree-panel") return true;
+  if (typeof el.closest === "function" && el.closest(".cowriter-flowdoc-tree-panel")) return true;
+  return false;
+}
+
+function isDomNodeVisible(el) {
+  if (!el || typeof el !== "object") return false;
+  const ownerWin = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null);
+  let cur = el;
+  let depth = 0;
+  while (cur && depth < 64) {
+    depth += 1;
+    if (cur.hidden === true) return false;
+    if (typeof cur.hasAttribute === "function") {
+      if (cur.hasAttribute("hidden") || cur.hasAttribute("inert")) return false;
+    }
+    if (typeof cur.getAttribute === "function" && cur.getAttribute("aria-hidden") === "true") {
+      return false;
+    }
+    if (cur.inert === true) return false;
+    const inlineDisplay = String(cur.style?.display || "").trim().toLowerCase();
+    const inlineVisibility = String(cur.style?.visibility || "").trim().toLowerCase();
+    if (inlineDisplay === "none" || inlineVisibility === "hidden" || inlineVisibility === "collapse") {
+      return false;
+    }
+    if (ownerWin && typeof ownerWin.getComputedStyle === "function" && cur.nodeType === 1) {
+      try {
+        const cs = ownerWin.getComputedStyle(cur);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
+          return false;
+        }
+      } catch (_e) {}
+    }
+    cur = cur.parentElement || null;
+  }
+  return true;
+}
+
+function readDialogReadableLabel(el) {
+  if (!el || typeof el !== "object") return "";
+  const doc = el.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const clean = (raw) => {
+    const t = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!t || t.length > 28) return "";
+    return t;
+  };
+  if (typeof el.getAttribute === "function") {
+    const ariaLabel = clean(el.getAttribute("aria-label"));
+    if (ariaLabel) return ariaLabel;
+    const labelledBy = String(el.getAttribute("aria-labelledby") || "").trim();
+    if (labelledBy && doc && typeof doc.getElementById === "function") {
+      const parts = labelledBy
+        .split(/\s+/)
+        .map((id) => doc.getElementById(id)?.textContent || "")
+        .join(" ");
+      const resolved = clean(parts);
+      if (resolved) return resolved;
+    }
+  }
+  if (typeof el.querySelector === "function") {
+    const heading = el.querySelector("h1, h2, h3, [class*='title']");
+    const headingText = clean(heading?.textContent || "");
+    if (headingText) return headingText;
+  }
+  return "";
+}
+
+function formatFlowdocBlockerMessage(blocker, action = "move") {
+  const verb = action === "close" ? "关闭标签页" : "移到独立窗口";
+  if (!blocker || !blocker.blocked) return "";
+  switch (blocker.kind) {
+    case "visual_edit":
+      return `「可视化代码编辑面板」尚未关闭，请先点击保存或关闭后再${verb}。`;
+    case "equation_edit":
+      return `正在编辑公式，请先点击「确定」或按 Esc 完成公式编辑后再${verb}。`;
+    case "webpage_config":
+      return `「配置网页」弹窗尚未关闭，请先保存或关闭后再${verb}。`;
+    case "feishu_sync":
+      return `「飞书同步」弹窗尚未关闭，请先完成或关闭后再${verb}。`;
+    case "paper_pdf_menu":
+      return `「论文 PDF」弹窗尚未关闭，请先关闭后再${verb}。`;
+    default:
+      if (blocker.label) {
+        return `「${blocker.label}」弹窗尚未关闭，请先确认或关闭后再${verb}。`;
+      }
+      return `当前文档有尚未关闭的弹窗，请先关闭后再${verb}。`;
+  }
+}
+
+export function inspectCowriterBlockingState(containerEl, { isActiveDoc = true } = {}) {
+  const ownerDoc = containerEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const containerVisible = containerEl ? isDomNodeVisible(containerEl) : false;
+
+  // 1) Visible dialogs directly inside the document container (ignoring hidden layers & directory tree drawer)
+  if (containerEl && containerVisible) {
+    const candidates = queryAllMatching(containerEl, FLOWDOC_IN_CONTAINER_DIALOG_SELECTOR);
+    for (const el of candidates) {
+      if (isNavigationTreeDrawer(el)) continue;
+      if (!isDomNodeVisible(el)) continue;
+      if (el.classList?.contains?.("paper-pdf-menu-dialog")) {
+        return { blocked: true, kind: "paper_pdf_menu", label: "论文 PDF", element: el };
+      }
+      const label = readDialogReadableLabel(el);
+      return { blocked: true, kind: "dialog", label, element: el };
+    }
+  }
+
+  // 2) Known FlowDoc editing overlays rendered via createPortal(..., document.body).
+  // Only checked when this document pane is visible and this tab is the active doc.
+  if (isActiveDoc && ownerDoc && (!containerEl || containerVisible)) {
+    for (const spec of FLOWDOC_PORTALED_EDIT_OVERLAYS) {
+      const els = queryAllMatching(ownerDoc, spec.selector);
+      for (const el of els) {
+        if (!isDomNodeVisible(el)) continue;
+        return {
+          blocked: true,
+          kind: spec.kind,
+          label: readDialogReadableLabel(el) || spec.label,
+          element: el,
+        };
+      }
+    }
+  }
+
+  return { blocked: false, kind: "", label: "", element: null };
+}
+
+export function extractCowriterDocHandoff(
+  docId,
+  conversationId,
+  containerEl,
+  { docKind = "", title = "", isActiveDoc = true } = {},
+) {
   const cleanKind = String(docKind || "").trim().toLowerCase();
   if (cleanKind === "webpage") {
     return {
       ok: false,
       blocked: true,
       reason: "cowriter_webpage_iframe_not_supported",
-      userMessage: "内嵌网页类型 FlowDoc 文档暂不支持跨窗迁移（无法保留 iframe 实时状态），已阻止拖出。",
+      userMessage: "内嵌网页类型 FlowDoc 文档暂不支持移到独立窗口（无法保留网页实时状态），已取消操作。",
     };
   }
-  if (containerEl?.querySelector?.('[aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]')) {
+  const blocker = inspectCowriterBlockingState(containerEl, { isActiveDoc });
+  if (blocker.blocked) {
     return {
       ok: false,
       blocked: true,
       reason: "cowriter_active_modal_blocked",
-      userMessage: "当前 FlowDoc 文档有未关闭的编辑弹窗，请先确认或关闭后再跨窗迁移。",
+      blockerKind: blocker.kind,
+      blockerLabel: blocker.label,
+      userMessage: formatFlowdocBlockerMessage(blocker, "move"),
     };
   }
   const yjsExport = exportDocSessionUpdate(docId, conversationId);
@@ -789,7 +1005,7 @@ export function extractCowriterDocHandoff(docId, conversationId, containerEl, { 
       ok: false,
       blocked: true,
       reason: "cowriter_ws_buffer_draining",
-      userMessage: "文档仍有正在传输的协同同步数据，请稍候片刻后再跨窗迁移。",
+      userMessage: "文档仍有正在同步的内容，请稍等片刻后再移到独立窗口。",
     };
   }
   const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-scroll");
@@ -819,13 +1035,16 @@ export function applyCowriterDocHandoffBeforeMount(docId, conversationId, handof
   return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64 || "", handoff.pendingQueueBase64 || []);
 }
 
-export async function checkCowriterCloseSafety(docId, conversationId, containerEl) {
-  if (containerEl?.querySelector?.('[aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]')) {
+export async function checkCowriterCloseSafety(docId, conversationId, containerEl, { isActiveDoc = true } = {}) {
+  const blocker = inspectCowriterBlockingState(containerEl, { isActiveDoc });
+  if (blocker.blocked) {
     return {
       ok: false,
       blocked: true,
       reason: "cowriter_active_modal_blocked",
-      userMessage: "文档有未关闭的弹窗，请先确认或取消后再关闭标签页。",
+      blockerKind: blocker.kind,
+      blockerLabel: blocker.label,
+      userMessage: formatFlowdocBlockerMessage(blocker, "close"),
     };
   }
   const st = inspectDocSessionSyncState(docId, conversationId);
@@ -837,7 +1056,7 @@ export async function checkCowriterCloseSafety(docId, conversationId, containerE
       ok: false,
       blocked: true,
       reason: "unsynced_handoff_queue",
-      userMessage: "文档仍有跨窗交接的待上行本地改动尚未同步到服务器，已阻止关闭标签页。",
+      userMessage: "文档仍有尚未同步到服务器的本地改动，已阻止关闭标签页以防丢失内容。",
     };
   }
 
@@ -916,51 +1135,185 @@ export async function checkCowriterCloseSafety(docId, conversationId, containerE
 
 /* ───────────────────────── FlowTask Real Editing Guard ───────────────────────── */
 
-export function inspectFlowtaskEditingState(containerEl) {
-  if (!containerEl || typeof containerEl.querySelector !== "function") {
-    return { editing: false, hasModal: false, inlineEditingDom: false, focusedEditableInside: false };
+function classifyFlowtaskModal(el) {
+  if (!el || typeof el !== "object") return { kind: "modal", label: "" };
+  if (el.classList?.contains?.("edit-project-modal")) return { kind: "edit_project_modal", label: "项目设置" };
+  if (el.classList?.contains?.("delete-project-modal")) return { kind: "delete_project_modal", label: "删除项目" };
+  if (el.classList?.contains?.("flow-chart-periodic-drop-dialog")) return { kind: "periodic_drop_modal", label: "确认周期槽位" };
+  if (el.classList?.contains?.("chore-region-calendar-modal")) {
+    return { kind: "chore_calendar_modal", label: readDialogReadableLabel(el) || "周期日历" };
   }
-  const activeModal = Boolean(
-    containerEl.querySelector(
-      '[aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"], .ftc-modal, .ftc-dialog',
-    ),
+  if (el.classList?.contains?.("node-json-modal")) return { kind: "node_json_modal", label: "查看节点 JSON" };
+  return { kind: "modal", label: readDialogReadableLabel(el) };
+}
+
+export function formatFlowtaskBlockerMessage(st, action = "move") {
+  const verb = action === "close" ? "关闭标签页" : action === "reclaim" ? "收回主窗口" : "移到独立窗口";
+  if (!st || !st.editing) return "";
+  switch (st.blockerKind) {
+    case "edit_project_modal":
+      return `「项目设置」弹窗尚未关闭，请先保存或关闭后再${verb}。`;
+    case "delete_project_modal":
+      return `「删除项目」确认弹窗尚未关闭，请先确认或取消后再${verb}。`;
+    case "periodic_drop_modal":
+      return `「确认周期槽位」弹窗尚未关闭，请先点击确定或取消后再${verb}。`;
+    case "chore_calendar_modal":
+      return `「${st.blockerLabel || "周期日历"}」弹窗尚未关闭，请先关闭后再${verb}。`;
+    case "node_json_modal":
+      return `「查看节点 JSON」弹窗尚未关闭，请先关闭后再${verb}。`;
+    case "canvas_node_edit":
+      return `正在画布中编辑任务标题，请先按 Enter 提交或按 Esc 取消后再${verb}。`;
+    case "inspector_inline_edit":
+      return `正在编辑任务详情内容，请先点空白处保存或按 Esc 取消后再${verb}。`;
+    case "focused_input":
+      return `当前项目中有正在输入的内容尚未提交，请先完成输入或点空白处失焦后再${verb}。`;
+    case "modal":
+      if (st.blockerLabel) {
+        return `「${st.blockerLabel}」弹窗尚未关闭，请先确认或关闭后再${verb}。`;
+      }
+      return `当前项目有尚未关闭的弹窗，请先关闭后再${verb}。`;
+    default:
+      return `当前 FlowTask 项目可能有正在编辑的内容或未关闭的弹窗，请先确认、取消或关闭后再${verb}。`;
+  }
+}
+
+export function inspectFlowtaskEditingState(
+  containerEl,
+  { extraContainers = [], isActiveProject = true, includePortals = true } = {},
+) {
+  const roots = [containerEl, ...(Array.isArray(extraContainers) ? extraContainers : [])].filter(
+    (el) => el && typeof el.querySelector === "function",
   );
+  if (!roots.length || !isActiveProject) {
+    return {
+      editing: false,
+      hasModal: false,
+      inlineEditingDom: false,
+      focusedEditableInside: false,
+      blockerKind: "",
+      blockerLabel: "",
+    };
+  }
+
+  const visibleRoots = roots.filter((r) => isDomNodeVisible(r));
+  if (!visibleRoots.length) {
+    return {
+      editing: false,
+      hasModal: false,
+      inlineEditingDom: false,
+      focusedEditableInside: false,
+      blockerKind: "",
+      blockerLabel: "",
+    };
+  }
+
+  let modalBlocker = null;
+  for (const root of visibleRoots) {
+    const modalCandidates = queryAllMatching(root, FLOWTASK_IN_CONTAINER_MODAL_SELECTOR);
+    for (const el of modalCandidates) {
+      if (isNavigationTreeDrawer(el)) continue;
+      if (!isDomNodeVisible(el)) continue;
+      modalBlocker = classifyFlowtaskModal(el);
+      break;
+    }
+    if (modalBlocker) break;
+  }
+
+  if (!modalBlocker && includePortals) {
+    const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (ownerDoc) {
+      for (const spec of FLOWTASK_PORTALED_MODALS) {
+        const els = queryAllMatching(ownerDoc, spec.selector);
+        for (const el of els) {
+          if (!isDomNodeVisible(el)) continue;
+          modalBlocker = { kind: spec.kind, label: readDialogReadableLabel(el) || spec.label };
+          break;
+        }
+        if (modalBlocker) break;
+      }
+    }
+  }
+
   // Real FlowTask inline editing components:
-  // - EditableText.jsx renders `<textarea class="et-edit ...">`
   // - EditableNode.jsx renders `.editable-node textarea` (with class `nowheel`)
-  const inlineEditingDom = Boolean(
-    containerEl.querySelector("textarea.et-edit, .editable-node textarea"),
-  );
-  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  // - EditableText.jsx renders `<textarea class="et-edit ...">`
+  let inlineKind = "";
+  for (const root of visibleRoots) {
+    const canvasEdits = queryAllMatching(root, ".editable-node textarea");
+    if (canvasEdits.some((el) => !isNavigationTreeDrawer(el) && isDomNodeVisible(el))) {
+      inlineKind = "canvas_node_edit";
+      break;
+    }
+    const inspectorEdits = queryAllMatching(root, "textarea.et-edit");
+    if (inspectorEdits.some((el) => !isNavigationTreeDrawer(el) && isDomNodeVisible(el))) {
+      inlineKind = "inspector_inline_edit";
+      break;
+    }
+  }
+  const inlineEditingDom = Boolean(inlineKind);
+
+  const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const activeEl = ownerDoc ? ownerDoc.activeElement : null;
   const focusedEditableInside = Boolean(
     activeEl &&
-    containerEl.contains(activeEl) &&
+    visibleRoots.some((root) => typeof root.contains === "function" && root.contains(activeEl)) &&
+    !isNavigationTreeDrawer(activeEl) &&
+    isDomNodeVisible(activeEl) &&
     !activeEl.readOnly &&
     !activeEl.disabled &&
     (activeEl.tagName === "INPUT" ||
       activeEl.tagName === "TEXTAREA" ||
       activeEl.isContentEditable) &&
-    activeEl.getAttribute("type") !== "search",
+    activeEl.getAttribute?.("type") !== "search",
   );
+
+  const activeModal = Boolean(modalBlocker);
+  let blockerKind = "";
+  let blockerLabel = "";
+  if (activeModal) {
+    blockerKind = modalBlocker.kind;
+    blockerLabel = modalBlocker.label;
+  } else if (inlineEditingDom) {
+    blockerKind = inlineKind;
+  } else if (focusedEditableInside) {
+    blockerKind = "focused_input";
+  }
+
   return {
     editing: activeModal || inlineEditingDom || focusedEditableInside,
     hasModal: activeModal,
     inlineEditingDom,
     focusedEditableInside,
+    blockerKind,
+    blockerLabel,
   };
 }
 
 export function extractFlowtaskHandoff(
   containerEl,
-  { projectId = "", title = "", activeSubTab = "", selectedTaskId = "" } = {},
+  {
+    projectId = "",
+    title = "",
+    activeSubTab = "",
+    selectedTaskId = "",
+    extraContainers = [],
+    isActiveProject = true,
+    includePortals = true,
+  } = {},
 ) {
-  const st = inspectFlowtaskEditingState(containerEl);
+  const st = inspectFlowtaskEditingState(containerEl, {
+    extraContainers,
+    isActiveProject,
+    includePortals,
+  });
   if (st.editing) {
     return {
       ok: false,
       blocked: true,
       reason: "coplanner_editing_in_progress",
-      userMessage: "当前 FlowTask 项目有正在编辑的任务内容或未关闭的弹窗，请先确认或取消后再跨窗迁移。",
+      blockerKind: st.blockerKind,
+      blockerLabel: st.blockerLabel,
+      userMessage: formatFlowtaskBlockerMessage(st, "move"),
     };
   }
   let resolvedTaskId = String(selectedTaskId || "").trim();

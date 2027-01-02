@@ -171,11 +171,13 @@ export default function CoplannerPane({
   const [draggingPid, setDraggingPid] = useState("");
   const auxWorkspaceRef = useRef(auxWorkspace);
   auxWorkspaceRef.current = auxWorkspace;
+  const onAuxNoticeRef = useRef(onAuxNotice);
+  onAuxNoticeRef.current = onAuxNotice;
   const pointerDragRef = useRef(null);
   if (!pointerDragRef.current) {
     pointerDragRef.current = createCobrowserPointerTabDragController({
       getAuxApi: () => auxWorkspaceRef.current,
-      onBlocked: (msg) => onAuxNotice?.(msg),
+      onBlocked: (msg) => onAuxNoticeRef.current?.(msg),
     });
   }
   useEffect(() => () => pointerDragRef.current?.cancel?.("unmount"), []);
@@ -360,17 +362,24 @@ export default function CoplannerPane({
                         usePointerAuxDrag
                           ? (e, clickSuppressor) => {
                               // Snapshot editing state synchronously on pointerdown BEFORE the browser's
-                              // default button focus shift can blur an active FlowTask canvas input.
-                              const extractedAtDown = Boolean(editingProject)
+                              // default button focus shift can blur an active FlowTask canvas/detail input.
+                              const isEditingThisProjectModal = Boolean(
+                                editingProject && String(editingProject?.id || "") === String(pid),
+                              );
+                              const isThisActiveProject = pid === activeId;
+                              const extraContainers = detailCardSlot ? [detailCardSlot] : [];
+                              const extractedAtDown = isEditingThisProjectModal
                                 ? {
                                     ok: false,
                                     blocked: true,
                                     reason: "coplanner_editing_in_progress",
-                                    userMessage: "请先关闭项目设置弹窗后再跨窗迁移。",
+                                    userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
                                   }
                                 : extractFlowtaskHandoff(paneRef.current, {
                                     projectId: pid,
                                     title: nameById[pid] || pid,
+                                    extraContainers,
+                                    isActiveProject: isThisActiveProject,
                                   });
                               pointerDragRef.current?.begin(e, {
                                 getSourceTabStripRect: () => serializeClientRect(tabBarRef.current),
@@ -380,19 +389,23 @@ export default function CoplannerPane({
                                   return r ? { width: r.width, height: r.height } : { width: 920, height: 660 };
                                 },
                                 buildStartPayload: () => {
-                                  const isEditingModal = Boolean(editingProject);
+                                  const isEditingModal = Boolean(
+                                    editingProject && String(editingProject?.id || "") === String(pid),
+                                  );
                                   const extracted = isEditingModal
                                     ? {
                                         ok: false,
                                         blocked: true,
                                         reason: "coplanner_editing_in_progress",
-                                        userMessage: "请先关闭项目设置弹窗后再跨窗迁移。",
+                                        userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
                                       }
                                     : !extractedAtDown.ok
                                       ? extractedAtDown
                                       : extractFlowtaskHandoff(paneRef.current, {
                                           projectId: pid,
                                           title: nameById[pid] || pid,
+                                          extraContainers,
+                                          isActiveProject: isThisActiveProject,
                                         });
                                   return {
                                     kind: "coplanner",
@@ -491,7 +504,7 @@ export default function CoplannerPane({
                       const pid = tabCtxMenu.pid;
                       const lbl = tabCtxMenu.label;
                       setTabCtxMenu(null);
-                      if (pid) onAuxDetachProject(pid, { title: lbl });
+                      if (pid) onAuxDetachProject(pid, { title: lbl, isActiveProject: pid === activeId });
                     }}
                   >
                     <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
@@ -507,7 +520,7 @@ export default function CoplannerPane({
                         const pid = tabCtxMenu.pid;
                         const lbl = tabCtxMenu.label;
                         setTabCtxMenu(null);
-                        if (pid) onAuxDetachProject(pid, { title: lbl, targetAuxWindowId: aw.auxWindowId });
+                        if (pid) onAuxDetachProject(pid, { title: lbl, targetAuxWindowId: aw.auxWindowId, isActiveProject: pid === activeId });
                       }}
                     >
                       <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />

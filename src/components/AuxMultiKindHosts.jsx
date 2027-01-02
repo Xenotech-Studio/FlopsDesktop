@@ -50,6 +50,7 @@ import {
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
   findCocoderViewScopeForFile,
+  formatFlowtaskBlockerMessage,
   inspectCocoderDomState,
   inspectFlowtaskEditingState,
   pickLatestCocoderDeviceStatus,
@@ -862,22 +863,31 @@ export function AuxFlowDocItemHost({
     [aux, convId, docId, treeManager, onNotify],
   );
 
-  // Sync dirty indicator periodically (actual close/reclaim/move uses real-time exportHandoff RPC).
+  // Sync dirty & modal blocker indicator periodically (actual close/reclaim/move uses real-time exportHandoff RPC).
   useEffect(() => {
     if (!active || !handoffReady || !aux?.reportItemLiveState || !item?.itemKey) return undefined;
     const syncHandoff = () => {
       const res = extractCowriterDocHandoff(docId, convId, containerRef.current, {
         docKind: item.meta?.docKind || "",
         title: item.title || "",
+        isActiveDoc: true,
       });
       if (res.ok) {
         void aux.reportItemLiveState(item.itemKey, {
           dirty: Boolean(res.handoff?.pendingQueueCount > 0),
+          blockedReason: "",
+          blockedMessage: "",
           handoffSnapshot: res.handoff,
+        }).catch(() => {});
+      } else if (res.reason === "cowriter_active_modal_blocked") {
+        void aux.reportItemLiveState(item.itemKey, {
+          blockedReason: res.reason,
+          blockedMessage: res.userMessage || "",
         }).catch(() => {});
       }
     };
-    const timer = setInterval(syncHandoff, 1500);
+    syncHandoff();
+    const timer = setInterval(syncHandoff, 600);
     return () => {
       clearInterval(timer);
       syncHandoff();
@@ -887,14 +897,16 @@ export function AuxFlowDocItemHost({
   useEffect(() => {
     if (!registerHandlers || !item?.itemKey) return undefined;
     return registerHandlers(item.itemKey, {
-      beforeClose: async () => checkCowriterCloseSafety(docId, convId, containerRef.current),
+      beforeClose: async () =>
+        checkCowriterCloseSafety(docId, convId, containerRef.current, { isActiveDoc: active }),
       exportHandoff: async () =>
         extractCowriterDocHandoff(docId, convId, containerRef.current, {
           docKind: item.meta?.docKind || "",
           title: item.title || "",
+          isActiveDoc: active,
         }),
     });
-  }, [registerHandlers, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId]);
+  }, [registerHandlers, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId, active]);
 
   const handlePickSelectionAsChatRef = useCallback(
     (payload) => {
@@ -1075,22 +1087,41 @@ export function AuxFlowTaskItemHost({
     };
   }, [session, projectId, aux, item?.itemKey]);
 
-  // Track real inline editing / modal state so live status mirrors active editor state.
+  // Track real inline editing / modal state so live status mirrors active editor state
+  // immediately (no 350ms stale editing residue on modal close or tab switch).
   useEffect(() => {
     if (!active || !aux?.reportItemLiveState || !item?.itemKey) return undefined;
     const syncEditing = () => {
+      if (deletedProjectRef.current) {
+        void aux.reportItemLiveState(item.itemKey, {
+          editing: false,
+          blockedReason: "",
+          blockedMessage: "",
+        }).catch(() => {});
+        return;
+      }
+      if (editingProject) {
+        void aux.reportItemLiveState(item.itemKey, {
+          editing: true,
+          blockedReason: "coplanner_editing_in_progress",
+          blockedMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
+        }).catch(() => {});
+        return;
+      }
       const st = inspectFlowtaskEditingState(containerRef.current);
-      const isEditingNow = Boolean((st.editing || editingProject) && !deletedProjectRef.current);
+      const isEditingNow = Boolean(st.editing);
       void aux.reportItemLiveState(item.itemKey, {
         editing: isEditingNow,
         blockedReason: isEditingNow ? "coplanner_editing_in_progress" : "",
-        blockedMessage: isEditingNow
-          ? "当前 FlowTask 项目有正在编辑的任务内容或未关闭的弹窗，请先确认或取消后再跨窗迁移。"
-          : "",
+        blockedMessage: isEditingNow ? formatFlowtaskBlockerMessage(st, "move") : "",
       }).catch(() => {});
     };
+    syncEditing();
     const timer = setInterval(syncEditing, 350);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      syncEditing();
+    };
   }, [active, aux, item?.itemKey, editingProject]);
 
   useEffect(() => {
@@ -1103,16 +1134,18 @@ export function AuxFlowTaskItemHost({
             ok: false,
             blocked: true,
             reason: "coplanner_editing_in_progress",
-            userMessage: "请先关闭项目设置弹窗后再关闭标签页。",
+            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再关闭标签页。",
           };
         }
-        const st = inspectFlowtaskEditingState(containerRef.current);
+        const st = inspectFlowtaskEditingState(containerRef.current, { isActiveProject: active });
         if (st.editing) {
           return {
             ok: false,
             blocked: true,
             reason: "coplanner_editing_in_progress",
-            userMessage: "当前 FlowTask 项目有正在编辑的任务或未关闭弹窗，请先确认或取消后再关闭。",
+            blockerKind: st.blockerKind,
+            blockerLabel: st.blockerLabel,
+            userMessage: formatFlowtaskBlockerMessage(st, "close"),
           };
         }
         return { ok: true };
@@ -1126,17 +1159,18 @@ export function AuxFlowTaskItemHost({
             ok: false,
             blocked: true,
             reason: "coplanner_editing_in_progress",
-            userMessage: "请先关闭项目设置弹窗后再跨窗迁移。",
+            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
           };
         }
         return extractFlowtaskHandoff(containerRef.current, {
           projectId,
           title: projectMeta?.name || item.title || projectId,
           activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
+          isActiveProject: active,
         });
       },
     });
-  }, [registerHandlers, item?.itemKey, item?.title, projectId, projectMeta?.name, editingProject, isStandaloneProject]);
+  }, [registerHandlers, item?.itemKey, item?.title, projectId, projectMeta?.name, editingProject, isStandaloneProject, active]);
 
   const handleOpenConversationFromProject = useCallback(
     (cid) => {

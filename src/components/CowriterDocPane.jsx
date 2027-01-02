@@ -2577,6 +2577,7 @@ export default function CowriterDocPane({
             title: refTitle,
             docKind,
             isDraft: isCowriterCreateDraftDocId(id),
+            isActiveDoc: id === String(activeDocId || '').trim(),
           });
           return {
             kind: 'cowriter',
@@ -2610,7 +2611,7 @@ export default function CowriterDocPane({
         onSuppressClickEnd: () => clickSuppressor?.markDragEnd?.(),
       });
     },
-    [conversationId, docMetaById, onAuxBuildDragPayloadDoc, onPickDocAsChatRef, computeDocTabReorderSlot],
+    [activeDocId, conversationId, docMetaById, onAuxBuildDragPayloadDoc, onPickDocAsChatRef, computeDocTabReorderSlot],
   );
 
   useEffect(() => () => {
@@ -2660,9 +2661,10 @@ export default function CowriterDocPane({
         title: refTitle,
         docKind: docMetaById[id]?.type === 'document' ? 'rich' : (docMetaById[id]?.type || ''),
         isDraft: isCowriterCreateDraftDocId(id),
+        isActiveDoc: id === String(activeDocId || '').trim(),
       });
     },
-    [stopTabAutoScroll, onAuxDragStartDoc, docMetaById],
+    [activeDocId, stopTabAutoScroll, onAuxDragStartDoc, docMetaById],
   );
   const clearTabDrag = useCallback((e) => {
     const draggedId = dragTabDocIdRef.current;
@@ -3018,7 +3020,7 @@ export default function CowriterDocPane({
                       const lbl = tabCtxMenu.label;
                       const kindStr = ctxDocInfo?.type === 'document' ? 'rich' : (ctxDocInfo?.type || '');
                       setTabCtxMenu(null);
-                      if (did) onAuxDetachDoc(did, { title: lbl, docKind: kindStr });
+                      if (did) onAuxDetachDoc(did, { title: lbl, docKind: kindStr, isActiveDoc: did === String(activeDocId || '').trim() });
                     }}
                   >
                     <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
@@ -3035,7 +3037,7 @@ export default function CowriterDocPane({
                         const lbl = tabCtxMenu.label;
                         const kindStr = ctxDocInfo?.type === 'document' ? 'rich' : (ctxDocInfo?.type || '');
                         setTabCtxMenu(null);
-                        if (did) onAuxDetachDoc(did, { title: lbl, docKind: kindStr, targetAuxWindowId: aw.auxWindowId });
+                        if (did) onAuxDetachDoc(did, { title: lbl, docKind: kindStr, targetAuxWindowId: aw.auxWindowId, isActiveDoc: did === String(activeDocId || '').trim() });
                       }}
                     >
                       <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />

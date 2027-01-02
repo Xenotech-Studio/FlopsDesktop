@@ -12841,6 +12841,13 @@ function ChatConversationPanel({
   useEffect(() => () => {
     if (auxCollabNoticeTimerRef.current) clearTimeout(auxCollabNoticeTimerRef.current);
   }, []);
+  useEffect(() => {
+    if (auxCollabNoticeTimerRef.current) {
+      clearTimeout(auxCollabNoticeTimerRef.current);
+      auxCollabNoticeTimerRef.current = null;
+    }
+    setAuxCollabNotice("");
+  }, [chatLayoutMode, panelId]);
 
   const closeCocoderFileRef = useRef(closeCocoderFile);
   closeCocoderFileRef.current = closeCocoderFile;
@@ -13164,9 +13171,10 @@ function ChatConversationPanel({
       const extracted = extractCowriterDocHandoff(docId, cid, cowriterPaneShellRef.current, {
         docKind: opts.docKind || "",
         title: opts.title || "",
+        isActiveDoc: opts.isActiveDoc !== false,
       });
       if (!extracted.ok) {
-        showAuxCollabNotice(extracted.userMessage || "当前文档暂不支持跨窗迁移");
+        showAuxCollabNotice(extracted.userMessage || "当前文档暂时无法移到独立窗口");
         return;
       }
       const res = await auxApi.detachItem({
@@ -13179,7 +13187,7 @@ function ChatConversationPanel({
         targetAuxWindowId: opts.targetAuxWindowId || "",
       });
       if (res && !res.ok) {
-        showAuxCollabNotice(res.userMessage || "移出文档到辅助窗口失败");
+        showAuxCollabNotice(res.userMessage || "移出文档到独立窗口失败");
       }
     },
     [coreApi, panelId, showAuxCollabNotice],
@@ -13190,10 +13198,15 @@ function ChatConversationPanel({
       const cid = String(panelId || "").trim();
       if (!cid || !docId) return null;
       const extracted = info.isDraft
-        ? { ok: false, userMessage: "AI 正在流式创建中的文档草稿暂不支持跨窗迁移，待文档落库完成后可拖出。" }
+        ? {
+            ok: false,
+            reason: "cowriter_local_draft_not_ready",
+            userMessage: "AI 正在生成中的文档草稿暂不支持移到独立窗口，请等生成完成后再拖出。",
+          }
         : extractCowriterDocHandoff(docId, cid, cowriterPaneShellRef.current, {
             docKind: info.docKind || "",
             title: info.title || "",
+            isActiveDoc: info.isActiveDoc !== false,
           });
       return {
         kind: "cowriter",
@@ -13203,6 +13216,7 @@ function ChatConversationPanel({
         meta: { docKind: info.docKind || "" },
         handoffState: extracted.ok ? extracted.handoff : null,
         canLosslessTransfer: extracted.ok,
+        blockedCode: extracted.ok ? "" : (extracted.reason || ""),
         blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
       };
     },
@@ -13215,10 +13229,15 @@ function ChatConversationPanel({
       const cid = String(panelId || "").trim();
       if (!auxApi?.dragStart || !cid || !docId) return;
       const extracted = info.isDraft
-        ? { ok: false, userMessage: "AI 正在流式创建中的文档草稿暂不支持跨窗迁移，待文档落库完成后可拖出。" }
+        ? {
+            ok: false,
+            reason: "cowriter_local_draft_not_ready",
+            userMessage: "AI 正在生成中的文档草稿暂不支持移到独立窗口，请等生成完成后再拖出。",
+          }
         : extractCowriterDocHandoff(docId, cid, cowriterPaneShellRef.current, {
             docKind: info.docKind || "",
             title: info.title || "",
+            isActiveDoc: info.isActiveDoc !== false,
           });
       const promise = auxApi
         .dragStart({
@@ -13229,6 +13248,7 @@ function ChatConversationPanel({
           meta: { docKind: info.docKind || "" },
           handoffState: extracted.ok ? extracted.handoff : null,
           canLosslessTransfer: extracted.ok,
+          blockedCode: extracted.ok ? "" : (extracted.reason || ""),
           blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
         })
         .then((r) => {
@@ -13277,9 +13297,10 @@ function ChatConversationPanel({
       const extracted = extractFlowtaskHandoff(coplannerPaneShellRef.current, {
         projectId: String(pid),
         title: opts.title || String(pid),
+        isActiveProject: opts.isActiveProject !== false,
       });
       if (!extracted.ok) {
-        showAuxCollabNotice(extracted.userMessage || "当前项目正在编辑，暂无法跨窗迁移");
+        showAuxCollabNotice(extracted.userMessage || "当前项目可能有正在编辑的内容或未关闭的弹窗，请先确认或关闭后再移到独立窗口。");
         return;
       }
       const res = await auxApi.detachItem({

@@ -4792,7 +4792,7 @@ function App() {
                         activeSubTab: projectSubTab,
                       });
                       if (!extracted.ok) {
-                        setError(extracted.userMessage || "当前项目正在编辑，请先确认或取消后再弹出到辅助窗口。");
+                        setError(extracted.userMessage || "当前项目可能有正在编辑的内容或未关闭的弹窗，请先确认或关闭后再移到独立窗口。");
                         return;
                       }
                       detachedFlowtaskProjectsRef.current[pid] = { ...selectedProject };
