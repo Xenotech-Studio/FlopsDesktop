@@ -86,6 +86,271 @@ const STANDALONE_PROJECT_SUBTABS = [
   { key: "info", label: "Info" },
 ];
 
+/* ────────────── Confirmed-Refresh TOCTOU & DOM Freeze Helpers (P1a / P1b) ────────────── */
+
+const REFRESH_EDITABLE_SELECTOR = [
+  "input",
+  "textarea",
+  "select",
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[data-aux-flowbase-inline-edit="true"]',
+  '[data-aux-flowbase-dirty="true"]',
+  '[data-aux-flowbase-saving="true"]',
+  '[data-editable-title-dirty="true"]',
+  '[data-editable-title-editing="true"]',
+  '[data-editable-title-saving="true"]',
+  '[data-aux-ime-composing="true"]',
+  "[data-aux-modal-kind]",
+  ".ftc-modal",
+  ".modal-overlay",
+].join(",");
+
+const REFRESH_BLOCKED_EVENTS = [
+  "beforeinput",
+  "input",
+  "keydown",
+  "keyup",
+  "keypress",
+  "paste",
+  "cut",
+  "drop",
+  "pointerdown",
+  "mousedown",
+  "click",
+  "change",
+  "submit",
+  "compositionstart",
+  "compositionupdate",
+];
+
+function computeUnconfirmedFailureKeysSig(list) {
+  if (!Array.isArray(list) || list.length === 0) return "";
+  return list
+    .map((f) => `${f.bucket || ""}|${f.targetKey || ""}|${f.seq || 0}|${f.error || ""}`)
+    .sort()
+    .join("||");
+}
+
+function getRefreshContentTargets(rootEl) {
+  if (!rootEl || typeof rootEl.children === "undefined") return [];
+  const targets = [];
+  for (const child of Array.from(rootEl.children)) {
+    if (!child || child.nodeType !== 1) continue;
+    if (child.hasAttribute?.("data-aux-unconfirmed-failure-banner")) continue;
+    if (child.classList?.contains?.("aux-flowtask-body")) {
+      for (const bodyChild of Array.from(child.children)) {
+        if (!bodyChild || bodyChild.nodeType !== 1) continue;
+        if (bodyChild.hasAttribute?.("data-aux-unconfirmed-failure-banner")) continue;
+        targets.push(bodyChild);
+      }
+    } else {
+      targets.push(child);
+    }
+  }
+  return targets;
+}
+
+function captureContentDomEditDigest(rootEl) {
+  const parts = [];
+  const targets = getRefreshContentTargets(rootEl);
+  for (const t of targets) {
+    if (typeof t.matches === "function" && t.matches(REFRESH_EDITABLE_SELECTOR)) {
+      parts.push(describeEditableDomNode(t));
+    }
+    if (typeof t.querySelectorAll === "function") {
+      const nodes = t.querySelectorAll(REFRESH_EDITABLE_SELECTOR);
+      for (const n of nodes) {
+        if (n.closest?.("[data-aux-unconfirmed-failure-banner]")) continue;
+        parts.push(describeEditableDomNode(n));
+      }
+    }
+  }
+  if (typeof document !== "undefined" && document.body) {
+    const portals = document.body.querySelectorAll(
+      '[data-aux-modal-kind], .ftc-modal, .modal-overlay, [data-aux-flowbase-dirty="true"]',
+    );
+    for (const p of portals) {
+      if (rootEl && rootEl.contains(p)) continue;
+      parts.push(`portal:${describeEditableDomNode(p)}`);
+    }
+  }
+  return parts.join("\n");
+}
+
+function describeEditableDomNode(el) {
+  const tag = String(el?.tagName || "").toLowerCase();
+  const key =
+    el?.getAttribute?.("data-aux-modal-kind") ||
+    el?.getAttribute?.("name") ||
+    el?.getAttribute?.("id") ||
+    el?.getAttribute?.("class") ||
+    "";
+  let val = "";
+  if (tag === "input") {
+    const type = String(el.type || "").toLowerCase();
+    val = type === "checkbox" || type === "radio" ? String(Boolean(el.checked)) : String(el.value ?? "");
+  } else if (tag === "textarea" || tag === "select") {
+    val = String(el.value ?? "");
+  } else if (
+    el?.isContentEditable ||
+    el?.getAttribute?.("contenteditable") === "true" ||
+    el?.getAttribute?.("contenteditable") === "" ||
+    el?.getAttribute?.("data-aux-flowbase-inline-edit") === "true"
+  ) {
+    val = String(el.textContent ?? "");
+  }
+  const flags = [
+    el?.getAttribute?.("data-aux-flowbase-dirty") || "",
+    el?.getAttribute?.("data-aux-flowbase-saving") || "",
+    el?.getAttribute?.("data-aux-flowbase-inline-edit") || "",
+    el?.getAttribute?.("data-editable-title-dirty") || "",
+    el?.getAttribute?.("data-editable-title-editing") || "",
+    el?.getAttribute?.("data-aux-ime-composing") || "",
+  ].join(",");
+  return `${tag}#${key}[${flags}]=${val}`;
+}
+
+function isEditableRelatedMutation(m) {
+  if (!m) return false;
+  if (m.type === "characterData") {
+    const parent = m.target?.parentElement;
+    if (!parent) return false;
+    if (parent.closest?.("[data-aux-unconfirmed-failure-banner]")) return false;
+    return Boolean(parent.closest?.('[contenteditable="true"], [contenteditable=""], textarea, [data-aux-flowbase-inline-edit="true"]'));
+  }
+  if (m.type === "attributes") {
+    const el = m.target;
+    if (!el || el.nodeType !== 1 || el.closest?.("[data-aux-unconfirmed-failure-banner]")) return false;
+    return typeof el.matches === "function" && el.matches(REFRESH_EDITABLE_SELECTOR);
+  }
+  if (m.type === "childList") {
+    const checkNodes = (list) => {
+      for (const n of Array.from(list || [])) {
+        if (!n) continue;
+        if (n.nodeType === 3) {
+          const p = n.parentElement;
+          if (p && !p.closest?.("[data-aux-unconfirmed-failure-banner]") && p.closest?.('[contenteditable="true"], [contenteditable=""], [data-aux-flowbase-inline-edit="true"]')) {
+            return true;
+          }
+          continue;
+        }
+        if (n.nodeType !== 1) continue;
+        if (n.hasAttribute?.("data-aux-unconfirmed-failure-banner")) continue;
+        if (typeof n.matches === "function" && n.matches(REFRESH_EDITABLE_SELECTOR)) return true;
+        if (typeof n.querySelector === "function" && n.querySelector(REFRESH_EDITABLE_SELECTOR)) return true;
+      }
+      return false;
+    };
+    return checkNodes(m.addedNodes) || checkNodes(m.removedNodes);
+  }
+  return false;
+}
+
+/**
+ * Freezes interactive content subtrees (excluding the recovery banner) during an authoritative
+ * confirmed server refresh GET, blocking user input and observing any programmatic/DOM edits
+ * (including unfocused form/contenteditable/portal changes) until synchronous post-GET verification.
+ */
+function beginContentRefreshFreeze(rootEl) {
+  const initialDigest = captureContentDomEditDigest(rootEl);
+  const targets = getRefreshContentTargets(rootEl);
+  let mutated = false;
+  let released = false;
+  const savedStyles = [];
+  const blockHandler = (ev) => {
+    mutated = true;
+    try { ev.preventDefault(); } catch (_e) {}
+    try { ev.stopImmediatePropagation(); } catch (_e) {}
+  };
+  for (const t of targets) {
+    savedStyles.push({
+      el: t,
+      inert: t.inert,
+      pointerEvents: t.style?.pointerEvents || "",
+    });
+    try { t.inert = true; } catch (_e) {}
+    try { t.setAttribute("data-aux-refresh-frozen", "true"); } catch (_e) {}
+    try { if (t.style) t.style.pointerEvents = "none"; } catch (_e) {}
+    for (const evt of REFRESH_BLOCKED_EVENTS) {
+      t.addEventListener(evt, blockHandler, true);
+    }
+  }
+  const observers = [];
+  const handleRecords = (recs) => {
+    if (mutated) return;
+    for (const r of recs || []) {
+      if (isEditableRelatedMutation(r)) {
+        mutated = true;
+        break;
+      }
+    }
+  };
+  if (typeof MutationObserver !== "undefined") {
+    for (const t of targets) {
+      const mo = new MutationObserver(handleRecords);
+      try {
+        mo.observe(t, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: [
+            "value",
+            "checked",
+            "contenteditable",
+            "data-aux-flowbase-dirty",
+            "data-aux-flowbase-saving",
+            "data-aux-flowbase-inline-edit",
+            "data-editable-title-dirty",
+            "data-editable-title-editing",
+            "data-editable-title-saving",
+            "data-aux-ime-composing",
+            "data-aux-modal-kind",
+          ],
+        });
+        observers.push(mo);
+      } catch (_e) {}
+    }
+    if (typeof document !== "undefined" && document.body) {
+      const bodyMo = new MutationObserver(handleRecords);
+      try {
+        bodyMo.observe(document.body, { childList: true });
+        observers.push(bodyMo);
+      } catch (_e) {}
+    }
+  }
+  return {
+    hasDomMutatedSync() {
+      for (const mo of observers) {
+        try { handleRecords(mo.takeRecords()); } catch (_e) {}
+      }
+      if (mutated) return true;
+      const nowDigest = captureContentDomEditDigest(rootEl);
+      if (nowDigest !== initialDigest) {
+        mutated = true;
+        return true;
+      }
+      return false;
+    },
+    release() {
+      if (released) return;
+      released = true;
+      for (const mo of observers) {
+        try { mo.disconnect(); } catch (_e) {}
+      }
+      for (const s of savedStyles) {
+        for (const evt of REFRESH_BLOCKED_EVENTS) {
+          try { s.el.removeEventListener(evt, blockHandler, true); } catch (_e) {}
+        }
+        try { s.el.inert = Boolean(s.inert); } catch (_e) {}
+        try { s.el.removeAttribute("data-aux-refresh-frozen"); } catch (_e) {}
+        try { if (s.el.style) s.el.style.pointerEvents = s.pointerEvents; } catch (_e) {}
+      }
+    },
+  };
+}
+
 /**
  * Wipe ALL renderer module-level singletons inside an auxiliary BrowserWindow on logout or
  * account switch (even when the aux BrowserWindow itself remains alive hosting a `__global__` tab).
@@ -769,8 +1034,19 @@ export function AuxFlowDocItemHost({
   const convId = String(item?.ownerConversationId || "").trim();
   const isFlowBaseDoc = String(item?.meta?.docKind || "").trim().toLowerCase() === "flowbase";
   const [fbRefreshNonce, setFbRefreshNonce] = useState(0);
-  const [fbConfirmAction, setFbConfirmAction] = useState(null); // null | { mode: 'refresh'|'discard', snapshotSeq, summary }
+  const [fbConfirmAction, setFbConfirmAction] = useState(null);
   const [fbRefreshing, setFbRefreshing] = useState(false);
+  const fbRefreshInFlightRef = useRef(false);
+  const fbRefreshFreezeRef = useRef(null);
+  const fbMountedRef = useRef(true);
+  useEffect(() => {
+    fbMountedRef.current = true;
+    return () => {
+      fbMountedRef.current = false;
+      try { fbRefreshFreezeRef.current?.release?.(); } catch (_e) {}
+      fbRefreshFreezeRef.current = null;
+    };
+  }, []);
   const readFbFailureSnapshot = useCallback(() => {
     const st = inspectFlowBaseWriteState({ docId });
     const visibleFailures = isFlowBaseDoc || st.hasRegisteredHost
@@ -806,12 +1082,8 @@ export function AuxFlowDocItemHost({
     return subscribeFlowBaseWriteState(update);
   }, [readFbFailureSnapshot]);
 
-  const handleArmFbRefresh = useCallback(() => {
+  const buildFbRefreshSnapshot = useCallback(() => {
     const live = inspectFlowBaseWriteState({ docId });
-    if (live.inFlightCount > 0) {
-      onNotify?.("多维表仍有在途远端写入正在提交中，请等待在途请求完成后再以服务端为准刷新。");
-      return;
-    }
     const items = [];
     if (live.unconfirmedFailureCount > 0) {
       const ops = (live.unconfirmedFailures || [])
@@ -837,56 +1109,180 @@ export function AuxFlowDocItemHost({
     if (domBlocker.blocked && domBlocker.blockerLabel && !items.some((x) => x.includes(domBlocker.blockerLabel))) {
       items.push(`未关闭的编辑态（${domBlocker.blockerLabel}）`);
     }
+    const domDigest = captureContentDomEditDigest(containerRef.current);
+    return {
+      live,
+      snapshotSeq: getFlowBaseFailureSeq(),
+      activitySeq: live.activitySeq,
+      failureKeysSig: computeUnconfirmedFailureKeysSig(live.unconfirmedFailures),
+      dirtySig: `${live.dirtyCount}|${(live.dirtyLabels || []).slice().sort().join(",")}|${live.opaqueSurface || ""}`,
+      domBlockerSig: `${domBlocker.blocked ? 1 : 0}|${domBlocker.blockerKind || ""}|${domBlocker.blockerLabel || ""}`,
+      domDigest,
+      summary: items.length ? items.join("；") : "本地未确认修改",
+    };
+  }, [docId, convId, item?.meta?.docKind, active]);
+
+  const handleArmFbRefresh = useCallback(() => {
+    const snap = buildFbRefreshSnapshot();
+    if (snap.live.inFlightCount > 0) {
+      onNotify?.("多维表仍有在途远端写入正在提交中，请等待在途请求完成后再以服务端为准刷新。");
+      return;
+    }
     setFbConfirmAction({
       mode: "refresh",
-      snapshotSeq: getFlowBaseFailureSeq(),
-      summary: items.length ? items.join("；") : "本地未确认修改",
+      snapshotSeq: snap.snapshotSeq,
+      activitySeq: snap.activitySeq,
+      failureKeysSig: snap.failureKeysSig,
+      dirtySig: snap.dirtySig,
+      domBlockerSig: snap.domBlockerSig,
+      domDigest: snap.domDigest,
+      summary: snap.summary,
     });
-  }, [docId, convId, item?.meta?.docKind, active, onNotify]);
+  }, [buildFbRefreshSnapshot, onNotify]);
 
   const handleConfirmFbRefresh = useCallback(async () => {
     const action = fbConfirmAction;
-    if (!action || action.mode !== "refresh" || fbRefreshing) return;
-    const live = inspectFlowBaseWriteState({ docId });
-    if (live.inFlightCount > 0) {
+    if (!action || action.mode !== "refresh" || fbRefreshing || fbRefreshInFlightRef.current) return;
+    const before = buildFbRefreshSnapshot();
+    if (before.live.inFlightCount > 0) {
       onNotify?.("检测到新的在途写入正在提交中，已中止覆盖刷新以防丢数据，请等待在途请求完成。");
       return;
     }
-    const targetBaseId = String(live.baseId || "").trim();
+    // P1b: Verify nothing drifted between arm (Step 1) and confirm (Step 2)!
+    const driftedBeforeGet =
+      before.activitySeq !== action.activitySeq ||
+      before.failureKeysSig !== action.failureKeysSig ||
+      before.dirtySig !== action.dirtySig ||
+      before.domBlockerSig !== action.domBlockerSig ||
+      before.domDigest !== action.domDigest;
+    if (driftedBeforeGet) {
+      setFbConfirmAction({
+        mode: "refresh",
+        snapshotSeq: before.snapshotSeq,
+        activitySeq: before.activitySeq,
+        failureKeysSig: before.failureKeysSig,
+        dirtySig: before.dirtySig,
+        domBlockerSig: before.domBlockerSig,
+        domDigest: before.domDigest,
+        summary: before.summary,
+      });
+      onNotify?.(
+        `确认期间检测到新增本地编辑、草稿或写入状态变化（最新范围：${before.summary}），已中止直接覆盖，请核对后重新确认。`,
+      );
+      return;
+    }
+    const targetBaseId = String(before.live.baseId || "").trim();
     if (!targetBaseId) {
       setFbConfirmAction(null);
       onNotify?.("无法定位当前多维表远端 ID，无法核对服务端快照；如需解除阻断请使用「放弃未确认改动」。");
       return;
     }
+    fbRefreshInFlightRef.current = true;
     setFbRefreshing(true);
+    const freeze = beginContentRefreshFreeze(containerRef.current);
+    fbRefreshFreezeRef.current = freeze;
     try {
+      // Pure read verification (reconcileFailures: false): NEVER clear failures until synchronous post-GET TOCTOU verification passes!
       await flowBaseApiFetch(
         `/bases/${encodeURIComponent(targetBaseId)}`,
         { method: "GET" },
         {
           docId,
           baseId: targetBaseId,
-          reconcileFailures: true,
-          reconcileSnapshotSeq: action.snapshotSeq,
-          includeGlobal: true,
+          reconcileFailures: false,
         },
       );
+      if (!fbMountedRef.current) return;
+      // Atomic synchronous post-GET TOCTOU verification (zero await gap before clear & remount!)
+      const domMutated = freeze.hasDomMutatedSync();
+      const after = buildFbRefreshSnapshot();
+      const driftedDuringGet =
+        domMutated ||
+        after.live.inFlightCount > 0 ||
+        after.activitySeq !== before.activitySeq ||
+        after.failureKeysSig !== before.failureKeysSig ||
+        after.dirtySig !== before.dirtySig ||
+        after.domBlockerSig !== before.domBlockerSig ||
+        after.domDigest !== before.domDigest;
+      if (driftedDuringGet) {
+        // P1a / P1b: NEVER remount and NEVER clear ANY failures when concurrent edits/writes/drafts occurred during GET!
+        setFbConfirmAction(
+          after.live.unconfirmedFailureCount > 0
+            ? {
+                mode: "refresh",
+                snapshotSeq: after.snapshotSeq,
+                activitySeq: after.activitySeq,
+                failureKeysSig: after.failureKeysSig,
+                dirtySig: after.dirtySig,
+                domBlockerSig: after.domBlockerSig,
+                domDigest: after.domDigest,
+                summary: after.summary,
+              }
+            : null,
+        );
+        onNotify?.(
+          "刷新期间检测到新的本地编辑、草稿或并发写入，已中止覆盖刷新且未清除未确认失败记录，请核对最新状态后重新确认。",
+        );
+        return;
+      }
+      // Confirmed clean across arm -> confirm -> GET 200 -> apply: clear & remount atomically!
+      clearFlowBaseUnconfirmedFailures({
+        docId,
+        baseId: targetBaseId,
+        beforeSeq: action.snapshotSeq,
+        includeGlobal: true,
+      });
+      const postClear = inspectFlowBaseWriteState({ docId });
+      if (postClear.unconfirmedFailureCount > 0 || postClear.inFlightCount > 0) {
+        const refreshed = buildFbRefreshSnapshot();
+        setFbConfirmAction({
+          mode: "refresh",
+          snapshotSeq: refreshed.snapshotSeq,
+          activitySeq: refreshed.activitySeq,
+          failureKeysSig: refreshed.failureKeysSig,
+          dirtySig: refreshed.dirtySig,
+          domBlockerSig: refreshed.domBlockerSig,
+          domDigest: refreshed.domDigest,
+          summary: refreshed.summary,
+        });
+        onNotify?.("仍有未确认失败或在途写入，已中止覆盖刷新以保护本地状态。");
+        return;
+      }
+      freeze.release();
+      fbRefreshFreezeRef.current = null;
       setFbConfirmAction(null);
       setFbRefreshNonce((n) => n + 1);
-      const after = inspectFlowBaseWriteState({ docId });
-      if (after.unconfirmedFailureCount > 0) {
-        onNotify?.("已以服务端为准刷新，但刷新期间产生的新写入失败仍保留受保护。");
-      } else {
-        onNotify?.("已从服务器拉取最新多维表状态并清理确认前的失败记录。");
-      }
+      onNotify?.("已从服务器拉取最新多维表状态并清理确认前的失败记录。");
     } catch (err) {
-      onNotify?.(
-        `从服务器刷新失败（${err?.message || err}），已保留当前视图与未确认修改记录，未清空本地内容。`,
-      );
+      if (fbMountedRef.current) {
+        const afterErr = buildFbRefreshSnapshot();
+        if (
+          afterErr.activitySeq !== before.activitySeq ||
+          afterErr.failureKeysSig !== before.failureKeysSig ||
+          afterErr.dirtySig !== before.dirtySig
+        ) {
+          setFbConfirmAction({
+            mode: "refresh",
+            snapshotSeq: afterErr.snapshotSeq,
+            activitySeq: afterErr.activitySeq,
+            failureKeysSig: afterErr.failureKeysSig,
+            dirtySig: afterErr.dirtySig,
+            domBlockerSig: afterErr.domBlockerSig,
+            domDigest: afterErr.domDigest,
+            summary: afterErr.summary,
+          });
+        }
+        onNotify?.(
+          `从服务器刷新失败（${err?.message || err}），已保留当前视图与未确认修改记录，未清空本地内容。`,
+        );
+      }
     } finally {
-      setFbRefreshing(false);
+      try { freeze.release(); } catch (_e) {}
+      if (fbRefreshFreezeRef.current === freeze) fbRefreshFreezeRef.current = null;
+      fbRefreshInFlightRef.current = false;
+      if (fbMountedRef.current) setFbRefreshing(false);
     }
-  }, [fbConfirmAction, fbRefreshing, docId, onNotify]);
+  }, [fbConfirmAction, fbRefreshing, buildFbRefreshSnapshot, docId, onNotify]);
 
   const handleArmFbDiscard = useCallback(() => {
     const live = inspectFlowBaseWriteState({ docId });
@@ -901,6 +1297,7 @@ export function AuxFlowDocItemHost({
     setFbConfirmAction({
       mode: "discard",
       snapshotSeq: getFlowBaseFailureSeq(),
+      failureKeysSig: computeUnconfirmedFailureKeysSig(live.unconfirmedFailures),
       summary: `${live.unconfirmedFailureCount} 项未确认写入${ops ? `（${ops}）` : ""}`,
     });
   }, [docId, onNotify]);
@@ -911,6 +1308,21 @@ export function AuxFlowDocItemHost({
     const live = inspectFlowBaseWriteState({ docId });
     if (live.inFlightCount > 0) {
       onNotify?.("检测到在途写入正在提交中，已取消放弃操作，请等待完成后再试。");
+      return;
+    }
+    const nowSig = computeUnconfirmedFailureKeysSig(live.unconfirmedFailures);
+    if (nowSig !== action.failureKeysSig) {
+      const ops = (live.unconfirmedFailures || [])
+        .slice(0, 3)
+        .map((f) => `${f.isGlobal ? "[全局未归属]" : ""}${f.op || f.targetKey}`)
+        .join("、");
+      setFbConfirmAction({
+        mode: "discard",
+        snapshotSeq: getFlowBaseFailureSeq(),
+        failureKeysSig: nowSig,
+        summary: `${live.unconfirmedFailureCount} 项未确认写入${ops ? `（${ops}）` : ""}`,
+      });
+      onNotify?.("确认期间检测到新的未确认失败记录，请核对最新列表后重新确认放弃。");
       return;
     }
     clearFlowBaseUnconfirmedFailures({
@@ -1421,8 +1833,19 @@ export function AuxFlowTaskItemHost({
   const projectId = String(item?.itemId || "").trim();
   const userId = session?.user_id ? String(session.user_id) : "";
   const [taskRefreshNonce, setTaskRefreshNonce] = useState(0);
-  const [ftConfirmAction, setFtConfirmAction] = useState(null); // null | { mode: 'refresh'|'discard', snapshotSeq, summary }
+  const [ftConfirmAction, setFtConfirmAction] = useState(null);
   const [ftRefreshing, setFtRefreshing] = useState(false);
+  const ftRefreshInFlightRef = useRef(false);
+  const ftRefreshFreezeRef = useRef(null);
+  const ftMountedRef = useRef(true);
+  useEffect(() => {
+    ftMountedRef.current = true;
+    return () => {
+      ftMountedRef.current = false;
+      try { ftRefreshFreezeRef.current?.release?.(); } catch (_e) {}
+      ftRefreshFreezeRef.current = null;
+    };
+  }, []);
   const readFtFailureSnapshot = useCallback(() => {
     const st = inspectFlowtaskWriteState(projectId);
     const failedOps = (st.unconfirmedFailures || [])
@@ -1455,12 +1878,8 @@ export function AuxFlowTaskItemHost({
   }, [readFtFailureSnapshot]);
 
   const ownerConvIdForBanner = String(item?.ownerConversationId || "").trim();
-  const handleArmFtRefresh = useCallback(() => {
+  const buildFtRefreshSnapshot = useCallback(() => {
     const live = inspectFlowtaskWriteState(projectId);
-    if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
-      onNotify?.("当前 FlowTask 项目仍有在途写入或未完成提交，请等待完成后再以服务端为准刷新。");
-      return;
-    }
     const items = [];
     if (live.unconfirmedFailureCount > 0) {
       const ops = (live.unconfirmedFailures || [])
@@ -1482,52 +1901,190 @@ export function AuxFlowTaskItemHost({
     } else if (live.activeInteractionCount > 0) {
       items.push("当前进行中的本地编辑/交互草稿");
     }
+    const domDigest = captureContentDomEditDigest(containerRef.current);
+    return {
+      live,
+      snapshotSeq: getFlowtaskFailureSeq(),
+      activitySeq: live.activitySeq,
+      failureKeysSig: computeUnconfirmedFailureKeysSig(live.unconfirmedFailures),
+      interactionSig: `${live.activeInteractionCount}|${(live.interactionKeys || []).slice().sort().join(",")}|${live.pendingGraphCommitCount}|${live.pendingBatchDeleteCount}|${editingProject ? 1 : 0}`,
+      domEditSig: `${domEdit.editing ? 1 : 0}|${domEdit.blockerKind || ""}|${domEdit.blockerLabel || ""}`,
+      domDigest,
+      summary: items.length ? items.join("；") : "本地未确认修改",
+    };
+  }, [projectId, editingProject, ownerConvIdForBanner, active]);
+
+  const handleArmFtRefresh = useCallback(() => {
+    const snap = buildFtRefreshSnapshot();
+    if (
+      snap.live.inFlightCount > 0 ||
+      snap.live.pendingGraphCommitCount > 0 ||
+      snap.live.pendingBatchDeleteCount > 0
+    ) {
+      onNotify?.("当前 FlowTask 项目仍有在途写入或未完成提交，请等待完成后再以服务端为准刷新。");
+      return;
+    }
     setFtConfirmAction({
       mode: "refresh",
-      snapshotSeq: getFlowtaskFailureSeq(),
-      summary: items.length ? items.join("；") : "本地未确认修改",
+      snapshotSeq: snap.snapshotSeq,
+      activitySeq: snap.activitySeq,
+      failureKeysSig: snap.failureKeysSig,
+      interactionSig: snap.interactionSig,
+      domEditSig: snap.domEditSig,
+      domDigest: snap.domDigest,
+      summary: snap.summary,
     });
-  }, [projectId, editingProject, ownerConvIdForBanner, active, onNotify]);
+  }, [buildFtRefreshSnapshot, onNotify]);
 
   const handleConfirmFtRefresh = useCallback(() => {
     const action = ftConfirmAction;
-    if (!action || action.mode !== "refresh" || ftRefreshing) return;
-    const live = inspectFlowtaskWriteState(projectId);
-    if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
+    if (!action || action.mode !== "refresh" || ftRefreshing || ftRefreshInFlightRef.current) return;
+    const before = buildFtRefreshSnapshot();
+    if (
+      before.live.inFlightCount > 0 ||
+      before.live.pendingGraphCommitCount > 0 ||
+      before.live.pendingBatchDeleteCount > 0
+    ) {
       onNotify?.("检测到新的在途写入正在提交中，已中止覆盖刷新以防丢数据，请等待在途请求完成。");
+      return;
+    }
+    // P1b: Verify nothing drifted between arm (Step 1) and confirm (Step 2)!
+    const driftedBeforeGet =
+      before.activitySeq !== action.activitySeq ||
+      before.failureKeysSig !== action.failureKeysSig ||
+      before.interactionSig !== action.interactionSig ||
+      before.domEditSig !== action.domEditSig ||
+      before.domDigest !== action.domDigest;
+    if (driftedBeforeGet) {
+      setFtConfirmAction({
+        mode: "refresh",
+        snapshotSeq: before.snapshotSeq,
+        activitySeq: before.activitySeq,
+        failureKeysSig: before.failureKeysSig,
+        interactionSig: before.interactionSig,
+        domEditSig: before.domEditSig,
+        domDigest: before.domDigest,
+        summary: before.summary,
+      });
+      onNotify?.(
+        `确认期间检测到新增本地编辑、草稿或写入状态变化（最新范围：${before.summary}），已中止直接覆盖，请核对后重新确认。`,
+      );
       return;
     }
     if (session) {
       setFlowtaskSession(session);
       if (session.time_zone) setFlowtaskTimeZone(session.time_zone);
     }
+    ftRefreshInFlightRef.current = true;
     setFtRefreshing(true);
+    const freeze = beginContentRefreshFreeze(containerRef.current);
+    ftRefreshFreezeRef.current = freeze;
+    // Pure read verification (reconcileFailures: false): NEVER clear failures until synchronous post-GET TOCTOU verification passes!
     taskApi.fetchTasks(
       {
         projectId,
-        reconcileFailures: true,
-        reconcileSnapshotSeq: action.snapshotSeq,
-        includeGlobal: true,
+        reconcileFailures: false,
       },
       (_list, err) => {
-        setFtRefreshing(false);
-        if (err) {
-          onNotify?.(
-            `从服务器刷新项目失败（${err?.message || err}），已保留当前视图与未确认修改记录，未清空本地内容。`,
-          );
-          return;
-        }
-        setFtConfirmAction(null);
-        setTaskRefreshNonce((n) => n + 1);
-        const after = inspectFlowtaskWriteState(projectId);
-        if (after.unconfirmedFailureCount > 0) {
-          onNotify?.("已以服务端为准刷新，但刷新期间产生的新写入失败仍保留受保护。");
-        } else {
+        try {
+          if (!ftMountedRef.current) return;
+          if (err) {
+            const afterErr = buildFtRefreshSnapshot();
+            if (
+              afterErr.activitySeq !== before.activitySeq ||
+              afterErr.failureKeysSig !== before.failureKeysSig ||
+              afterErr.interactionSig !== before.interactionSig
+            ) {
+              setFtConfirmAction({
+                mode: "refresh",
+                snapshotSeq: afterErr.snapshotSeq,
+                activitySeq: afterErr.activitySeq,
+                failureKeysSig: afterErr.failureKeysSig,
+                interactionSig: afterErr.interactionSig,
+                domEditSig: afterErr.domEditSig,
+                domDigest: afterErr.domDigest,
+                summary: afterErr.summary,
+              });
+            }
+            onNotify?.(
+              `从服务器刷新项目失败（${err?.message || err}），已保留当前视图与未确认修改记录，未清空本地内容。`,
+            );
+            return;
+          }
+          // Atomic synchronous post-GET TOCTOU verification (zero await gap before clear & remount!)
+          const domMutated = freeze.hasDomMutatedSync();
+          const after = buildFtRefreshSnapshot();
+          const driftedDuringGet =
+            domMutated ||
+            after.live.inFlightCount > 0 ||
+            after.live.pendingGraphCommitCount > 0 ||
+            after.live.pendingBatchDeleteCount > 0 ||
+            after.activitySeq !== before.activitySeq ||
+            after.failureKeysSig !== before.failureKeysSig ||
+            after.interactionSig !== before.interactionSig ||
+            after.domEditSig !== before.domEditSig ||
+            after.domDigest !== before.domDigest;
+          if (driftedDuringGet) {
+            // P1a / P1b: NEVER remount and NEVER clear ANY failures when concurrent edits/writes/drafts occurred during GET!
+            setFtConfirmAction(
+              after.live.unconfirmedFailureCount > 0
+                ? {
+                    mode: "refresh",
+                    snapshotSeq: after.snapshotSeq,
+                    activitySeq: after.activitySeq,
+                    failureKeysSig: after.failureKeysSig,
+                    interactionSig: after.interactionSig,
+                    domEditSig: after.domEditSig,
+                    domDigest: after.domDigest,
+                    summary: after.summary,
+                  }
+                : null,
+            );
+            onNotify?.(
+              "刷新期间检测到新的本地编辑、草稿或并发写入，已中止覆盖刷新且未清除未确认失败记录，请核对最新状态后重新确认。",
+            );
+            return;
+          }
+          // Confirmed clean across arm -> confirm -> GET 200 -> apply: clear & remount atomically!
+          clearFlowtaskUnconfirmedFailures(projectId, {
+            beforeSeq: action.snapshotSeq,
+            includeGlobal: true,
+          });
+          const postClear = inspectFlowtaskWriteState(projectId);
+          if (
+            postClear.unconfirmedFailureCount > 0 ||
+            postClear.inFlightCount > 0 ||
+            postClear.pendingGraphCommitCount > 0 ||
+            postClear.pendingBatchDeleteCount > 0
+          ) {
+            const refreshed = buildFtRefreshSnapshot();
+            setFtConfirmAction({
+              mode: "refresh",
+              snapshotSeq: refreshed.snapshotSeq,
+              activitySeq: refreshed.activitySeq,
+              failureKeysSig: refreshed.failureKeysSig,
+              interactionSig: refreshed.interactionSig,
+              domEditSig: refreshed.domEditSig,
+              domDigest: refreshed.domDigest,
+              summary: refreshed.summary,
+            });
+            onNotify?.("仍有未确认失败或在途写入，已中止覆盖刷新以保护本地状态。");
+            return;
+          }
+          freeze.release();
+          ftRefreshFreezeRef.current = null;
+          setFtConfirmAction(null);
+          setTaskRefreshNonce((n) => n + 1);
           onNotify?.("已从服务器拉取最新任务状态并清理确认前的失败记录。");
+        } finally {
+          try { freeze.release(); } catch (_e) {}
+          if (ftRefreshFreezeRef.current === freeze) ftRefreshFreezeRef.current = null;
+          ftRefreshInFlightRef.current = false;
+          if (ftMountedRef.current) setFtRefreshing(false);
         }
       },
     );
-  }, [ftConfirmAction, ftRefreshing, projectId, session, onNotify]);
+  }, [ftConfirmAction, ftRefreshing, buildFtRefreshSnapshot, projectId, session, onNotify]);
 
   const handleArmFtDiscard = useCallback(() => {
     const live = inspectFlowtaskWriteState(projectId);
@@ -1542,6 +2099,7 @@ export function AuxFlowTaskItemHost({
     setFtConfirmAction({
       mode: "discard",
       snapshotSeq: getFlowtaskFailureSeq(),
+      failureKeysSig: computeUnconfirmedFailureKeysSig(live.unconfirmedFailures),
       summary: `${live.unconfirmedFailureCount} 项未确认写入${ops ? `（${ops}）` : ""}`,
     });
   }, [projectId, onNotify]);
@@ -1552,6 +2110,21 @@ export function AuxFlowTaskItemHost({
     const live = inspectFlowtaskWriteState(projectId);
     if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
       onNotify?.("检测到在途写入正在提交中，已取消放弃操作，请等待完成后再试。");
+      return;
+    }
+    const nowSig = computeUnconfirmedFailureKeysSig(live.unconfirmedFailures);
+    if (nowSig !== action.failureKeysSig) {
+      const ops = (live.unconfirmedFailures || [])
+        .slice(0, 3)
+        .map((f) => `${f.isGlobal ? "[全局未归属]" : ""}${f.op || f.targetKey}`)
+        .join("、");
+      setFtConfirmAction({
+        mode: "discard",
+        snapshotSeq: getFlowtaskFailureSeq(),
+        failureKeysSig: nowSig,
+        summary: `${live.unconfirmedFailureCount} 项未确认写入${ops ? `（${ops}）` : ""}`,
+      });
+      onNotify?.("确认期间检测到新的未确认失败记录，请核对最新列表后重新确认放弃。");
       return;
     }
     clearFlowtaskUnconfirmedFailures(projectId, {
