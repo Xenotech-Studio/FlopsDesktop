@@ -288,6 +288,7 @@ function createAuxWorkspaceManager() {
       dirtyAtExport: false,
       exportSeq: 0,
       exportStartSeq: 0,
+      exportPreloadId: "",
       tainted: false,
       taintReason: "",
       reportsDuringExport: [],
@@ -360,10 +361,46 @@ function createAuxWorkspaceManager() {
     return false;
   }
 
-  function syncLiveStatusFromAuthoritativeExport(itemKey, kind, handoff, { exportSeq = 0 } = {}) {
+  function resetItemCausalScope(itemKey) {
+    const k = String(itemKey || "").trim();
+    if (!k) return;
+    const prev = liveItemStatus.get(k);
+    if (!prev) return;
+    liveItemStatus.set(k, {
+      ...prev,
+      lastCausalSeq: 0,
+      lastCausalHostId: "",
+      lastCausalPreloadId: "",
+    });
+  }
+
+  function resetAuxWindowCausalScope(auxId) {
+    const fullLayout = state.getAuxWindowFullLayout(auxId);
+    if (!fullLayout) return;
+    for (const cid of fullLayout.convOrder || []) {
+      for (const it of fullLayout.itemsByConv?.[cid] || []) {
+        if (it?.itemKey) resetItemCausalScope(it.itemKey);
+      }
+    }
+  }
+
+  function syncLiveStatusFromAuthoritativeExport(
+    itemKey,
+    kind,
+    handoff,
+    { exportSeq = 0, hostId = "", preloadInstanceId = "" } = {},
+  ) {
     const prev = liveItemStatus.get(itemKey) || {};
     const dirtyAtExport = inferDirtyFromExportedHandoff(kind, handoff, Boolean(prev.dirty));
-    const prevSeq = Number(prev.lastCausalSeq || 0);
+    const cleanHost = String(hostId || prev.lastCausalHostId || "").trim();
+    const cleanPreloadId = String(preloadInstanceId || "").trim();
+    const sameScope =
+      cleanHost &&
+      prev.lastCausalHostId === cleanHost &&
+      (cleanPreloadId && prev.lastCausalPreloadId
+        ? prev.lastCausalPreloadId === cleanPreloadId
+        : !cleanPreloadId && !prev.lastCausalPreloadId);
+    const prevSeq = sameScope ? Number(prev.lastCausalSeq || 0) : 0;
     const nextCausalSeq = exportSeq > 0 ? Math.max(prevSeq, exportSeq) : prevSeq;
     const next = {
       ...prev,
@@ -377,6 +414,8 @@ function createAuxWorkspaceManager() {
       blockedMessage: "",
       ...(handoff && typeof handoff === "object" ? { handoffSnapshot: handoff } : {}),
       lastCausalSeq: nextCausalSeq,
+      lastCausalHostId: cleanHost,
+      lastCausalPreloadId: cleanPreloadId || (sameScope ? String(prev.lastCausalPreloadId || "") : ""),
       authoritativeExportAt: Date.now(),
       statusEpoch: liveItemStatusEpoch.get(itemKey) || prev.statusEpoch || 0,
       updatedAt: Date.now(),
@@ -388,7 +427,7 @@ function createAuxWorkspaceManager() {
   function finalizeTrackerAfterExport(
     tracker,
     exportedHandoff,
-    { exportSeq = 0, exportStartSeq = 0, itemTitle = "" } = {},
+    { exportSeq = 0, exportStartSeq = 0, preloadInstanceId = "", hostId = "", itemTitle = "" } = {},
   ) {
     if (!tracker) return false;
     const prevDirty = Boolean(liveItemStatus.get(tracker.itemKey)?.dirty);
@@ -399,13 +438,18 @@ function createAuxWorkspaceManager() {
     tracker.exportSeq = Number.isFinite(Number(exportSeq)) && Number(exportSeq) > 0 ? Math.floor(Number(exportSeq)) : 0;
     tracker.exportStartSeq =
       Number.isFinite(Number(exportStartSeq)) && Number(exportStartSeq) >= 0 ? Math.floor(Number(exportStartSeq)) : 0;
+    tracker.exportPreloadId = String(preloadInstanceId || "").trim();
     if (!tracker.tainted) {
       for (const rep of tracker.reportsDuringExport) {
-        // D1/D1b/D3: NEVER skip via `!rep.isSameAsPrev`! Only skip a report that is
-        // causally proven by renderer preload sequence (`reportSeq <= exportStartSeq`) to have
+        // D1/D1b/D3/F1: NEVER skip via `!rep.isSameAsPrev`! Only skip a report that is
+        // causally proven by SAME preload instance sequence (`reportSeq <= exportStartSeq`) to have
         // been emitted strictly BEFORE `exportHandoff()` began!
+        const samePreload =
+          tracker.exportPreloadId && rep.preloadInstanceId
+            ? rep.preloadInstanceId === tracker.exportPreloadId
+            : !tracker.exportPreloadId && !rep.preloadInstanceId;
         const provablyBeforeExport =
-          rep.reportSeq > 0 && tracker.exportStartSeq > 0 && rep.reportSeq <= tracker.exportStartSeq;
+          samePreload && rep.reportSeq > 0 && tracker.exportStartSeq > 0 && rep.reportSeq <= tracker.exportStartSeq;
         if (provablyBeforeExport) continue;
         if (isReportHazardousAgainstExport(tracker, rep.payload, rep.next, { checkMergedNext: false })) {
           tracker.tainted = true;
@@ -419,6 +463,8 @@ function createAuxWorkspaceManager() {
     if (!tracker.tainted) {
       syncLiveStatusFromAuthoritativeExport(tracker.itemKey, tracker.kind, tracker.exportedHandoff, {
         exportSeq: tracker.exportSeq,
+        hostId,
+        preloadInstanceId: tracker.exportPreloadId,
       });
     }
     return !tracker.tainted;
@@ -437,12 +483,12 @@ function createAuxWorkspaceManager() {
   }
 
   /**
-   * D2b / Async CRDT Pre-Commit Final Live Verification:
-   * Passive heartbeats (180ms CoCoder debounce / 600ms FlowDoc interval) and DOM interaction freeze
-   * alone CANNOT detect unfocused/programmatic edits or async FlowDoc Yjs CRDT / offline-queue writes.
-   * After mainWin ACKs staged handoffs and BEFORE committing & destroying the aux window, re-export
-   * every verified non-browser item live and verify byte-for-byte canonical equivalence with the
-   * staged handoff. Any drift or newly opened blocker aborts/drops the item safely with zero data loss.
+   * F2 / D2b / Async CRDT Atomic Batch Pre-Commit Final Live Verification:
+   * - Sends ONE atomic batch IPC `aux:verify-items-final` (when preload/renderer supports it) so
+   *   multi-tab windows verify ALL items in a single atomic batch + Wave-2 macrotask-drift confirmation
+   *   pass, eliminating the sequential per-item await gap where Item 1 could mutate while Item 2 verified.
+   * - For unit-test mocks without real preload, falls back to parallel `Promise.all` + Wave-2 confirm.
+   * - Checks real FlowDoc Y.Doc CRDT `mutatedWhileFrozen` latch AND byte-for-byte canonical equivalence.
    */
   async function verifyItemsLiveBeforeCommit(
     auxId,
@@ -452,14 +498,9 @@ function createAuxWorkspaceManager() {
   ) {
     const driftedByKey = new Map();
     const hostRec = hostWindows.get(String(auxId || "").trim());
+    const eligible = [];
     for (const item of itemsToVerify || []) {
       if (!item || !item.itemKey || !NON_COBROWSER_KINDS.has(item.kind)) continue;
-      if (accountEpoch !== startAccountEpoch) {
-        return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
-      }
-      if (hostRec?.closing || shuttingDown) {
-        return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
-      }
       const tracker = trackersByKey.get(item.itemKey);
       if (!tracker || tracker.tainted) {
         driftedByKey.set(item.itemKey, {
@@ -468,32 +509,161 @@ function createAuxWorkspaceManager() {
         });
         continue;
       }
+      eligible.push({ item, tracker });
+    }
+    if (eligible.length === 0) {
+      return { abortedForAccountChange: false, auxClosing: false, driftedByKey };
+    }
+    if (accountEpoch !== startAccountEpoch) {
+      return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
+    }
+    if (hostRec?.closing || shuttingDown) {
+      return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
+    }
+
+    for (const { tracker } of eligible) {
       tracker.phase = "final-verifying";
       tracker.reportsDuringFinalVerify.length = 0;
-      const finalRes = await prepareLiveHandoffFromAux(auxId, item, timeoutMs, {
-        failClosedWhenUnready: true,
-        phase: "final-verify",
-      });
+    }
+
+    const resultsByKey = new Map();
+    let batchPreloadId = "";
+    const canBatchVerify = Boolean(
+      hostRec &&
+      !hostRec.closing &&
+      hostRec.supportsMultiKindHosts &&
+      hostRec.supportsBatchFinalVerify &&
+      hostRec.ready &&
+      hostRec.bw &&
+      !hostRec.bw.isDestroyed(),
+    );
+
+    if (canBatchVerify) {
+      const batchReply = await requestAuxWindowRelay(
+        auxId,
+        "aux:verify-items-final",
+        {
+          items: eligible.map(({ item }) => ({
+            itemKey: item.itemKey,
+            kind: item.kind,
+            itemId: item.itemId,
+            ownerConversationId: item.ownerConversationId,
+          })),
+          timeoutMs,
+        },
+        timeoutMs,
+      );
       if (accountEpoch !== startAccountEpoch) {
         return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
       }
       if (hostRec?.closing || shuttingDown) {
         return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
       }
-      if (!finalRes.ok) {
+      batchPreloadId = String(batchReply?.preloadInstanceId || "").trim();
+      if (!batchReply || batchReply.ok !== true || !batchReply.resultsByKey || typeof batchReply.resultsByKey !== "object") {
+        const reason = String(batchReply?.reason || "final_verify_failed");
+        const msg =
+          String(batchReply?.userMessage || "").trim() ||
+          "提交前批量实时复核失败，已安全保留当前窗口以防丢失改动。";
+        for (const { item, tracker } of eligible) {
+          tracker.phase = "exported";
+          tracker.tainted = true;
+          driftedByKey.set(item.itemKey, { reason, userMessage: msg });
+        }
+        return { abortedForAccountChange: false, auxClosing: false, driftedByKey };
+      }
+      for (const { item } of eligible) {
+        resultsByKey.set(item.itemKey, batchReply.resultsByKey[item.itemKey] || null);
+      }
+    } else {
+      // Fallback for test mocks without real preload: run parallel Promise.all + Wave-2 confirm if async macrotask elapsed!
+      let wave = 0;
+      Promise.resolve().then(() => {
+        if (wave === 0) wave = 1;
+      });
+      const macroTimer = setTimeout(() => {
+        wave += 10;
+      }, 0);
+      const wave1 = await Promise.all(
+        eligible.map(async ({ item }) => ({
+          item,
+          res: await prepareLiveHandoffFromAux(auxId, item, timeoutMs, {
+            failClosedWhenUnready: true,
+            phase: "final-verify",
+          }),
+          settledWave: wave,
+        })),
+      );
+      clearTimeout(macroTimer);
+      if (accountEpoch !== startAccountEpoch) {
+        return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
+      }
+      if (hostRec?.closing || shuttingDown) {
+        return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
+      }
+      let maxWave = 0;
+      for (const entry of wave1) {
+        if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+        resultsByKey.set(entry.item.itemKey, entry.res);
+      }
+      if (wave1.length > 1 && maxWave >= 10) {
+        const toConfirm = wave1.filter((e) => e.settledWave < maxWave && e.res?.ok === true);
+        if (toConfirm.length > 0) {
+          const wave2 = await Promise.all(
+            toConfirm.map(async (e) => ({
+              item: e.item,
+              res: await prepareLiveHandoffFromAux(auxId, e.item, timeoutMs, {
+                failClosedWhenUnready: true,
+                phase: "final-verify-confirm",
+              }),
+            })),
+          );
+          if (accountEpoch !== startAccountEpoch) {
+            return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
+          }
+          if (hostRec?.closing || shuttingDown) {
+            return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
+          }
+          for (const c of wave2) {
+            resultsByKey.set(c.item.itemKey, c.res);
+          }
+        }
+      }
+    }
+
+    for (const { item, tracker } of eligible) {
+      const finalRes = resultsByKey.get(item.itemKey);
+      const finalPreloadId = String(finalRes?.preloadInstanceId || batchPreloadId || tracker.exportPreloadId || "").trim();
+      const finalHandoff = finalRes?.handoff && typeof finalRes.handoff === "object" ? finalRes.handoff : null;
+      if (!finalRes || finalRes.ok !== true || finalRes.blocked === true) {
+        // If finalRes returned a newer snapshot alongside block (e.g. CRDT mutatedWhileFrozen), keep it for crash fallback!
+        if (finalHandoff) {
+          syncLiveStatusFromAuthoritativeExport(item.itemKey, item.kind, finalHandoff, {
+            exportSeq: Number(finalRes?.exportSeq || 0),
+            hostId: auxId,
+            preloadInstanceId: finalPreloadId,
+          });
+        }
+        tracker.reportsDuringFinalVerify.length = 0;
+        tracker.phase = "exported";
         tracker.tainted = true;
         driftedByKey.set(item.itemKey, {
-          reason: finalRes.reason || "stale_during_reclaim",
+          reason: String(finalRes?.reason || "stale_during_reclaim"),
           userMessage:
-            finalRes.userMessage ||
-            "提交前实时复核发现页面正在编辑或状态异常，已安全保留在当前窗口以防丢失改动。",
+            String(finalRes?.userMessage || "").trim() ||
+            "提交前实时复核发现页面正在编辑、收到异步更新或状态异常，已安全保留在当前窗口以防丢失改动。",
         });
         continue;
       }
-      // Check any reports arriving during the final-verify round-trip
+
       const finalStartSeq = Number(finalRes.exportStartSeq || 0);
       for (const rep of tracker.reportsDuringFinalVerify) {
-        const provablyBeforeFinal = rep.reportSeq > 0 && finalStartSeq > 0 && rep.reportSeq <= finalStartSeq;
+        const samePreload =
+          finalPreloadId && rep.preloadInstanceId
+            ? rep.preloadInstanceId === finalPreloadId
+            : !finalPreloadId && !rep.preloadInstanceId;
+        const provablyBeforeFinal =
+          samePreload && rep.reportSeq > 0 && finalStartSeq > 0 && rep.reportSeq <= finalStartSeq;
         if (provablyBeforeFinal) continue;
         if (isReportHazardousAgainstExport(tracker, rep.payload, rep.next, { checkMergedNext: true })) {
           tracker.tainted = true;
@@ -503,19 +673,19 @@ function createAuxWorkspaceManager() {
       tracker.reportsDuringFinalVerify.length = 0;
       tracker.phase = "exported";
 
-      const finalHandoff = finalRes.handoff && typeof finalRes.handoff === "object" ? finalRes.handoff : null;
       const unchanged = arePlainValuesEqual(tracker.exportedHandoff || null, finalHandoff);
       if (tracker.tainted || !unchanged) {
-        // Preserve the NEWER authoritative live snapshot in `liveItemStatus` for crash safety!
         if (finalHandoff) {
           syncLiveStatusFromAuthoritativeExport(item.itemKey, item.kind, finalHandoff, {
-            exportSeq: finalRes.exportSeq || 0,
+            exportSeq: Number(finalRes.exportSeq || 0),
+            hostId: auxId,
+            preloadInstanceId: finalPreloadId,
           });
         }
         tracker.tainted = true;
         driftedByKey.set(item.itemKey, {
           reason: "stale_during_reclaim",
-          userMessage: "提交前实时复核发现页面有新增编辑、未同步更新或状态变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
+          userMessage: "提交前实时复核发现页面有新增编辑、未同步 CRDT 更新或状态变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
         });
       }
     }
@@ -949,6 +1119,7 @@ function createAuxWorkspaceManager() {
       handoff: exported.handoff && typeof exported.handoff === "object" ? exported.handoff : null,
       exportSeq: Number.isFinite(Number(exported.exportSeq)) && Number(exported.exportSeq) > 0 ? Math.floor(Number(exported.exportSeq)) : 0,
       exportStartSeq: Number.isFinite(Number(exported.exportStartSeq)) && Number(exported.exportStartSeq) >= 0 ? Math.floor(Number(exported.exportStartSeq)) : 0,
+      preloadInstanceId: String(exported.preloadInstanceId || "").trim(),
     };
   }
 
@@ -3512,6 +3683,8 @@ function createAuxWorkspaceManager() {
       consumedHandoffKeys: new Set(),
       supportsViewportStill: Boolean(claimedSpare?.supportsViewportStill),
       supportsMultiKindHosts: Boolean(claimedSpare?.supportsMultiKindHosts),
+      supportsBatchFinalVerify: Boolean(claimedSpare?.supportsBatchFinalVerify),
+      preloadInstanceId: String(claimedSpare?.preloadInstanceId || ""),
       promotedFromSpare: Boolean(claimedSpare),
       visible: false,
       closing: false,
@@ -3576,13 +3749,16 @@ function createAuxWorkspaceManager() {
     }
     hostWindows.set(auxId, rec);
 
-    // B1: Drop `ready` ONLY on genuine main-frame full document navigation/reload,
-    // NEVER on child <iframe> loads (e.g., embedded iframe blocks inside FlowDoc)!
+    // B1 + F1a: Drop `ready` AND reset causal sequence scope ONLY on genuine main-frame full
+    // document navigation/reload (NEVER on child <iframe> loads!), so post-reload preload seq=1,2...
+    // is never poisoned by pre-reload `lastCausalSeq`!
     try {
       bw.webContents.on("did-start-navigation", (detailsOrEv, url, isInPlace, isMainFrame) => {
         if (rec.closing || shuttingDown) return;
         if (isMainFrameDocumentNavigation(detailsOrEv, url, isInPlace, isMainFrame)) {
           rec.ready = false;
+          rec.preloadInstanceId = "";
+          resetAuxWindowCausalScope(auxId);
         }
       });
     } catch (_e) {}
@@ -3687,6 +3863,14 @@ function createAuxWorkspaceManager() {
         event.preventDefault();
         rec.closeCheckInFlight = true;
         const closeStartAccountEpoch = accountEpoch;
+        const closeFreezeId = `aux-close-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        // F3: Native system close MUST ALSO freeze interactions and execute pre-commit final live
+        // verification before destroying the aux window so debounced/CRDT edits are never lost!
+        setAuxReclaimFreeze(auxId, {
+          active: true,
+          reclaimId: closeFreezeId,
+          itemKeys: nonBrowserItems.map((it) => it.itemKey),
+        });
         void (async () => {
           let collected = null;
           try {
@@ -3706,6 +3890,26 @@ function createAuxWorkspaceManager() {
               notifyAuxWindow(auxId, first.userMessage);
               return;
             }
+            const verifiedNonBrowser = nonBrowserItems.filter((it) => collected.verifiedKeys.has(it.itemKey));
+            const finalCheck = await verifyItemsLiveBeforeCommit(auxId, verifiedNonBrowser, collected.trackersByKey, {
+              startAccountEpoch: closeStartAccountEpoch,
+              timeoutMs: 3500,
+            });
+            if (accountEpoch !== closeStartAccountEpoch || finalCheck.abortedForAccountChange || finalCheck.auxClosing) {
+              rec.closeCheckInFlight = false;
+              return;
+            }
+            if (finalCheck.driftedByKey.size > 0) {
+              rec.closeCheckInFlight = false;
+              const [firstKey, firstDrift] = finalCheck.driftedByKey.entries().next().value;
+              const driftedItem = nonBrowserItems.find((it) => it.itemKey === firstKey);
+              if (driftedItem) focusAuxOnBlockedItem(auxId, driftedItem);
+              notifyAuxWindow(
+                auxId,
+                firstDrift?.userMessage || "关闭窗口前实时复核发现页面有新增编辑或状态变化，已安全保留窗口以防丢失改动。",
+              );
+              return;
+            }
             rec.closeCheckInFlight = false;
             if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) return;
             rec.closing = true;
@@ -3718,6 +3922,7 @@ function createAuxWorkspaceManager() {
             rec.closeCheckInFlight = false;
             notifyAuxWindow(auxId, "关闭窗口前校验编辑状态失败，已安全保留窗口。");
           } finally {
+            setAuxReclaimFreeze(auxId, { active: false, reclaimId: closeFreezeId, itemKeys: [] });
             collected?.releaseTrackers?.();
           }
         })();
@@ -4067,6 +4272,9 @@ function createAuxWorkspaceManager() {
     const itemKey = state.makeItemKey(kind, itemId, validated.ownerConversationId);
     bumpLiveStatusEpoch(itemKey);
     taintReclaimTrackers(itemKey, "item_moved_during_reclaim");
+    // F1b: Reset causal seq scope on detach/cross-aux move so the destination aux window's
+    // fresh preload sequence (1, 2, ...) is never rejected against the previous aux window's counter!
+    resetItemCausalScope(itemKey);
     const carryHandoff =
       handoffState && typeof handoffState === "object"
         ? handoffState
@@ -4586,6 +4794,8 @@ function createAuxWorkspaceManager() {
           !finalizeTrackerAfterExport(tracker, exported.handoff, {
             exportSeq: exported.exportSeq,
             exportStartSeq: exported.exportStartSeq,
+            preloadInstanceId: exported.preloadInstanceId,
+            hostId: auxId,
             itemTitle: it.title || "",
           })
         ) {
@@ -4797,6 +5007,8 @@ function createAuxWorkspaceManager() {
           !finalizeTrackerAfterExport(tracker, exported.handoff, {
             exportSeq: exported.exportSeq,
             exportStartSeq: exported.exportStartSeq,
+            preloadInstanceId: exported.preloadInstanceId,
+            hostId: existing.hostWindowId,
             itemTitle: existing.title || "",
           })
         ) {
@@ -5022,45 +5234,64 @@ function createAuxWorkspaceManager() {
           return { ok: false, blocked: true, partial: false, reason: ackRes.reason || "main_window_ack_timeout", userMessage: msg, reclaimed: [], blockedItems: [] };
         }
         deliveryId = ackRes.deliveryId;
-        const convVerifyItems = eligibleNonBrowser.filter((it) => verifiedKeys.has(it.itemKey));
+      }
+
+      // F4: Always run pre-commit final live verification & taint filtering for eligible non-browser items
+      // regardless of `needMainAck` (exact parity with `reclaimWindowToMainAsync`)!
+      const convVerifyItems = eligibleNonBrowser.filter((it) => verifiedKeys.has(it.itemKey));
+      let convDriftedByKey = new Map();
+      if (convVerifyItems.length > 0) {
         const finalCheck = await verifyItemsLiveBeforeCommit(auxId, convVerifyItems, trackersByKey, {
           startAccountEpoch,
           timeoutMs: 3500,
         });
         if (finalCheck.abortedForAccountChange) {
-          abortStagedReclaimDelivery(mw, deliveryId);
+          if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
           return { ok: false, blocked: true, partial: false, reason: "account_changed_during_reclaim", userMessage: "登录账号已切换，已取消收回操作。", reclaimed: [], blockedItems: [] };
         }
         if (finalCheck.auxClosing) {
-          abortStagedReclaimDelivery(mw, deliveryId);
+          if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
           return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
         }
-        const droppedStagedKeys = [];
-        for (const key of [...verifiedKeys]) {
-          const tracker = trackersByKey.get(key);
-          const drifted = finalCheck.driftedByKey.get(key);
-          if (tracker?.tainted || drifted) {
-            verifiedKeys.delete(key);
-            delete freshHandoffByKey[key];
-            droppedStagedKeys.push(key);
-            const item = itemsInConv.find((x) => x?.itemKey === key) || { itemKey: key };
-            const entry = {
-              item,
-              ok: false,
-              blocked: true,
-              reason: drifted?.reason || "stale_during_reclaim",
-              userMessage: drifted?.userMessage || "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。",
-            };
-            blockedByKey.set(key, entry);
-            blockedEntries.push(entry);
+        convDriftedByKey = finalCheck.driftedByKey;
+      }
+      const droppedStagedKeys = [];
+      for (const key of [...verifiedKeys]) {
+        const tracker = trackersByKey.get(key);
+        const drifted = convDriftedByKey.get(key);
+        const item = itemsInConv.find((x) => x?.itemKey === key);
+        let staleReason = "";
+        let staleMessage = "";
+        if (tracker?.tainted || drifted) {
+          staleReason = drifted?.reason || "stale_during_reclaim";
+          staleMessage = drifted?.userMessage || "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
+        } else if (item && item.kind === "cobrowser") {
+          const cbNow = validateCobrowserForReclaim(item);
+          if (!cbNow.ok) {
+            staleReason = cbNow.reason || "cobrowser_unavailable";
+            staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
           }
         }
-        // B2: If any staged key was invalidated post-ACK, abort the old multi-key staged delivery
-        // so the partial commit issues a fresh deliveryId containing ONLY actually-reclaimed items!
-        if (droppedStagedKeys.length > 0 && deliveryId) {
-          abortStagedReclaimDelivery(mw, deliveryId);
-          deliveryId = "";
+        if (staleReason) {
+          verifiedKeys.delete(key);
+          delete freshHandoffByKey[key];
+          droppedStagedKeys.push(key);
+          const entry = {
+            item: item || { itemKey: key },
+            ok: false,
+            blocked: true,
+            reason: staleReason,
+            userMessage: staleMessage,
+          };
+          blockedByKey.set(key, entry);
+          blockedEntries.push(entry);
         }
+      }
+      // B2: If any staged key was invalidated post-ACK, abort the old multi-key staged delivery
+      // so the partial commit issues a fresh deliveryId containing ONLY actually-reclaimed items!
+      if (droppedStagedKeys.length > 0 && deliveryId) {
+        abortStagedReclaimDelivery(mw, deliveryId);
+        deliveryId = "";
       }
 
       if (verifiedKeys.size === 0) {
@@ -6928,6 +7159,12 @@ function createAuxWorkspaceManager() {
           if (payload && typeof payload === "object" && payload.supportsMultiKindHosts === true) {
             spareAux.supportsMultiKindHosts = true;
           }
+          if (payload && typeof payload === "object" && payload.supportsBatchFinalVerify === true) {
+            spareAux.supportsBatchFinalVerify = true;
+          }
+          if (payload && typeof payload === "object" && payload.preloadInstanceId) {
+            spareAux.preloadInstanceId = String(payload.preloadInstanceId).trim();
+          }
           const isDarkNow = typeof deps?.effectiveAppearanceIsDark === "function"
             ? Boolean(deps.effectiveAppearanceIsDark())
             : Boolean(deps?.nativeTheme?.shouldUseDarkColors);
@@ -6954,6 +7191,16 @@ function createAuxWorkspaceManager() {
         }
         if (payload && typeof payload === "object" && payload.supportsMultiKindHosts === true) {
           rec.supportsMultiKindHosts = true;
+        }
+        if (payload && typeof payload === "object" && payload.supportsBatchFinalVerify === true) {
+          rec.supportsBatchFinalVerify = true;
+        }
+        if (payload && typeof payload === "object" && payload.preloadInstanceId) {
+          const nextPlId = String(payload.preloadInstanceId).trim();
+          if (rec.preloadInstanceId && rec.preloadInstanceId !== nextPlId) {
+            resetAuxWindowCausalScope(auxId);
+          }
+          rec.preloadInstanceId = nextPlId;
         }
         if (currentSessionContext && rec.bw && !rec.bw.isDestroyed()) {
           try {
@@ -7005,11 +7252,21 @@ function createAuxWorkspaceManager() {
         Number.isFinite(Number(payload?.reportSeq)) && Number(payload.reportSeq) > 0
           ? Math.floor(Number(payload.reportSeq))
           : 0;
+      const preloadInstanceId = String(payload?.preloadInstanceId || "").trim();
       const prevCausalSeq = Number(prev.lastCausalSeq || 0);
+      const prevCausalHostId = String(prev.lastCausalHostId || "").trim();
+      const prevCausalPreloadId = String(prev.lastCausalPreloadId || "").trim();
 
-      // D3: Drop provably older lagged sequenced reports (`reportSeq < prevCausalSeq`) so they
-      // NEVER overwrite a fresher authoritative export in `liveItemStatus` or falsely taint reclaim!
-      if (reportSeq > 0 && prevCausalSeq > 0 && reportSeq < prevCausalSeq) {
+      // F1 + D3: Causal sequence comparison is STRICTLY scoped to the SAME (auxWindowId, preloadInstanceId).
+      // After an aux reload or cross-aux move, the new preload instance starts cleanly at seq=1 and MUST NEVER
+      // be dropped against the previous window/reload's higher counter!
+      const sameCausalScope =
+        prevCausalHostId === auxId &&
+        (preloadInstanceId && prevCausalPreloadId
+          ? prevCausalPreloadId === preloadInstanceId
+          : !preloadInstanceId && !prevCausalPreloadId);
+
+      if (reportSeq > 0 && prevCausalSeq > 0 && sameCausalScope && reportSeq < prevCausalSeq) {
         return { ok: true, ignoredStaleSeq: true };
       }
 
@@ -7033,14 +7290,19 @@ function createAuxWorkspaceManager() {
         !(Array.isArray(incomingSnap?.pendingQueueBase64) && incomingSnap.pendingQueueBase64.length > 0);
       const hostRecForReport = hostWindows.get(auxId);
       // D3 (unsequenced safety net): An unsequenced report (`reportSeq === 0`) arriving after an
-      // authoritative dirty/queued export MUST NOT downgrade `liveItemStatus.handoffSnapshot` back
-      // to `clean` (preserving crash-recovery data!), while still tainting any active reclaim tracker!
+      // authoritative dirty/queued export on the same host MUST NOT downgrade `liveItemStatus.handoffSnapshot`
+      // back to `clean` (preserving crash-recovery data!), while still tainting any active reclaim tracker!
       const protectAuthoritativeCrashFallback =
         reportSeq === 0 &&
         prevHasDirtyAuthExport &&
         incomingDowngradesToClean &&
+        (!prevCausalHostId || prevCausalHostId === auxId) &&
         (Boolean(hostRecForReport?.reclaimInFlight) || prevCausalSeq > 0);
 
+      const nextCausalSeq =
+        reportSeq > 0
+          ? (sameCausalScope ? Math.max(prevCausalSeq, reportSeq) : reportSeq)
+          : (sameCausalScope ? prevCausalSeq : 0);
       const next = {
         ...prev,
         ...(payload?.dirty !== undefined && !protectAuthoritativeCrashFallback ? { dirty: Boolean(payload.dirty) } : {}),
@@ -7053,7 +7315,9 @@ function createAuxWorkspaceManager() {
         ...(payload?.title ? { title: String(payload.title) } : {}),
         ...(payload?.docKind ? { docKind: String(payload.docKind) } : {}),
         ...(incomingSnap && !protectAuthoritativeCrashFallback ? { handoffSnapshot: incomingSnap } : {}),
-        lastCausalSeq: reportSeq > 0 ? Math.max(prevCausalSeq, reportSeq) : prevCausalSeq,
+        lastCausalSeq: nextCausalSeq,
+        lastCausalHostId: auxId,
+        lastCausalPreloadId: preloadInstanceId || (sameCausalScope ? prevCausalPreloadId : ""),
         updatedAt: Date.now(),
       };
       const isSameAsPrev = hasPrev && areLiveStatusesEqual(prev, next);
@@ -7064,17 +7328,13 @@ function createAuxWorkspaceManager() {
       liveItemStatus.set(itemKey, next);
 
       // Notify any in-flight reclaim trackers watching this item:
-      // - During initial export / final verify: buffer incoming report with its causal `reportSeq`.
-      // - After export: latch taint ONLY on genuinely hazardous/changed reports (new edits,
-      //   modals, conflicts, dirty flips, non-delivery dirty reports, title changes, or changed
-      //   handoff snapshots), NEVER on benign duplicate heartbeats or lagged clean confirmations!
       const trackers = activeReclaimTrackers.get(itemKey);
       if (trackers && trackers.size > 0) {
         for (const tracker of trackers) {
           if (tracker.phase === "exporting") {
-            tracker.reportsDuringExport.push({ payload, next, prev, isSameAsPrev, reportSeq });
+            tracker.reportsDuringExport.push({ payload, next, prev, isSameAsPrev, reportSeq, preloadInstanceId });
           } else if (tracker.phase === "final-verifying") {
-            tracker.reportsDuringFinalVerify.push({ payload, next, prev, isSameAsPrev, reportSeq });
+            tracker.reportsDuringFinalVerify.push({ payload, next, prev, isSameAsPrev, reportSeq, preloadInstanceId });
           } else if (!tracker.tainted && isReportHazardousAgainstExport(tracker, payload, next)) {
             tracker.tainted = true;
             tracker.taintReason = "stale_during_reclaim";
@@ -7107,6 +7367,12 @@ function createAuxWorkspaceManager() {
     });
 
     ipcMain.on("aux:export-item-handoff-result", (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (!auxId) return;
+      settleAuxWindowRelay(auxId, payload?.reqId, payload?.result);
+    });
+
+    ipcMain.on("aux:verify-items-final-result", (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (!auxId) return;
       settleAuxWindowRelay(auxId, payload?.reqId, payload?.result);

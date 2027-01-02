@@ -2331,6 +2331,315 @@ test("D1-D5 + Real FlowDoc CRDT async write + Real DOM freeze: causal seq, pre-c
   }
 });
 
+test("F1-F4 regression: reload/cross-aux causal scope isolation, multi-item atomic batch CRDT verify, full-window portal/shortcut freeze + real Yjs CRDT freeze latch, native close freeze+verify, and conversation reclaim no-ACK verify", async () => {
+  // F1a + F1b: Causal seq scoped to (auxWindowId, preloadInstanceId) -> reload & cross-aux move NEVER drop new reports!
+  {
+    const h = makeManagerHarness();
+    const p1 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-f1", ownerConversationId: "conv-1", title: "Doc F1" });
+    const bw1 = h.auxWins[0];
+    const auxEv1 = h.makeAuxEvent(bw1);
+    await h.ipcHandlers.get("aux:ready")(auxEv1, { supportsMultiKindHosts: true, preloadInstanceId: "pl-1" });
+
+    // Send seq=20 from pl-1
+    const rPre = await h.ipcHandlers.get("aux:report-item-live-state")(auxEv1, {
+      itemKey: p1.itemKey,
+      dirty: false,
+      handoffSnapshot: { kind: "cowriter", docId: "doc-f1", content: "PRE_RELOAD" },
+      reportSeq: 20,
+      preloadInstanceId: "pl-1",
+    });
+    assert.equal(rPre.ok, true);
+
+    // Same preloadInstanceId lagged seq=5 MUST still be ignored (D3 preserved!)
+    const rLagged = await h.ipcHandlers.get("aux:report-item-live-state")(auxEv1, {
+      itemKey: p1.itemKey,
+      dirty: false,
+      handoffSnapshot: { kind: "cowriter", docId: "doc-f1", content: "LAGGED_OLD" },
+      reportSeq: 5,
+      preloadInstanceId: "pl-1",
+    });
+    assert.equal(rLagged.ignoredStaleSeq, true);
+
+    // F1a: Genuine main-frame reload -> new preloadInstanceId="pl-2", reportSeq=1 MUST be accepted!
+    bw1.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false }, "http://127.0.0.1:4000/aux-workspace.html", false, true);
+    await h.ipcHandlers.get("aux:ready")(auxEv1, { supportsMultiKindHosts: true, preloadInstanceId: "pl-2" });
+    const rPostReload = await h.ipcHandlers.get("aux:report-item-live-state")(auxEv1, {
+      itemKey: p1.itemKey,
+      dirty: true,
+      handoffSnapshot: { kind: "cowriter", docId: "doc-f1", content: "POST_RELOAD_DRAFT" },
+      reportSeq: 1,
+      preloadInstanceId: "pl-2",
+    });
+    assert.equal(rPostReload.ok, true);
+    assert.equal(rPostReload.ignoredStaleSeq, undefined, "F1a: post-reload seq=1 MUST NOT be ignored");
+
+    // F1b: Cross-aux move to Aux 2 -> preloadInstanceId="pl-aux2", reportSeq=1 MUST be accepted!
+    const pAnchor = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-anchor", ownerConversationId: "conv-2", title: "Anchor" });
+    const bw2 = h.auxWins[1];
+    const auxEv2 = h.makeAuxEvent(bw2);
+    await h.ipcHandlers.get("aux:ready")(auxEv2, { supportsMultiKindHosts: true, preloadInstanceId: "pl-aux2" });
+    // Bump pl-2 to seq=25 first
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv1, {
+      itemKey: p1.itemKey, dirty: false, handoffSnapshot: { kind: "cowriter", docId: "doc-f1", content: "AUX1_CLEAN" }, reportSeq: 25, preloadInstanceId: "pl-2",
+    });
+    const moved = h.mgr.detachOrMoveItem({
+      kind: "cowriter", itemId: "doc-f1", ownerConversationId: "conv-1", title: "Doc F1", targetAuxWindowId: pAnchor.auxWindowId,
+    });
+    assert.equal(moved.ok, true);
+    const rAux2 = await h.ipcHandlers.get("aux:report-item-live-state")(auxEv2, {
+      itemKey: p1.itemKey, dirty: true, handoffSnapshot: { kind: "cowriter", docId: "doc-f1", content: "AUX2_DRAFT" }, reportSeq: 1, preloadInstanceId: "pl-aux2",
+    });
+    assert.equal(rAux2.ok, true);
+    assert.equal(rAux2.ignoredStaleSeq, undefined, "F1b: cross-aux seq=1 MUST NOT be ignored");
+    h.mgr.destroyAll();
+  }
+
+  // F2: Multi-item async CRDT write on Item 1 during Item 2 final-verify MUST fail-closed (both batch & fallback)!
+  {
+    const Y = await import("yjs");
+    const h = makeManagerHarness();
+    const p1 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-f2-1", ownerConversationId: "conv-1", title: "Doc 1" });
+    const p2 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-f2-2", ownerConversationId: "conv-1", title: "Doc 2", targetAuxWindowId: p1.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    const ydoc = new Y.Doc();
+    ydoc.getText("content").insert(0, "Q1");
+    let doc1State = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+    let doc1Pending = 1;
+
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      if (data.itemKey === p1.itemKey) {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-f2-1", yjsUpdateBase64: doc1State, pendingQueueCount: doc1Pending } },
+          });
+        });
+      } else if (data.phase === "final-verify") {
+        // Item 2 takes an async macrotask during final-verify; meanwhile Item 1 mutates via async CRDT!
+        setTimeout(() => {
+          ydoc.getText("content").insert(2, "+Q2");
+          doc1State = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+          doc1Pending = 2;
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-f2-2", pendingQueueCount: 0 } },
+          });
+        }, 25);
+      } else {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-f2-2", pendingQueueCount: 0 } },
+          });
+        });
+      }
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.partial, true, "F2: Item 1 drifted during Item 2 final-verify MUST be blocked while Item 2 commits");
+    assert.deepEqual(res.reclaimed.map((r) => r.itemKey), [p2.itemKey]);
+    assert.deepEqual(res.blockedItems.map((b) => [b.itemKey, b.reason]), [[p1.itemKey, "stale_during_reclaim"]]);
+    assert.equal(bw.isDestroyed(), false);
+    h.mgr.destroyAll();
+  }
+
+  // F3a: Real AuxWorkspaceWindowRoot full-window freeze blocks portals, tab bar, shortcuts, input, IME, change, submit, contextmenu & releases cleanly!
+  // Plus F2 real cowriterDocSession.js Yjs CRDT mutation latch!
+  {
+    const {
+      acquireDocSession,
+      setDocSessionReclaimFreeze,
+      isDocSessionMutatedWhileFrozen,
+      __resetDocSessionPool,
+    } = await import("../src/flowdoc/cowriterDocSession.js");
+    const Y = await import("yjs");
+    __resetDocSessionPool();
+    const { ydoc } = acquireDocSession("doc-crdt-real\0conv-1", "", () => null);
+    setDocSessionReclaimFreeze("doc-crdt-real", "conv-1", true);
+    assert.equal(isDocSessionMutatedWhileFrozen("doc-crdt-real", "conv-1"), false);
+    // Apply a REMOTE Yjs CRDT update (origin='remote') while frozen -> MUST latch mutatedWhileFrozen=true!
+    const peerDoc = new Y.Doc();
+    peerDoc.getText("content").insert(0, "REMOTE_CRDT_DELTA");
+    Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(peerDoc), "remote");
+    assert.equal(isDocSessionMutatedWhileFrozen("doc-crdt-real", "conv-1"), true, "F2: remote Y.applyUpdate during freeze MUST latch mutatedWhileFrozen");
+    assert.equal(ydoc.getText("content").toString(), "REMOTE_CRDT_DELTA", "F2: CRDT update must NEVER be discarded");
+    setDocSessionReclaimFreeze("doc-crdt-real", "conv-1", false);
+    assert.equal(isDocSessionMutatedWhileFrozen("doc-crdt-real", "conv-1"), false);
+    __resetDocSessionPool();
+
+    await withDom(async ({ win, doc }) => {
+      let freezeHandler = null;
+      const auxStub = {
+        platform: "darwin",
+        ready: async () => ({
+          ok: true,
+          state: {
+            auxWindowId: "aux-freeze-ui",
+            activeConversationId: "conv-1",
+            displayedConversationId: "conv-1",
+            displayMode: "active",
+            conversations: [{ conversationId: "conv-1", title: "C1", itemCount: 1 }],
+            items: [{ itemKey: "cowriter:conv-1::doc-f3", kind: "cowriter", itemId: "doc-f3", ownerConversationId: "conv-1", title: "Doc F3", meta: { docKind: "rich" } }],
+            allHostedItemKeys: ["cowriter:conv-1::doc-f3"],
+            activeItemKey: "cowriter:conv-1::doc-f3",
+            presentedItemKey: "cowriter:conv-1::doc-f3",
+          },
+        }),
+        onState: () => () => {},
+        onThemeChanged: () => () => {},
+        onPreloadKind: () => () => {},
+        onBookmarksChanged: () => () => {},
+        onProxyState: () => () => {},
+        onZoom: () => () => {},
+        onChromeVisibility: () => () => {},
+        onPtrDragFeedback: () => () => {},
+        onPtrDragCancelled: () => () => {},
+        onSessionContext: () => () => {},
+        onDragState: () => () => {},
+        onNotify: () => () => {},
+        onBeforeCloseItem: () => () => {},
+        onExportItemHandoff: () => () => {},
+        onVerifyItemsFinal: () => () => {},
+        onReclaimFreeze: (cb) => { freezeHandler = cb; return () => { freezeHandler = null; }; },
+        onHandoffPlay: () => () => {},
+        setViewportBounds: async () => ({ ok: true }),
+        updateDropSurfaces: async () => ({ ok: true }),
+        listBookmarks: async () => ({ ok: true, bookmarks: [] }),
+        getProxyState: async () => ({ state: { mode: "direct", buttonEnabled: false } }),
+        getZoom: async () => ({ zoom: 1 }),
+        getSessionContext: async () => ({ ok: false }),
+        reclaimWindow: async () => ({ ok: true }),
+      };
+      win.flopsAuxWindow = auxStub;
+      const { default: AuxWorkspaceWindowRoot } = loadJsxModule(
+        path.join(ROOT, "src/components/AuxWorkspaceWindowRoot.jsx"),
+      );
+      const rootEl = doc.createElement("div");
+      doc.body.appendChild(rootEl);
+      const portalEl = doc.createElement("div");
+      portalEl.innerHTML = `<input id="p-in" /><button id="p-btn">Save</button><form id="p-form"></form>`;
+      doc.body.appendChild(portalEl);
+
+      const root = createRoot(rootEl);
+      await act(async () => {
+        root.render(React.createElement(AuxWorkspaceWindowRoot, {
+          loadMultiKindHosts: async () => ({
+            AuxCocoderItemHost: () => null,
+            AuxFlowDocItemHost: () => React.createElement("div", { className: "doc-host" }, "Doc"),
+            AuxFlowTaskItemHost: () => null,
+          }),
+        }));
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      assert.equal(typeof freezeHandler, "function", "AuxWorkspaceWindowRoot must register onReclaimFreeze");
+
+      // Activate freeze -> ALL portal, tabbar, shortcut, input, composition, change, submit, contextmenu events MUST be blocked!
+      freezeHandler({ active: true, reclaimId: "r-f3", itemKeys: ["cowriter:conv-1::doc-f3"] });
+      assert.equal(doc.documentElement.getAttribute("data-aux-reclaim-frozen"), "true");
+      const pIn = doc.getElementById("p-in");
+      const pBtn = doc.getElementById("p-btn");
+      const pForm = doc.getElementById("p-form");
+      const evs = [
+        [pIn, new win.KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true })],
+        [pIn, new win.Event("input", { bubbles: true, cancelable: true })],
+        [pIn, new win.Event("compositionupdate", { bubbles: true, cancelable: true })],
+        [pIn, new win.Event("change", { bubbles: true, cancelable: true })],
+        [pBtn, new win.MouseEvent("click", { bubbles: true, cancelable: true })],
+        [pBtn, new win.MouseEvent("contextmenu", { bubbles: true, cancelable: true })],
+        [pForm, new win.Event("submit", { bubbles: true, cancelable: true })],
+        [doc.body, new win.KeyboardEvent("keydown", { key: "z", metaKey: true, bubbles: true, cancelable: true })],
+      ];
+      for (const [target, ev] of evs) {
+        target.dispatchEvent(ev);
+        assert.equal(ev.defaultPrevented, true, `F3: event ${ev.type} on ${target.id || target.tagName} MUST be blocked during freeze`);
+      }
+
+      // Release freeze -> events flow normally again!
+      freezeHandler({ active: false, reclaimId: "r-f3", itemKeys: [] });
+      assert.equal(doc.documentElement.hasAttribute("data-aux-reclaim-frozen"), false);
+      const afterKey = new win.KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true });
+      pIn.dispatchEvent(afterKey);
+      assert.equal(afterKey.defaultPrevented, false, "F3: unfreeze MUST restore portal keyboard interactivity");
+      await act(async () => { root.unmount(); });
+    });
+  }
+
+  // F3b: Native bw.on("close") freezes & runs pre-commit final verify (catches debounced Tab 1 mutation during Tab 2 export)!
+  {
+    const h = makeManagerHarness();
+    const p1 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-nc-1", ownerConversationId: "conv-1", title: "NC 1" });
+    const p2 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-nc-2", ownerConversationId: "conv-1", title: "NC 2", targetAuxWindowId: p1.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    let nc1Text = "NC_V1";
+    const freezeLog = [];
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:reclaim-freeze") { freezeLog.push(data); return; }
+      if (ch !== "aux:export-item-handoff") return;
+      if (data.itemKey === p1.itemKey) {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-nc-1", content: nc1Text, pendingQueueCount: nc1Text === "NC_V2" ? 2 : 1 } },
+          });
+        });
+      } else {
+        setTimeout(() => {
+          if (data.phase === "initial") nc1Text = "NC_V2";
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-nc-2", content: "NC2" } },
+          });
+        }, 20);
+      }
+    };
+    let prevented = false;
+    bw.emit("close", { preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(bw.isDestroyed(), false, "F3b: native bw.on('close') MUST abort close when final verify detects Tab 1 drift");
+    assert.equal(freezeLog.some((e) => e.active === true), true, "F3b: native close MUST freeze");
+    assert.equal(freezeLog[freezeLog.length - 1]?.active, false, "F3b: native close MUST unfreeze in finally");
+    h.mgr.destroyAll();
+  }
+
+  // F4: reclaimConversationToMainAsync when needMainAck === false MUST STILL run final verify & taint check!
+  {
+    // Fresh harness where main NEVER registered aux:main-ready with supportsReclaimAck (needMainAck=false!)
+    const h = makeManagerHarness({ autoMainReady: false });
+    const p1 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-f4", ownerConversationId: "conv-1", title: "Doc F4" });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    let calls = 0;
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      calls += 1;
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { kind: "cowriter", docId: "doc-f4", content: calls === 1 ? "V1" : "V2_DRIFTED" } },
+        });
+      });
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-conversation")(auxEv, { conversationId: "conv-1", activateInMain: true });
+    assert.equal(res.ok, false, "F4: reclaimConversationToMainAsync with needMainAck=false MUST still run final verify & fail-closed on drift");
+    assert.equal(res.blocked, true);
+    assert.equal(res.blockedItems?.[0]?.reason, "stale_during_reclaim");
+    assert.equal(bw.isDestroyed(), false);
+    h.mgr.destroyAll();
+  }
+});
+
+
 
 
 

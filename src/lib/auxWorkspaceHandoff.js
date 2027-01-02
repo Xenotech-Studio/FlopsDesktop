@@ -15,7 +15,9 @@ import {
   consumeDocSessionUndoResetNotice,
   exportDocSessionUpdate,
   inspectDocSessionSyncState,
+  isDocSessionMutatedWhileFrozen,
   seedDocSessionUpdate,
+  setDocSessionReclaimFreeze,
 } from "../flowdoc/cowriterDocSession.js";
 
 /**
@@ -29,7 +31,11 @@ export const FLOWDOC_CROSS_WINDOW_UNDO_NOTICE =
 export const FLOWDOC_CROSS_WINDOW_UNDO_UNSYNCED_NOTICE =
   "文档已迁入当前窗口：正文与未同步改动已保留，跨窗口后本地撤销历史（Ctrl/Cmd+Z）将从当前状态重新累计。";
 
-export { consumeDocSessionUndoResetNotice };
+export {
+  consumeDocSessionUndoResetNotice,
+  setDocSessionReclaimFreeze as setCowriterDocReclaimFreeze,
+  isDocSessionMutatedWhileFrozen as isCowriterDocMutatedWhileFrozen,
+};
 
 const MAIN_HANDOFF_CLEAN_TTL_MS = 5 * 60 * 1000;
 const pendingMainReclaimHandoffs = new Map(); // itemKey -> { handoff, storedAt, persistent }

@@ -53,7 +53,11 @@ import {
 } from "../lib/cobrowserPointerTabDrag.mjs";
 import { ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import { describeAuxIpcError, isMissingIpcHandlerError } from "../lib/auxIpcError.mjs";
-import { inspectAuxSlotPreBlurGuard } from "../lib/auxWorkspaceHandoff.js";
+import {
+  inspectAuxSlotPreBlurGuard,
+  setCowriterDocReclaimFreeze,
+  isCowriterDocMutatedWhileFrozen,
+} from "../lib/auxWorkspaceHandoff.js";
 import "./AuxWorkspaceWindowRoot.css";
 
 function getInitialQueryParams() {
@@ -545,8 +549,24 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       if (msg) showNavNotice(msg);
     });
     const frozenKeysRef = { current: new Set() };
+    const frozenCowriterDocsRef = { current: [] }; // Array<{ docId, convId }>
+    const parseCowriterItemKey = (itemKey) => {
+      const k = String(itemKey || "").trim();
+      if (!k.startsWith("cowriter:")) return null;
+      const rest = k.slice("cowriter:".length);
+      const sep = rest.indexOf("::");
+      if (sep <= 0) return null;
+      return { convId: rest.slice(0, sep), docId: rest.slice(sep + 2) };
+    };
     const syncFrozenDomAttrs = () => {
       try {
+        if (typeof document !== "undefined" && document.documentElement) {
+          if (frozenKeysRef.current.size > 0) {
+            document.documentElement.setAttribute("data-aux-reclaim-frozen", "true");
+          } else {
+            document.documentElement.removeAttribute("data-aux-reclaim-frozen");
+          }
+        }
         const slots = document.querySelectorAll?.(".aux-kind-slot[data-aux-item-key]") || [];
         for (const slot of slots) {
           const k = String(slot.getAttribute?.("data-aux-item-key") || "").trim();
@@ -558,30 +578,42 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         }
       } catch (_e) {}
     };
+    // F3: Full-window capture-phase interaction freeze covering ALL slots, document.body React Portals,
+    // tab-bar switches, window-level keyboard shortcuts, IME composition, input/change/submit, and contextmenu!
+    // Intentionally does NOT call `.blur()` so already-open inline editors stay intact if partial reclaim blocks.
     const reclaimFreezeEvents = [
       "beforeinput",
+      "input",
       "keydown",
       "keypress",
+      "keyup",
       "paste",
       "cut",
       "drop",
       "compositionstart",
+      "compositionupdate",
+      "compositionend",
+      "change",
+      "submit",
       "pointerdown",
+      "pointerup",
       "mousedown",
+      "mouseup",
       "click",
+      "dblclick",
+      "contextmenu",
     ];
     let freezeListenersAttached = false;
     const blockFrozenInteraction = (ev) => {
       if (frozenKeysRef.current.size === 0) return;
-      const target = ev?.target;
-      const slot = target && typeof target.closest === "function"
-        ? target.closest(".aux-kind-slot[data-aux-item-key]")
-        : null;
-      if (!slot) return;
-      const k = String(slot.getAttribute?.("data-aux-item-key") || "").trim();
-      if (!k || !frozenKeysRef.current.has(k)) return;
       try { ev.preventDefault?.(); } catch (_e) {}
       try { ev.stopImmediatePropagation?.(); } catch (_e) {}
+    };
+    const releaseCowriterDocFreezes = () => {
+      for (const pair of frozenCowriterDocsRef.current) {
+        try { setCowriterDocReclaimFreeze?.(pair.docId, pair.convId, false); } catch (_e) {}
+      }
+      frozenCowriterDocsRef.current = [];
     };
     const setReclaimFreezeActive = (active, itemKeys) => {
       if (active) {
@@ -589,6 +621,16 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           (Array.isArray(itemKeys) ? itemKeys : []).map((k) => String(k || "").trim()).filter(Boolean),
         );
         frozenKeysRef.current = nextSet;
+        releaseCowriterDocFreezes();
+        const frozenDocs = [];
+        for (const k of nextSet) {
+          const parsed = parseCowriterItemKey(k);
+          if (parsed) {
+            try { setCowriterDocReclaimFreeze?.(parsed.docId, parsed.convId, true); } catch (_e) {}
+            frozenDocs.push(parsed);
+          }
+        }
+        frozenCowriterDocsRef.current = frozenDocs;
         if (nextSet.size > 0 && !freezeListenersAttached && typeof document !== "undefined") {
           for (const type of reclaimFreezeEvents) {
             document.addEventListener(type, blockFrozenInteraction, true);
@@ -597,6 +639,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         }
       } else {
         frozenKeysRef.current = new Set();
+        releaseCowriterDocFreezes();
         if (freezeListenersAttached && typeof document !== "undefined") {
           for (const type of reclaimFreezeEvents) {
             document.removeEventListener(type, blockFrozenInteraction, true);
@@ -609,6 +652,85 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     const offReclaimFreeze = aux.onReclaimFreeze?.((payload) => {
       if (!alive || !payload || typeof payload !== "object") return;
       setReclaimFreezeActive(Boolean(payload.active), payload.itemKeys);
+    });
+    const exportSingleItemForVerify = async (it) => {
+      const itemKey = String(it?.itemKey || "").trim();
+      const kind = String(it?.kind || "").trim().toLowerCase();
+      const handler = hostHandlersRef.current.get(itemKey)?.exportHandoff;
+      let res;
+      if (typeof handler !== "function") {
+        res = { ok: true, handoff: null, notMounted: true };
+      } else {
+        try {
+          const raw = await handler();
+          res = raw && typeof raw === "object"
+            ? raw
+            : { ok: false, blocked: true, reason: "export_invalid_result", userMessage: "导出当前页面实时状态失败，已阻止操作以防丢失改动。" };
+        } catch (_e) {
+          res = { ok: false, blocked: true, reason: "export_handoff_error", userMessage: "导出当前页面实时状态时出现异常，已阻止操作以防丢失改动。" };
+        }
+      }
+      // F2: Check real FlowDoc Y.Doc CRDT mutation latch (catches local & remote/async Y.applyUpdate during freeze!)
+      if (kind === "cowriter" && isCowriterDocMutatedWhileFrozen?.(it?.itemId, it?.ownerConversationId)) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "stale_during_reclaim",
+          handoff: res?.handoff || null,
+          userMessage: "收回冻结期间文档收到异步更新或编辑，已安全保留当前窗口以防丢失内容。",
+        };
+      }
+      return res;
+    };
+    const offVerifyItemsFinal = aux.onVerifyItemsFinal?.(async (payload) => {
+      const reqId = String(payload?.reqId || "").trim();
+      if (!reqId) return;
+      const items = Array.isArray(payload?.items) ? payload.items : [];
+      try {
+        let wave = 0;
+        Promise.resolve().then(() => {
+          if (wave === 0) wave = 1;
+        });
+        const macroTimer = setTimeout(() => {
+          wave += 10;
+        }, 0);
+        const wave1 = await Promise.all(
+          items.map(async (it) => ({
+            item: it,
+            res: await exportSingleItemForVerify(it),
+            settledWave: wave,
+          })),
+        );
+        clearTimeout(macroTimer);
+        const resultsByKey = {};
+        let maxWave = 0;
+        for (const entry of wave1) {
+          if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+          resultsByKey[entry.item.itemKey] = entry.res;
+        }
+        if (wave1.length > 1 && maxWave >= 10) {
+          const toConfirm = wave1.filter((e) => e.settledWave < maxWave && e.res?.ok === true);
+          if (toConfirm.length > 0) {
+            const wave2 = await Promise.all(
+              toConfirm.map(async (e) => ({
+                item: e.item,
+                res: await exportSingleItemForVerify(e.item),
+              })),
+            );
+            for (const confirmed of wave2) {
+              resultsByKey[confirmed.item.itemKey] = confirmed.res;
+            }
+          }
+        }
+        aux.replyVerifyItemsFinal?.(reqId, { ok: true, resultsByKey });
+      } catch (_e) {
+        aux.replyVerifyItemsFinal?.(reqId, {
+          ok: false,
+          blocked: true,
+          reason: "final_verify_error",
+          userMessage: "提交前实时复核时出现异常，已安全保留当前窗口。",
+        });
+      }
     });
     const offExportHandoff = aux.onExportItemHandoff?.(async (payload) => {
       const reqId = String(payload?.reqId || "").trim();
@@ -706,6 +828,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       offNotify?.();
       offBeforeClose?.();
       offExportHandoff?.();
+      offVerifyItemsFinal?.();
       offReclaimFreeze?.();
       setReclaimFreezeActive(false, []);
       offHandoffPlay?.();

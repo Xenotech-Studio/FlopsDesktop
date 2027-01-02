@@ -2,10 +2,20 @@
 
 const { contextBridge, ipcRenderer } = require("electron");
 
-// Per-window monotonic causal sequence for live-state & export-handoff ordering (D1/D3).
+// Per-window/per-reload monotonic causal sequence for live-state & export-handoff ordering (F1/D1/D3).
+const auxPreloadInstanceId =
+  typeof globalThis !== "undefined" &&
+  globalThis.crypto &&
+  typeof globalThis.crypto.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : `aux-pl-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 let auxLiveSeqCounter = 0;
+let auxInternalReqSeq = 0;
 const auxItemSeqByKey = new Map();
 const auxExportReqMeta = new Map(); // reqId -> { itemKey, startSeq }
+const auxExportListeners = new Set();
+const auxVerifyFinalListeners = new Set();
+const auxInternalExportResolvers = new Map(); // subReqId -> resolve
 
 function nextAuxLiveSeq(itemKey) {
   const k = String(itemKey || "").trim();
@@ -14,9 +24,137 @@ function nextAuxLiveSeq(itemKey) {
   return next;
 }
 
+function runInternalSubExport(item, phase, timeoutMs = 3000) {
+  if (auxExportListeners.size === 0) {
+    return Promise.resolve({
+      ok: false,
+      blocked: true,
+      reason: "export_listener_missing",
+      userMessage: "辅助窗口未注册实时状态导出器，已安全保留标签页。",
+    });
+  }
+  const subReqId = `aux-sub-exp-${++auxInternalReqSeq}-${Date.now()}`;
+  const itemKey = String(item?.itemKey || "").trim();
+  const startSeq = auxItemSeqByKey.get(itemKey) || 0;
+  auxExportReqMeta.set(subReqId, { itemKey, startSeq });
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      auxInternalExportResolvers.delete(subReqId);
+      auxExportReqMeta.delete(subReqId);
+      resolve({
+        ok: false,
+        blocked: true,
+        reason: "final_verify_timeout",
+        userMessage: "提交前实时复核超时，已安全保留当前窗口。",
+      });
+    }, Math.max(500, Number(timeoutMs) || 3000));
+    auxInternalExportResolvers.set(subReqId, (res) => {
+      clearTimeout(timer);
+      resolve(res);
+    });
+    const payload = {
+      reqId: subReqId,
+      itemKey,
+      kind: item?.kind,
+      itemId: item?.itemId,
+      ownerConversationId: item?.ownerConversationId,
+      phase,
+    };
+    for (const cb of [...auxExportListeners]) {
+      try {
+        cb(payload);
+      } catch (_e) {}
+    }
+  });
+}
+
+// Single-batch atomic pre-commit final verification IPC listener (F2):
+// Dispatches to renderer's registered `onVerifyItemsFinal` (e.g. AuxWorkspaceWindowRoot) when present,
+// or orchestrates an atomic parallel batch + macrotask-drift confirmation pass across `onExportItemHandoff`.
+ipcRenderer.on("aux:verify-items-final", (_e, data) => {
+  const reqId = String(data?.reqId || "").trim();
+  if (!reqId) return;
+  if (auxVerifyFinalListeners.size > 0) {
+    for (const cb of [...auxVerifyFinalListeners]) {
+      try {
+        cb(data);
+      } catch (_err) {}
+    }
+    return;
+  }
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const timeoutMs = Number(data?.timeoutMs) || 3000;
+  void (async () => {
+    try {
+      let wave = 0;
+      Promise.resolve().then(() => {
+        if (wave === 0) wave = 1;
+      });
+      const macroTimer = setTimeout(() => {
+        wave += 10;
+      }, 0);
+      const wave1 = await Promise.all(
+        items.map(async (it) => {
+          const res = await runInternalSubExport(it, "final-verify", timeoutMs);
+          return { item: it, res, settledWave: wave };
+        }),
+      );
+      clearTimeout(macroTimer);
+      const resultsByKey = {};
+      let maxWave = 0;
+      for (const entry of wave1) {
+        if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+        resultsByKey[entry.item.itemKey] = entry.res;
+      }
+      // If a multi-item batch spanned an async macrotask (e.g., item 2 took async delay while
+      // item 1 settled earlier), confirm all earlier-settled items in a fast wave-2 pass so
+      // any async CRDT/buffer write on item 1 during item 2's wait is guaranteed to be caught!
+      if (wave1.length > 1 && maxWave >= 10) {
+        const toConfirm = wave1.filter((e) => e.settledWave < maxWave && e.res?.ok === true);
+        if (toConfirm.length > 0) {
+          const wave2 = await Promise.all(
+            toConfirm.map(async (e) => ({
+              item: e.item,
+              res: await runInternalSubExport(e.item, "final-verify-confirm", timeoutMs),
+            })),
+          );
+          for (const confirmed of wave2) {
+            resultsByKey[confirmed.item.itemKey] = confirmed.res;
+          }
+        }
+      }
+      ipcRenderer.send("aux:verify-items-final-result", {
+        reqId,
+        result: {
+          ok: true,
+          resultsByKey,
+          preloadInstanceId: auxPreloadInstanceId,
+        },
+      });
+    } catch (_err) {
+      ipcRenderer.send("aux:verify-items-final-result", {
+        reqId,
+        result: {
+          ok: false,
+          blocked: true,
+          reason: "final_verify_error",
+          userMessage: "提交前实时复核出现异常，已安全保留当前窗口。",
+          preloadInstanceId: auxPreloadInstanceId,
+        },
+      });
+    }
+  })();
+});
+
 contextBridge.exposeInMainWorld("flopsAuxWindow", {
   platform: process.platform,
-  ready: (payload) => ipcRenderer.invoke("aux:ready", payload && typeof payload === "object" ? payload : {}),
+  preloadInstanceId: auxPreloadInstanceId,
+  ready: (payload) =>
+    ipcRenderer.invoke("aux:ready", {
+      ...(payload && typeof payload === "object" ? payload : {}),
+      preloadInstanceId: auxPreloadInstanceId,
+      supportsBatchFinalVerify: true,
+    }),
   getState: () => ipcRenderer.invoke("aux:get-state"),
   setViewportBounds: (bounds) => ipcRenderer.invoke("aux:set-viewport-bounds", bounds),
   captureViewportStill: (itemId) => ipcRenderer.invoke("aux:capture-viewport-still", { itemId }),
@@ -186,7 +324,12 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     } else {
       reportSeq = nextAuxLiveSeq(itemKey);
     }
-    return ipcRenderer.invoke("aux:report-item-live-state", { itemKey, ...base, reportSeq });
+    return ipcRenderer.invoke("aux:report-item-live-state", {
+      itemKey,
+      ...base,
+      reportSeq,
+      preloadInstanceId: auxPreloadInstanceId,
+    });
   },
   onBeforeCloseItem: (cb) => {
     if (typeof cb !== "function") return () => {};
@@ -198,6 +341,7 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.send("aux:before-close-item-result", { reqId, result }),
   onExportItemHandoff: (cb) => {
     if (typeof cb !== "function") return () => {};
+    auxExportListeners.add(cb);
     const handler = (_e, data) => {
       const reqId = String(data?.reqId || "").trim();
       const itemKey = String(data?.itemKey || "").trim();
@@ -210,7 +354,10 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
       cb(data);
     };
     ipcRenderer.on("aux:export-item-handoff", handler);
-    return () => ipcRenderer.removeListener("aux:export-item-handoff", handler);
+    return () => {
+      auxExportListeners.delete(cb);
+      ipcRenderer.removeListener("aux:export-item-handoff", handler);
+    };
   },
   replyExportItemHandoff: (reqId, result) => {
     const id = String(reqId || "").trim();
@@ -227,9 +374,36 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
       Number.isFinite(explicitStartSeq) && explicitStartSeq >= 0
         ? Math.floor(explicitStartSeq)
         : (meta ? meta.startSeq : 0);
+    const stamped = {
+      ...base,
+      exportSeq,
+      exportStartSeq,
+      preloadInstanceId: auxPreloadInstanceId,
+    };
+    const internalResolve = id ? auxInternalExportResolvers.get(id) : null;
+    if (internalResolve) {
+      auxInternalExportResolvers.delete(id);
+      internalResolve(stamped);
+      return;
+    }
     return ipcRenderer.send("aux:export-item-handoff-result", {
       reqId,
-      result: { ...base, exportSeq, exportStartSeq },
+      result: stamped,
+    });
+  },
+  onVerifyItemsFinal: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    auxVerifyFinalListeners.add(cb);
+    return () => auxVerifyFinalListeners.delete(cb);
+  },
+  replyVerifyItemsFinal: (reqId, result) => {
+    const base = result && typeof result === "object" ? result : {};
+    return ipcRenderer.send("aux:verify-items-final-result", {
+      reqId,
+      result: {
+        ...base,
+        preloadInstanceId: auxPreloadInstanceId,
+      },
     });
   },
   onReclaimFreeze: (cb) => {

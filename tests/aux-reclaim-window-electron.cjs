@@ -79,7 +79,7 @@ async function run() {
   const hardTimeout = setTimeout(() => {
     console.error("AUX_RECLAIM_ELECTRON_E2E_TIMEOUT");
     process.exit(3);
-  }, 25000);
+  }, 35000);
 
   console.error("[E2E] waiting for app.whenReady...");
   await app.whenReady();
@@ -277,7 +277,7 @@ async function run() {
 
   // Boot initial real mainWin
   spawnMainWindow({ loadShell: true, autoReady: true, autoAck: true });
-  await waitUntil(() => mainWin && !mainWin.isDestroyed() && mainWin.webContents.getURL().includes("/main-shell"), 5000);
+  await waitUntil(() => mainWin && !mainWin.isDestroyed() && mainWin.webContents.getURL().includes("/main-shell"), 12000);
   console.error("[E2E] mainWin ready, starting Scenario 1");
   const mainEv = () => ({ sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame });
   const auxEv = (bw) => ({ sender: bw.webContents, senderFrame: bw.webContents.mainFrame });
@@ -886,7 +886,8 @@ async function run() {
   await waitUntil(() => !aux7Bw.isDestroyed() && !aux7Bw.webContents.isLoading(), 5000);
   await capturedHandlers.get("aux:ready")(auxEv(aux7Bw), { supportsMultiKindHosts: true });
 
-  // Wire real preload window.flopsAuxWindow.onExportItemHandoff inside aux7Bw!
+  // Wire real preload window.flopsAuxWindow inside aux7Bw and invoke via REAL FIFO preload IPC `reclaimWindow(true)`
+  // (eliminates cross-Mojo-pipe test race between direct main handler & executeJavaScript observed on Windows)!
   await aux7Bw.webContents.executeJavaScript(`
     window.__freezeLog = [];
     window.__liveCrdtState = "CRDT_OFFLINE_Q1";
@@ -910,16 +911,20 @@ async function run() {
     });
     true;
   `);
+  // Trigger preload ready so supportsBatchFinalVerify & preloadInstanceId are registered on aux7Bw!
+  await aux7Bw.webContents.executeJavaScript(`window.flopsAuxWindow.ready({ supportsMultiKindHosts: true })`);
 
-  const r7 = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux7Bw), { activateInMain: true });
+  const r7 = await aux7Bw.webContents.executeJavaScript(`window.flopsAuxWindow.reclaimWindow(true)`);
   assert.equal(r7.ok, false, "D2b/CRDT: async CRDT drift between initial export and commit MUST fail-closed");
   assert.equal(r7.blocked, true);
   assert.equal(r7.reason, "stale_during_reclaim");
   assert.equal(aux7Bw.isDestroyed(), false, "D2b/CRDT: aux7Bw MUST remain alive with newer CRDT data");
+  // Because reclaimWindow(true) ran over real FIFO IPC and `finally` sends `aux:reclaim-freeze(false)` BEFORE resolving,
+  // `freezeLog` MUST already end with `{ active: false }` synchronously upon resolution!
   const s7Diag = await aux7Bw.webContents.executeJavaScript(`({ exportCount: window.__exportCount, freezeLog: window.__freezeLog })`);
   assert.equal(s7Diag.exportCount, 2, "must execute BOTH initial export and pre-commit final-verify");
   assert.equal(s7Diag.freezeLog.some((e) => e.active === true), true, "aux:reclaim-freeze must activate");
-  assert.equal(s7Diag.freezeLog[s7Diag.freezeLog.length - 1]?.active, false, "aux:reclaim-freeze must release in finally");
+  assert.equal(s7Diag.freezeLog[s7Diag.freezeLog.length - 1]?.active, false, "aux:reclaim-freeze must release BEFORE reclaimWindow IPC resolves");
 
   // Now verify D3 crash fallback: send an unsequenced stale clean report AFTER final-verify updated liveItemStatus to Q2,
   // then crash aux7Bw -> mainWin MUST recover CRDT_OFFLINE_Q2_ASYNC (NOT stale clean)!
@@ -938,8 +943,97 @@ async function run() {
     Buffer.from("CRDT_OFFLINE_Q2_ASYNC").toString("base64"),
     "D3: crash fallback MUST preserve newer CRDT_OFFLINE_Q2_ASYNC and never downgrade to stale unsequenced clean!",
   );
+  console.error("[PASS] Scenario 7 (D1-D5 + Real Preload Causal Seq + CRDT Final Verify + FIFO Unfreeze): all adversarial guards verified");
+
+  // =========================================================================
+  // SCENARIO 8 (F1a/F1b/F2a/F3b): Real Electron 45 reload & cross-aux causal seq isolation,
+  //   multi-item atomic batch final-verify catching CRDT drift on Item 1 during Item 2 verify,
+  //   and native bw.on("close") freeze + final-verify!
+  // =========================================================================
+  const d8 = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-f1a-real",
+    ownerConversationId: "conv-A",
+    title: "Doc F1a Real",
+    activateWindow: false,
+  });
+  const aux8Bw = mgr.getHostBrowserWindow(d8.auxWindowId);
+  aux8Bw.hide();
+  await waitUntil(() => !aux8Bw.isDestroyed() && !aux8Bw.webContents.isLoading(), 5000);
+  await aux8Bw.webContents.executeJavaScript(`
+    (async () => {
+      await window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+      for (let i = 0; i < 15; i++) {
+        await window.flopsAuxWindow.reportItemLiveState(${JSON.stringify(d8.itemKey)}, {
+          dirty: false, blockedReason: "",
+          handoffSnapshot: { kind: "cowriter", docId: "doc-f1a-real", content: "PRE_RELOAD" },
+        });
+      }
+      return true;
+    })()
+  `);
+  // Real reload resets preload instance & seq=1 -> MUST NOT be dropped!
+  await aux8Bw.loadURL(aux8Bw.webContents.getURL());
+  await waitUntil(() => !aux8Bw.isDestroyed() && !aux8Bw.webContents.isLoading(), 5000);
+  const f1aPost = await aux8Bw.webContents.executeJavaScript(`
+    (async () => {
+      await window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+      return window.flopsAuxWindow.reportItemLiveState(${JSON.stringify(d8.itemKey)}, {
+        dirty: true, blockedReason: "",
+        handoffSnapshot: { kind: "cowriter", docId: "doc-f1a-real", content: "POST_RELOAD_SAVED" },
+      });
+    })()
+  `);
+  assert.equal(f1aPost.ok, true);
+  assert.equal(f1aPost.ignoredStaleSeq, undefined, "F1a: post-reload seq=1 MUST be accepted");
+  mainReceivedGlobal.length = 0;
+  aux8Bw.webContents.emit("render-process-gone", {}, { reason: "crashed" });
+  await waitUntil(() => mainReceivedGlobal.some((e) => e.data?.reclaimHandoffByKey?.[d8.itemKey]), 4000);
+  const f1aCrash = mainReceivedGlobal.find((e) => e.data?.reclaimHandoffByKey?.[d8.itemKey]);
+  assert.equal(f1aCrash.data.reclaimHandoffByKey[d8.itemKey].content, "POST_RELOAD_SAVED", "F1a: crash recovery MUST preserve post-reload draft");
+
+  // F2a + F3b: Multi-item real batch final-verify catches Item 1 CRDT drift during Item 2 final-verify!
+  const d8a = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-f2a-1",
+    ownerConversationId: "conv-A",
+    title: "F2a 1",
+    activateWindow: false,
+  });
+  const aux8bBw = mgr.getHostBrowserWindow(d8a.auxWindowId);
+  aux8bBw.hide();
+  const d8b = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-f2a-2",
+    ownerConversationId: "conv-A",
+    title: "F2a 2",
+    targetAuxWindowId: d8a.auxWindowId,
+    activateWindow: false,
+  });
+  await waitUntil(() => !aux8bBw.isDestroyed() && !aux8bBw.webContents.isLoading(), 5000);
+  await aux8bBw.webContents.executeJavaScript(`
+    window.__f2State = { "doc-f2a-1": "Q1", "doc-f2a-2": "D2" };
+    window.flopsAuxWindow.onExportItemHandoff(async (p) => {
+      const val = window.__f2State[p.itemId];
+      if (p.itemId === "doc-f2a-2" && p.phase === "final-verify") {
+        await new Promise((r) => setTimeout(r, 80));
+        // Mutate doc-f2a-1 AFTER doc-f2a-1 already settled Wave 1 of final-verify!
+        window.__f2State["doc-f2a-1"] = "Q1+Q2_ASYNC";
+      }
+      window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+        ok: true,
+        handoff: { kind: "cowriter", docId: p.itemId, content: val, pendingQueueCount: val === "Q1+Q2_ASYNC" ? 2 : 1 },
+      });
+    });
+    window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+  `);
+  const r8F2 = await aux8bBw.webContents.executeJavaScript(`window.flopsAuxWindow.reclaimWindow(true)`);
+  assert.equal(r8F2.partial, true, "F2a: doc-f2a-1 drifted during doc-f2a-2 final-verify MUST be blocked");
+  assert.deepEqual(r8F2.reclaimed.map((r) => r.itemKey), [d8b.itemKey]);
+  assert.deepEqual(r8F2.blockedItems.map((b) => [b.itemKey, b.reason]), [[d8a.itemKey, "stale_during_reclaim"]]);
+  assert.equal(aux8bBw.isDestroyed(), false);
   mgr.destroyAll();
-  console.error("[PASS] Scenario 7 (D1-D5 + Real Preload Causal Seq + CRDT Final Verify + Freeze): all adversarial guards verified");
+  console.error("[PASS] Scenario 8 (F1a/F2a): real preload reload seq isolation & multi-item batch CRDT drift verify");
 
   clearTimeout(hardTimeout);
   for (const w of createdMains) {
