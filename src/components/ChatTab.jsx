@@ -2087,7 +2087,9 @@ export default function ChatTab({
               {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed ? "展开" : "折叠"}
               <span style={{ marginLeft: 'auto', opacity: 0.6 }}>{formatBinding(getBinding(conversationList.find(c => c.id === tabContextMenu.id)?.collapsed ? 'chat.tab.expand' : 'chat.tab.collapse'))}</span>
             </button>
-            {archiveSupported && onSetConversationArchived ? (
+            {archiveSupported &&
+            onSetConversationArchived &&
+            !unconfirmedArchiveIds.has(String(tabContextMenu.id)) ? (
               <button
                 type="button"
                 role="menuitem"
@@ -2156,7 +2158,9 @@ export default function ChatTab({
               conversation={activeConversation}
               isArchived={Boolean(archivedIds.has(String(activeConversation.id)))}
               onToggleArchive={
-                archiveSupported && onSetConversationArchived
+                archiveSupported &&
+                onSetConversationArchived &&
+                !unconfirmedArchiveIds.has(String(activeConversation.id))
                   ? () => {
                       const id = String(activeConversation.id);
                       void Promise.resolve(

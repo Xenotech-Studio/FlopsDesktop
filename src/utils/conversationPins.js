@@ -58,6 +58,15 @@ export function createPinSync({ request, onChange, onError, cachedIds = [], cach
   let ready = false;
   let sending = false;
   let disposed = false;
+  let startPromise = null;
+  const idleWaiters = [];
+  const resolveIdleWaitersIfIdle = () => {
+    if (!disposed && (!ready || sending || pending.length > 0)) return;
+    while (idleWaiters.length) {
+      const resolve = idleWaiters.shift();
+      resolve?.();
+    }
+  };
   const emit = () => {
     if (disposed) return;
     const projected = projectPinState(state, pending.flat());
@@ -75,48 +84,135 @@ export function createPinSync({ request, onChange, onError, cachedIds = [], cach
   const drain = async () => {
     if (!ready || sending || disposed) return;
     sending = true;
-    while (pending.length && !disposed) {
-      const operations = pending[0];
-      try {
-        const frame = await request(operations);
-        if (disposed) break;
-        pending.shift();
-        receive(frame);
-        emit(); // also removes projection when SSE delivered this seq first
-      } catch (error) {
-        if (disposed) break;
-        pending.shift();
-        onError(error);
-        // Ambiguous network failure: reconcile from server; never replay a stale move.
-        try { receive(await request()); } catch (refreshError) { onError(refreshError); }
-        emit();
+    try {
+      while (pending.length && !disposed) {
+        const operations = pending[0];
+        try {
+          const frame = await request(operations);
+          if (disposed) break;
+          pending.shift();
+          receive(frame);
+          emit(); // also removes projection when SSE delivered this seq first
+        } catch (error) {
+          if (disposed) break;
+          pending.shift();
+          onError(error);
+          // Ambiguous network failure: reconcile from server; never replay a stale move.
+          try { receive(await request()); } catch (refreshError) { onError(refreshError); }
+          emit();
+        }
       }
+    } finally {
+      sending = false;
+      resolveIdleWaitersIfIdle();
     }
-    sending = false;
+  };
+  const flush = async () => {
+    if (disposed) return;
+    if (startPromise && !ready) {
+      try { await startPromise; } catch { /* start handles its own errors */ }
+    }
+    if (disposed || !ready) return;
+    if (!sending && pending.length === 0) return;
+    await new Promise(resolve => {
+      idleWaiters.push(resolve);
+      resolveIdleWaitersIfIdle();
+    });
+  };
+  const isPinned = id => {
+    const sid = String(id ?? '').trim();
+    if (!sid) return false;
+    const projected = projectPinState(state, pending.flat());
+    return projected.conversation_ids.includes(sid) || projected.collapsed_ids.includes(sid);
+  };
+  /** Non-optimistic, awaitable unpin used as fallback when archiving against an older server
+   *  that does not unpin server-side. Never hides the tab or reports success unless server confirms. */
+  const removeConfirmed = async id => {
+    const sid = String(id ?? '').trim();
+    if (!sid) return { unpinned: false, frame: state };
+    if (disposed) {
+      const err = new Error('置顶同步会话已切换');
+      err.disposed = true;
+      throw err;
+    }
+    await flush();
+    if (disposed) {
+      const err = new Error('置顶同步会话已切换');
+      err.disposed = true;
+      throw err;
+    }
+    if (!isPinned(sid)) {
+      return { unpinned: false, frame: state };
+    }
+    try {
+      const frame = await request([{ op: 'remove', id: sid }]);
+      if (disposed) {
+        const err = new Error('置顶同步会话已切换');
+        err.disposed = true;
+        throw err;
+      }
+      if (!validFrame(frame)) {
+        throw new Error('取消置顶接口返回了无效数据，请重试。');
+      }
+      receive(frame);
+      emit();
+      return { unpinned: true, frame };
+    } catch (error) {
+      if (!disposed) {
+        try { receive(await request()); } catch { /* keep error honest */ }
+        emit();
+        const unpinErr = new Error(
+          error?.message
+            ? `对话已归档，但取消置顶失败：${error.message}`
+            : '对话已归档，但取消置顶失败，请稍后重试或手动取消置顶。',
+        );
+        unpinErr.archiveUnpinFailed = true;
+        unpinErr.archivedCommitted = true;
+        unpinErr.unpinned = false;
+        unpinErr.cause = error;
+        onError(unpinErr);
+        throw unpinErr;
+      }
+      throw error;
+    }
   };
   return {
     receive,
+    flush,
+    isPinned,
+    removeConfirmed,
     async start(legacyIds = [], legacyCollapsedIds = []) {
-      if (cachedIds.length) emit(); // Render account cache while the authoritative snapshot is in flight.
-      try {
-        let frame = await request();
-        if (disposed) return;
-        if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
-        if (!frame.initialized && legacyIds.length) {
-          frame = await request([{ op: 'initialize', conversation_ids: legacyIds }]);
+      const run = (async () => {
+        if (cachedIds.length) emit(); // Render account cache while the authoritative snapshot is in flight.
+        try {
+          let frame = await request();
+          if (disposed) return;
+          if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
+          if (!frame.initialized && legacyIds.length) {
+            frame = await request([{ op: 'initialize', conversation_ids: legacyIds }]);
+          }
+          if (disposed) return;
+          if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
+          // Only a device with saved collapsed tabs claims migration. Empty mobile state
+          // must not consume the desktop's one-time migration opportunity.
+          if (!Array.isArray(frame.collapsed_ids) && legacyCollapsedIds.length) {
+            frame = await request([{ op: 'initialize_collapsed', collapsed_ids: legacyCollapsedIds }]);
+          }
+          if (disposed) return;
+          if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
+          receive(frame);
+        } catch (error) { if (!disposed) onError(error); }
+        if (!disposed) {
+          ready = true;
+          if (pending.length) {
+            void drain();
+          } else {
+            resolveIdleWaitersIfIdle();
+          }
         }
-        if (disposed) return;
-        if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
-        // Only a device with saved collapsed tabs claims migration. Empty mobile state
-        // must not consume the desktop's one-time migration opportunity.
-        if (!Array.isArray(frame.collapsed_ids) && legacyCollapsedIds.length) {
-          frame = await request([{ op: 'initialize_collapsed', collapsed_ids: legacyCollapsedIds }]);
-        }
-        if (disposed) return;
-        if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
-        receive(frame);
-      } catch (error) { if (!disposed) onError(error); }
-      if (!disposed) { ready = true; void drain(); }
+      })();
+      startPromise = run;
+      return run;
     },
     mutate(operations) {
       if (disposed || !operations.length) return;
@@ -124,6 +220,10 @@ export function createPinSync({ request, onChange, onError, cachedIds = [], cach
       emit();
       void drain();
     },
-    dispose() { disposed = true; pending = []; },
+    dispose() {
+      disposed = true;
+      pending = [];
+      resolveIdleWaitersIfIdle();
+    },
   };
 }

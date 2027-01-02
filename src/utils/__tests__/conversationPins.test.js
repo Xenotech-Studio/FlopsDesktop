@@ -265,3 +265,70 @@ test('invalid bootstrap responses report failure instead of succeeding with an e
     assert.equal(c.views.length, 0);
   }
 });
+
+test('flush waits for in-flight pin mutations and removeConfirmed is non-optimistic and honest on failure', async () => {
+  const addDeferred = deferred();
+  const removeDeferred = deferred();
+  let writes = 0;
+  let readCount = 0;
+  const c = client(ops => {
+    if (!ops) {
+      readCount += 1;
+      return Promise.resolve(frame(readCount === 1 ? ['keep'] : ['keep', 'target'], readCount === 1 ? 1 : 2));
+    }
+    writes += 1;
+    if (writes === 1) return addDeferred.promise;
+    return removeDeferred.promise;
+  });
+  await c.sync.start();
+  assert.equal(c.sync.isPinned('keep'), true);
+  assert.equal(c.sync.isPinned('target'), false);
+
+  c.sync.mutate([{ op: 'add', id: 'target' }]);
+  assert.equal(c.sync.isPinned('target'), true);
+
+  let flushed = false;
+  const flushP = c.sync.flush().then(() => { flushed = true; });
+  await flush();
+  assert.equal(flushed, false, 'flush must wait while add is in flight');
+
+  addDeferred.resolve(frame(['keep', 'target'], 2));
+  await flushP;
+  assert.equal(flushed, true);
+
+  // removeConfirmed must NOT hide 'target' optimistically before server confirms
+  const removeP = c.sync.removeConfirmed('target');
+  await flush();
+  assert.deepEqual(c.ids(), ['keep', 'target'], 'tab remains visible until server confirms unpin');
+
+  removeDeferred.reject(new Error('redis down'));
+  await assert.rejects(
+    () => removeP,
+    err => err.archiveUnpinFailed === true && err.archivedCommitted === true && err.unpinned === false,
+  );
+  assert.deepEqual(c.ids(), ['keep', 'target'], 'failed unpin keeps target pinned honestly');
+  assert.equal(c.errors.length, 1);
+
+  // Unpinned id returns unpinned=false without issuing any POST write
+  const writesBefore = writes;
+  const noop = await c.sync.removeConfirmed('not-pinned');
+  assert.equal(noop.unpinned, false);
+  assert.equal(writes, writesBefore);
+});
+
+test('removeConfirmed removes pinned tab only after server confirms valid frame', async () => {
+  const removeDeferred = deferred();
+  const c = client(ops => {
+    if (!ops) return Promise.resolve({ ...frame(['keep', 'target'], 1), collapsed_ids: ['target'] });
+    return removeDeferred.promise;
+  });
+  await c.sync.start();
+  const p = c.sync.removeConfirmed('target');
+  await flush();
+  assert.deepEqual(c.ids(), ['keep', 'target']);
+  removeDeferred.resolve({ ...frame(['keep'], 2), collapsed_ids: [] });
+  const res = await p;
+  assert.equal(res.unpinned, true);
+  assert.deepEqual(c.ids(), ['keep']);
+  assert.equal(c.sync.isPinned('target'), false);
+});

@@ -414,3 +414,104 @@ test("Counterexample 4: PUT 200 MUST verify op_id + conversation_id + archived d
     c.sync.dispose();
   }
 });
+
+test("Archive + Unpin coordination: delivers pins snapshot on 200, handles 503 pre-commit/post-commit unpin failures honestly without unknownOps, and never auto-pins on restore", async () => {
+  const pinFrames = [];
+  let mode = "ok_pinned";
+  const states = [];
+  const errors = [];
+  const sync = createConversationArchiveSync({
+    request: (change) => {
+      if (!change) return Promise.resolve(casFrame([], 1, "e1", { c1: 0, c2: 0, c3: 0 }));
+      if (mode === "ok_pinned") {
+        return Promise.resolve(
+          casFrame(["c1"], 2, "e1", { c1: 1, c2: 0, c3: 0 }, {
+            op_status: {
+              op_id: change.op_id,
+              status: "applied",
+              conversation_id: change.id,
+              archived: change.archived,
+              epoch: "e1",
+              seq: 2,
+            },
+            unpinned: true,
+            pins: { conversation_ids: ["keep"], collapsed_ids: [], seq: 4, initialized: true },
+          }),
+        );
+      }
+      if (mode === "restore") {
+        return Promise.resolve(
+          casFrame([], 3, "e1", { c1: 2, c2: 0, c3: 0 }, {
+            op_status: {
+              op_id: change.op_id,
+              status: "applied",
+              conversation_id: change.id,
+              archived: false,
+              epoch: "e1",
+              seq: 3,
+            },
+          }),
+        );
+      }
+      if (mode === "pre_fail") {
+        return Promise.reject(
+          createArchiveHttpError(503, "归档同步失败 (503)", {
+            archiveErrorCode: "archive_unpin_unavailable",
+            archiveErrorMessage: "置顶同步服务暂不可用，未执行归档以避免状态不一致",
+          }),
+        );
+      }
+      if (mode === "post_fail") {
+        return Promise.reject(
+          createArchiveHttpError(503, "归档同步失败 (503)", {
+            archiveErrorCode: "archive_unpin_failed",
+            archiveErrorMessage: "对话已归档，但取消置顶同步失败",
+            archiveSnapshot: casFrame(["c3"], 4, "e1", { c1: 2, c2: 0, c3: 1 }),
+          }),
+        );
+      }
+      return Promise.reject(new Error("unexpected"));
+    },
+    onChange: (s) => states.push(s),
+    onError: (e) => errors.push(e),
+    onPinFrame: (pf) => pinFrames.push(pf),
+  });
+
+  await sync.start();
+
+  // 1. Archive pinned conversation -> resolves with unpinned=true + pins and invokes onPinFrame
+  const res1 = await sync.setArchived("c1", true);
+  assert.equal(res1.unpinned, true);
+  assert.deepEqual(res1.pins.conversation_ids, ["keep"]);
+  assert.equal(pinFrames.length, 1);
+  assert.deepEqual(states.at(-1).archiveIds, ["c1"]);
+
+  // 2. Restore archived conversation -> does NOT invoke onPinFrame or return unpinned
+  mode = "restore";
+  const res2 = await sync.setArchived("c1", false);
+  assert.equal("unpinned" in res2, false);
+  assert.equal(pinFrames.length, 1);
+  assert.deepEqual(states.at(-1).archiveIds, []);
+
+  // 3. Pre-commit Redis unavailable (503 archive_unpin_unavailable) -> rejects cleanly,
+  //    does NOT change archiveIds, does NOT lock c2 in unknownOps
+  mode = "pre_fail";
+  await assert.rejects(
+    () => sync.setArchived("c2", true),
+    (e) => e.status === 503 && e.archiveUnpinUnavailable === true && e.archivedCommitted === false,
+  );
+  assert.deepEqual(states.at(-1).archiveIds, []);
+  assert.equal(states.at(-1).unconfirmedIds.has("c2"), false);
+
+  // 4. Post-commit Redis unpin failure (503 archive_unpin_failed) -> adopts committed snapshot
+  //    truthfully, rejects with archiveUnpinFailed=true (never falsely succeeds), does NOT lock in unknownOps
+  mode = "post_fail";
+  await assert.rejects(
+    () => sync.setArchived("c3", true),
+    (e) => e.status === 503 && e.archiveUnpinFailed === true && e.archivedCommitted === true && e.unpinned === false,
+  );
+  assert.deepEqual(states.at(-1).archiveIds, ["c3"]);
+  assert.equal(states.at(-1).unconfirmedIds.has("c3"), false);
+  assert.equal(pinFrames.length, 1, "must not fake pin removal when unpin failed");
+  sync.dispose();
+});

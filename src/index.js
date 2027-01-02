@@ -1829,7 +1829,13 @@ function App() {
         const savedId = lsGet(LS_KEYS.activeConversation, "");
         const restoring = restoringSelection;
         setConversationId(current => reconcilePinTabSelection(current, previousIds, ids, savedId, restoring));
-        setWelcomeAdoptedCid(current => ids.includes(current) ? current : "");
+        setWelcomeAdoptedCid(current => {
+          if (current && !ids.includes(current)) {
+            setWelcomeSlotInstance(v => v + 1);
+            return "";
+          }
+          return current;
+        });
       },
       onError: error => {
         if (cancelled) return;
@@ -1906,6 +1912,9 @@ function App() {
             let conflictMessage = "";
             let casGateMode = "";
             let casGateMessage = "";
+            let archiveErrorCode = "";
+            let archiveErrorMessage = "";
+            let archiveSnapshot = null;
             try {
               const body = await res.json();
               if (body && typeof body.detail === "string") {
@@ -1914,9 +1923,14 @@ function App() {
                 if (typeof body.detail.message === "string") {
                   detail = body.detail.message;
                   conflictMessage = body.detail.message;
+                  archiveErrorMessage = body.detail.message;
                 }
                 if (body.detail.snapshot && typeof body.detail.snapshot === "object") {
                   conflictSnapshot = body.detail.snapshot;
+                  archiveSnapshot = body.detail.snapshot;
+                }
+                if (typeof body.detail.code === "string") {
+                  archiveErrorCode = body.detail.code;
                 }
                 if (
                   body.detail.code === "archive_cas_gate_not_enforced" &&
@@ -1934,6 +1948,9 @@ function App() {
             if (conflictMessage) extra.conflictMessage = conflictMessage;
             if (casGateMode) extra.casGateMode = casGateMode;
             if (casGateMessage) extra.casGateMessage = casGateMessage;
+            if (archiveErrorCode) extra.archiveErrorCode = archiveErrorCode;
+            if (archiveErrorMessage) extra.archiveErrorMessage = archiveErrorMessage;
+            if (archiveSnapshot) extra.archiveSnapshot = archiveSnapshot;
             throw createArchiveHttpError(
               res.status,
               detail ? `归档同步失败 (${res.status}): ${detail}` : `归档同步失败 (${res.status})`,
@@ -1958,6 +1975,10 @@ function App() {
           unconfirmedIds: [...(next.unconfirmedIds || [])],
           supported: next.supported,
         });
+      },
+      onPinFrame: (pinFrame) => {
+        if (cancelled || sessionAccountKeyRef.current !== capturedKey) return;
+        pinSyncRef.current?.receive(pinFrame);
       },
       onError: (err) => {
         if (cancelled || err?.disposed || sessionAccountKeyRef.current !== capturedKey) return;
@@ -2004,9 +2025,34 @@ function App() {
   }, [sessionAccountKey, archiveIds, historyList]);
 
   const handleSetConversationArchived = useCallback(async (id, archived) => {
+    const sid = String(id ?? "").trim();
     const entry = archiveSyncRef.current;
-    if (!entry || entry.accountKey !== sessionAccountKeyRef.current) return null;
-    return entry.sync.setArchived(id, archived);
+    if (!sid || !entry || entry.accountKey !== sessionAccountKeyRef.current) return null;
+    if (archived) {
+      // Drain any local in-flight pin mutations first so an earlier `add`/`move` cannot
+      // race behind the archive PUT and re-pin the conversation.
+      await pinSyncRef.current?.flush?.();
+      if (archiveSyncRef.current !== entry || entry.accountKey !== sessionAccountKeyRef.current) {
+        const err = new Error("归档会话已切换");
+        err.disposed = true;
+        throw err;
+      }
+      const res = await entry.sync.setArchived(sid, true);
+      // Modern backend atomically unpins in Redis and returns `unpinned` + `pins` (fed via onPinFrame).
+      // Fallback only when talking to an older backend (or preSync short-circuit) while still pinned.
+      if (
+        res &&
+        typeof res.unpinned !== "boolean" &&
+        archiveSyncRef.current === entry &&
+        entry.accountKey === sessionAccountKeyRef.current &&
+        pinSyncRef.current?.isPinned?.(sid)
+      ) {
+        await pinSyncRef.current.removeConfirmed(sid);
+      }
+      return res;
+    }
+    // Restoring an archived conversation NEVER auto-pins it.
+    return entry.sync.setArchived(sid, false);
   }, []);
 
   const handleRefreshArchives = useCallback(async () => {
