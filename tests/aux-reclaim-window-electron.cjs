@@ -46,6 +46,11 @@ function startLocalServer() {
         );
         return;
       }
+      if (u.pathname === "/embed.html") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body><p>Embedded Sub-iframe</p></body></html>`);
+        return;
+      }
       if (u.pathname === "/main-shell") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(`<!doctype html><html><body><div id="main-app">Main Shell</div></body></html>`);
@@ -74,7 +79,7 @@ async function run() {
   const hardTimeout = setTimeout(() => {
     console.error("AUX_RECLAIM_ELECTRON_E2E_TIMEOUT");
     process.exit(3);
-  }, 15000);
+  }, 25000);
 
   console.error("[E2E] waiting for app.whenReady...");
   await app.whenReady();
@@ -165,7 +170,7 @@ async function run() {
             { supportsReclaimAck: true },
           );
         }
-      });
+      }).catch(() => {});
     }
     return w;
   }
@@ -265,8 +270,8 @@ async function run() {
       return spawnMainWindow({ loadShell: true, autoReady: true, autoAck: true });
     },
     browserView,
-    mainReadyTimeoutMs: 250,
-    mainReclaimAckTimeoutMs: 250,
+    mainReadyTimeoutMs: 1500,
+    mainReclaimAckTimeoutMs: 400,
   });
   mgr.registerIpcHandlers(ipcProxy);
 
@@ -613,8 +618,10 @@ async function run() {
   assert.equal(aux3Bw.contentView.children.includes(liveViewB), false, "liveViewB must NOT remain orphaned in aux3Bw");
   assert.equal(mainWin.contentView.children.includes(liveViewB), true, "liveViewB must be mounted on mainWin");
 
-  // Destroy aux3Bw later and prove liveViewB survived with 0 reloads!
-  mgr.destroyAll();
+  // Destroy aux3Bw & aux4Bw and prove liveViewB survived with 0 reloads!
+  // (Do NOT call mgr.destroyAll() yet because destroyAll sets shuttingDown=true for app exit.)
+  if (!aux3Bw.isDestroyed()) aux3Bw.destroy();
+  if (!aux4Bw.isDestroyed()) aux4Bw.destroy();
   assert.equal(liveViewB.webContents.isDestroyed(), false);
   assert.equal(liveViewB.webContents.id, origWcIdB);
   const tokB = await liveViewB.webContents.executeJavaScript("window.__RUNTIME_TOKEN");
@@ -622,6 +629,100 @@ async function run() {
   assert.equal(tokB, "TOKEN_B_99");
   assert.equal(loadsB, 1, "liveViewB must have 0 reloads after fullscreen exit + partial reclaim + aux3Bw destroy");
   console.error("[PASS] Scenario 4 (H1a/H1b/H4): pendingDialog block, fullscreen shell-switch exit on partial reclaim (0 reload), cross-aux forbidden");
+
+  // =========================================================================
+  // SCENARIO 5 (B1 + B3 + B4): Real Electron 45 <iframe> loads inside BOTH auxBw & mainWin
+  //   do NOT brick readiness, genuine main-frame reload fails closed on native bw.on("close"),
+  //   and HTML5 aux:accept-reclaim-drop respects canLosslessTransfer=false!
+  // =========================================================================
+  const d5 = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-iframe-real",
+    ownerConversationId: "conv-A",
+    title: "Doc With Iframe",
+    activateWindow: false,
+  });
+  assert.equal(d5.ok, true);
+  const aux5Id = d5.auxWindowId;
+  const aux5Bw = mgr.getHostBrowserWindow(aux5Id);
+  aux5Bw.hide();
+  await waitUntil(() => !aux5Bw.isDestroyed() && !aux5Bw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux5Bw), { supportsMultiKindHosts: true });
+
+  const origAux5Send = aux5Bw.webContents.send.bind(aux5Bw.webContents);
+  aux5Bw.webContents.send = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      queueMicrotask(() => {
+        capturedOn.get("aux:export-item-handoff-result")(auxEv(aux5Bw), {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { kind: "cowriter", docId: data.itemId } },
+        });
+      });
+    }
+    return origAux5Send(ch, data);
+  };
+
+  // B1: Mount real <iframe> inside BOTH aux5Bw AND mainWin!
+  await aux5Bw.webContents.executeJavaScript(`
+    new Promise((resolve) => {
+      const f = document.createElement("iframe");
+      f.src = ${JSON.stringify(`${origin}/embed.html`)};
+      f.onload = () => setTimeout(() => resolve(true), 60);
+      document.body.appendChild(f);
+    })
+  `);
+  await mainWin.webContents.executeJavaScript(`
+    new Promise((resolve) => {
+      const f = document.createElement("iframe");
+      f.src = ${JSON.stringify(`${origin}/embed.html`)};
+      f.onload = () => setTimeout(() => resolve(true), 60);
+      document.body.appendChild(f);
+    })
+  `);
+
+  // B4: HTML5 dragStart with canLosslessTransfer=false -> acceptReclaimDropOnMain MUST block!
+  const b4Start = await capturedHandlers.get("aux:drag-start")(auxEv(aux5Bw), {
+    kind: "cowriter",
+    itemId: "doc-iframe-real",
+    ownerConversationId: "conv-A",
+    title: "Doc With Iframe",
+    canLosslessTransfer: false,
+    blockedCode: "cowriter_active_modal_blocked",
+    blockedReason: "多维表存在未保存改动",
+  });
+  assert.equal(b4Start.ok, true);
+  const b4Drop = await capturedHandlers.get("aux:accept-reclaim-drop")(mainEv(), { dragId: b4Start.dragSession.dragId });
+  assert.equal(b4Drop.ok, false);
+  assert.equal(b4Drop.blocked, true);
+  assert.equal(b4Drop.reason, "cowriter_active_modal_blocked");
+  assert.equal(aux5Bw.isDestroyed(), false);
+
+  // B1: Whole-window reclaim MUST STILL SUCCEED after real <iframe> loads in BOTH aux5Bw and mainWin!
+  const b1Res = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux5Bw), { activateInMain: true });
+  assert.equal(b1Res.ok, true, `B1: real <iframe> in aux & main must NOT brick reclaim: ${JSON.stringify(b1Res)}`);
+  assert.equal(aux5Bw.isDestroyed(), true);
+
+  // B3: Detach a fresh non-browser item, trigger genuine main-frame reload, and verify native bw.close() fails closed!
+  const d5b = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "proj-reload-close",
+    ownerConversationId: "conv-A",
+    title: "Reload Project",
+    activateWindow: false,
+  });
+  const aux5bBw = mgr.getHostBrowserWindow(d5b.auxWindowId);
+  aux5bBw.hide();
+  await waitUntil(() => !aux5bBw.isDestroyed() && !aux5bBw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux5bBw), { supportsMultiKindHosts: true });
+  // Trigger genuine main-frame reload on aux5bBw (drops rec.ready=false until aux:ready)
+  aux5bBw.webContents.reload();
+  await new Promise((r) => setTimeout(r, 40));
+  aux5bBw.close(); // REAL native BrowserWindow.close()!
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(aux5bBw.isDestroyed(), false, "B3: native bw.close() MUST fail-closed while aux5bBw is reloading (!rec.ready)");
+  assert.ok(mgr.getGlobalSnapshot().placements[d5b.itemKey], "B3: item placement must remain preserved");
+  mgr.destroyAll();
+  console.error("[PASS] Scenario 5 (B1/B3/B4): real <iframe> in aux & main keeps reclaim working, HTML5 drop honors pre-blur block, native close fails closed during reload");
 
   clearTimeout(hardTimeout);
   for (const w of createdMains) {

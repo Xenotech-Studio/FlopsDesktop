@@ -250,11 +250,23 @@ function createAuxWorkspaceManager() {
     }
   }
 
-  function isMainWindowUnloaded(mw) {
+  function isMainFrameDocumentNavigation(detailsOrEvent, _url, isInPlace, isMainFrame) {
+    if (detailsOrEvent && typeof detailsOrEvent === "object" && typeof detailsOrEvent.isMainFrame === "boolean") {
+      return Boolean(detailsOrEvent.isMainFrame) && !Boolean(detailsOrEvent.isSameDocument);
+    }
+    if (typeof isMainFrame === "boolean") {
+      return isMainFrame && !Boolean(isInPlace);
+    }
+    return false;
+  }
+
+  function mainWebContentsKey(mw) {
+    if (!mw || !mw.webContents) return null;
+    return mw.webContents.id != null ? mw.webContents.id : mw.webContents;
+  }
+
+  function isMainWindowBlankOrDestroyed(mw) {
     if (!mw || mw.isDestroyed() || !mw.webContents || mw.webContents.isDestroyed?.()) return true;
-    try {
-      if (typeof mw.webContents.isLoading === "function" && mw.webContents.isLoading()) return true;
-    } catch (_e) {}
     try {
       if (typeof mw.webContents.getURL === "function") {
         const u = String(mw.webContents.getURL() || "").trim();
@@ -264,15 +276,25 @@ function createAuxWorkspaceManager() {
     return false;
   }
 
-  function mainWebContentsKey(mw) {
-    if (!mw || !mw.webContents) return null;
-    return mw.webContents.id != null ? mw.webContents.id : mw.webContents;
-  }
-
   function isMainRendererReady(mw) {
-    if (isMainWindowUnloaded(mw)) return false;
+    // B1: Once this webContents has completed `aux:main-ready` (and no main-frame full navigation,
+    // crash, or close has invalidated it), subresource / sub-iframe `isLoading()` MUST NOT mark it unready!
+    if (isMainWindowBlankOrDestroyed(mw)) return false;
     const key = mainWebContentsKey(mw);
     return key != null && mainRendererReadyWcId != null && mainRendererReadyWcId === key;
+  }
+
+  function isMainWindowUnloaded(mw) {
+    if (isMainRendererReady(mw)) return false;
+    if (isMainWindowBlankOrDestroyed(mw)) return true;
+    try {
+      if (typeof mw.webContents.isLoadingMainFrame === "function") {
+        if (mw.webContents.isLoadingMainFrame()) return true;
+      } else if (typeof mw.webContents.isLoading === "function" && mw.webContents.isLoading()) {
+        return true;
+      }
+    } catch (_e) {}
+    return false;
   }
 
   function waitForMainRendererReady(mw, timeoutMs = 4500) {
@@ -707,11 +729,28 @@ function createAuxWorkspaceManager() {
     liveItemStatus.clear();
     liveItemStatusEpoch.clear();
     ++liveStatusEpochSeq;
+    // B5: Collect all staged deliveryIds before clearing so main renderer wipes its stagedReclaimDeliveries map!
+    const abortedIds = new Set();
+    for (const [deliveryId, rec] of pendingMainReclaimDeliveries.entries()) {
+      if (rec && !rec.committed) abortedIds.add(deliveryId);
+    }
     pendingMainReclaimDeliveries.clear();
     for (const [deliveryId, waiter] of pendingReclaimAckWaiters.entries()) {
+      abortedIds.add(deliveryId);
       clearTimeout(waiter.timer);
-      waiter.resolve({ ok: false, reason: "cleared" });
+      waiter.resolve({ ok: false, reason: "cleared", deliveryId });
       pendingReclaimAckWaiters.delete(deliveryId);
+    }
+    const mw = getMainWindow();
+    if (mw && !mw.isDestroyed() && !mw.webContents?.isDestroyed?.()) {
+      for (const deliveryId of abortedIds) {
+        try {
+          mw.webContents.send("aux:reclaim-handoff-abort", { deliveryId, reason: "cleared" });
+        } catch (_e) {}
+      }
+      try {
+        mw.webContents.send("aux:reclaim-handoff-abort", { clearAll: true, reason: "cleared" });
+      } catch (_e) {}
     }
     for (const [reqId, entry] of pendingAuxRelays.entries()) {
       clearTimeout(entry.timer);
@@ -873,7 +912,13 @@ function createAuxWorkspaceManager() {
     mw.on("close", () => cancelIfMainDrag("main-closed"));
     mw.on("closed", () => invalidateMainRendererReady(wcKey, "main-closed"));
     try {
-      mw.webContents?.on?.("did-start-loading", () => invalidateMainRendererReady(wcKey, "main-reloading"));
+      // B1: Only invalidate main renderer readiness on genuine main-frame full document navigation/reload,
+      // NEVER on child <iframe> or subresource loads (`did-start-loading` fires for iframes in Electron!).
+      mw.webContents?.on?.("did-start-navigation", (detailsOrEv, url, isInPlace, isMainFrame) => {
+        if (isMainFrameDocumentNavigation(detailsOrEv, url, isInPlace, isMainFrame)) {
+          invalidateMainRendererReady(wcKey, "main-reloading");
+        }
+      });
       mw.webContents?.on?.("render-process-gone", () => invalidateMainRendererReady(wcKey, "main-renderer-gone"));
       mw.webContents?.on?.("destroyed", () => invalidateMainRendererReady(wcKey, "main-wc-destroyed"));
     } catch (_e) {}
@@ -3207,11 +3252,14 @@ function createAuxWorkspaceManager() {
     }
     hostWindows.set(auxId, rec);
 
-    // If the aux renderer starts reloading after boot, drop `ready` so reclaim fails closed until `aux:ready` completes again.
+    // B1: Drop `ready` ONLY on genuine main-frame full document navigation/reload,
+    // NEVER on child <iframe> loads (e.g., embedded iframe blocks inside FlowDoc)!
     try {
-      bw.webContents.on("did-start-loading", () => {
+      bw.webContents.on("did-start-navigation", (detailsOrEv, url, isInPlace, isMainFrame) => {
         if (rec.closing || shuttingDown) return;
-        rec.ready = false;
+        if (isMainFrameDocumentNavigation(detailsOrEv, url, isInPlace, isMainFrame)) {
+          rec.ready = false;
+        }
       });
     } catch (_e) {}
 
@@ -3301,7 +3349,17 @@ function createAuxWorkspaceManager() {
           }
         }
       }
-      if (nonBrowserItems.length > 0 && rec.supportsMultiKindHosts && rec.ready && typeof event?.preventDefault === "function") {
+      if (nonBrowserItems.length > 0 && typeof event?.preventDefault === "function") {
+        // B3: Native system close MUST also fail-closed when non-browser editors are hosted
+        // and the aux renderer is unready/reloading or lacks multi-kind live export support!
+        if (!rec.ready || !rec.supportsMultiKindHosts) {
+          event.preventDefault();
+          const msg = !rec.ready
+            ? "辅助窗口尚未加载完成，暂无法校验未保存编辑状态，已安全保留窗口，请稍后重试关闭。"
+            : "当前窗口暂不支持实时校验该类型页面的编辑状态，已安全保留窗口以防丢失改动。";
+          notifyAuxWindow(auxId, msg);
+          return;
+        }
         event.preventDefault();
         rec.closeCheckInFlight = true;
         const closeStartAccountEpoch = accountEpoch;
@@ -4580,10 +4638,12 @@ function createAuxWorkspaceManager() {
           return { ok: false, blocked: true, partial: false, reason: ackRes.reason || "main_window_ack_timeout", userMessage: msg, reclaimed: [], blockedItems: [] };
         }
         deliveryId = ackRes.deliveryId;
+        const droppedStagedKeys = [];
         for (const key of [...verifiedKeys]) {
           if ((liveItemStatusEpoch.get(key) || 0) !== (exportedEpochByKey.get(key) || 0)) {
             verifiedKeys.delete(key);
             delete freshHandoffByKey[key];
+            droppedStagedKeys.push(key);
             const item = itemsInConv.find((x) => x?.itemKey === key) || { itemKey: key };
             const entry = {
               item,
@@ -4595,6 +4655,12 @@ function createAuxWorkspaceManager() {
             blockedByKey.set(key, entry);
             blockedEntries.push(entry);
           }
+        }
+        // B2: If any staged key was invalidated post-ACK, abort the old multi-key staged delivery
+        // so the partial commit issues a fresh deliveryId containing ONLY actually-reclaimed items!
+        if (droppedStagedKeys.length > 0 && deliveryId) {
+          abortStagedReclaimDelivery(mw, deliveryId);
+          deliveryId = "";
         }
       }
 
@@ -5035,6 +5101,7 @@ function createAuxWorkspaceManager() {
       }
 
       // Final C2a post-ACK epoch & CoBrowser re-check right before committing!
+      const droppedAfterAckKeys = [];
       for (const key of [...verifiedKeys]) {
         const expEpoch = exportedEpochByKey.get(key) || 0;
         const nowEpoch = liveItemStatusEpoch.get(key) || 0;
@@ -5054,6 +5121,7 @@ function createAuxWorkspaceManager() {
         if (staleReason) {
           verifiedKeys.delete(key);
           delete freshHandoffByKey[key];
+          droppedAfterAckKeys.push(key);
           const entry = {
             item: item || { itemKey: key },
             ok: false,
@@ -5064,6 +5132,12 @@ function createAuxWorkspaceManager() {
           blockedByKey.set(key, entry);
           blockedEntries.push(entry);
         }
+      }
+      // B2: If any staged key was dropped post-ACK, abort the old multi-key staged delivery BEFORE
+      // committing remaining items so blocked items' stale handoffs can NEVER merge into mainWin!
+      if (droppedAfterAckKeys.length > 0 && stagedDeliveryId) {
+        abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
+        stagedDeliveryId = "";
       }
 
       if (verifiedKeys.size === 0) {
@@ -5431,6 +5505,22 @@ function createAuxWorkspaceManager() {
 
     state.clearDragSession(session.dragId);
     broadcastDragState();
+
+    // B4: Enforce pre-blur HTML5 drag guard (`session.canLosslessTransfer === false`) BEFORE
+    // attempting post-blur `reclaimItemToMainAsync`!
+    if (session.canLosslessTransfer === false) {
+      const msg =
+        String(session.blockedReason || "").trim() ||
+        "当前标签页有正在编辑的内容或未关闭弹窗，暂不支持无损收回主窗口，已安全保留。";
+      notifyAuxWindow(session.sourceWindowId, msg);
+      return {
+        ok: false,
+        blocked: true,
+        action: "blocked",
+        reason: String(session.meta?.__blockedCode || session.blockedReason || "lossless_transfer_unavailable"),
+        userMessage: msg,
+      };
+    }
 
     if (NON_COBROWSER_KINDS.has(session.kind)) {
       const reclaimed = await reclaimItemToMainAsync({
@@ -7200,6 +7290,9 @@ function createAuxWorkspaceManager() {
       let title = String(payload?.title || "");
       let url = String(payload?.url || "");
       let meta = payload?.meta && typeof payload.meta === "object" ? { ...payload.meta } : {};
+      if (payload?.blockedCode) {
+        meta.__blockedCode = String(payload.blockedCode).trim();
+      }
       if (payload?.handoffState && typeof payload.handoffState === "object") {
         meta.__handoffState = payload.handoffState;
       }

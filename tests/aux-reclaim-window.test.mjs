@@ -1229,13 +1229,24 @@ test("C3 + H1a: Unready/reloading aux fails closed (never skips live export), an
     assert.equal(res.reason, "aux_window_not_ready");
     assert.equal(bw.isDestroyed(), false);
 
-    // After aux:ready, a reload (`did-start-loading`) drops ready=false again -> MUST fail closed!
+    // B1 + C3: Sub-iframe / same-doc navigations MUST NOT break ready, while genuine main-frame
+    // reload (`did-start-navigation` with isMainFrame=true, isSameDocument=false) MUST drop ready=false!
     await h.ipcHandlers.get("aux:ready")(h.makeAuxEvent(bw), { supportsMultiKindHosts: true });
     bw.webContents.emit("did-start-loading");
+    bw.webContents.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+    bw.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+    // Now emit genuine main-frame full reload -> drops ready=false and fails closed on BOTH reclaimWindow AND native bw.on("close") (B3)!
+    bw.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
     const resReloading = await h.ipcHandlers.get("aux:reclaim-window")(h.makeMainEvent(), { auxWindowId: p1.auxWindowId, activateInMain: true });
     assert.equal(resReloading.ok, false);
     assert.equal(resReloading.reason, "aux_window_not_ready");
     assert.equal(bw.isDestroyed(), false);
+
+    let nativeClosePrevented = false;
+    bw.emit("close", { preventDefault: () => { nativeClosePrevented = true; } });
+    assert.equal(nativeClosePrevented, true, "B3: native bw.on('close') MUST fail-closed when !rec.ready and non-browser items hosted");
+    assert.equal(bw.isDestroyed(), false);
+    assert.equal(Object.keys(h.mgr.getGlobalSnapshot().placements).length, 2);
     assert.equal(p2.ok, true);
     h.mgr.destroyAll();
   }
@@ -1628,6 +1639,182 @@ test("C4c + M2: AuxWorkspaceWindowRoot delegates cowriter/coplanner pre-blur gua
 
     await act(async () => { root2.unmount(); });
   });
+});
+
+test("B1 + B2 + B3 + B4 + B5 adversarial regression: iframe readiness, post-ACK partial stale split-brain, native close fail-closed, HTML5 reclaim drop guard, and account-switch staged abort", async () => {
+  // B1: Sub-iframe / subresource isLoading() & did-start-loading on ready mainWin or auxBw MUST NOT brick reclaim!
+  {
+    const h = makeManagerHarness();
+    const pDoc = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-b1", ownerConversationId: "conv-1", title: "Doc B1" });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:export-item-handoff") {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-b1" } },
+          });
+        });
+      }
+    };
+    // Simulate sub-iframe & slow image loading on BOTH mainWin and auxBw!
+    h.mainWin._loading = true;
+    h.mainWin.webContents.emit("did-start-loading");
+    h.mainWin.webContents.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+    bw.webContents.emit("did-start-loading");
+    bw.webContents.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, true, `B1: sub-iframe/subresource load must NOT brick reclaim: ${JSON.stringify(res)}`);
+    assert.equal(res.reclaimed.length, 1);
+    assert.equal(res.reclaimed[0].itemKey, pDoc.itemKey);
+    h.mgr.destroyAll();
+  }
+
+  // B2: Post-ACK partial stale_during_reclaim MUST abort old staged deliveryId and NEVER leak blocked Tab A into mainWin!
+  {
+    const h = makeManagerHarness({ autoAckMain: false, mainReclaimAckTimeoutMs: 300 });
+    const pA = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-A", ownerConversationId: "conv-1", title: "Doc A" });
+    const auxId = pA.auxWindowId;
+    const pB = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-B", ownerConversationId: "conv-1", title: "Doc B", targetAuxWindowId: auxId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:export-item-handoff") {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: {
+              ok: true,
+              handoff: { kind: "cowriter", docId: data.itemId, yjsPending: data.itemId === "doc-A" ? "V1_STALE_A" : "V1_B" },
+            },
+          });
+        });
+      }
+    };
+
+    const origSend = h.mainWin.webContents.send;
+    let stagedDelId = "";
+    const committedMerged = new Map();
+    const abortedDelIds = [];
+    h.mainWin.webContents.send = (ch, data) => {
+      origSend(ch, data);
+      if (ch === "aux:reclaim-handoff-stage" && data?.deliveryId) {
+        stagedDelId = data.deliveryId;
+        // Mutate Tab A right before sending staged ACK!
+        queueMicrotask(async () => {
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pA.itemKey,
+            editing: true,
+            blockedReason: "unsaved_modal_open",
+            handoffSnapshot: { kind: "cowriter", docId: "doc-A", yjsPending: "V2_LIVE_IN_AUX" },
+          });
+          await h.ipcHandlers.get("aux:ack-reclaim-delivery")(h.makeMainEvent(), { deliveryId: data.deliveryId, stage: "staged" });
+        });
+      } else if (ch === "aux:reclaim-handoff-abort" && data?.deliveryId) {
+        abortedDelIds.push(data.deliveryId);
+      } else if (ch === "aux:global-state" && Array.isArray(data?.reclaimedItems)) {
+        const delId = String(data.reclaimDeliveryId || "");
+        const stagedForDel = delId ? h.mainStagedDeliveries.get(delId) : null;
+        const merged = { ...(stagedForDel || {}), ...(data.reclaimHandoffByKey || {}) };
+        for (const [k, v] of Object.entries(merged)) committedMerged.set(k, v);
+      }
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.partial, true);
+    assert.deepEqual(res.reclaimed.map((r) => r.itemKey), [pB.itemKey]);
+    assert.deepEqual(res.blockedItems.map((b) => [b.itemKey, b.reason]), [[pA.itemKey, "stale_during_reclaim"]]);
+    assert.ok(abortedDelIds.includes(stagedDelId), "B2: old multi-key staged delivery MUST be aborted on post-ACK partial drop");
+    assert.equal(committedMerged.has(pA.itemKey), false, "B2: blocked Tab A stale handoff MUST NOT leak into mainWin");
+    assert.equal(committedMerged.get(pB.itemKey)?.yjsPending, "V1_B");
+    h.mgr.destroyAll();
+  }
+
+  // B4: HTML5 aux:accept-reclaim-drop MUST honor session.canLosslessTransfer === false (pre-blur guard)!
+  {
+    const h = makeManagerHarness();
+    const pProj = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "proj-1", ownerConversationId: "conv-1", title: "Proj 1" });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    // Even if post-blur exportHandoff would return ok:true (input already blurred!), HTML5 dragStart carried canLosslessTransfer:false!
+    let postBlurExportCalled = 0;
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:export-item-handoff") {
+        postBlurExportCalled += 1;
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, { reqId: data.reqId, result: { ok: true, handoff: { kind: "coplanner" } } });
+      }
+    };
+    const started = await h.ipcHandlers.get("aux:drag-start")(auxEv, {
+      kind: "coplanner",
+      itemId: "proj-1",
+      ownerConversationId: "conv-1",
+      title: "Proj 1",
+      canLosslessTransfer: false,
+      blockedCode: "coplanner_editing_in_progress",
+      blockedReason: "正在画布中编辑任务标题",
+    });
+    assert.equal(started.ok, true);
+    assert.equal(started.dragSession.canLosslessTransfer, false);
+
+    const dropped = await h.ipcHandlers.get("aux:accept-reclaim-drop")(h.makeMainEvent(), { dragId: started.dragSession.dragId });
+    assert.equal(dropped.ok, false, "B4: acceptReclaimDropOnMain MUST block when canLosslessTransfer === false");
+    assert.equal(dropped.blocked, true);
+    assert.equal(dropped.reason, "coplanner_editing_in_progress");
+    assert.equal(postBlurExportCalled, 0, "B4: must NOT bypass pre-blur block with post-blur export");
+    assert.equal(bw.isDestroyed(), false);
+    assert.ok(h.mgr.getGlobalSnapshot().placements[pProj.itemKey]);
+    h.mgr.destroyAll();
+  }
+
+  // B5: Account switch while stage is awaiting ACK MUST send aux:reclaim-handoff-abort to wipe mainWin staged map!
+  {
+    const h = makeManagerHarness({ autoAckMain: false, mainReclaimAckTimeoutMs: 400 });
+    const pG = h.mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "web-g1", ownerConversationId: "__global__", title: "Global" });
+    h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/acctA.js", ownerConversationId: "conv-A", title: "acctA.js", targetAuxWindowId: pG.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:export-item-handoff") {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cocoder", content: "SECRET_A" } },
+          });
+        });
+      }
+    };
+
+    const reclaimP = h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(h.mainStagedDeliveries.size, 1, "stage should be sitting in mainWin before account switch");
+
+    await h.ipcHandlers.get("aux:reset-for-account-change")(h.makeMainEvent(), {
+      authenticated: true,
+      reason: "account-switch",
+      incomingAccountKey: "acct-B",
+    });
+    const res = await reclaimP;
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "account_changed_during_reclaim");
+    assert.equal(h.mainStagedDeliveries.size, 0, "B5: account switch MUST abort & wipe stagedReclaimDeliveries on mainWin");
+    const clearAllAbort = h.mainSent.find((m) => m.ch === "aux:reclaim-handoff-abort" && m.data?.clearAll === true);
+    assert.ok(clearAllAbort, "B5: mainWin must receive clearAll abort on account switch");
+    h.mgr.destroyAll();
+  }
+
+  // Verify src/index.js filters stagedForDelivery by committedItemKeys & handles clearAll abort!
+  const indexSrc = fs.readFileSync(path.join(ROOT, "src/index.js"), "utf8");
+  assert.match(indexSrc, /if \(committedItemKeys\.has\(k\)\) filteredStaged\[k\] = h/);
+  assert.match(indexSrc, /if \(payload\?\.clearAll\)/);
 });
 
 

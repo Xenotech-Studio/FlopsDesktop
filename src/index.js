@@ -2725,12 +2725,28 @@ function App() {
       const deliveryId = String(snap.reclaimDeliveryId || "").trim();
       const stagedForDelivery = deliveryId ? stagedReclaimDeliveries.get(deliveryId) : null;
       if (deliveryId) stagedReclaimDeliveries.delete(deliveryId);
+      // B2: Filter staged handoffs strictly to itemKeys actually committed in `snap.reclaimedItems`
+      // so a blocked/stale item retained in an aux window can NEVER pollute main window state or Yjs!
+      const committedItemKeys = new Set(
+        (Array.isArray(snap.reclaimedItems) ? snap.reclaimedItems : [])
+          .map((it) => String(it?.itemKey || "").trim())
+          .filter(Boolean),
+      );
+      const filteredStaged = {};
+      if (stagedForDelivery && typeof stagedForDelivery === "object" && committedItemKeys.size > 0) {
+        for (const [k, h] of Object.entries(stagedForDelivery)) {
+          if (committedItemKeys.has(k)) filteredStaged[k] = h;
+        }
+      }
+      const incomingHandoffs = {};
+      if (snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object") {
+        for (const [k, h] of Object.entries(snap.reclaimHandoffByKey)) {
+          if (committedItemKeys.size === 0 || committedItemKeys.has(k)) incomingHandoffs[k] = h;
+        }
+      }
       const mergedHandoffs =
-        stagedForDelivery || snap.reclaimHandoffByKey
-          ? {
-              ...(stagedForDelivery && typeof stagedForDelivery === "object" ? stagedForDelivery : {}),
-              ...(snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object" ? snap.reclaimHandoffByKey : {}),
-            }
+        Object.keys(filteredStaged).length > 0 || Object.keys(incomingHandoffs).length > 0
+          ? { ...filteredStaged, ...incomingHandoffs }
           : null;
       if (mergedHandoffs) {
         for (const [k, handoff] of Object.entries(mergedHandoffs)) {
@@ -2893,8 +2909,20 @@ function App() {
     const unsubAbort =
       typeof auxApi.onReclaimHandoffAbort === "function"
         ? auxApi.onReclaimHandoffAbort((payload) => {
+            if (payload?.clearAll) {
+              stagedReclaimDeliveries.clear();
+              return;
+            }
             const id = String(payload?.deliveryId || "").trim();
-            if (id) stagedReclaimDeliveries.delete(id);
+            if (!id) return;
+            if (Array.isArray(payload?.itemKeys) && stagedReclaimDeliveries.has(id)) {
+              const entry = stagedReclaimDeliveries.get(id);
+              if (entry && typeof entry === "object") {
+                for (const k of payload.itemKeys) delete entry[k];
+              }
+              return;
+            }
+            stagedReclaimDeliveries.delete(id);
           })
         : null;
     const unsub = typeof auxApi.onGlobalState === "function" ? auxApi.onGlobalState(processGlobalReclaimSnap) : null;
