@@ -49,6 +49,9 @@ import {
   createAuxKConvWireGetter,
   createCocoderCommitLockController,
   createDomMutationCommitLockController,
+  createFlowBaseCommitLockController,
+  createFlowtaskCommitLockController,
+  evaluateFlowtaskWriteBlocker,
   extractCocoderDomHandoff,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
@@ -61,6 +64,8 @@ import {
   pickLatestCocoderDeviceStatus,
   recordCocoderCleanBaseline,
   resolveCocoderDeviceOffline,
+  __resetFlowBaseWriteCoordinatorForTests,
+  __resetFlowtaskWriteCoordinatorForTests,
 } from "../lib/auxWorkspaceHandoff.js";
 
 const FLOWTASK_WEB_ORIGIN = "https://task.xenotech.studio";
@@ -80,6 +85,8 @@ export function resetAuxMultiKindSingletons() {
   try { setFlowtaskSession(null); } catch (_e) {}
   try { setFlowdocRemoteBase(""); } catch (_e) {}
   try { __resetDocSessionPool(); } catch (_e) {}
+  try { __resetFlowBaseWriteCoordinatorForTests(); } catch (_e) {}
+  try { __resetFlowtaskWriteCoordinatorForTests(); } catch (_e) {}
   try { clearCocoderCleanBaselines(); } catch (_e) {}
   try { clearMainReclaimHandoffs(); } catch (_e) {}
 }
@@ -740,8 +747,13 @@ export function AuxFlowDocItemHost({
   if (!docDomCommitLockRef.current) {
     docDomCommitLockRef.current = createDomMutationCommitLockController();
   }
+  const flowBaseCommitLockRef = useRef(null);
+  if (!flowBaseCommitLockRef.current) {
+    flowBaseCommitLockRef.current = createFlowBaseCommitLockController({ docId: String(item?.itemId || "").trim() });
+  }
   useEffect(() => () => {
     try { docDomCommitLockRef.current?.destroy?.(); } catch (_e) {}
+    try { flowBaseCommitLockRef.current?.destroy?.(); } catch (_e) {}
   }, []);
   const docId = String(item?.itemId || "").trim();
   const convId = String(item?.ownerConversationId || "").trim();
@@ -938,6 +950,11 @@ export function AuxFlowDocItemHost({
           blockedMessage: "",
           handoffSnapshot: res.handoff,
         }).catch(() => {});
+      } else if (res?.blocked) {
+        void aux.reportItemLiveState(item.itemKey, {
+          blockedReason: String(res.reason || "cowriter_active_modal_blocked"),
+          blockedMessage: String(res.userMessage || ""),
+        }).catch(() => {});
       }
     };
     const scheduleSync = () => {
@@ -1018,14 +1035,24 @@ export function AuxFlowDocItemHost({
         }),
       setReclaimCommitLock: (locked, opts = {}) => {
         const ctrl = docDomCommitLockRef.current;
-        if (!ctrl) return;
-        if (locked) ctrl.lock(containerRef.current, { terminal: Boolean(opts?.terminal) });
-        else ctrl.unlock();
+        const fbCtrl = flowBaseCommitLockRef.current;
+        if (locked) {
+          ctrl?.lock?.(containerRef.current, { terminal: Boolean(opts?.terminal) });
+          fbCtrl?.lock?.({ docId, terminal: Boolean(opts?.terminal) });
+        } else {
+          ctrl?.unlock?.();
+          fbCtrl?.unlock?.();
+        }
       },
       markReclaimCommitTerminal: () => {
         docDomCommitLockRef.current?.markTerminal?.();
+        flowBaseCommitLockRef.current?.markTerminal?.();
       },
-      wasMutatedWhileLocked: () => Boolean(docDomCommitLockRef.current?.wasMutatedWhileLocked?.()),
+      wasMutatedWhileLocked: () =>
+        Boolean(
+          docDomCommitLockRef.current?.wasMutatedWhileLocked?.() ||
+            flowBaseCommitLockRef.current?.wasMutatedWhileLocked?.(),
+        ),
     });
   }, [registerHandlers, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId, active]);
 
@@ -1120,8 +1147,13 @@ export function AuxFlowTaskItemHost({
   if (!taskDomCommitLockRef.current) {
     taskDomCommitLockRef.current = createDomMutationCommitLockController();
   }
+  const taskWriteCommitLockRef = useRef(null);
+  if (!taskWriteCommitLockRef.current) {
+    taskWriteCommitLockRef.current = createFlowtaskCommitLockController(String(item?.itemId || "").trim());
+  }
   useEffect(() => () => {
     try { taskDomCommitLockRef.current?.destroy?.(); } catch (_e) {}
+    try { taskWriteCommitLockRef.current?.destroy?.(); } catch (_e) {}
   }, []);
   const [detailCardSlot, setDetailCardSlot] = useState(null);
   const [projectMeta, setProjectMeta] = useState(null);
@@ -1137,6 +1169,8 @@ export function AuxFlowTaskItemHost({
   const [focusTaskRequest, setFocusTaskRequest] = useState(null);
   // Keep ProjectGraphPanel mounted once activated instead of destroying it on tab switches.
   const [hasActivatedOnce, setHasActivatedOnce] = useState(Boolean(active));
+  const hasActivatedOnceRef = useRef(Boolean(active));
+  hasActivatedOnceRef.current = hasActivatedOnce;
   const deletedProjectRef = useRef(false);
   const handoffConsumedRef = useRef(false);
   const projectId = String(item?.itemId || "").trim();
@@ -1247,11 +1281,19 @@ export function AuxFlowTaskItemHost({
         projectId,
         isActiveProject: isActiveNow,
       });
-      const isEditingNow = Boolean(st.editing);
+      const writeBlocker = evaluateFlowtaskWriteBlocker(projectId, {
+        action: "transfer",
+        requireRegisteredHost: false,
+      });
+      const isEditingNow = Boolean(st.editing || writeBlocker);
       void aux.reportItemLiveState(item.itemKey, {
         editing: isEditingNow,
-        blockedReason: isEditingNow ? "coplanner_editing_in_progress" : "",
-        blockedMessage: isEditingNow ? formatFlowtaskBlockerMessage(st, "transfer") : "",
+        blockedReason: st.editing
+          ? "coplanner_editing_in_progress"
+          : writeBlocker?.reason || "",
+        blockedMessage: st.editing
+          ? formatFlowtaskBlockerMessage(st, "transfer")
+          : writeBlocker?.userMessage || "",
       }).catch(() => {});
     };
     const scheduleSync = () => {
@@ -1339,6 +1381,11 @@ export function AuxFlowTaskItemHost({
             userMessage: formatFlowtaskBlockerMessage(st, "close"),
           };
         }
+        const writeBlocker = evaluateFlowtaskWriteBlocker(projectId, {
+          action: "close",
+          requireRegisteredHost: false,
+        });
+        if (writeBlocker) return writeBlocker;
         return { ok: true };
       },
       exportHandoffSync: () => {
@@ -1353,31 +1400,15 @@ export function AuxFlowTaskItemHost({
             userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
           };
         }
-        const st = inspectFlowtaskEditingState(containerRef.current, {
+        return extractFlowtaskHandoff(containerRef.current, {
           conversationId: ownerConvId,
           projectId,
+          title: projectMeta?.name || item.title || projectId,
+          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
           isActiveProject: active,
+          action: "reclaim",
+          requireRegisteredHost: hasActivatedOnceRef.current,
         });
-        if (st.editing) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "coplanner_editing_in_progress",
-            blockerKind: st.blockerKind,
-            blockerLabel: st.blockerLabel,
-            userMessage: formatFlowtaskBlockerMessage(st, "reclaim"),
-          };
-        }
-        // N2 Honest Safety Boundary: Mounted FlowTask views own private React state + REST/WS
-        // async mutation pipelines inside `flowtask-core` without a hard commit write lock.
-        // Never assume DOM silence implies zero pending async writes — fail closed and keep in aux!
-        return {
-          ok: false,
-          blocked: true,
-          reason: "coplanner_commit_lock_unsupported",
-          userMessage:
-            "FlowTask 项目视图在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
-        };
       },
       exportHandoff: async () => {
         if (deletedProjectRef.current) {
@@ -1391,39 +1422,36 @@ export function AuxFlowTaskItemHost({
             userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再收回主窗口。",
           };
         }
-        const st = inspectFlowtaskEditingState(containerRef.current, {
+        return extractFlowtaskHandoff(containerRef.current, {
           conversationId: ownerConvId,
           projectId,
+          title: projectMeta?.name || item.title || projectId,
+          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
           isActiveProject: active,
+          action: "reclaim",
+          requireRegisteredHost: hasActivatedOnceRef.current,
         });
-        if (st.editing) {
-          return {
-            ok: false,
-            blocked: true,
-            reason: "coplanner_editing_in_progress",
-            blockerKind: st.blockerKind,
-            blockerLabel: st.blockerLabel,
-            userMessage: formatFlowtaskBlockerMessage(st, "reclaim"),
-          };
-        }
-        return {
-          ok: false,
-          blocked: true,
-          reason: "coplanner_commit_lock_unsupported",
-          userMessage:
-            "FlowTask 项目视图在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
-        };
       },
       setReclaimCommitLock: (locked, opts = {}) => {
         const ctrl = taskDomCommitLockRef.current;
-        if (!ctrl) return;
-        if (locked) ctrl.lock(containerRef.current, { terminal: Boolean(opts?.terminal) });
-        else ctrl.unlock();
+        const wCtrl = taskWriteCommitLockRef.current;
+        if (locked) {
+          ctrl?.lock?.(containerRef.current, { terminal: Boolean(opts?.terminal) });
+          wCtrl?.lock?.({ projectId, terminal: Boolean(opts?.terminal) });
+        } else {
+          ctrl?.unlock?.();
+          wCtrl?.unlock?.();
+        }
       },
       markReclaimCommitTerminal: () => {
         taskDomCommitLockRef.current?.markTerminal?.();
+        taskWriteCommitLockRef.current?.markTerminal?.();
       },
-      wasMutatedWhileLocked: () => Boolean(taskDomCommitLockRef.current?.wasMutatedWhileLocked?.()),
+      wasMutatedWhileLocked: () =>
+        Boolean(
+          taskDomCommitLockRef.current?.wasMutatedWhileLocked?.() ||
+            taskWriteCommitLockRef.current?.wasMutatedWhileLocked?.(),
+        ),
     });
   }, [registerHandlers, item?.itemKey, item?.title, ownerConvId, projectId, projectMeta?.name, editingProject, isStandaloneProject, active]);
 

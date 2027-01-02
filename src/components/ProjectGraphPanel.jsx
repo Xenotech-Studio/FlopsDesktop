@@ -28,6 +28,7 @@ import {
     getDeviceInstanceId,
     getNewTask,
     getCoreDeps,
+    setFlowtaskInteractionActive,
 } from '../flowtask-core';
 import {
     taskApi,
@@ -254,6 +255,9 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
     /* ── 协作交互锁：拖拽/标题编辑期间（lock > 0）推迟远程 project_changed 触发的刷新，
      *    解锁后若期间有过远程变更，合并为一次防抖后台重拉，避免打断本地交互。搬自独立站 App.jsx。 ── */
     const flowChartInteractionLockRef = useRef(0);
+    const flowChartInteractKeyRef = useRef(`fc-interact-${Math.random().toString(36).slice(2, 10)}`);
+    const projectIdForLockRef = useRef(projectId);
+    projectIdForLockRef.current = projectId;
     const pendingRemoteRefreshWhileLockedRef = useRef(false);
     const projectChangeReloadTimerRef = useRef(null);
 
@@ -287,6 +291,11 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         if (flowChartInteractionLockRef.current < 0) {
             flowChartInteractionLockRef.current = 0;
         }
+        setFlowtaskInteractionActive(
+            projectIdForLockRef.current,
+            flowChartInteractKeyRef.current,
+            flowChartInteractionLockRef.current > 0,
+        );
         if (delta < 0 && flowChartInteractionLockRef.current === 0) {
             const hadPending = pendingRemoteRefreshWhileLockedRef.current;
             pendingRemoteRefreshWhileLockedRef.current = false;
@@ -301,12 +310,13 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
 
     useEffect(
         () => () => {
+            setFlowtaskInteractionActive(projectIdForLockRef.current, flowChartInteractKeyRef.current, false);
             if (projectChangeReloadTimerRef.current) {
                 window.clearTimeout(projectChangeReloadTimerRef.current);
                 projectChangeReloadTimerRef.current = null;
             }
         },
-        []
+        [projectId]
     );
 
     const [graphBootstrap, setGraphBootstrap] = useState('loading');

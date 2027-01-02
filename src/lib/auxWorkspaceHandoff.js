@@ -23,6 +23,16 @@ import {
   setDocSessionCommitLock,
   setDocSessionReclaimFreeze,
 } from "../flowdoc/cowriterDocSession.js";
+import {
+  createFlowBaseCommitLockController,
+  inspectFlowBaseWriteState,
+  __resetFlowBaseWriteCoordinatorForTests,
+} from "../flowdoc-editor-core/flowbase/flowBaseWriteCoordinator.js";
+import {
+  createFlowtaskCommitLockController,
+  inspectFlowtaskWriteState,
+  __resetFlowtaskWriteCoordinatorForTests,
+} from "../flowtask-core/core/writeCoordinator.js";
 
 /**
  * Explicit cross-window boundary notices for FlowDoc Yjs CRDT documents:
@@ -42,6 +52,12 @@ export {
   markDocSessionInitialExportBaseline as markCowriterDocInitialExportBaseline,
   setDocSessionCommitLock as setCowriterDocCommitLock,
   markDocSessionCommitLockTerminal as markCowriterDocCommitLockTerminal,
+  createFlowBaseCommitLockController,
+  inspectFlowBaseWriteState,
+  createFlowtaskCommitLockController,
+  inspectFlowtaskWriteState,
+  __resetFlowBaseWriteCoordinatorForTests,
+  __resetFlowtaskWriteCoordinatorForTests,
 };
 
 const MAIN_HANDOFF_CLEAN_TTL_MS = 5 * 60 * 1000;
@@ -2004,6 +2020,139 @@ export function inspectCowriterBlockingState(
   return { blocked: false, kind: "", label: "", element: null };
 }
 
+export function evaluateFlowBaseWriteBlocker(
+  docId,
+  { action = "reclaim", requireRegisteredHost = false } = {},
+) {
+  const cleanAction = action === "reclaim" || action === "transfer" || action === "close" ? action : "move";
+  const verb = actionVerbFor(cleanAction);
+  const ws = inspectFlowBaseWriteState({ docId });
+  if (ws.opaqueSurface === "subdoc") {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowbase_embedded_subdoc_active",
+      userMessage: `多维表当前正打开内嵌子文档，暂不支持无损跨窗校验，已安全保留在当前窗口，请先切回数据表或仪表盘后再${verb}。`,
+    };
+  }
+  if (ws.opaqueSurface === "app_view") {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowbase_app_view_active",
+      userMessage: `多维表当前正处于自定义应用页面（内含应用内部运行态），为防丢失页面状态已安全保留在当前窗口，请先切回数据表或仪表盘后再${verb}。`,
+    };
+  }
+  if (ws.inFlightCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowbase_writes_in_flight",
+      userMessage: `多维表有修改正在保存到服务器，请稍候保存完成后再${verb}。`,
+    };
+  }
+  if (ws.unconfirmedFailureCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowbase_unconfirmed_write_failure",
+      userMessage: `多维表存在未确认保存成功的修改，为防丢失改动已安全保留当前窗口，请重试保存或刷新确认后再${verb}。`,
+    };
+  }
+  if (ws.dirtyCount > 0) {
+    const label = ws.dirtyLabels.length ? `（${ws.dirtyLabels.join("、")}）` : "";
+    return {
+      ok: false,
+      blocked: true,
+      reason: "cowriter_active_modal_blocked",
+      blockerKind: "flowbase_dirty",
+      blockerLabel: ws.dirtyLabels[0] || "多维表",
+      userMessage: `多维表${label}存在未保存的编辑或正在进行的操作，请先保存或完成后再${verb}。`,
+    };
+  }
+  if (ws.mutatedWhileLocked) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "stale_during_reclaim",
+      userMessage: "收回锁定期间多维表收到异步写入或编辑，已安全保留当前窗口以防丢失改动。",
+    };
+  }
+  if (requireRegisteredHost && !ws.hasRegisteredHost) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowbase_commit_lock_unsupported",
+      userMessage:
+        "多维表（FlowBase）在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
+    };
+  }
+  return null;
+}
+
+export function evaluateFlowtaskWriteBlocker(
+  projectId,
+  { action = "reclaim", requireRegisteredHost = false } = {},
+) {
+  const cleanAction = action === "reclaim" || action === "transfer" || action === "close" ? action : "move";
+  const verb = actionVerbFor(cleanAction);
+  const ws = inspectFlowtaskWriteState(projectId);
+  if (ws.inFlightCount > 0 || ws.pendingGraphCommitCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "coplanner_writes_in_flight",
+      userMessage: `当前 FlowTask 项目有修改正在保存到服务器，请稍候保存完成后再${verb}。`,
+    };
+  }
+  if (ws.unconfirmedFailureCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "coplanner_unconfirmed_write_failure",
+      userMessage: `当前 FlowTask 项目存在未确认保存成功的修改，为防丢失改动已安全保留当前窗口，请重试保存或刷新确认后再${verb}。`,
+    };
+  }
+  if (ws.pendingBatchDeleteCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "coplanner_editing_in_progress",
+      blockerKind: "batch_delete_modal",
+      blockerLabel: "批量删除确认",
+      userMessage: `「批量删除确认」弹窗尚未处理，请先确认或取消后再${verb}。`,
+    };
+  }
+  if (ws.activeInteractionCount > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "coplanner_editing_in_progress",
+      blockerKind: "active_interaction",
+      blockerLabel: "交互编辑",
+      userMessage: `当前 FlowTask 项目有正在进行的编辑或交互操作，请先完成后再${verb}。`,
+    };
+  }
+  if (ws.mutatedWhileLocked) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "stale_during_reclaim",
+      userMessage: "收回锁定期间 FlowTask 项目收到异步写入或编辑，已安全保留当前窗口以防丢失改动。",
+    };
+  }
+  if (requireRegisteredHost && !ws.hasRegisteredHost) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "coplanner_commit_lock_unsupported",
+      userMessage:
+        "FlowTask 项目视图在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
+    };
+  }
+  return null;
+}
+
 export function extractCowriterDocHandoff(
   docId,
   conversationId,
@@ -2040,22 +2189,21 @@ export function extractCowriterDocHandoff(
       userMessage: formatFlowdocBlockerMessage(blocker, cleanAction),
     };
   }
-  // N2 Honest Safety Boundary: Non-Yjs FlowBase views keep private React state + optimistic
-  // async REST PATCH/POST writes inside `flowdoc-editor-core/flowbase` without a lockable CRDT
-  // data owner. Never rely on DOM silence to prove zero pending async writes — fail closed on
-  // aux reclaim and preserve the aux window cleanly!
+  // Genuine FlowBase business write-coordinator & commit-lock gate:
+  // - Instrumented FlowBaseView hosts register in `flowBaseWriteCoordinator` and are verified for
+  //   zero in-flight REST writes, zero unconfirmed remote write failures, zero dirty/editing state,
+  //   and zero opaque sub-surfaces (custom AppView iframe / embedded subdoc).
+  // - Uninstrumented/unmounted FlowBase hosts still fail closed on aux reclaim (`flowbase_commit_lock_unsupported`).
   const hasMountedFlowbase =
     cleanKind === "flowbase" ||
     Boolean(containerEl?.classList?.contains?.("flowbase-view")) ||
     Boolean(containerEl?.querySelector?.(".flowbase-view, .flowbase-scroll"));
-  if (cleanAction === "reclaim" && hasMountedFlowbase) {
-    return {
-      ok: false,
-      blocked: true,
-      reason: "flowbase_commit_lock_unsupported",
-      userMessage:
-        "多维表（FlowBase）在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
-    };
+  if (hasMountedFlowbase) {
+    const fbBlocker = evaluateFlowBaseWriteBlocker(docId, {
+      action: cleanAction,
+      requireRegisteredHost: cleanAction === "reclaim",
+    });
+    if (fbBlocker) return fbBlocker;
   }
   const yjsExport = exportDocSessionUpdate(docId, conversationId);
   if (yjsExport && yjsExport.wsBufferedAmount > 0) {
@@ -2135,6 +2283,18 @@ export async function checkCowriterCloseSafety(
       uncertainOwner: Boolean(blocker.uncertainOwner),
       userMessage: formatFlowdocBlockerMessage(blocker, "close"),
     };
+  }
+  const cleanKind = String(docKind || "").trim().toLowerCase();
+  const hasMountedFlowbase =
+    cleanKind === "flowbase" ||
+    Boolean(containerEl?.classList?.contains?.("flowbase-view")) ||
+    Boolean(containerEl?.querySelector?.(".flowbase-view, .flowbase-scroll"));
+  if (hasMountedFlowbase) {
+    const fbCloseBlocker = evaluateFlowBaseWriteBlocker(docId, {
+      action: "close",
+      requireRegisteredHost: false,
+    });
+    if (fbCloseBlocker) return fbCloseBlocker;
   }
   const st = inspectDocSessionSyncState(docId, conversationId);
   if (!st.hasSession || st.readOnly) return { ok: true };
@@ -2594,8 +2754,11 @@ export function extractFlowtaskHandoff(
     extraContainers = [],
     isActiveProject = true,
     includePortals = true,
+    action = "move",
+    requireRegisteredHost = false,
   } = {},
 ) {
+  const cleanAction = action === "reclaim" || action === "transfer" || action === "close" ? action : "move";
   const st = inspectFlowtaskEditingState(containerEl, {
     conversationId,
     projectId,
@@ -2611,9 +2774,14 @@ export function extractFlowtaskHandoff(
       blockerKind: st.blockerKind,
       blockerLabel: st.blockerLabel,
       uncertainOwner: Boolean(st.uncertainOwner),
-      userMessage: formatFlowtaskBlockerMessage(st, "move"),
+      userMessage: formatFlowtaskBlockerMessage(st, cleanAction),
     };
   }
+  const writeBlocker = evaluateFlowtaskWriteBlocker(projectId, {
+    action: cleanAction,
+    requireRegisteredHost,
+  });
+  if (writeBlocker) return writeBlocker;
   const scopedContainer = narrowStandaloneFlowtaskContainer(containerEl, conversationId);
   let resolvedTaskId = String(selectedTaskId || "").trim();
   if (!resolvedTaskId && scopedContainer && typeof scopedContainer.querySelector === "function") {
@@ -2672,6 +2840,17 @@ export function inspectAuxSlotPreBlurGuard(slotEl, item, { action = "transfer" }
         userMessage: formatFlowdocBlockerMessage(blocker, action),
       };
     }
+    const hasFlowbase =
+      docKind === "flowbase" ||
+      Boolean(slotEl?.classList?.contains?.("flowbase-view")) ||
+      Boolean(slotEl?.querySelector?.(".flowbase-view, .flowbase-scroll"));
+    if (hasFlowbase) {
+      const fbBlocker = evaluateFlowBaseWriteBlocker(itemId, {
+        action,
+        requireRegisteredHost: false,
+      });
+      if (fbBlocker) return fbBlocker;
+    }
     return { ok: true };
   }
   if (kind === "coplanner") {
@@ -2692,6 +2871,11 @@ export function inspectAuxSlotPreBlurGuard(slotEl, item, { action = "transfer" }
         userMessage: formatFlowtaskBlockerMessage(st, action),
       };
     }
+    const ftBlocker = evaluateFlowtaskWriteBlocker(itemId, {
+      action,
+      requireRegisteredHost: false,
+    });
+    if (ftBlocker) return ftBlocker;
     return { ok: true };
   }
   return { ok: true };

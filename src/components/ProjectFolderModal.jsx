@@ -11,9 +11,10 @@
  * @param {(folder: { id: string, name: string, project_id: string }) => void} props.onCreated
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { getMutationHeaders } from '../flowtaskCoreInit.js';
+import { runFlowtaskGuardedWrite, setFlowtaskInteractionActive } from '../flowtask-core';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
 import './project-folder-modal.css';
 
@@ -32,6 +33,14 @@ export default function ProjectFolderModal({
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState(null);
     const inputRef = useRef(null);
+    const modalInteractKeyRef = useRef(`folder-modal-${Math.random().toString(36).slice(2, 10)}`);
+
+    useLayoutEffect(() => {
+        const key = modalInteractKeyRef.current;
+        const active = Boolean(open && projectId);
+        setFlowtaskInteractionActive(projectId, key, active);
+        return () => setFlowtaskInteractionActive(projectId, key, false);
+    }, [open, projectId]);
 
     useEffect(() => {
         if (!open) return undefined;
@@ -72,26 +81,40 @@ export default function ProjectFolderModal({
         try {
             setSubmitting(true);
             setError(null);
-            const res = await fetch(
-                `${base}/api/flowtask/projects/${encodeURIComponent(projectId)}/folders`,
+            let writeOk = false;
+            let writeErr = '';
+            const folder = await runFlowtaskGuardedWrite(
+                projectId,
                 {
-                    method: 'POST',
-                    headers: getMutationHeaders(),
-                    body: JSON.stringify({ name: trimmed }),
+                    op: 'create_folder',
+                    targetKey: `folder:${projectId}:${trimmed}`,
+                    isSuccess: () => ({ ok: writeOk, error: writeErr }),
+                },
+                async () => {
+                    const res = await fetch(
+                        `${base}/api/flowtask/projects/${encodeURIComponent(projectId)}/folders`,
+                        {
+                            method: 'POST',
+                            headers: getMutationHeaders(),
+                            body: JSON.stringify({ name: trimmed }),
+                        },
+                    );
+                    if (!res.ok) {
+                        let detail = '';
+                        try {
+                            const j = await res.json();
+                            detail = j?.detail || j?.message || '';
+                        } catch {
+                            /* ignore */
+                        }
+                        writeErr = detail || `HTTP ${res.status}`;
+                        throw new Error(writeErr);
+                    }
+                    const data = await res.json();
+                    writeOk = true;
+                    return data?.folder || data;
                 },
             );
-            if (!res.ok) {
-                let detail = '';
-                try {
-                    const j = await res.json();
-                    detail = j?.detail || j?.message || '';
-                } catch {
-                    /* ignore */
-                }
-                throw new Error(detail || `HTTP ${res.status}`);
-            }
-            const data = await res.json();
-            const folder = data?.folder || data;
             onCreated?.(folder);
             onClose?.();
         } catch (err) {

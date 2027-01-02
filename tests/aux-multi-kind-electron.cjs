@@ -256,6 +256,18 @@ function createRealIsolatedFlopsServer() {
     failDocSnapshot: false,
     hangDocSnapshot: false,
     uploads: [],
+    // Controllable FlowTask /api/flowtask/update_tasks write gate for Option A E2E
+    flowtaskUpdateGate: null, // () => Promise<{ status, body }>
+    flowtaskUpdateFail500: false,
+    flowtaskUpdateCount: 0,
+    // Controllable FlowBase /api/base/* mock backend for Option A E2E
+    flowbasePatchGate: null,
+    flowbasePatchFail500: false,
+    flowbasePatchCount: 0,
+    flowbaseRows: [
+      { row_id: "row-1", version: 1, data: { f_name: "Alpha Row", f_note: "Initial Note" } },
+    ],
+    flowbaseDashboardConfig: { layout: [], components: [] },
     conversations: {
       "conv-A": {
         id: "conv-A",
@@ -292,7 +304,7 @@ function createRealIsolatedFlopsServer() {
     tasksByProject: {
       "proj-conv": [
         {
-          id: 201,
+          id: "201",
           project_id: "proj-conv",
           title: "Conv Task Alpha",
           description: "",
@@ -311,7 +323,7 @@ function createRealIsolatedFlopsServer() {
       ],
       "proj-standalone": [
         {
-          id: 101,
+          id: "101",
           project_id: "proj-standalone",
           title: "Standalone Node One",
           description: "Detail description",
@@ -478,7 +490,11 @@ function createRealIsolatedFlopsServer() {
     if (txItemMatch) {
       const id = decodeURIComponent(txItemMatch[1]);
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, item: { id, name: `FlowDoc ${id}`, type: "document" } }));
+      if (id === "doc-flowbase-1") {
+        res.end(JSON.stringify({ ok: true, item: { id, name: "E2E 多维表", type: "flowbase", meta: { base_id: "base-e2e-1" } } }));
+      } else {
+        res.end(JSON.stringify({ ok: true, item: { id, name: `FlowDoc ${id}`, type: "document" } }));
+      }
       return;
     }
     const snapMatch = u.pathname.match(/^\/api\/flowdoc\/doc\/([^/]+)\/snapshot$/);
@@ -530,6 +546,127 @@ function createRealIsolatedFlopsServer() {
     }
 
     // 5. FlowTask projects, tasks, folders, conversations
+    if (u.pathname === "/api/flowtask/update_tasks" && req.method === "POST") {
+      const raw = (await readRawBody(req)).toString("utf8");
+      const body = raw ? JSON.parse(raw) : {};
+      state.flowtaskUpdateCount += 1;
+      if (typeof state.flowtaskUpdateGate === "function") {
+        const gate = state.flowtaskUpdateGate;
+        state.flowtaskUpdateGate = null;
+        await gate(body);
+      }
+      if (state.flowtaskUpdateFail500) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "simulated flowtask update HTTP 500" }));
+        return;
+      }
+      const pid = String(body?.project_id || "proj-standalone");
+      const list = state.tasksByProject[pid];
+      if (Array.isArray(list) && body?.id != null) {
+        const idx = list.findIndex((t) => String(t.id) === String(body.id));
+        if (idx >= 0) list[idx] = { ...list[idx], ...body };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    // 5b. Real FlowBase REST endpoints (/api/base/bases/base-e2e-1/*)
+    if (u.pathname === "/api/base/bases/base-e2e-1" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        success: true,
+        base: { id: "base-e2e-1", name: "E2E Base", config: {} },
+        tables: [
+          {
+            id: "tbl-1",
+            name: "数据表 1",
+            row_count: state.flowbaseRows.length,
+            schema: [
+              { id: "f_name", name: "名称", type: "text" },
+              { id: "f_note", name: "备注", type: "text" },
+            ],
+          },
+        ],
+      }));
+      return;
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/tables/tbl-1/rows" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, rows: state.flowbaseRows, seq: 1 }));
+      return;
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/tables/tbl-1/views" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, views: [{ id: "view-1", name: "表格", view_type: "grid", config: {} }] }));
+      return;
+    }
+    const fbRowPatch = u.pathname.match(/^\/api\/base\/bases\/base-e2e-1\/tables\/tbl-1\/rows\/([^/]+)$/);
+    if (fbRowPatch && req.method === "PATCH") {
+      const rid = decodeURIComponent(fbRowPatch[1]);
+      const raw = (await readRawBody(req)).toString("utf8");
+      const body = raw ? JSON.parse(raw) : {};
+      state.flowbasePatchCount += 1;
+      if (typeof state.flowbasePatchGate === "function") {
+        const gate = state.flowbasePatchGate;
+        state.flowbasePatchGate = null;
+        await gate(body);
+      }
+      if (state.flowbasePatchFail500) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: false, detail: "simulated flowbase PATCH HTTP 500" }));
+        return;
+      }
+      state.flowbaseRows = state.flowbaseRows.map((r) =>
+        r.row_id === rid ? { ...r, version: (r.version || 1) + 1, data: { ...r.data, ...(body.values || {}) } } : r,
+      );
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true }));
+      return;
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/dashboards" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, dashboards: [{ id: "dash-1", name: "仪表盘 1" }] }));
+      return;
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/dashboards/dash-1") {
+      if (req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true, dashboard: { id: "dash-1", name: "仪表盘 1", config: state.flowbaseDashboardConfig } }));
+        return;
+      }
+      if (req.method === "PATCH") {
+        const raw = (await readRawBody(req)).toString("utf8");
+        const body = raw ? JSON.parse(raw) : {};
+        if (body?.config) state.flowbaseDashboardConfig = body.config;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true }));
+        return;
+      }
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/dashboards/dash-1/query" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, results: {} }));
+      return;
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/apps" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, apps: [{ id: "app-1", name: "应用 1" }] }));
+      return;
+    }
+    if (u.pathname === "/api/base/bases/base-e2e-1/apps/app-1" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        success: true,
+        app: {
+          id: "app-1",
+          name: "应用 1",
+          config: { source: "<div>Custom AppView Sandbox</div>", permissions: { write: true }, tables_declared: ["tbl-1"] },
+        },
+      }));
+      return;
+    }
+
     if (u.pathname === "/api/flowtask/projects") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ projects: state.projects }));
@@ -1537,20 +1674,96 @@ async function run() {
   };
   fs.writeFileSync(restoreStatePath, JSON.stringify(parsedDisk), "utf8");
 
-  // N2 Honest Safety Boundary: REAL system red-X `auxBw.close()` while mounted FlowTask is open
-  // MUST fail-closed (`coplanner_commit_lock_unsupported`) and preserve auxBw cleanly with safe notice
-  // (never suggesting closing unsaved edits)!
+  // Option A Real Adversarial Proof for mounted FlowTask:
+  // 1) Hold /api/flowtask/update_tasks in-flight -> bw.close() MUST block (coplanner_writes_in_flight)!
+  // 2) Return HTTP 500 -> even after in-flight finishes, bw.close() MUST STILL block (coplanner_unconfirmed_write_failure)!
+  // 3) Retry edit with HTTP 200 -> idle FlowTask + CoCoder + FlowDoc ALL reclaim cleanly on bw.close()!
+  let releaseFtUpdate;
+  let ftUpdateReachedServer = false;
+  state.flowtaskUpdateFail500 = true;
+  state.flowtaskUpdateGate = () =>
+    new Promise((resolve) => {
+      ftUpdateReachedServer = true;
+      releaseFtUpdate = resolve;
+    });
+  // Trigger a real EditableNode title change -> Enter -> real useTaskGraph diff-sync -> POST /api/flowtask/update_tasks!
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const target = document.querySelector('.aux-kind-slot--coplanner .editable-node .display') ||
+                   document.querySelector('.aux-kind-slot--coplanner .editable-node');
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 1 }));
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 2 }));
+    target.dispatchEvent(new MouseEvent('dblclick', { ...opts, detail: 2 }));
+  })()`);
+  await waitUntil(async () => auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node textarea'))`), 5000);
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, 'Standalone Node Updated 500');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(60);
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+  })()`);
+  await waitUntil(() => ftUpdateReachedServer, 5000);
+  // 3f-1: While HTTP update_tasks is in-flight, bw.close() MUST block!
   auxBw.close();
   await waitUntil(async () => {
     const msg = await auxBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
-    return msg.includes("已阻止关闭窗口") && msg.includes("暂不支持无损跨窗校验") && msg.includes("确认所有修改均已保存");
+    return msg.includes("正在保存到服务器");
   }, 6000);
-  assert.equal(auxBw.isDestroyed(), false, "N2: system bw.close() MUST stay fail-closed while mounted FlowTask has no hard commit lock");
+  assert.equal(auxBw.isDestroyed(), false, "Option A: in-flight FlowTask update_tasks MUST block bw.close()");
 
-  // Once the user explicitly closes the clean FlowTask tab, system red-X `auxBw.close()` cleanly
-  // exports fresh live handoffs for hard-locked CoCoder + FlowDoc & closes auxBw!
-  const closeFt3f = await mgr.closeItemInAux({ auxWindowId: auxId, itemKey: ftItemKey });
-  assert.equal(closeFt3f.ok, true, "explicit close on clean FlowTask tab must succeed");
+  // 3f-2: Release server with HTTP 500 -> even after in-flight drops to 0, unconfirmed failure MUST STILL block!
+  releaseFtUpdate();
+  await sleep(250);
+  auxBw.close();
+  await waitUntil(async () => {
+    const msg = await auxBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("未确认保存成功");
+  }, 6000);
+  assert.equal(auxBw.isDestroyed(), false, "Option A: unconfirmed HTTP 500 FlowTask write MUST stay blocked after in-flight ends");
+
+  // 3f-3: Retry edit with HTTP 200 -> confirmed saved -> bw.close() cleanly reclaims ALL 3 (CoCoder + FlowDoc + FlowTask)!
+  state.flowtaskUpdateFail500 = false;
+  const countBeforeRetry = state.flowtaskUpdateCount;
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const target = document.querySelector('.aux-kind-slot--coplanner .editable-node .display') ||
+                   document.querySelector('.aux-kind-slot--coplanner .editable-node');
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 1 }));
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 2 }));
+    target.dispatchEvent(new MouseEvent('dblclick', { ...opts, detail: 2 }));
+  })()`);
+  await waitUntil(async () => auxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node textarea'))`), 5000);
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, 'Standalone Node Confirmed 200');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(60);
+  await auxBw.webContents.executeJavaScript(`(() => {
+    const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+  })()`);
+  await waitUntil(() => state.flowtaskUpdateCount > countBeforeRetry, 5000);
+  await sleep(150);
+
   auxBw.close();
   try {
     await waitUntil(() => auxBw.isDestroyed(), 6000);
@@ -1566,7 +1779,8 @@ async function run() {
   const lastReclaim = mainReclaimEvents[mainReclaimEvents.length - 1];
   assert.ok(lastReclaim?.reclaimHandoffByKey?.[codeItemKey]?.content?.includes("FRESH_AUX_UNSAVED_EDIT"), "system close must reclaim fresh CoCoder unsaved buffer");
   assert.ok(lastReclaim?.reclaimHandoffByKey?.[docItemKey]?.yjsUpdateBase64, "system close must reclaim fresh FlowDoc Yjs handoff");
-  console.log("[E2E] 3f. N2 fail-closed verified for mounted FlowTask on bw.close(); after explicit tab close, bw.close() cleanly exported fresh CoCoder + FlowDoc handoffs!");
+  assert.equal(lastReclaim?.reclaimHandoffByKey?.[ftItemKey]?.projectId, "proj-standalone", "Option A: confirmed idle FlowTask MUST reclaim cleanly on bw.close()");
+  console.log("[E2E] 3f. Option A real FlowTask verified: in-flight blocked, HTTP 500 unconfirmed blocked, confirmed 200 reclaimed CoCoder + FlowDoc + FlowTask cleanly!");
 
   // ═══════════════════════════════════════════════════════════════════════
   // TEST 4: REAL Restart Restore (restores live CoCoder + FlowDoc + FlowTask, does NOT resurrect conv-closed-all!)
@@ -1901,8 +2115,8 @@ async function run() {
   console.log("[E2E] 6a. Real #btn-reclaim-active partial reclaim verified (live WebContentsView 0-reload + CoCoder/FlowDoc handoffs + blocked FlowTask preserved!).");
 
   // 6b: Exit FlowTask editing via Enter, then click REAL `#btn-reclaim-active` again:
-  // Because mounted FlowTask has no hard business data-owner commit lock (private React state + async REST),
-  // it MUST still fail-closed safely with clear notice and stay preserved in aux6Bw (NEVER risk silent async write loss)!
+  // With Option A's real business write-coordinator & commit lock, once editing exits and zero writes
+  // are in-flight/failed, clicking `#btn-reclaim-active` reclaims mounted FlowTask cleanly & closes aux6Bw!
   await aux6Bw.webContents.executeJavaScript(`(() => {
     const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
     if (ta) {
@@ -1913,18 +2127,9 @@ async function run() {
     return aux6Bw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--coplanner .editable-node textarea')`);
   }, 6000);
   await aux6Bw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
-  await waitUntil(async () => {
-    const msg = await aux6Bw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
-    return msg.includes("暂不支持无损跨窗校验") && msg.includes("保留在当前窗口");
-  }, 6000);
-  assert.equal(aux6Bw.isDestroyed(), false, "N2: mounted FlowTask MUST remain safely preserved fail-closed in aux6Bw");
-  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 1);
-  // Explicit single-tab close (X button) still cleanly closes the clean FlowTask tab & destroys empty aux6Bw:
-  const closeFtRes = await mgr3.closeItemInAux({ auxWindowId: aux6Id, itemKey: d6Ft.itemKey });
-  assert.equal(closeFtRes.ok, true, "explicit single-tab close on clean FlowTask must still succeed");
   await waitUntil(() => aux6Bw.isDestroyed(), 8000);
   assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 0);
-  console.log("[E2E] 6b. Mounted FlowTask fail-closed safely on reclaim (clear notice, aux preserved) while explicit clean close succeeds!");
+  console.log("[E2E] 6b. Option A: Mounted idle FlowTask reclaimed cleanly via #btn-reclaim-active & destroyed aux6Bw!");
 
   // 6c: Detach a fresh multi-conv batch (2 live WebContentsViews across conv-A & __global__ + CoCoder) and verify single-click full reclaim!
   const d6cWebA = mgr3.detachOrMoveItem({
@@ -1971,6 +2176,151 @@ async function run() {
   assert.equal(await liveWebG.webContents.executeJavaScript(`window.__LOAD_COUNT`), 1);
   assert.ok(zoomSynced3.includes("web-live-a") && zoomSynced3.includes("web-live-g"));
   console.log("[E2E] 6c. Single-click full multi-conv/multi-kind reclaim preserved live WebContentsViews (0 reload) & closed aux window!");
+
+  // 6d: Option A REAL Production FlowBaseView + DashboardView + AppView Adversarial E2E!
+  const d6dFb = mgr3.detachOrMoveItem({
+    kind: "cowriter",
+    itemId: "doc-flowbase-1",
+    ownerConversationId: "conv-A",
+    title: "E2E 多维表",
+    meta: { docKind: "flowbase" },
+    activateWindow: false,
+  });
+  assert.equal(d6dFb.ok, true);
+  const aux6dBw = findActiveAuxWindow(mgr3, hostBridge3, d6dFb.auxWindowId);
+  assert.ok(aux6dBw && !mgr3.isSpareWindow(aux6dBw));
+  await waitForAuxWindowLoaded(aux6dBw, 10000);
+  await waitUntil(async () => {
+    return aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cowriter table td') && document.body.innerText.includes('Alpha Row'))`);
+  }, 12000);
+
+  // 6d-1: Edit real FlowBase cell -> hold PATCH /rows/row-1 in-flight -> #btn-reclaim-active MUST block!
+  let releaseFbPatch;
+  let fbPatchReachedServer = false;
+  state.flowbasePatchFail500 = true;
+  state.flowbasePatchGate = () =>
+    new Promise((resolve) => {
+      fbPatchReachedServer = true;
+      releaseFbPatch = resolve;
+    });
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const td = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter table tbody td')).find((c) => c.textContent.includes('Alpha Row'));
+    if (!td) throw new Error('missing Alpha Row cell');
+    td.click(); // select
+  })()`);
+  await sleep(60);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const td = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter table tbody td')).find((c) => c.textContent.includes('Alpha Row'));
+    td.click(); // enter edit
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cowriter [data-aux-flowbase-inline-edit="true"]'))`), 5000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const ed = document.querySelector('.aux-kind-slot--cowriter [data-aux-flowbase-inline-edit="true"]');
+    ed.textContent = 'Beta Row 500';
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(40);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const ed = document.querySelector('.aux-kind-slot--cowriter [data-aux-flowbase-inline-edit="true"]');
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+  })()`);
+  await waitUntil(() => fbPatchReachedServer, 5000);
+  await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(async () => {
+    const msg = await aux6dBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("正在保存到服务器");
+  }, 6000);
+  assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: in-flight PATCH MUST block reclaim");
+
+  // 6d-2: Server returns HTTP 500 -> even after in-flight drops to 0, reclaim MUST STILL block!
+  releaseFbPatch();
+  await sleep(250);
+  await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(async () => {
+    const msg = await aux6dBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("未确认保存成功");
+  }, 6000);
+  assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: unconfirmed HTTP 500 PATCH MUST block reclaim");
+
+  // 6d-3: Retry edit with HTTP 200 -> clears failure!
+  state.flowbasePatchFail500 = false;
+  const fbCountBeforeRetry = state.flowbasePatchCount;
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const td = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter table tbody td')).find((c) => c.textContent.includes('Alpha Row'));
+    if (!td) throw new Error('missing Alpha Row cell for retry');
+    td.click();
+  })()`);
+  await sleep(60);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const td = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter table tbody td')).find((c) => c.textContent.includes('Alpha Row'));
+    td.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cowriter [data-aux-flowbase-inline-edit="true"]'))`), 5000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const ed = document.querySelector('.aux-kind-slot--cowriter [data-aux-flowbase-inline-edit="true"]');
+    ed.textContent = 'Gamma Row 200';
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(40);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const ed = document.querySelector('.aux-kind-slot--cowriter [data-aux-flowbase-inline-edit="true"]');
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+  })()`);
+  await waitUntil(() => state.flowbasePatchCount > fbCountBeforeRetry, 5000);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.body.innerText.includes('Gamma Row 200')`), 5000);
+
+  // 6d-4: Switch to Dashboard -> make dirty -> blocked -> Save (200 OK) -> clean!
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const el = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter *')).find((n) => n.children.length === 0 && n.textContent.trim() === '仪表盘 1');
+    el?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.body.innerText.includes('添加第一个组件') || document.body.innerText.includes('编辑')`), 6000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const addBtn = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter button')).find((b) => b.textContent.includes('添加第一个组件'));
+    addBtn?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-flowbase-dirty="true"]'))`), 5000);
+  await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(async () => {
+    const msg = await aux6dBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("仪表盘") || msg.includes("未保存");
+  }, 6000);
+  assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: dirty Dashboard MUST block reclaim");
+  // Save dashboard & exit editMode
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const saveBtn = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter button')).find((b) => b.textContent.trim() === '保存');
+    saveBtn?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`!document.querySelector('[data-aux-flowbase-dirty="true"]')`), 5000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const doneBtn = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter button')).find((b) => b.textContent.trim() === '完成');
+    doneBtn?.click();
+  })()`);
+  await sleep(60);
+
+  // 6d-5: Switch to opaque custom AppView -> MUST honestly fail-closed (`flowbase_app_view_active`)!
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const el = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter *')).find((n) => n.children.length === 0 && n.textContent.trim() === '应用 1');
+    el?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cowriter iframe'))`), 6000);
+  await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(async () => {
+    const msg = await aux6dBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("自定义应用页面");
+  }, 6000);
+  assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: opaque AppView iframe MUST fail closed cleanly");
+
+  // 6d-6: Switch back to Table -> click #btn-reclaim-active -> idle FlowBase RECLAIMS CLEANLY & destroys aux6dBw!
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const el = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter *')).find((n) => n.children.length === 0 && n.textContent.trim() === '数据表 1');
+    el?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.body.innerText.includes('Gamma Row 200')`), 6000);
+  await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(() => aux6dBw.isDestroyed(), 8000);
+  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 0);
+  console.log("[E2E] 6d. Option A real FlowBaseView + DashboardView + AppView verified: in-flight/500/dirty/AppView blocked, clean Table reclaimed cleanly!");
 
   mgr3.destroyAll();
   try { mainWin.contentView.removeChildView(liveWebA); } catch (_e) {}

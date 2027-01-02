@@ -3199,6 +3199,207 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
   }
 });
 
+test("Option A: real FlowTask & FlowBase business write-coordinators allow idle reclaim while blocking in-flight, unconfirmed 500, dirty, opaque AppView, and locked writes", async () => {
+  const {
+    extractFlowtaskHandoff,
+    extractCowriterDocHandoff,
+    checkCowriterCloseSafety,
+    createFlowtaskCommitLockController,
+    createFlowBaseCommitLockController,
+    __resetFlowtaskWriteCoordinatorForTests,
+    __resetFlowBaseWriteCoordinatorForTests,
+  } = await import("../src/lib/auxWorkspaceHandoff.js");
+  const {
+    registerFlowtaskHost,
+    runFlowtaskGuardedWrite,
+    markFlowtaskGraphCommitPending,
+  } = await import("../src/flowtask-core/core/writeCoordinator.js");
+  const {
+    registerFlowBaseHost,
+    runFlowBaseGuardedWrite,
+    setFlowBaseDirtyFlag,
+    setFlowBaseOpaqueSurface,
+  } = await import("../src/flowdoc-editor-core/flowbase/flowBaseWriteCoordinator.js");
+
+  __resetFlowtaskWriteCoordinatorForTests();
+  __resetFlowBaseWriteCoordinatorForTests();
+
+  // 1) Unregistered hosts MUST still fail-closed on reclaim!
+  const unregTask = extractFlowtaskHandoff(null, {
+    projectId: "proj-unreg",
+    action: "reclaim",
+    requireRegisteredHost: true,
+  });
+  assert.equal(unregTask.ok, false);
+  assert.equal(unregTask.reason, "coplanner_commit_lock_unsupported");
+
+  const unregFb = extractCowriterDocHandoff("doc-fb-unreg", "conv-1", null, {
+    docKind: "flowbase",
+    action: "reclaim",
+  });
+  assert.equal(unregFb.ok, false);
+  assert.equal(unregFb.reason, "flowbase_commit_lock_unsupported");
+
+  // 2) Registered idle FlowTask -> reclaims cleanly; in-flight / pending graph commit / unconfirmed 500 / locked write -> blocks!
+  const unregFtHost = registerFlowtaskHost("proj-a", "inst-a");
+  try {
+    const okFt = extractFlowtaskHandoff(null, {
+      projectId: "proj-a",
+      title: "Project A",
+      action: "reclaim",
+      requireRegisteredHost: true,
+    });
+    assert.equal(okFt.ok, true);
+    assert.equal(okFt.handoff.projectId, "proj-a");
+
+    // Pending React setTasks -> diff-sync gap blocks!
+    markFlowtaskGraphCommitPending("proj-a", "g1", true);
+    assert.equal(
+      extractFlowtaskHandoff(null, { projectId: "proj-a", action: "reclaim", requireRegisteredHost: true }).reason,
+      "coplanner_writes_in_flight",
+    );
+    markFlowtaskGraphCommitPending("proj-a", "g1", false);
+
+    // In-flight HTTP write blocks -> resolves -> unblocks!
+    let finishFtWrite;
+    const inflightFt = runFlowtaskGuardedWrite("proj-a", { op: "update_task", targetKey: "task:1" }, () => new Promise((r) => { finishFtWrite = r; }));
+    assert.equal(
+      extractFlowtaskHandoff(null, { projectId: "proj-a", action: "reclaim", requireRegisteredHost: true }).reason,
+      "coplanner_writes_in_flight",
+    );
+    await Promise.resolve();
+    finishFtWrite(true);
+    await inflightFt;
+    assert.equal(
+      extractFlowtaskHandoff(null, { projectId: "proj-a", action: "reclaim", requireRegisteredHost: true }).ok,
+      true,
+    );
+
+    // Remote 500 unconfirmed failure blocks EVEN AFTER inFlight === 0!
+    await runFlowtaskGuardedWrite(
+      "proj-a",
+      { op: "update_task", targetKey: "task:1", isSuccess: () => ({ ok: false, error: "HTTP 500" }) },
+      async () => undefined,
+    );
+    assert.equal(
+      extractFlowtaskHandoff(null, { projectId: "proj-a", action: "reclaim", requireRegisteredHost: true }).reason,
+      "coplanner_unconfirmed_write_failure",
+    );
+    // Retry succeeds -> clears!
+    await runFlowtaskGuardedWrite("proj-a", { op: "update_task", targetKey: "task:1", isSuccess: () => true }, async () => undefined);
+    assert.equal(
+      extractFlowtaskHandoff(null, { projectId: "proj-a", action: "reclaim", requireRegisteredHost: true }).ok,
+      true,
+    );
+
+    // Commit lock defers mid-lock write & latches wasMutatedWhileLocked, replays on unlock!
+    const ftLock = createFlowtaskCommitLockController("proj-a");
+    ftLock.lock({ terminal: false });
+    let replayedFt = false;
+    const pDeferredFt = runFlowtaskGuardedWrite("proj-a", { op: "update_task", targetKey: "task:2" }, async () => {
+      replayedFt = true;
+      return true;
+    });
+    assert.equal(ftLock.wasMutatedWhileLocked(), true);
+    assert.equal(
+      extractFlowtaskHandoff(null, { projectId: "proj-a", action: "reclaim", requireRegisteredHost: true }).reason,
+      "stale_during_reclaim",
+    );
+    ftLock.unlock();
+    await pDeferredFt;
+    assert.equal(replayedFt, true);
+  } finally {
+    unregFtHost();
+  }
+
+  // 3) Registered idle FlowBase -> reclaims cleanly; in-flight / 500 failure / dirty / AppView / subdoc / locked write -> blocks!
+  const unregFbHost = registerFlowBaseHost({ docId: "doc-fb-a", baseId: "base-a", instanceId: "fbv-a" });
+  try {
+    const okFb = extractCowriterDocHandoff("doc-fb-a", "conv-1", null, {
+      docKind: "flowbase",
+      title: "Base A",
+      action: "reclaim",
+    });
+    assert.equal(okFb.ok, true);
+    assert.equal(okFb.handoff.docKind, "flowbase");
+
+    // In-flight write blocks BOTH reclaim AND explicit close!
+    let finishFbWrite;
+    const inflightFb = runFlowBaseGuardedWrite({ baseId: "base-a", op: "PATCH row", targetKey: "PATCH:/bases/base-a/rows/r1" }, () => new Promise((r) => { finishFbWrite = r; }));
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).reason,
+      "flowbase_writes_in_flight",
+    );
+    assert.equal(
+      (await checkCowriterCloseSafety("doc-fb-a", "conv-1", null, { docKind: "flowbase" })).reason,
+      "flowbase_writes_in_flight",
+    );
+    await Promise.resolve();
+    finishFbWrite({ ok: true });
+    await inflightFb;
+
+    // Unconfirmed remote failure blocks reclaim & close even after inFlight===0!
+    await assert.rejects(
+      runFlowBaseGuardedWrite({ baseId: "base-a", op: "PATCH row", targetKey: "PATCH:/bases/base-a/rows/r1" }, async () => {
+        throw new Error("HTTP 500");
+      }),
+    );
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).reason,
+      "flowbase_unconfirmed_write_failure",
+    );
+    // Retry succeeds -> clears!
+    await runFlowBaseGuardedWrite({ baseId: "base-a", op: "PATCH row", targetKey: "PATCH:/bases/base-a/rows/r1" }, async () => ({ ok: true }));
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).ok,
+      true,
+    );
+
+    // Dirty dashboard blocks!
+    setFlowBaseDirtyFlag({ baseId: "base-a" }, "dash-1", true, "仪表盘");
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).reason,
+      "cowriter_active_modal_blocked",
+    );
+    setFlowBaseDirtyFlag({ baseId: "base-a" }, "dash-1", false);
+
+    // Opaque custom AppView iframe & embedded subdoc honestly fail closed!
+    setFlowBaseOpaqueSurface({ docId: "doc-fb-a", baseId: "base-a" }, "fbv-a", "app_view");
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).reason,
+      "flowbase_app_view_active",
+    );
+    setFlowBaseOpaqueSurface({ docId: "doc-fb-a", baseId: "base-a" }, "fbv-a", "subdoc");
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).reason,
+      "flowbase_embedded_subdoc_active",
+    );
+    setFlowBaseOpaqueSurface({ docId: "doc-fb-a", baseId: "base-a" }, "fbv-a", "");
+
+    // Commit lock defers mid-lock write & replays on unlock!
+    const fbLock = createFlowBaseCommitLockController({ docId: "doc-fb-a" });
+    fbLock.lock({ terminal: false });
+    let replayedFb = false;
+    const pDeferredFb = runFlowBaseGuardedWrite({ baseId: "base-a", op: "PATCH row", targetKey: "r2" }, async () => {
+      replayedFb = true;
+      return { ok: true };
+    });
+    assert.equal(fbLock.wasMutatedWhileLocked(), true);
+    assert.equal(
+      extractCowriterDocHandoff("doc-fb-a", "conv-1", null, { docKind: "flowbase", action: "reclaim" }).reason,
+      "stale_during_reclaim",
+    );
+    fbLock.unlock();
+    await pDeferredFb;
+    assert.equal(replayedFb, true);
+  } finally {
+    unregFbHost();
+  }
+
+  __resetFlowtaskWriteCoordinatorForTests();
+  __resetFlowBaseWriteCoordinatorForTests();
+});
+
 
 
 

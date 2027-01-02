@@ -17,6 +17,10 @@
 import {
     configureFlowTaskCore,
     getClientInstanceId,
+    registerFlowtaskTaskProject,
+    registerFlowtaskTasksForProject,
+    lookupFlowtaskProjectByTaskId,
+    runFlowtaskGuardedWrite,
 } from './flowtask-core';
 import { lsGet, lsSet, lsRemove } from './lib/localSettings.js';
 import { getUserTimeZone, setUserTimeZone } from './utils/timeZoneState.js';
@@ -97,6 +101,7 @@ const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) =
         .then((data) => {
             // 网关把上游裸数组包了一层：{ tasks: [...] }
             const list = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
+            registerFlowtaskTasksForProject(list, projectId);
             onResult(list);
         })
         .catch((err) => {
@@ -126,86 +131,169 @@ const addTask = async (taskBody) => {
         console.error('[flowtaskCoreInit] addTask: invalid taskBody', taskBody);
         return false;
     }
-    try {
-        const res = await fetch(url('/add_task'), {
-            method: 'POST',
-            headers: getMutationHeaders(),
-            body: JSON.stringify(taskBody),
-        });
-        if (!res.ok) {
-            console.error('[flowtaskCoreInit] add_task failed:', await res.text());
-            return false;
-        }
-        const data = await res.json();
-        const createdId = data?.task?.id != null ? String(data.task.id) : null;
-        if (!createdId) {
-            console.error('[flowtaskCoreInit] add_task: response missing task.id', data);
-            return false;
-        }
-        return { ...data.task, id: createdId };
-    } catch (err) {
-        console.error('[flowtaskCoreInit] add_task error:', err);
-        return false;
-    }
+    const pid = taskBody?.project_id != null ? String(taskBody.project_id).trim() : '';
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        pid,
+        {
+            op: 'add_task',
+            targetKey: `add_task:${pid || 'global'}:${taskBody?.id || Date.now()}`,
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => false,
+        },
+        async () => {
+            try {
+                const res = await fetch(url('/add_task'), {
+                    method: 'POST',
+                    headers: getMutationHeaders(),
+                    body: JSON.stringify(taskBody),
+                });
+                if (!res.ok) {
+                    const txt = await res.text();
+                    writeErr = txt || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] add_task failed:', txt);
+                    return false;
+                }
+                const data = await res.json();
+                const createdId = data?.task?.id != null ? String(data.task.id) : null;
+                if (!createdId) {
+                    writeErr = 'add_task missing task.id';
+                    console.error('[flowtaskCoreInit] add_task: response missing task.id', data);
+                    return false;
+                }
+                writeOk = true;
+                registerFlowtaskTaskProject(createdId, data?.task?.project_id ?? pid);
+                return { ...data.task, id: createdId };
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] add_task error:', err);
+                return false;
+            }
+        },
+    );
 };
 
 const updateTask = async (taskBody) => {
     // 后端 update_tasks 现为纯代理（零鉴权、不锁 project_id/users/creator），
     // 整条 task 对象原样透传给上游 FlowTaskServer 即可，无需剔字段。
-    try {
-        const res = await fetch(url('/update_tasks'), {
-            method: 'POST',
-            headers: getMutationHeaders(),
-            body: JSON.stringify(taskBody),
-        });
-        if (!res.ok) {
-            console.error('[flowtaskCoreInit] update_tasks failed:', await res.text());
-        }
-    } catch (err) {
-        console.error('[flowtaskCoreInit] update_tasks error:', err);
-    }
+    const tid = taskBody?.id != null ? String(taskBody.id).trim() : '';
+    const pid =
+        (taskBody?.project_id != null ? String(taskBody.project_id).trim() : '') ||
+        lookupFlowtaskProjectByTaskId(tid);
+    if (tid && pid) registerFlowtaskTaskProject(tid, pid);
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        pid,
+        {
+            op: 'update_task',
+            targetKey: tid ? `task:${tid}` : 'update_task',
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => undefined,
+        },
+        async () => {
+            try {
+                const res = await fetch(url('/update_tasks'), {
+                    method: 'POST',
+                    headers: getMutationHeaders(),
+                    body: JSON.stringify(taskBody),
+                });
+                if (!res.ok) {
+                    const txt = await res.text();
+                    writeErr = txt || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] update_tasks failed:', txt);
+                    return;
+                }
+                writeOk = true;
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] update_tasks error:', err);
+            }
+        },
+    );
 };
 
 const deleteTask = async (taskId) => {
-    try {
-        const res = await fetch(url('/delete_task'), {
-            method: 'POST',
-            headers: getMutationHeaders(),
-            body: JSON.stringify({ task_id: taskId }),
-        });
-        if (!res.ok) {
-            console.error('[flowtaskCoreInit] delete_task failed:', await res.text());
-            return false;
-        }
-        return true;
-    } catch (err) {
-        console.error('[flowtaskCoreInit] delete_task error:', err);
-        return false;
-    }
+    const tid = taskId != null ? String(taskId).trim() : '';
+    const pid = lookupFlowtaskProjectByTaskId(tid);
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        pid,
+        {
+            op: 'delete_task',
+            targetKey: tid ? `task:${tid}` : 'delete_task',
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => false,
+        },
+        async () => {
+            try {
+                const res = await fetch(url('/delete_task'), {
+                    method: 'POST',
+                    headers: getMutationHeaders(),
+                    body: JSON.stringify({ task_id: taskId }),
+                });
+                if (!res.ok) {
+                    const txt = await res.text();
+                    writeErr = txt || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] delete_task failed:', txt);
+                    return false;
+                }
+                writeOk = true;
+                return true;
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] delete_task error:', err);
+                return false;
+            }
+        },
+    );
 };
 
 const moveTaskToProject = async (taskId, targetProjectId, globalPosition) => {
-    try {
-        const res = await fetch(url('/move_task_to_project'), {
-            method: 'POST',
-            headers: getMutationHeaders(),
-            body: JSON.stringify({
-                task_id: taskId,
-                target_project_id: targetProjectId,
-                global_position: globalPosition || null,
-            }),
-        });
-        if (!res.ok) {
-            const text = await res.text();
-            console.error('[flowtaskCoreInit] move_task_to_project failed:', text);
-            return { ok: false, error: text };
-        }
-        const result = await res.json();
-        return { ok: true, result };
-    } catch (err) {
-        console.error('[flowtaskCoreInit] move_task_to_project error:', err);
-        return { ok: false, error: String(err) };
-    }
+    const tid = taskId != null ? String(taskId).trim() : '';
+    const srcPid = lookupFlowtaskProjectByTaskId(tid);
+    const dstPid = targetProjectId != null ? String(targetProjectId).trim() : '';
+    const buckets = srcPid ? [srcPid, dstPid] : ['', dstPid];
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        buckets,
+        {
+            op: 'move_task_to_project',
+            targetKey: tid ? `task:${tid}` : 'move_task_to_project',
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => ({ ok: false, error: 'AUX_RECLAIM_COMMIT_LOCKED' }),
+        },
+        async () => {
+            try {
+                const res = await fetch(url('/move_task_to_project'), {
+                    method: 'POST',
+                    headers: getMutationHeaders(),
+                    body: JSON.stringify({
+                        task_id: taskId,
+                        target_project_id: targetProjectId,
+                        global_position: globalPosition || null,
+                    }),
+                });
+                if (!res.ok) {
+                    const text = await res.text();
+                    writeErr = text || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] move_task_to_project failed:', text);
+                    return { ok: false, error: text };
+                }
+                const result = await res.json();
+                writeOk = true;
+                if (tid && dstPid) registerFlowtaskTaskProject(tid, dstPid);
+                return { ok: true, result };
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] move_task_to_project error:', err);
+                return { ok: false, error: String(err) };
+            }
+        },
+    );
 };
 
 /**
@@ -308,63 +396,114 @@ const fetchUserProjects = async ({ throwOnError = false } = {}) => {
 /** 新建项目（侧栏「新建项目」弹窗）。网关 POST /projects（无 id，与 upsert 的 /projects/{id} 区分）。 */
 const createProject = async (projectData) => {
     if (!serverBase()) return null;
-    try {
-        const res = await fetch(url('/projects'), {
-            method: 'POST',
-            headers: getMutationHeaders(),
-            body: JSON.stringify(projectData),
-        });
-        if (!res.ok) {
-            console.error('[flowtaskCoreInit] createProject failed:', await res.text());
-            return null;
-        }
-        const data = await res.json();
-        return data?.project || data;
-    } catch (err) {
-        console.error('[flowtaskCoreInit] createProject error:', err);
-        return null;
-    }
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        '',
+        {
+            op: 'create_project',
+            targetKey: 'create_project',
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => null,
+        },
+        async () => {
+            try {
+                const res = await fetch(url('/projects'), {
+                    method: 'POST',
+                    headers: getMutationHeaders(),
+                    body: JSON.stringify(projectData),
+                });
+                if (!res.ok) {
+                    const txt = await res.text();
+                    writeErr = txt || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] createProject failed:', txt);
+                    return null;
+                }
+                const data = await res.json();
+                writeOk = true;
+                return data?.project || data;
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] createProject error:', err);
+                return null;
+            }
+        },
+    );
 };
 
 /** 项目 upsert（EditProjectModal 保存 / 侧栏归档）。网关按 project id 走 POST /projects/{id}。 */
 const updateProject = async (projectData) => {
     const pid = projectData?.id != null ? String(projectData.id).trim() : '';
     if (!pid || !serverBase()) return false;
-    try {
-        const res = await fetch(url(`/projects/${encodeURIComponent(pid)}`), {
-            method: 'POST',
-            headers: getMutationHeaders(),
-            body: JSON.stringify(projectData),
-        });
-        if (!res.ok) {
-            console.error('[flowtaskCoreInit] updateProject failed:', await res.text());
-            return false;
-        }
-        return true;
-    } catch (err) {
-        console.error('[flowtaskCoreInit] updateProject error:', err);
-        return false;
-    }
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        pid,
+        {
+            op: 'update_project',
+            targetKey: `project:${pid}`,
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => false,
+        },
+        async () => {
+            try {
+                const res = await fetch(url(`/projects/${encodeURIComponent(pid)}`), {
+                    method: 'POST',
+                    headers: getMutationHeaders(),
+                    body: JSON.stringify(projectData),
+                });
+                if (!res.ok) {
+                    const txt = await res.text();
+                    writeErr = txt || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] updateProject failed:', txt);
+                    return false;
+                }
+                writeOk = true;
+                return true;
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] updateProject error:', err);
+                return false;
+            }
+        },
+    );
 };
 
 /** 删除项目（侧栏右键删除）。网关 DELETE /projects/{id}。 */
 const deleteProject = async (projectId) => {
     const pid = projectId != null ? String(projectId).trim() : '';
     if (!pid || !serverBase()) return false;
-    try {
-        const res = await fetch(url(`/projects/${encodeURIComponent(pid)}`), {
-            method: 'DELETE',
-            headers: getMutationHeaders(),
-        });
-        if (!res.ok) {
-            console.error('[flowtaskCoreInit] deleteProject failed:', await res.text());
-            return false;
-        }
-        return true;
-    } catch (err) {
-        console.error('[flowtaskCoreInit] deleteProject error:', err);
-        return false;
-    }
+    let writeOk = false;
+    let writeErr = '';
+    return runFlowtaskGuardedWrite(
+        pid,
+        {
+            op: 'delete_project',
+            targetKey: `project:${pid}`,
+            isSuccess: () => ({ ok: writeOk, error: writeErr }),
+            onTerminalLocked: () => false,
+        },
+        async () => {
+            try {
+                const res = await fetch(url(`/projects/${encodeURIComponent(pid)}`), {
+                    method: 'DELETE',
+                    headers: getMutationHeaders(),
+                });
+                if (!res.ok) {
+                    const txt = await res.text();
+                    writeErr = txt || `HTTP ${res.status}`;
+                    console.error('[flowtaskCoreInit] deleteProject failed:', txt);
+                    return false;
+                }
+                writeOk = true;
+                return true;
+            } catch (err) {
+                writeErr = String(err?.message || err);
+                console.error('[flowtaskCoreInit] deleteProject error:', err);
+                return false;
+            }
+        },
+    );
 };
 
 /**

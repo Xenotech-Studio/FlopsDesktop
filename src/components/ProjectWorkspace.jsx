@@ -9,7 +9,8 @@
  * 数据全部直连远端 Flops 网关（见 flowtaskCoreInit.js），不经 core IPC。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { registerFlowtaskHost } from '../flowtask-core';
 import {
     Folder,
     FolderPlus,
@@ -408,6 +409,12 @@ export default function ProjectWorkspaceBody({
     onFocusResult = null,
 }) {
     const immersive = activeTab === 'graph';
+    const workspaceHostIdRef = useRef(`pwb-${Math.random().toString(36).slice(2, 10)}`);
+    useLayoutEffect(() => {
+        const pid = String(projectId || '').trim();
+        if (!pid) return undefined;
+        return registerFlowtaskHost(pid, workspaceHostIdRef.current);
+    }, [projectId]);
     return (
         <div
             className={`projects-tab-detail projects-tab-detail--embedded${immersive ? ' projects-tab-detail--graph-immersive' : ''}`}
