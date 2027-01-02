@@ -2382,7 +2382,23 @@ test("F1-F4 regression: reload/cross-aux causal scope isolation, multi-item atom
     await h.ipcHandlers.get("aux:report-item-live-state")(auxEv1, {
       itemKey: p1.itemKey, dirty: false, handoffSnapshot: { kind: "cowriter", docId: "doc-f1", content: "AUX1_CLEAN" }, reportSeq: 25, preloadInstanceId: "pl-2",
     });
-    const moved = h.mgr.detachOrMoveItem({
+    // Direct unverified detachOrMoveItem cross-aux move MUST be rejected by defense-in-depth invariant!
+    const directBypass = h.mgr.detachOrMoveItem({
+      kind: "cowriter", itemId: "doc-f1", ownerConversationId: "conv-1", title: "Doc F1", targetAuxWindowId: pAnchor.auxWindowId,
+    });
+    assert.equal(directBypass.ok, false);
+    assert.equal(directBypass.reason, "cross_aux_move_requires_live_verify");
+
+    bw1.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv1, {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { kind: "cowriter", docId: "doc-f1", content: "AUX1_CLEAN" } },
+        });
+      });
+    };
+    const moved = await h.ipcHandlers.get("aux:detach-item")(h.makeMainEvent(), {
       kind: "cowriter", itemId: "doc-f1", ownerConversationId: "conv-1", title: "Doc F1", targetAuxWindowId: pAnchor.auxWindowId,
     });
     assert.equal(moved.ok, true);
@@ -3093,6 +3109,92 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
     bw.webContents.emit("render-process-gone", {}, { reason: "crashed" });
     const crashMsg = h.mainSent.find((m) => m.ch === "aux:global-state" && m.data?.reclaimHandoffByKey?.[p1.itemKey]);
     assert.equal(crashMsg?.data?.reclaimHandoffByKey?.[p1.itemKey]?.content, "LIVE_NEW_PRELOAD");
+    h.mgr.destroyAll();
+  }
+
+  // 5. Cross-aux IPC bypass closure: aux:detach-item & aux:open-subdoc-in-aux MUST enforce the exact
+  //    same live export / freeze / commit-lock gate when moving a non-browser item OUT of aux-1!
+  {
+    const h = makeManagerHarness();
+    const pTask = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "proj-xaux", ownerConversationId: "conv-1", title: "Proj XAux" });
+    const pFb = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-fb-xaux", ownerConversationId: "conv-1", title: "FB XAux", meta: { docKind: "flowbase" }, targetAuxWindowId: pTask.auxWindowId });
+    const pSafe = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-safe-xaux", ownerConversationId: "conv-1", title: "Safe XAux", targetAuxWindowId: pTask.auxWindowId });
+    const pAnchor = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-anchor-2", ownerConversationId: "conv-1", title: "Anchor 2" });
+    const aux1Bw = h.auxWins[0];
+    const aux2Bw = h.auxWins[1];
+    const aux1Ev = h.makeAuxEvent(aux1Bw);
+    const aux2Ev = h.makeAuxEvent(aux2Bw);
+    await h.ipcHandlers.get("aux:ready")(aux1Ev, { supportsMultiKindHosts: true });
+    await h.ipcHandlers.get("aux:ready")(aux2Ev, { supportsMultiKindHosts: true });
+
+    let exportedSafeCalls = 0;
+    aux1Bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      queueMicrotask(() => {
+        if (data.itemKey === pTask.itemKey) {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(aux1Ev, {
+            reqId: data.reqId,
+            result: { ok: false, blocked: true, reason: "coplanner_commit_lock_unsupported", userMessage: "FlowTask 暂不支持无损跨窗校验，已安全保留。" },
+          });
+        } else if (data.itemKey === pFb.itemKey) {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(aux1Ev, {
+            reqId: data.reqId,
+            result: { ok: false, blocked: true, reason: "flowbase_commit_lock_unsupported", userMessage: "多维表暂不支持无损跨窗校验，已安全保留。" },
+          });
+        } else if (data.itemKey === pSafe.itemKey) {
+          exportedSafeCalls += 1;
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(aux1Ev, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-safe-xaux", content: "SAFE_LIVE_EXPORT" } },
+          });
+        }
+      });
+    };
+
+    // 5a: mainWin calling aux:detach-item to move FlowTask aux-1 -> aux-2 MUST be blocked!
+    const rTaskMove = await h.ipcHandlers.get("aux:detach-item")(h.makeMainEvent(), {
+      kind: "coplanner",
+      itemId: "proj-xaux",
+      ownerConversationId: "conv-1",
+      targetAuxWindowId: pAnchor.auxWindowId,
+    });
+    assert.equal(rTaskMove.ok, false, "aux:detach-item cross-aux move MUST NOT bypass FlowTask guard");
+    assert.equal(rTaskMove.blocked, true);
+    assert.equal(rTaskMove.reason, "coplanner_commit_lock_unsupported");
+    assert.equal(h.mgr.getGlobalSnapshot().placements[pTask.itemKey]?.hostWindowId, pTask.auxWindowId);
+
+    // 5b: aux-1 calling aux:detach-item to tear off FlowBase into new aux MUST be blocked!
+    const rFbTear = await h.ipcHandlers.get("aux:detach-item")(aux1Ev, {
+      kind: "cowriter",
+      itemId: "doc-fb-xaux",
+      ownerConversationId: "conv-1",
+      targetAuxWindowId: "",
+    });
+    assert.equal(rFbTear.ok, false, "aux:detach-item tear-off MUST NOT bypass FlowBase guard");
+    assert.equal(rFbTear.reason, "flowbase_commit_lock_unsupported");
+    assert.equal(h.mgr.getGlobalSnapshot().placements[pFb.itemKey]?.hostWindowId, pTask.auxWindowId);
+
+    // 5c: aux-2 calling aux:open-subdoc-in-aux for doc-fb-xaux currently hosted in aux-1 MUST be blocked!
+    const rSubdocSteal = await h.ipcHandlers.get("aux:open-subdoc-in-aux")(aux2Ev, {
+      docId: "doc-fb-xaux",
+      ownerConversationId: "conv-1",
+      docKind: "flowbase",
+    });
+    assert.equal(rSubdocSteal.ok, false, "aux:open-subdoc-in-aux MUST NOT rip blocked item out of another aux window");
+    assert.equal(rSubdocSteal.reason, "flowbase_commit_lock_unsupported");
+    assert.equal(h.mgr.getGlobalSnapshot().placements[pFb.itemKey]?.hostWindowId, pTask.auxWindowId);
+
+    // 5d: Safe Yjs FlowDoc moving aux-1 -> aux-2 via aux:detach-item runs live export + final verify cleanly!
+    const rSafeMove = await h.ipcHandlers.get("aux:detach-item")(h.makeMainEvent(), {
+      kind: "cowriter",
+      itemId: "doc-safe-xaux",
+      ownerConversationId: "conv-1",
+      targetAuxWindowId: pAnchor.auxWindowId,
+    });
+    assert.equal(rSafeMove.ok, true, `Safe cross-aux move must succeed: ${JSON.stringify(rSafeMove)}`);
+    assert.equal(exportedSafeCalls >= 2, true, "Safe cross-aux move must run BOTH initial export & final verify");
+    assert.equal(h.mgr.getGlobalSnapshot().placements[pSafe.itemKey]?.hostWindowId, pAnchor.auxWindowId);
+    assert.equal(aux1Bw.isDestroyed(), false, "aux-1 still hosts blocked FlowTask & FlowBase");
     h.mgr.destroyAll();
   }
 });

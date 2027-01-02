@@ -2054,7 +2054,7 @@ export function extractCowriterDocHandoff(
       blocked: true,
       reason: "flowbase_commit_lock_unsupported",
       userMessage:
-        "多维表（FlowBase）在辅助窗口内暂不支持无损写锁校验，为防丢失可能未落盘的异步写入，已安全保留在当前窗口。",
+        "多维表（FlowBase）在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
     };
   }
   const yjsExport = exportDocSessionUpdate(docId, conversationId);

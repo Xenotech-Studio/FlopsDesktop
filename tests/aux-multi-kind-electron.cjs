@@ -1538,11 +1538,12 @@ async function run() {
   fs.writeFileSync(restoreStatePath, JSON.stringify(parsedDisk), "utf8");
 
   // N2 Honest Safety Boundary: REAL system red-X `auxBw.close()` while mounted FlowTask is open
-  // MUST fail-closed (`coplanner_commit_lock_unsupported`) and preserve auxBw cleanly with notice!
+  // MUST fail-closed (`coplanner_commit_lock_unsupported`) and preserve auxBw cleanly with safe notice
+  // (never suggesting closing unsaved edits)!
   auxBw.close();
   await waitUntil(async () => {
     const msg = await auxBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
-    return msg.includes("暂不支持无损写锁校验") && msg.includes("保留在当前窗口");
+    return msg.includes("已阻止关闭窗口") && msg.includes("暂不支持无损跨窗校验") && msg.includes("确认所有修改均已保存");
   }, 6000);
   assert.equal(auxBw.isDestroyed(), false, "N2: system bw.close() MUST stay fail-closed while mounted FlowTask has no hard commit lock");
 
@@ -1914,7 +1915,7 @@ async function run() {
   await aux6Bw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
   await waitUntil(async () => {
     const msg = await aux6Bw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
-    return msg.includes("暂不支持无损写锁校验") && msg.includes("保留在当前窗口");
+    return msg.includes("暂不支持无损跨窗校验") && msg.includes("保留在当前窗口");
   }, 6000);
   assert.equal(aux6Bw.isDestroyed(), false, "N2: mounted FlowTask MUST remain safely preserved fail-closed in aux6Bw");
   assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 1);

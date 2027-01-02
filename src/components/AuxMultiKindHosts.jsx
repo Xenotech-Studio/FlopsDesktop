@@ -1376,7 +1376,7 @@ export function AuxFlowTaskItemHost({
           blocked: true,
           reason: "coplanner_commit_lock_unsupported",
           userMessage:
-            "FlowTask 项目视图在辅助窗口内暂不支持无损写锁校验，为防丢失可能未落盘的异步写入，已安全保留在当前窗口。",
+            "FlowTask 项目视图在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
         };
       },
       exportHandoff: async () => {
@@ -1411,7 +1411,7 @@ export function AuxFlowTaskItemHost({
           blocked: true,
           reason: "coplanner_commit_lock_unsupported",
           userMessage:
-            "FlowTask 项目视图在辅助窗口内暂不支持无损写锁校验，为防丢失可能未落盘的异步写入，已安全保留在当前窗口。",
+            "FlowTask 项目视图在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口（请保留在当前窗口继续使用，确认所有修改均已保存后再行处理）。",
         };
       },
       setReclaimCommitLock: (locked, opts = {}) => {

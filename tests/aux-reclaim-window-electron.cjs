@@ -1032,7 +1032,7 @@ async function run() {
   assert.deepEqual(r8F2.reclaimed.map((r) => r.itemKey), [d8b.itemKey]);
   assert.deepEqual(r8F2.blockedItems.map((b) => [b.itemKey, b.reason]), [[d8a.itemKey, "stale_during_reclaim"]]);
   assert.equal(aux8bBw.isDestroyed(), false);
-  mgr.destroyAll();
+  if (!aux8bBw.isDestroyed()) aux8bBw.destroy();
   console.error("[PASS] Scenario 8 (F1a/F2a): real preload reload seq isolation & multi-item batch CRDT drift verify");
 
   // =========================================================================
@@ -1171,7 +1171,7 @@ async function run() {
   await waitUntil(() => mainReceivedGlobal.some((e) => e.data?.reclaimHandoffByKey?.[d9b2.itemKey]), 4000);
   const crash9c = mainReceivedGlobal.find((e) => e.data?.reclaimHandoffByKey?.[d9b2.itemKey]);
   assert.equal(crash9c.data.reclaimHandoffByKey[d9b2.itemKey].content, "LIVE_POST_RELOAD_9C");
-  mgr.destroyAll();
+  if (!aux9bBw.isDestroyed()) aux9bBw.destroy();
   console.error("[PASS] Scenario 9 (G1a/G1b/G2/G3a): real Electron 45 atomic sendSync commit, Item 2 wave2 drift, preload exportStartSeq, and dead-preload rejection");
 
   // =========================================================================
@@ -1216,8 +1216,131 @@ async function run() {
   assert.equal(r10.ok, false, "H5: unconverged multi-item pass-3 batch MUST fail-closed");
   assert.equal(r10.blocked, true);
   assert.equal(aux10Bw.isDestroyed(), false, "H5: aux10Bw MUST stay alive when pass-3 fails to converge");
-  mgr.destroyAll();
+  if (!aux10Bw.isDestroyed()) aux10Bw.destroy();
   console.error("[PASS] Scenario 10 (H5): real Electron 45 multi-item pass-3 non-convergence fails closed");
+
+  // =========================================================================
+  // SCENARIO 11 (Cross-aux IPC bypass closure + Red-X safe notice):
+  //   Real Electron 45 two-aux-window test proving `aux:detach-item` (both mainWin & aux-1 caller)
+  //   and `aux:open-subdoc-in-aux` (from aux-2) enforce the exact same live-export / commit-lock
+  //   gate (cannot bypass FlowTask/FlowBase/editing/unready guards or silently destroy aux-1),
+  //   while valid CoCoder/FlowDoc cross-aux move runs full freeze + live export + sendSync!
+  // =========================================================================
+  const d11a = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "proj-xaux-11",
+    ownerConversationId: "conv-A",
+    title: "Blocked Task 11",
+    activateWindow: false,
+  });
+  const aux11aBw = mgr.getHostBrowserWindow(d11a.auxWindowId);
+  aux11aBw.hide();
+  const d11Safe = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-xaux-safe-11",
+    ownerConversationId: "conv-A",
+    title: "Safe Doc 11",
+    targetAuxWindowId: d11a.auxWindowId,
+    activateWindow: false,
+  });
+  const d11b = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-xaux-anchor-11",
+    ownerConversationId: "conv-A",
+    title: "Anchor 11",
+    activateWindow: false,
+  });
+  const aux11bBw = mgr.getHostBrowserWindow(d11b.auxWindowId);
+  aux11bBw.hide();
+  let s11Stage = "init";
+  try {
+  s11Stage = "wait-aux11";
+  await waitUntil(
+    () => !aux11aBw.isDestroyed() && aux11aBw.webContents.getURL().includes("aux-workspace.html") && !aux11aBw.webContents.isLoading(),
+    5000,
+  );
+  await waitUntil(
+    () => !aux11bBw.isDestroyed() && aux11bBw.webContents.getURL().includes("aux-workspace.html") && !aux11bBw.webContents.isLoading(),
+    5000,
+  );
+  s11Stage = "setup-aux11a";
+  await aux11aBw.webContents.executeJavaScript(`
+    window.__x11SafeExports = 0;
+    window.__x11Notices = [];
+    window.flopsAuxWindow.onNotify((p) => { window.__x11Notices.push(String(p?.message || p || "")); });
+    window.flopsAuxWindow.onExportItemHandoff((p) => {
+      if (p.itemKey === ${JSON.stringify(d11a.itemKey)}) {
+        window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_commit_lock_unsupported",
+          userMessage: "FlowTask 项目视图在辅助窗口内暂不支持无损跨窗校验，为防丢失未落盘的异步修改，已安全保留在当前窗口。",
+        });
+        return;
+      }
+      window.__x11SafeExports += 1;
+      window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+        ok: true,
+        handoff: { kind: "cowriter", docId: p.itemId, content: "SAFE_CROSS_AUX_11" },
+      });
+    });
+    window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+  `);
+  s11Stage = "setup-aux11b";
+  await aux11bBw.webContents.executeJavaScript(`window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });`);
+
+  s11Stage = "11a";
+  // 11a: mainWin calls aux:detach-item to move blocked FlowTask aux11a -> aux11b -> MUST BE BLOCKED!
+  const r11BlockMain = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "proj-xaux-11",
+    ownerConversationId: "conv-A",
+    targetAuxWindowId: d11b.auxWindowId,
+  });
+  assert.equal(r11BlockMain.ok, false, "aux:detach-item from main MUST NOT bypass FlowTask guard");
+  assert.equal(r11BlockMain.reason, "coplanner_commit_lock_unsupported");
+  assert.equal(mgr.getGlobalSnapshot().placements[d11a.itemKey]?.hostWindowId, d11a.auxWindowId);
+  assert.equal(aux11aBw.isDestroyed(), false);
+
+  s11Stage = "11b";
+  // 11b: aux11a calls aux:detach-item to tear off blocked FlowTask into new aux -> MUST BE BLOCKED!
+  const r11BlockSelf = await capturedHandlers.get("aux:detach-item")(auxEv(aux11aBw), {
+    kind: "coplanner",
+    itemId: "proj-xaux-11",
+    ownerConversationId: "conv-A",
+    targetAuxWindowId: "",
+  });
+  assert.equal(r11BlockSelf.ok, false, "aux:detach-item tear-off from aux MUST NOT bypass FlowTask guard");
+  assert.equal(r11BlockSelf.reason, "coplanner_commit_lock_unsupported");
+  assert.equal(aux11aBw.isDestroyed(), false);
+
+  s11Stage = "11c";
+  // 11c: Safe FlowDoc moves aux11a -> aux11b via aux:detach-item -> runs live export + final verify cleanly!
+  const r11SafeMove = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-xaux-safe-11",
+    ownerConversationId: "conv-A",
+    targetAuxWindowId: d11b.auxWindowId,
+  });
+  assert.equal(r11SafeMove.ok, true, `Safe cross-aux move via aux:detach-item must succeed: ${JSON.stringify(r11SafeMove)}`);
+  assert.equal(mgr.getGlobalSnapshot().placements[d11Safe.itemKey]?.hostWindowId, d11b.auxWindowId);
+  s11Stage = "11c-check";
+  const safeExports11 = await aux11aBw.webContents.executeJavaScript(`window.__x11SafeExports`);
+  assert.equal(safeExports11 >= 2, true, "Safe cross-aux move must execute initial + final verify");
+
+  s11Stage = "11d";
+  // 11d: Native red-X close on aux11aBw (still holding blocked FlowTask) -> blocked with clear safe notice!
+  aux11aBw.close();
+  await waitUntil(async () => {
+    const notices = await aux11aBw.webContents.executeJavaScript(`window.__x11Notices`);
+    return notices.some((m) => m.includes("已阻止关闭窗口") && m.includes("确认所有修改均已保存") && !m.includes("直接关闭") && !m.includes("关闭未保存"));
+  }, 4000);
+  assert.equal(aux11aBw.isDestroyed(), false, "Red-X close MUST preserve aux11aBw cleanly");
+  } catch (err) {
+    throw new Error(`Scenario 11 failed at ${s11Stage}: ${err?.message || err}`);
+  }
+  mgr.destroyAll();
+  console.error("[PASS] Scenario 11 (Cross-aux IPC bypass closure + safe red-X notice): aux:detach-item & bw.close() enforced consistently across multi-aux windows");
 
   clearTimeout(hardTimeout);
   for (const w of createdMains) {
