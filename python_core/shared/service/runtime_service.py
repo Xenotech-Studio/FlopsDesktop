@@ -10965,8 +10965,14 @@ class RuntimeService:
                     obs_payload["max_depth"] = a.get("max_depth")
                 if a.get("max_nodes") is not None:
                     obs_payload["max_nodes"] = a.get("max_nodes")
-                if a.get("collaboration_decision") is not None:
-                    obs_payload["collaboration_decision"] = a.get("collaboration_decision")
+                raw_collab = a.get("collaboration_decision")
+                if raw_collab is not None:
+                    if isinstance(raw_collab, str):
+                        trimmed_collab = raw_collab.strip()
+                        if trimmed_collab and trimmed_collab != "none":
+                            obs_payload["collaboration_decision"] = trimmed_collab
+                    else:
+                        obs_payload["collaboration_decision"] = raw_collab
                 wait_release_s = 0.0
                 if a.get("wait_for_human_release") is not None:
                     wait_flag = bool(a.get("wait_for_human_release"))

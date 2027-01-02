@@ -273,6 +273,7 @@ function createDirectUiSessionManager(deps = {}) {
     onWindowPointerClear = null,
     onWindowFrameUpdate = null,
     onWindowFrameClear = null,
+    isBindingVisuallyActive = () => true,
     onLastScopedOpPreempted = () => {},
     humanReleaseIdleMs = 1500,
     defaultPostActionObserveAfterMs = 500,
@@ -387,14 +388,33 @@ function createDirectUiSessionManager(deps = {}) {
       }
     }
 
+    const hasInFlightForSess = [...activeOpsByOpId.values()].some(
+      (op) => !op.cancelled && !op.settled && op.bindingId === sess.bindingId,
+    );
+    const isActiveForTakeover = Boolean(
+      hasInFlightForSess ||
+      sess.humanControlState === "paused_for_human" ||
+      isBindingVisuallyActive(sess.bindingId),
+    );
+
     if (sess.humanControlState === "collaborating") {
       // Collaboration authorized for this binding: yield immediately without downgrading to paused_for_human
-      // or re-asking the user! Keep border visible with collaborating badge.
+      // or re-asking the user! Only keep/update the collaborating border when this round is actively using
+      // Computer Use on this binding (never resurrect a blue border after the round has finished).
       if (sess.activeVisualPhase === "operating" || sess.activeVisualPhase === "observing") {
         sess.activeVisualPhase = "bound";
         sess.activeActionName = null;
       }
+      if (!isActiveForTakeover) {
+        return null;
+      }
       return pushProductWindowFrameState(sess, { phaseOverride: "bound", actionNameOverride: null });
+    }
+
+    if (!isActiveForTakeover) {
+      // Binding is idle (bound before first observe/action, or prior round already finished and cleared its border):
+      // record human activity & bump frameSeq for freshness without flashing an "AI paused" yellow bar.
+      return null;
     }
 
     sess.humanControlState = "paused_for_human";
@@ -2245,15 +2265,26 @@ function createDirectUiSessionManager(deps = {}) {
     if (!isEnabled()) {
       return { ok: false, errorCode: "computer_use_not_enabled", error: "目标桌面端尚未开启「桌面控制（Computer Use）」授权开关。" };
     }
-    const cleanDecision = collaborationDecision !== undefined && collaborationDecision !== null
-      ? String(collaborationDecision).trim()
-      : "";
-    if (cleanDecision && cleanDecision !== "allow_for_binding" && cleanDecision !== "keep_paused") {
-      return {
-        ok: false,
-        errorCode: "invalid_arguments",
-        error: "collaboration_decision must be 'allow_for_binding' or 'keep_paused'.",
-      };
+    let cleanDecision = "";
+    if (collaborationDecision !== undefined && collaborationDecision !== null) {
+      if (typeof collaborationDecision !== "string") {
+        return {
+          ok: false,
+          errorCode: "invalid_arguments",
+          error: "collaboration_decision must be 'none', 'allow_for_binding', or 'keep_paused' (or omitted/null).",
+        };
+      }
+      const trimmedDecision = collaborationDecision.trim();
+      if (trimmedDecision && trimmedDecision !== "none") {
+        if (trimmedDecision !== "allow_for_binding" && trimmedDecision !== "keep_paused") {
+          return {
+            ok: false,
+            errorCode: "invalid_arguments",
+            error: "collaboration_decision must be 'none', 'allow_for_binding', or 'keep_paused' (or omitted/null).",
+          };
+        }
+        cleanDecision = trimmedDecision;
+      }
     }
     const auth = resolveAuthorizedSession(bindingId, sessionOwner);
     if (!auth.ok) return auth;
@@ -2288,14 +2319,37 @@ function createDirectUiSessionManager(deps = {}) {
     const startCancelSeq = sess.cancelSeq;
 
     // Apply explicit user collaboration decision scoped strictly to THIS binding lifecycle.
+    // Neutral values (omitted / null / "" / "none") NEVER alter humanControlState.
+    // Non-neutral values fail closed unless the binding is genuinely paused_for_human.
     if (cleanDecision === "allow_for_binding") {
+      if (sess.humanControlState !== "paused_for_human" && sess.humanControlState !== "collaborating") {
+        return {
+          ok: false,
+          errorCode: "not_paused_for_human",
+          error: `Binding is not paused for human (current state: ${sess.humanControlState}); omit collaboration_decision or pass null/'none' for normal observation.`,
+          binding_id: sess.bindingId,
+          human_control_state: sess.humanControlState,
+          collaboration_active: false,
+          requires_user_choice: false,
+        };
+      }
       sess.humanControlState = "collaborating";
       sess.pausedInfo = null;
       if (sess.activeVisualPhase === "paused") {
         sess.activeVisualPhase = "bound";
       }
     } else if (cleanDecision === "keep_paused") {
-      sess.humanControlState = "paused_for_human";
+      if (sess.humanControlState !== "paused_for_human") {
+        return {
+          ok: false,
+          errorCode: "not_paused_for_human",
+          error: `collaboration_decision='keep_paused' can only maintain an already paused_for_human binding (current state: ${sess.humanControlState}); omit collaboration_decision or pass null/'none' for normal observation.`,
+          binding_id: sess.bindingId,
+          human_control_state: sess.humanControlState,
+          collaboration_active: sess.humanControlState === "collaborating",
+          requires_user_choice: false,
+        };
+      }
       sess.activeVisualPhase = "paused";
       sess.activeActionName = null;
       pushProductWindowFrameState(sess, { phaseOverride: "paused", actionNameOverride: null });
@@ -4096,7 +4150,16 @@ function createDirectUiSessionManager(deps = {}) {
       };
     }
     if (dec === "keep_paused") {
-      sess.humanControlState = "paused_for_human";
+      if (sess.humanControlState !== "paused_for_human") {
+        return {
+          ok: false,
+          errorCode: "not_paused_for_human",
+          error: `Binding is not paused for human (current state: ${sess.humanControlState}).`,
+          binding_id: bid,
+          human_control_state: sess.humanControlState,
+          collaboration_active: sess.humanControlState === "collaborating",
+        };
+      }
       sess.activeVisualPhase = "paused";
       sess.activeActionName = null;
       const border = pushProductWindowFrameState(sess, { phaseOverride: "paused", actionNameOverride: null });
@@ -4110,6 +4173,16 @@ function createDirectUiSessionManager(deps = {}) {
       };
     }
     // allow_for_binding: strictly scoped to THIS binding_id lifecycle; user explicitly clicked our overlay button.
+    if (sess.humanControlState !== "paused_for_human" && sess.humanControlState !== "collaborating") {
+      return {
+        ok: false,
+        errorCode: "not_paused_for_human",
+        error: `Binding is not paused for human (current state: ${sess.humanControlState}).`,
+        binding_id: bid,
+        human_control_state: sess.humanControlState,
+        collaboration_active: false,
+      };
+    }
     sess.humanControlState = "collaborating";
     sess.pausedInfo = null;
     sess.humanYieldUntilMs = 0;
@@ -4117,7 +4190,18 @@ function createDirectUiSessionManager(deps = {}) {
     sess.elementRefs?.clear?.();
     sess.activeVisualPhase = "bound";
     sess.activeActionName = null;
-    const border = pushProductWindowFrameState(sess, { phaseOverride: "bound", actionNameOverride: null });
+    // Do NOT light a blue operation border merely from authorization: clear the amber paused bar/border
+    // unless this binding already has an active Computer Use visual round in progress.
+    let border = null;
+    if (isBindingVisuallyActive(sess.bindingId)) {
+      border = pushProductWindowFrameState(sess, { phaseOverride: "bound", actionNameOverride: null });
+    } else if (typeof onWindowFrameClear === "function") {
+      try {
+        onWindowFrameClear(sess.bindingId);
+      } catch (_e) {
+        /* ignore */
+      }
+    }
     return {
       ok: true,
       decision: "allow_for_binding",

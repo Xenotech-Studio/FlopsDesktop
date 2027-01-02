@@ -1224,3 +1224,56 @@ def test_submit_computer_use_collaboration_decision_cross_device_kconv_and_accou
     assert "/core/chat/computer_use/collaboration_decision" in main_js_src
     assert "conversation_id: p.conversation_id || p.conversationId" in main_js_src
     assert "binding_id: p.binding_id || p.bindingId" in main_js_src
+
+
+def test_window_observe_normalizes_neutral_collaboration_decision_and_forwards_non_neutral():
+    captured: List[Dict[str, Any]] = []
+
+    def fake_call(command: str, args: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        captured.append({"command": command, "args": dict(args), "kwargs": dict(kwargs)})
+        return {"ok": True, "binding_id": args.get("binding_id"), "human_control_state": "active"}
+
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={
+            "computer_use_bridge_available": lambda: True,
+            "call_computer_use": fake_call,
+        },
+    )
+
+    class FakeService:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._active_computer_use_task_owners: Dict[str, Any] = {}
+
+    svc = FakeService()
+    run_cu = methods["_run_local_computer_tool"]
+
+    for neutral in (None, "", "   ", "none", " none "):
+        args_in: Dict[str, Any] = {"binding_id": "b1"}
+        if neutral is not None:
+            args_in["collaboration_decision"] = neutral
+        res = run_cu(svc, "local_computer_window_observe", args_in, task_id="t1")
+        assert res["ok"] is True
+        assert "collaboration_decision" not in captured[-1]["args"]
+
+    # Explicit omitted key
+    run_cu(svc, "local_computer_window_observe", {"binding_id": "b1"}, task_id="t2")
+    assert "collaboration_decision" not in captured[-1]["args"]
+
+    # Valid non-neutral and invalid values are forwarded verbatim so Electron fails closed
+    for raw_val, expected in (
+        (" allow_for_binding ", "allow_for_binding"),
+        ("keep_paused", "keep_paused"),
+        ("forever_ignore_human", "forever_ignore_human"),
+        (123, 123),
+    ):
+        run_cu(
+            svc,
+            "local_computer_window_observe",
+            {"binding_id": "b1", "collaboration_decision": raw_val},
+            task_id="t3",
+        )
+        assert captured[-1]["args"]["collaboration_decision"] == expected
