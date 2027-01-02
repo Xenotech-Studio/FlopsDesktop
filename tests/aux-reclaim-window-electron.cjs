@@ -1035,6 +1035,145 @@ async function run() {
   mgr.destroyAll();
   console.error("[PASS] Scenario 8 (F1a/F2a): real preload reload seq isolation & multi-item batch CRDT drift verify");
 
+  // =========================================================================
+  // SCENARIO 9 (G1a/G1b/G2/G3a): Real Electron 45 atomic sendSync commit barrier,
+  //   full-batch Item 2 wave2 drift detection, real preload exportStartSeq stamping
+  //   for onVerifyItemsFinal listeners (G2), and dead old preload rejection (G3a)!
+  // =========================================================================
+  // 9A: G2 + G1a atomic sendSync commit barrier with custom onVerifyItemsFinal listener
+  const d9a = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cocoder",
+    itemId: "dev1:/g2-g1a-sync.js",
+    ownerConversationId: "conv-A",
+    title: "g2-g1a-sync.js",
+    activateWindow: false,
+  });
+  const aux9aBw = mgr.getHostBrowserWindow(d9a.auxWindowId);
+  aux9aBw.hide();
+  await waitUntil(() => !aux9aBw.isDestroyed() && !aux9aBw.webContents.isLoading(), 5000);
+  await aux9aBw.webContents.executeJavaScript(`
+    window.__g9PostVerifyFired = false;
+    window.__g9CommitOutcome = null;
+    window.flopsAuxWindow.onExportItemHandoff((p) => {
+      window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+        ok: true,
+        handoff: { kind: "cocoder", path: p.itemId, dirty: true, content: "SYNC_COMMIT_V1" },
+      });
+    });
+    window.flopsAuxWindow.onVerifyItemsFinal(async (p) => {
+      // Delay 60ms so lagged pre-final-verify seq=1 report arrives during phase==="final-verifying" (G2!)
+      await new Promise((r) => setTimeout(r, 60));
+      setTimeout(() => { window.__g9PostVerifyFired = true; }, 0);
+      const resultsByKey = {};
+      for (const it of p.items || []) {
+        resultsByKey[it.itemKey] = {
+          ok: true,
+          handoff: { kind: "cocoder", path: it.itemId, dirty: true, content: "SYNC_COMMIT_V1" },
+        };
+      }
+      window.__g9CommitOutcome = window.flopsAuxWindow.replyVerifyItemsFinal(p.reqId, { ok: true, resultsByKey });
+    });
+    window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+  `);
+  const pl9a = await aux9aBw.webContents.executeJavaScript(`window.flopsAuxWindow.preloadInstanceId`);
+  mainReceivedGlobal.length = 0;
+  const p9aReclaim = capturedHandlers.get("aux:reclaim-window")(auxEv(aux9aBw), { activateInMain: true });
+  await new Promise((r) => setTimeout(r, 25));
+  // Send lagged pre-final-verify report (reportSeq=1 <= exportStartSeq=1) during final-verifying -> G2 MUST NOT falsely block!
+  await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux9aBw), {
+    itemKey: d9a.itemKey,
+    dirty: false,
+    blockedReason: "",
+    handoffSnapshot: { kind: "cocoder", path: "dev1:/g2-g1a-sync.js", dirty: false, content: "OLDER_CLEAN" },
+    reportSeq: 1,
+    preloadInstanceId: pl9a,
+  });
+  const r9a = await p9aReclaim;
+  assert.equal(r9a.ok, true, `G2: real preload exportStartSeq MUST filter lagged pre-final-verify seq=1: ${JSON.stringify(r9a)}`);
+  assert.equal(aux9aBw.isDestroyed(), true, "G1a: atomic sendSync commit MUST destroy emptied aux window cleanly");
+  await waitUntil(() => mainReceivedGlobal.some((e) => e.data?.reclaimHandoffByKey?.[d9a.itemKey]), 3000);
+  const g9aCommit = mainReceivedGlobal.find((e) => e.data?.reclaimHandoffByKey?.[d9a.itemKey]);
+  assert.equal(g9aCommit.data.reclaimHandoffByKey[d9a.itemKey].content, "SYNC_COMMIT_V1");
+
+  // 9B: G1b real Electron preload multi-item wave2 catches Item 2 mutation (never skips maxWave item!)
+  const d9b1 = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cocoder",
+    itemId: "dev1:/g1b-1.js",
+    ownerConversationId: "conv-A",
+    title: "g1b-1.js",
+    activateWindow: false,
+  });
+  const aux9bBw = mgr.getHostBrowserWindow(d9b1.auxWindowId);
+  aux9bBw.hide();
+  const d9b2 = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cocoder",
+    itemId: "dev1:/g1b-2.js",
+    ownerConversationId: "conv-A",
+    title: "g1b-2.js",
+    targetAuxWindowId: d9b1.auxWindowId,
+    activateWindow: false,
+  });
+  await waitUntil(() => !aux9bBw.isDestroyed() && !aux9bBw.webContents.isLoading(), 5000);
+  await aux9bBw.webContents.executeJavaScript(`
+    window.__g1bState = { "dev1:/g1b-1.js": "A1", "dev1:/g1b-2.js": "B1" };
+    window.__g1bCount = { "dev1:/g1b-1.js": 0, "dev1:/g1b-2.js": 0 };
+    window.flopsAuxWindow.onExportItemHandoff(async (p) => {
+      window.__g1bCount[p.itemId] = (window.__g1bCount[p.itemId] || 0) + 1;
+      const c = window.__g1bCount[p.itemId];
+      if (p.itemId === "dev1:/g1b-2.js" && c === 2) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (p.itemId === "dev1:/g1b-1.js" && c === 3) {
+        window.__g1bState["dev1:/g1b-2.js"] = "B2_LOST_IF_WAVE2_SKIPS_ITEM2";
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+        ok: true,
+        handoff: { kind: "cocoder", path: p.itemId, dirty: true, content: window.__g1bState[p.itemId] },
+      });
+    });
+    window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+  `);
+  const r9b = await aux9bBw.webContents.executeJavaScript(`window.flopsAuxWindow.reclaimWindow(true)`);
+  assert.equal(aux9bBw.isDestroyed(), false, "G1b: aux9bBw MUST remain alive when Item 2 mutates during wave2");
+  assert.equal(
+    (r9b.blockedItems || []).some((b) => b.itemKey === d9b2.itemKey && b.reason === "stale_during_reclaim"),
+    true,
+    `G1b: Item 2 MUST be caught & blocked: ${JSON.stringify(r9b)}`,
+  );
+
+  // 9C: G3a dead old preload instance report MUST be ignored over live rec.preloadInstanceId
+  const oldPl9c = await aux9bBw.webContents.executeJavaScript(`window.flopsAuxWindow.preloadInstanceId`);
+  await aux9bBw.loadURL(aux9bBw.webContents.getURL());
+  await waitUntil(() => !aux9bBw.isDestroyed() && !aux9bBw.webContents.isLoading(), 5000);
+  await aux9bBw.webContents.executeJavaScript(`window.flopsAuxWindow.ready({ supportsMultiKindHosts: true })`);
+  const newPl9c = await aux9bBw.webContents.executeJavaScript(`window.flopsAuxWindow.preloadInstanceId`);
+  assert.notEqual(oldPl9c, newPl9c);
+  await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux9bBw), {
+    itemKey: d9b2.itemKey,
+    dirty: true,
+    blockedReason: "",
+    handoffSnapshot: { kind: "cocoder", path: "dev1:/g1b-2.js", dirty: true, content: "LIVE_POST_RELOAD_9C" },
+    reportSeq: 1,
+    preloadInstanceId: newPl9c,
+  });
+  const rDead9c = await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux9bBw), {
+    itemKey: d9b2.itemKey,
+    dirty: false,
+    blockedReason: "",
+    handoffSnapshot: { kind: "cocoder", path: "dev1:/g1b-2.js", dirty: false, content: "STALE_DEAD_OLD_PL_9C" },
+    reportSeq: 50,
+    preloadInstanceId: oldPl9c,
+  });
+  assert.equal(rDead9c.ignoredStalePreload, true, "G3a: dead old preload report MUST be rejected");
+  mainReceivedGlobal.length = 0;
+  aux9bBw.webContents.emit("render-process-gone", {}, { reason: "crashed" });
+  await waitUntil(() => mainReceivedGlobal.some((e) => e.data?.reclaimHandoffByKey?.[d9b2.itemKey]), 4000);
+  const crash9c = mainReceivedGlobal.find((e) => e.data?.reclaimHandoffByKey?.[d9b2.itemKey]);
+  assert.equal(crash9c.data.reclaimHandoffByKey[d9b2.itemKey].content, "LIVE_POST_RELOAD_9C");
+  mgr.destroyAll();
+  console.error("[PASS] Scenario 9 (G1a/G1b/G2/G3a): real Electron 45 atomic sendSync commit, Item 2 wave2 drift, preload exportStartSeq, and dead-preload rejection");
+
   clearTimeout(hardTimeout);
   for (const w of createdMains) {
     try { if (!w.isDestroyed()) w.destroy(); } catch (_e) {}

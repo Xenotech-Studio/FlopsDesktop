@@ -482,161 +482,21 @@ function createAuxWorkspaceManager() {
     } catch (_e) {}
   }
 
-  /**
-   * F2 / D2b / Async CRDT Atomic Batch Pre-Commit Final Live Verification:
-   * - Sends ONE atomic batch IPC `aux:verify-items-final` (when preload/renderer supports it) so
-   *   multi-tab windows verify ALL items in a single atomic batch + Wave-2 macrotask-drift confirmation
-   *   pass, eliminating the sequential per-item await gap where Item 1 could mutate while Item 2 verified.
-   * - For unit-test mocks without real preload, falls back to parallel `Promise.all` + Wave-2 confirm.
-   * - Checks real FlowDoc Y.Doc CRDT `mutatedWhileFrozen` latch AND byte-for-byte canonical equivalence.
-   */
-  async function verifyItemsLiveBeforeCommit(
-    auxId,
-    itemsToVerify,
-    trackersByKey,
-    { startAccountEpoch = accountEpoch, timeoutMs = 3500 } = {},
-  ) {
+  function isStaleAuxPreloadInstance(hostRec, preloadInstanceId) {
+    const plId = String(preloadInstanceId || "").trim();
+    if (!plId || !hostRec) return false;
+    if (hostRec.preloadInstanceId && plId !== hostRec.preloadInstanceId) return true;
+    if (hostRec.retiredPreloadInstanceIds && hostRec.retiredPreloadInstanceIds.has(plId)) return true;
+    return false;
+  }
+
+  function evaluateFinalVerifyResults(auxId, eligible, resultsByKey, batchPreloadId = "") {
     const driftedByKey = new Map();
-    const hostRec = hostWindows.get(String(auxId || "").trim());
-    const eligible = [];
-    for (const item of itemsToVerify || []) {
-      if (!item || !item.itemKey || !NON_COBROWSER_KINDS.has(item.kind)) continue;
-      const tracker = trackersByKey.get(item.itemKey);
-      if (!tracker || tracker.tainted) {
-        driftedByKey.set(item.itemKey, {
-          reason: tracker?.taintReason || "stale_during_reclaim",
-          userMessage: "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
-        });
-        continue;
-      }
-      eligible.push({ item, tracker });
-    }
-    if (eligible.length === 0) {
-      return { abortedForAccountChange: false, auxClosing: false, driftedByKey };
-    }
-    if (accountEpoch !== startAccountEpoch) {
-      return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
-    }
-    if (hostRec?.closing || shuttingDown) {
-      return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
-    }
-
-    for (const { tracker } of eligible) {
-      tracker.phase = "final-verifying";
-      tracker.reportsDuringFinalVerify.length = 0;
-    }
-
-    const resultsByKey = new Map();
-    let batchPreloadId = "";
-    const canBatchVerify = Boolean(
-      hostRec &&
-      !hostRec.closing &&
-      hostRec.supportsMultiKindHosts &&
-      hostRec.supportsBatchFinalVerify &&
-      hostRec.ready &&
-      hostRec.bw &&
-      !hostRec.bw.isDestroyed(),
-    );
-
-    if (canBatchVerify) {
-      const batchReply = await requestAuxWindowRelay(
-        auxId,
-        "aux:verify-items-final",
-        {
-          items: eligible.map(({ item }) => ({
-            itemKey: item.itemKey,
-            kind: item.kind,
-            itemId: item.itemId,
-            ownerConversationId: item.ownerConversationId,
-          })),
-          timeoutMs,
-        },
-        timeoutMs,
-      );
-      if (accountEpoch !== startAccountEpoch) {
-        return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
-      }
-      if (hostRec?.closing || shuttingDown) {
-        return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
-      }
-      batchPreloadId = String(batchReply?.preloadInstanceId || "").trim();
-      if (!batchReply || batchReply.ok !== true || !batchReply.resultsByKey || typeof batchReply.resultsByKey !== "object") {
-        const reason = String(batchReply?.reason || "final_verify_failed");
-        const msg =
-          String(batchReply?.userMessage || "").trim() ||
-          "提交前批量实时复核失败，已安全保留当前窗口以防丢失改动。";
-        for (const { item, tracker } of eligible) {
-          tracker.phase = "exported";
-          tracker.tainted = true;
-          driftedByKey.set(item.itemKey, { reason, userMessage: msg });
-        }
-        return { abortedForAccountChange: false, auxClosing: false, driftedByKey };
-      }
-      for (const { item } of eligible) {
-        resultsByKey.set(item.itemKey, batchReply.resultsByKey[item.itemKey] || null);
-      }
-    } else {
-      // Fallback for test mocks without real preload: run parallel Promise.all + Wave-2 confirm if async macrotask elapsed!
-      let wave = 0;
-      Promise.resolve().then(() => {
-        if (wave === 0) wave = 1;
-      });
-      const macroTimer = setTimeout(() => {
-        wave += 10;
-      }, 0);
-      const wave1 = await Promise.all(
-        eligible.map(async ({ item }) => ({
-          item,
-          res: await prepareLiveHandoffFromAux(auxId, item, timeoutMs, {
-            failClosedWhenUnready: true,
-            phase: "final-verify",
-          }),
-          settledWave: wave,
-        })),
-      );
-      clearTimeout(macroTimer);
-      if (accountEpoch !== startAccountEpoch) {
-        return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
-      }
-      if (hostRec?.closing || shuttingDown) {
-        return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
-      }
-      let maxWave = 0;
-      for (const entry of wave1) {
-        if (entry.settledWave > maxWave) maxWave = entry.settledWave;
-        resultsByKey.set(entry.item.itemKey, entry.res);
-      }
-      if (wave1.length > 1 && maxWave >= 10) {
-        const toConfirm = wave1.filter((e) => e.settledWave < maxWave && e.res?.ok === true);
-        if (toConfirm.length > 0) {
-          const wave2 = await Promise.all(
-            toConfirm.map(async (e) => ({
-              item: e.item,
-              res: await prepareLiveHandoffFromAux(auxId, e.item, timeoutMs, {
-                failClosedWhenUnready: true,
-                phase: "final-verify-confirm",
-              }),
-            })),
-          );
-          if (accountEpoch !== startAccountEpoch) {
-            return { abortedForAccountChange: true, auxClosing: false, driftedByKey };
-          }
-          if (hostRec?.closing || shuttingDown) {
-            return { abortedForAccountChange: false, auxClosing: true, driftedByKey };
-          }
-          for (const c of wave2) {
-            resultsByKey.set(c.item.itemKey, c.res);
-          }
-        }
-      }
-    }
-
     for (const { item, tracker } of eligible) {
       const finalRes = resultsByKey.get(item.itemKey);
       const finalPreloadId = String(finalRes?.preloadInstanceId || batchPreloadId || tracker.exportPreloadId || "").trim();
       const finalHandoff = finalRes?.handoff && typeof finalRes.handoff === "object" ? finalRes.handoff : null;
       if (!finalRes || finalRes.ok !== true || finalRes.blocked === true) {
-        // If finalRes returned a newer snapshot alongside block (e.g. CRDT mutatedWhileFrozen), keep it for crash fallback!
         if (finalHandoff) {
           syncLiveStatusFromAuthoritativeExport(item.itemKey, item.kind, finalHandoff, {
             exportSeq: Number(finalRes?.exportSeq || 0),
@@ -689,7 +549,339 @@ function createAuxWorkspaceManager() {
         });
       }
     }
-    return { abortedForAccountChange: false, auxClosing: false, driftedByKey };
+    return driftedByKey;
+  }
+
+  /**
+   * G1a / G1b / F2 / D2b Atomic Commit-Locked Pre-Commit Final Live Verification:
+   * - Sends ONE atomic batch IPC `aux:verify-items-final` with `atomicCommit: true` (when preload
+   *   supports it). The aux renderer engages genuine data-source write locks (`Y.Doc`, CodeMirror),
+   *   runs full-batch convergence across ALL items (G1b), and replies via `ipcRenderer.sendSync`!
+   * - While the aux renderer V8 thread is physically blocked inside `sendSync`, main executes
+   *   `onAtomicCommit` synchronously (validating, committing state to mainWin, and returning
+   *   `{ terminalDestroy, reclaimedKeys, unlockKeys }`), then destroys emptied windows on
+   *   `setImmediate` BEFORE resolving the caller — eliminating the post-verify-to-destroy write gap!
+   * - For unit-test mocks without real preload, falls back to parallel `Promise.all` + full-batch
+   *   convergence + synchronous `onAtomicCommit`.
+   */
+  async function verifyItemsLiveBeforeCommit(
+    auxId,
+    itemsToVerify,
+    trackersByKey,
+    { startAccountEpoch = accountEpoch, timeoutMs = 3500, onAtomicCommit = null } = {},
+  ) {
+    const preDriftedByKey = new Map();
+    const hostRec = hostWindows.get(String(auxId || "").trim());
+    const eligible = [];
+    for (const item of itemsToVerify || []) {
+      if (!item || !item.itemKey || !NON_COBROWSER_KINDS.has(item.kind)) continue;
+      const tracker = trackersByKey.get(item.itemKey);
+      if (!tracker || tracker.tainted) {
+        preDriftedByKey.set(item.itemKey, {
+          reason: tracker?.taintReason || "stale_during_reclaim",
+          userMessage: "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
+        });
+        continue;
+      }
+      eligible.push({ item, tracker });
+    }
+    if (eligible.length === 0) {
+      if (typeof onAtomicCommit === "function") {
+        const outcome = onAtomicCommit({ abortedForAccountChange: false, auxClosing: false, driftedByKey: preDriftedByKey });
+        for (const fn of outcome?.deferDestroyTasks || []) {
+          try { fn(); } catch (_e) {}
+        }
+        return {
+          abortedForAccountChange: false,
+          auxClosing: false,
+          driftedByKey: preDriftedByKey,
+          atomicCommitted: true,
+          commitResult: outcome?.result,
+        };
+      }
+      return { abortedForAccountChange: false, auxClosing: false, driftedByKey: preDriftedByKey, atomicCommitted: false };
+    }
+    if (accountEpoch !== startAccountEpoch) {
+      return { abortedForAccountChange: true, auxClosing: false, driftedByKey: preDriftedByKey, atomicCommitted: false };
+    }
+    if (hostRec?.closing || shuttingDown) {
+      return { abortedForAccountChange: false, auxClosing: true, driftedByKey: preDriftedByKey, atomicCommitted: false };
+    }
+
+    for (const { tracker } of eligible) {
+      tracker.phase = "final-verifying";
+      tracker.reportsDuringFinalVerify.length = 0;
+    }
+
+    const canBatchVerify = Boolean(
+      hostRec &&
+      !hostRec.closing &&
+      hostRec.supportsMultiKindHosts &&
+      hostRec.supportsBatchFinalVerify &&
+      hostRec.ready &&
+      hostRec.bw &&
+      !hostRec.bw.isDestroyed(),
+    );
+
+    if (canBatchVerify) {
+      const useSyncAtomic = typeof onAtomicCommit === "function";
+      const relayRes = await requestAuxWindowRelay(
+        auxId,
+        "aux:verify-items-final",
+        {
+          items: eligible.map(({ item }) => ({
+            itemKey: item.itemKey,
+            kind: item.kind,
+            itemId: item.itemId,
+            ownerConversationId: item.ownerConversationId,
+          })),
+          timeoutMs,
+          ...(useSyncAtomic ? { atomicCommit: true } : {}),
+        },
+        timeoutMs,
+        useSyncAtomic
+          ? {
+              onSyncResult: (batchReply) => {
+                const eligibleKeys = eligible.map(({ item }) => item.itemKey);
+                if (accountEpoch !== startAccountEpoch) {
+                  for (const { tracker } of eligible) {
+                    tracker.reportsDuringFinalVerify.length = 0;
+                    tracker.phase = "exported";
+                  }
+                  return {
+                    returnValue: {
+                      ok: false,
+                      committed: false,
+                      terminalDestroy: false,
+                      reclaimedKeys: [],
+                      unlockKeys: eligibleKeys,
+                    },
+                    finalResolution: {
+                      __atomicSyncHandled: true,
+                      abortedForAccountChange: true,
+                      auxClosing: false,
+                      driftedByKey: preDriftedByKey,
+                      atomicCommitted: false,
+                    },
+                  };
+                }
+                if (hostRec?.closing || shuttingDown) {
+                  for (const { tracker } of eligible) {
+                    tracker.reportsDuringFinalVerify.length = 0;
+                    tracker.phase = "exported";
+                  }
+                  return {
+                    returnValue: {
+                      ok: false,
+                      committed: false,
+                      terminalDestroy: false,
+                      reclaimedKeys: [],
+                      unlockKeys: [],
+                    },
+                    finalResolution: {
+                      __atomicSyncHandled: true,
+                      abortedForAccountChange: false,
+                      auxClosing: true,
+                      driftedByKey: preDriftedByKey,
+                      atomicCommitted: false,
+                    },
+                  };
+                }
+                const combinedDrifted = new Map(preDriftedByKey);
+                const batchPreloadId = String(batchReply?.preloadInstanceId || "").trim();
+                if (!batchReply || batchReply.ok !== true || !batchReply.resultsByKey || typeof batchReply.resultsByKey !== "object") {
+                  const reason = String(batchReply?.reason || "final_verify_failed");
+                  const msg =
+                    String(batchReply?.userMessage || "").trim() ||
+                    "提交前批量实时复核失败，已安全保留当前窗口以防丢失改动。";
+                  for (const { item, tracker } of eligible) {
+                    tracker.reportsDuringFinalVerify.length = 0;
+                    tracker.phase = "exported";
+                    tracker.tainted = true;
+                    combinedDrifted.set(item.itemKey, { reason, userMessage: msg });
+                  }
+                } else {
+                  const resultsMap = new Map();
+                  for (const { item } of eligible) {
+                    resultsMap.set(item.itemKey, batchReply.resultsByKey[item.itemKey] || null);
+                  }
+                  const evalDrifted = evaluateFinalVerifyResults(auxId, eligible, resultsMap, batchPreloadId);
+                  for (const [k, v] of evalDrifted.entries()) combinedDrifted.set(k, v);
+                }
+                const outcome = onAtomicCommit({
+                  abortedForAccountChange: false,
+                  auxClosing: false,
+                  driftedByKey: combinedDrifted,
+                });
+                const reclaimedKeys = Array.isArray(outcome?.reclaimedKeys) ? outcome.reclaimedKeys : [];
+                const reclaimedSet = new Set(reclaimedKeys);
+                const unlockKeys = Array.isArray(outcome?.unlockKeys)
+                  ? outcome.unlockKeys
+                  : eligibleKeys.filter((k) => !reclaimedSet.has(k));
+                return {
+                  returnValue: {
+                    ok: true,
+                    committed: Boolean(outcome?.committed),
+                    terminalDestroy: Boolean(outcome?.terminalDestroy),
+                    reclaimedKeys,
+                    unlockKeys,
+                  },
+                  deferDestroyTasks: Array.isArray(outcome?.deferDestroyTasks) ? outcome.deferDestroyTasks : [],
+                  finalResolution: {
+                    __atomicSyncHandled: true,
+                    abortedForAccountChange: false,
+                    auxClosing: false,
+                    driftedByKey: combinedDrifted,
+                    atomicCommitted: true,
+                    commitResult: outcome?.result,
+                  },
+                };
+              },
+            }
+          : {},
+      );
+      if (relayRes && relayRes.__atomicSyncHandled) {
+        return relayRes;
+      }
+      // Timeout / send-failure / non-atomic path:
+      if (accountEpoch !== startAccountEpoch) {
+        return { abortedForAccountChange: true, auxClosing: false, driftedByKey: preDriftedByKey, atomicCommitted: false };
+      }
+      if (hostRec?.closing || shuttingDown) {
+        return { abortedForAccountChange: false, auxClosing: true, driftedByKey: preDriftedByKey, atomicCommitted: false };
+      }
+      const combinedDrifted = new Map(preDriftedByKey);
+      const batchPreloadId = String(relayRes?.preloadInstanceId || "").trim();
+      if (!relayRes || relayRes.ok !== true || !relayRes.resultsByKey || typeof relayRes.resultsByKey !== "object") {
+        const reason = String(relayRes?.reason || "final_verify_failed");
+        const msg =
+          String(relayRes?.userMessage || "").trim() ||
+          "提交前批量实时复核失败，已安全保留当前窗口以防丢失改动。";
+        for (const { item, tracker } of eligible) {
+          tracker.reportsDuringFinalVerify.length = 0;
+          tracker.phase = "exported";
+          tracker.tainted = true;
+          combinedDrifted.set(item.itemKey, { reason, userMessage: msg });
+        }
+      } else {
+        const resultsMap = new Map();
+        for (const { item } of eligible) {
+          resultsMap.set(item.itemKey, relayRes.resultsByKey[item.itemKey] || null);
+        }
+        const evalDrifted = evaluateFinalVerifyResults(auxId, eligible, resultsMap, batchPreloadId);
+        for (const [k, v] of evalDrifted.entries()) combinedDrifted.set(k, v);
+      }
+      if (useSyncAtomic) {
+        const outcome = onAtomicCommit({ abortedForAccountChange: false, auxClosing: false, driftedByKey: combinedDrifted });
+        for (const fn of outcome?.deferDestroyTasks || []) {
+          try { fn(); } catch (_e) {}
+        }
+        return {
+          abortedForAccountChange: false,
+          auxClosing: false,
+          driftedByKey: combinedDrifted,
+          atomicCommitted: true,
+          commitResult: outcome?.result,
+        };
+      }
+      return { abortedForAccountChange: false, auxClosing: false, driftedByKey: combinedDrifted, atomicCommitted: false };
+    }
+
+    // Fallback for test mocks without real preload: run parallel Promise.all + G1b full-batch convergence!
+    const runMockWave = async (targetItems, phaseName) => {
+      let wave = 0;
+      Promise.resolve().then(() => {
+        if (wave === 0) wave = 1;
+      });
+      const macroTimer = setTimeout(() => {
+        wave += 10;
+      }, 0);
+      const entries = await Promise.all(
+        targetItems.map(async (item) => ({
+          item,
+          res: await prepareLiveHandoffFromAux(auxId, item, timeoutMs, {
+            failClosedWhenUnready: true,
+            phase: phaseName,
+          }),
+          settledWave: wave,
+        })),
+      );
+      clearTimeout(macroTimer);
+      let maxWave = 0;
+      for (const entry of entries) {
+        if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+      }
+      return { entries, maxWave };
+    };
+
+    const w1 = await runMockWave(eligible.map((e) => e.item), "final-verify");
+    if (accountEpoch !== startAccountEpoch) {
+      return { abortedForAccountChange: true, auxClosing: false, driftedByKey: preDriftedByKey, atomicCommitted: false };
+    }
+    if (hostRec?.closing || shuttingDown) {
+      return { abortedForAccountChange: false, auxClosing: true, driftedByKey: preDriftedByKey, atomicCommitted: false };
+    }
+    const resultsByKey = new Map();
+    for (const entry of w1.entries) {
+      resultsByKey.set(entry.item.itemKey, entry.res);
+    }
+    let prevEntries = w1.entries;
+    let prevMaxWave = w1.maxWave;
+    for (let pass = 2; pass <= 3 && prevEntries.length > 1 && prevMaxWave >= 10; pass += 1) {
+      const okItems = prevEntries.filter((e) => e.res?.ok === true).map((e) => e.item);
+      if (okItems.length <= 1) break;
+      const nextW = await runMockWave(okItems, `final-verify-confirm-${pass}`);
+      if (accountEpoch !== startAccountEpoch) {
+        return { abortedForAccountChange: true, auxClosing: false, driftedByKey: preDriftedByKey, atomicCommitted: false };
+      }
+      if (hostRec?.closing || shuttingDown) {
+        return { abortedForAccountChange: false, auxClosing: true, driftedByKey: preDriftedByKey, atomicCommitted: false };
+      }
+      const prevByKey = new Map(prevEntries.map((e) => [e.item.itemKey, e.res]));
+      for (const entry of nextW.entries) {
+        const prevRes = prevByKey.get(entry.item.itemKey);
+        const same =
+          entry.res?.ok === true &&
+          prevRes?.ok === true &&
+          arePlainValuesEqual(prevRes?.handoff ?? null, entry.res?.handoff ?? null);
+        if (!same) {
+          resultsByKey.set(
+            entry.item.itemKey,
+            entry.res?.ok === false
+              ? entry.res
+              : {
+                  ok: false,
+                  blocked: true,
+                  reason: "stale_during_reclaim",
+                  handoff: entry.res?.handoff || null,
+                  userMessage: "提交前多标签联合复核检测到异步写入变化，已安全保留当前窗口。",
+                },
+          );
+        } else {
+          resultsByKey.set(entry.item.itemKey, entry.res);
+        }
+      }
+      prevEntries = nextW.entries.map((e) => ({ ...e, res: resultsByKey.get(e.item.itemKey) }));
+      prevMaxWave = nextW.maxWave;
+    }
+
+    const combinedDrifted = new Map(preDriftedByKey);
+    const evalDrifted = evaluateFinalVerifyResults(auxId, eligible, resultsByKey, "");
+    for (const [k, v] of evalDrifted.entries()) combinedDrifted.set(k, v);
+    if (typeof onAtomicCommit === "function") {
+      const outcome = onAtomicCommit({ abortedForAccountChange: false, auxClosing: false, driftedByKey: combinedDrifted });
+      for (const fn of outcome?.deferDestroyTasks || []) {
+        try { fn(); } catch (_e) {}
+      }
+      return {
+        abortedForAccountChange: false,
+        auxClosing: false,
+        driftedByKey: combinedDrifted,
+        atomicCommitted: true,
+        commitResult: outcome?.result,
+      };
+    }
+    return { abortedForAccountChange: false, auxClosing: false, driftedByKey: combinedDrifted, atomicCommitted: false };
   }
 
   function isAuxWindowMutating(auxId) {
@@ -1254,7 +1446,7 @@ function createAuxWorkspaceManager() {
     }
   }
 
-  function requestAuxWindowRelay(auxId, channel, payload, timeoutMs = 4000) {
+  function requestAuxWindowRelay(auxId, channel, payload, timeoutMs = 4000, { onSyncResult = null } = {}) {
     const rec = hostWindows.get(String(auxId || "").trim());
     if (
       !rec ||
@@ -1273,7 +1465,12 @@ function createAuxWorkspaceManager() {
         pendingAuxRelays.delete(reqId);
         resolve({ ok: false, blocked: true, reason: "aux_relay_timeout" });
       }, timeoutMs);
-      pendingAuxRelays.set(reqId, { auxId, resolve, timer });
+      pendingAuxRelays.set(reqId, {
+        auxId,
+        resolve,
+        timer,
+        onSyncResult: typeof onSyncResult === "function" ? onSyncResult : null,
+      });
       try {
         rec.bw.webContents.send(channel, { reqId, ...(payload || {}) });
       } catch (_e) {
@@ -1287,11 +1484,38 @@ function createAuxWorkspaceManager() {
   function settleAuxWindowRelay(auxId, reqId, result) {
     const key = String(reqId || "");
     const entry = pendingAuxRelays.get(key);
-    if (!entry || entry.auxId !== auxId) return false;
+    if (!entry || entry.auxId !== auxId) {
+      return { settled: false, returnValue: { ok: false, committed: false } };
+    }
     pendingAuxRelays.delete(key);
     clearTimeout(entry.timer);
-    entry.resolve(result && typeof result === "object" ? result : { ok: false, blocked: true, reason: "invalid_reply" });
-    return true;
+    const normalized = result && typeof result === "object" ? result : { ok: false, blocked: true, reason: "invalid_reply" };
+    if (typeof entry.onSyncResult === "function") {
+      let syncResp;
+      try {
+        syncResp = entry.onSyncResult(normalized);
+      } catch (_err) {
+        entry.resolve({ ok: false, blocked: true, reason: "atomic_commit_error" });
+        return { settled: true, returnValue: { ok: false, committed: false, terminalDestroy: false } };
+      }
+      const tasks = Array.isArray(syncResp?.deferDestroyTasks) ? syncResp.deferDestroyTasks : [];
+      if (tasks.length > 0) {
+        setImmediate(() => {
+          for (const fn of tasks) {
+            try { fn(); } catch (_e) {}
+          }
+          entry.resolve(syncResp.finalResolution);
+        });
+      } else {
+        entry.resolve(syncResp.finalResolution);
+      }
+      return {
+        settled: true,
+        returnValue: syncResp?.returnValue || { ok: true, committed: false, terminalDestroy: false },
+      };
+    }
+    entry.resolve(normalized);
+    return { settled: true, returnValue: { ok: true } };
   }
 
   // Pointer-driven Chrome-style tab drag state (in-memory only, zero disk persistence).
@@ -3685,6 +3909,7 @@ function createAuxWorkspaceManager() {
       supportsMultiKindHosts: Boolean(claimedSpare?.supportsMultiKindHosts),
       supportsBatchFinalVerify: Boolean(claimedSpare?.supportsBatchFinalVerify),
       preloadInstanceId: String(claimedSpare?.preloadInstanceId || ""),
+      retiredPreloadInstanceIds: new Set(),
       promotedFromSpare: Boolean(claimedSpare),
       visible: false,
       closing: false,
@@ -3757,6 +3982,9 @@ function createAuxWorkspaceManager() {
         if (rec.closing || shuttingDown) return;
         if (isMainFrameDocumentNavigation(detailsOrEv, url, isInPlace, isMainFrame)) {
           rec.ready = false;
+          if (rec.preloadInstanceId) {
+            rec.retiredPreloadInstanceIds?.add?.(rec.preloadInstanceId);
+          }
           rec.preloadInstanceId = "";
           resetAuxWindowCausalScope(auxId);
         }
@@ -3894,6 +4122,46 @@ function createAuxWorkspaceManager() {
             const finalCheck = await verifyItemsLiveBeforeCommit(auxId, verifiedNonBrowser, collected.trackersByKey, {
               startAccountEpoch: closeStartAccountEpoch,
               timeoutMs: 3500,
+              onAtomicCommit: ({ driftedByKey }) => {
+                if (driftedByKey.size > 0) {
+                  return {
+                    committed: false,
+                    terminalDestroy: false,
+                    reclaimedKeys: [],
+                    unlockKeys: verifiedNonBrowser.map((it) => it.itemKey),
+                    deferDestroyTasks: [],
+                    result: { drifted: true },
+                  };
+                }
+                rec.closeCheckInFlight = false;
+                if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) {
+                  return {
+                    committed: false,
+                    terminalDestroy: false,
+                    reclaimedKeys: [],
+                    unlockKeys: [],
+                    deferDestroyTasks: [],
+                    result: { skipped: true },
+                  };
+                }
+                rec.closing = true;
+                rec.visible = false;
+                reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey: collected.freshHandoffByKey });
+                return {
+                  committed: true,
+                  terminalDestroy: true,
+                  reclaimedKeys: verifiedNonBrowser.map((it) => it.itemKey),
+                  unlockKeys: [],
+                  deferDestroyTasks: [
+                    () => {
+                      if (!bw.isDestroyed()) {
+                        try { bw.destroy(); } catch (_e) {}
+                      }
+                    },
+                  ],
+                  result: { closed: true },
+                };
+              },
             });
             if (accountEpoch !== closeStartAccountEpoch || finalCheck.abortedForAccountChange || finalCheck.auxClosing) {
               rec.closeCheckInFlight = false;
@@ -3910,13 +4178,15 @@ function createAuxWorkspaceManager() {
               );
               return;
             }
-            rec.closeCheckInFlight = false;
-            if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) return;
-            rec.closing = true;
-            rec.visible = false;
-            reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey: collected.freshHandoffByKey });
-            if (!bw.isDestroyed()) {
-              try { bw.destroy(); } catch (_e) {}
+            if (!finalCheck.atomicCommitted) {
+              rec.closeCheckInFlight = false;
+              if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) return;
+              rec.closing = true;
+              rec.visible = false;
+              reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey: collected.freshHandoffByKey });
+              if (!bw.isDestroyed()) {
+                try { bw.destroy(); } catch (_e) {}
+              }
             }
           } catch (_err) {
             rec.closeCheckInFlight = false;
@@ -4875,7 +5145,7 @@ function createAuxWorkspaceManager() {
     }
   }
 
-  function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey, activateInMain = true, handoffOverride = null, forceForAccountChange = false, bypassMutationLock = false, deliveryIdOverride = "" } = {}) {
+  function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey, activateInMain = true, handoffOverride = null, forceForAccountChange = false, bypassMutationLock = false, deliveryIdOverride = "", deferDestroy = false } = {}) {
     const existing = itemKey
       ? (state.getItemByKey(itemKey) || Object.values(state.getGlobalSnapshot().placements).find((p) => p.itemKey === itemKey))
       : state.getItemPlacement(kind, itemId, ownerConversationId);
@@ -4912,9 +5182,14 @@ function createAuxWorkspaceManager() {
     if (!res.ok) return res;
 
     for (const emptyId of res.emptiedAuxWindowIds || []) {
-      destroyAuxBrowserWindow(emptyId);
+      if (deferDestroy) {
+        const emptyRec = hostWindows.get(emptyId);
+        if (emptyRec) emptyRec.closing = true;
+      } else {
+        destroyAuxBrowserWindow(emptyId);
+      }
     }
-    if (auxRec && auxRec.bw && !auxRec.bw.isDestroyed() && hostWindows.has(existing.hostWindowId)) {
+    if (auxRec && auxRec.bw && !auxRec.bw.isDestroyed() && hostWindows.has(existing.hostWindowId) && !auxRec.closing) {
       sendAuxSnapshot(existing.hostWindowId);
     }
 
@@ -5060,14 +5335,50 @@ function createAuxWorkspaceManager() {
           deliveryId = ackRes.deliveryId;
         }
 
-        // Pre-commit final live verification (catches debounced/unfocused edits & async CRDT updates!)
+        // Pre-commit final live verification + atomic commit while aux renderer is blocked in sendSync!
         const srcRecForVerify = hostWindows.get(existing.hostWindowId);
         if (srcRecForVerify && srcRecForVerify.supportsMultiKindHosts && srcRecForVerify.ready) {
           const finalCheck = await verifyItemsLiveBeforeCommit(
             existing.hostWindowId,
             [existing],
             new Map([[existing.itemKey, tracker]]),
-            { startAccountEpoch, timeoutMs: 3500 },
+            {
+              startAccountEpoch,
+              timeoutMs: 3500,
+              onAtomicCommit: ({ driftedByKey }) => {
+                const drifted = driftedByKey.get(existing.itemKey);
+                if (drifted || tracker?.tainted) {
+                  if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
+                  const msg = drifted?.userMessage || "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
+                  notifyAuxWindow(existing.hostWindowId, msg);
+                  return {
+                    committed: false,
+                    terminalDestroy: false,
+                    reclaimedKeys: [],
+                    unlockKeys: [existing.itemKey],
+                    deferDestroyTasks: [],
+                    result: { ok: false, blocked: true, reason: drifted?.reason || "stale_during_reclaim", userMessage: msg },
+                  };
+                }
+                const committedRes = reclaimItemToMain({
+                  itemKey: existing.itemKey,
+                  activateInMain,
+                  handoffOverride,
+                  bypassMutationLock: true,
+                  deliveryIdOverride: deliveryId,
+                  deferDestroy: true,
+                });
+                const emptied = Array.isArray(committedRes?.emptiedAuxWindowIds) ? committedRes.emptiedAuxWindowIds : [];
+                return {
+                  committed: Boolean(committedRes?.ok),
+                  terminalDestroy: emptied.includes(existing.hostWindowId),
+                  reclaimedKeys: committedRes?.ok ? [existing.itemKey] : [],
+                  unlockKeys: committedRes?.ok ? [] : [existing.itemKey],
+                  deferDestroyTasks: emptied.map((id) => () => destroyAuxBrowserWindow(id)),
+                  result: committedRes,
+                };
+              },
+            },
           );
           if (finalCheck.abortedForAccountChange) {
             if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
@@ -5076,6 +5387,9 @@ function createAuxWorkspaceManager() {
           if (finalCheck.auxClosing) {
             if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
             return { ok: false, blocked: false, reason: "aux_closing" };
+          }
+          if (finalCheck.atomicCommitted) {
+            return finalCheck.commitResult;
           }
           const drifted = finalCheck.driftedByKey.get(existing.itemKey);
           if (drifted || tracker?.tainted) {
@@ -5236,14 +5550,148 @@ function createAuxWorkspaceManager() {
         deliveryId = ackRes.deliveryId;
       }
 
-      // F4: Always run pre-commit final live verification & taint filtering for eligible non-browser items
-      // regardless of `needMainAck` (exact parity with `reclaimWindowToMainAsync`)!
+      const finalizeConversationCommitSync = (convDriftedByKey, { deferDestroy = false } = {}) => {
+        const droppedStagedKeys = [];
+        for (const key of [...verifiedKeys]) {
+          const tracker = trackersByKey.get(key);
+          const drifted = convDriftedByKey.get(key);
+          const item = itemsInConv.find((x) => x?.itemKey === key);
+          let staleReason = "";
+          let staleMessage = "";
+          if (tracker?.tainted || drifted) {
+            staleReason = drifted?.reason || "stale_during_reclaim";
+            staleMessage = drifted?.userMessage || "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
+          } else if (item && item.kind === "cobrowser") {
+            const cbNow = validateCobrowserForReclaim(item);
+            if (!cbNow.ok) {
+              staleReason = cbNow.reason || "cobrowser_unavailable";
+              staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
+            }
+          }
+          if (staleReason) {
+            verifiedKeys.delete(key);
+            delete freshHandoffByKey[key];
+            droppedStagedKeys.push(key);
+            const entry = {
+              item: item || { itemKey: key },
+              ok: false,
+              blocked: true,
+              reason: staleReason,
+              userMessage: staleMessage,
+            };
+            blockedByKey.set(key, entry);
+            blockedEntries.push(entry);
+          }
+        }
+        // B2: If any staged key was invalidated post-ACK, abort the old multi-key staged delivery
+        // so the partial commit issues a fresh deliveryId containing ONLY actually-reclaimed items!
+        if (droppedStagedKeys.length > 0 && deliveryId) {
+          abortStagedReclaimDelivery(mw, deliveryId);
+          deliveryId = "";
+        }
+
+        if (verifiedKeys.size === 0) {
+          if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
+          const first = blockedEntries[0];
+          const msg = formatBlockedReclaimSummary({
+            reclaimedCount: 0,
+            blockedItems: blockedEntries.map((e) => ({
+              itemKey: e.item.itemKey,
+              itemId: e.item.itemId,
+              title: e.item.title,
+              reason: e.reason,
+              userMessage: e.userMessage,
+            })),
+          });
+          if (first?.item) focusAuxOnBlockedItem(auxId, first.item);
+          notifyAuxWindow(auxId, msg);
+          return {
+            committed: false,
+            terminalDestroy: false,
+            reclaimedKeys: [],
+            unlockKeys: convVerifyItems.map((it) => it.itemKey),
+            deferDestroyTasks: [],
+            result: {
+              ok: false,
+              blocked: true,
+              partial: false,
+              reason: first?.reason || "reclaim_blocked",
+              userMessage: msg,
+              reclaimed: [],
+              blockedItems: blockedEntries.map((e) => ({
+                itemKey: e.item.itemKey,
+                kind: e.item.kind,
+                itemId: e.item.itemId,
+                ownerConversationId: e.item.ownerConversationId,
+                title: e.item.title,
+                reason: e.reason,
+                userMessage: e.userMessage,
+              })),
+            },
+          };
+        }
+
+        const res = reclaimConversationToMain({
+          auxWindowId: auxId,
+          conversationId: convId,
+          activateInMain,
+          freshHandoffByKey,
+          verifiedKeys,
+          bypassMutationLock: true,
+          deliveryIdOverride: deliveryId,
+          deferDestroy,
+          extraCanReclaim: (rec) => {
+            if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
+            if (!inspectedKeys.has(rec.itemKey)) {
+              return {
+                ok: false,
+                blocked: true,
+                reason: "item_added_during_reclaim",
+                userMessage: "收回期间新移入的标签页尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
+              };
+            }
+            if (!verifiedKeys.has(rec.itemKey)) {
+              return {
+                ok: false,
+                blocked: true,
+                reason: "reclaim_unverified",
+                userMessage: "该标签页未能通过实时校验，已安全保留在当前窗口。",
+              };
+            }
+            return { ok: true };
+          },
+        });
+        if (res?.blocked) {
+          const msg = formatBlockedReclaimSummary({
+            reclaimedCount: (res.reclaimed || []).length,
+            blockedItems: res.blockedItems || [],
+          });
+          if (msg) res.userMessage = msg;
+          const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
+          if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
+          notifyAuxWindow(auxId, res.userMessage);
+        }
+        const reclaimedKeys = (res?.reclaimed || []).map((it) => it?.itemKey).filter(Boolean);
+        const reclaimedSet = new Set(reclaimedKeys);
+        const emptied = Array.isArray(res?.emptiedAuxWindowIds) ? res.emptiedAuxWindowIds : [];
+        return {
+          committed: reclaimedKeys.length > 0,
+          terminalDestroy: emptied.includes(auxId),
+          reclaimedKeys,
+          unlockKeys: convVerifyItems.map((it) => it.itemKey).filter((k) => !reclaimedSet.has(k)),
+          deferDestroyTasks: deferDestroy ? emptied.map((id) => () => destroyAuxBrowserWindow(id)) : [],
+          result: res,
+        };
+      };
+
+      // F4 / G1a: Always run pre-commit final live verification + atomic commit while aux renderer
+      // is physically blocked in sendSync, regardless of `needMainAck`!
       const convVerifyItems = eligibleNonBrowser.filter((it) => verifiedKeys.has(it.itemKey));
-      let convDriftedByKey = new Map();
       if (convVerifyItems.length > 0) {
         const finalCheck = await verifyItemsLiveBeforeCommit(auxId, convVerifyItems, trackersByKey, {
           startAccountEpoch,
           timeoutMs: 3500,
+          onAtomicCommit: ({ driftedByKey }) => finalizeConversationCommitSync(driftedByKey, { deferDestroy: true }),
         });
         if (finalCheck.abortedForAccountChange) {
           if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
@@ -5253,121 +5701,12 @@ function createAuxWorkspaceManager() {
           if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
           return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
         }
-        convDriftedByKey = finalCheck.driftedByKey;
-      }
-      const droppedStagedKeys = [];
-      for (const key of [...verifiedKeys]) {
-        const tracker = trackersByKey.get(key);
-        const drifted = convDriftedByKey.get(key);
-        const item = itemsInConv.find((x) => x?.itemKey === key);
-        let staleReason = "";
-        let staleMessage = "";
-        if (tracker?.tainted || drifted) {
-          staleReason = drifted?.reason || "stale_during_reclaim";
-          staleMessage = drifted?.userMessage || "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
-        } else if (item && item.kind === "cobrowser") {
-          const cbNow = validateCobrowserForReclaim(item);
-          if (!cbNow.ok) {
-            staleReason = cbNow.reason || "cobrowser_unavailable";
-            staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
-          }
+        if (finalCheck.atomicCommitted) {
+          return finalCheck.commitResult;
         }
-        if (staleReason) {
-          verifiedKeys.delete(key);
-          delete freshHandoffByKey[key];
-          droppedStagedKeys.push(key);
-          const entry = {
-            item: item || { itemKey: key },
-            ok: false,
-            blocked: true,
-            reason: staleReason,
-            userMessage: staleMessage,
-          };
-          blockedByKey.set(key, entry);
-          blockedEntries.push(entry);
-        }
+        return finalizeConversationCommitSync(finalCheck.driftedByKey, { deferDestroy: false }).result;
       }
-      // B2: If any staged key was invalidated post-ACK, abort the old multi-key staged delivery
-      // so the partial commit issues a fresh deliveryId containing ONLY actually-reclaimed items!
-      if (droppedStagedKeys.length > 0 && deliveryId) {
-        abortStagedReclaimDelivery(mw, deliveryId);
-        deliveryId = "";
-      }
-
-      if (verifiedKeys.size === 0) {
-        if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
-        const first = blockedEntries[0];
-        const msg = formatBlockedReclaimSummary({
-          reclaimedCount: 0,
-          blockedItems: blockedEntries.map((e) => ({
-            itemKey: e.item.itemKey,
-            itemId: e.item.itemId,
-            title: e.item.title,
-            reason: e.reason,
-            userMessage: e.userMessage,
-          })),
-        });
-        if (first?.item) focusAuxOnBlockedItem(auxId, first.item);
-        notifyAuxWindow(auxId, msg);
-        return {
-          ok: false,
-          blocked: true,
-          partial: false,
-          reason: first?.reason || "reclaim_blocked",
-          userMessage: msg,
-          reclaimed: [],
-          blockedItems: blockedEntries.map((e) => ({
-            itemKey: e.item.itemKey,
-            kind: e.item.kind,
-            itemId: e.item.itemId,
-            ownerConversationId: e.item.ownerConversationId,
-            title: e.item.title,
-            reason: e.reason,
-            userMessage: e.userMessage,
-          })),
-        };
-      }
-
-      const res = reclaimConversationToMain({
-        auxWindowId: auxId,
-        conversationId: convId,
-        activateInMain,
-        freshHandoffByKey,
-        verifiedKeys,
-        bypassMutationLock: true,
-        deliveryIdOverride: deliveryId,
-        extraCanReclaim: (rec) => {
-          if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
-          if (!inspectedKeys.has(rec.itemKey)) {
-            return {
-              ok: false,
-              blocked: true,
-              reason: "item_added_during_reclaim",
-              userMessage: "收回期间新移入的标签页尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
-            };
-          }
-          if (!verifiedKeys.has(rec.itemKey)) {
-            return {
-              ok: false,
-              blocked: true,
-              reason: "reclaim_unverified",
-              userMessage: "该标签页未能通过实时校验，已安全保留在当前窗口。",
-            };
-          }
-          return { ok: true };
-        },
-      });
-      if (res?.blocked) {
-        const msg = formatBlockedReclaimSummary({
-          reclaimedCount: (res.reclaimed || []).length,
-          blockedItems: res.blockedItems || [],
-        });
-        if (msg) res.userMessage = msg;
-        const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
-        if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
-        notifyAuxWindow(auxId, res.userMessage);
-      }
-      return res;
+      return finalizeConversationCommitSync(new Map(), { deferDestroy: false }).result;
     } finally {
       setAuxReclaimFreeze(auxId, { active: false, reclaimId: freezeId, itemKeys: [] });
       collected?.releaseTrackers?.();
@@ -5384,6 +5723,7 @@ function createAuxWorkspaceManager() {
     verifiedKeys = null,
     bypassMutationLock = false,
     deliveryIdOverride = "",
+    deferDestroy = false,
   } = {}) {
     const auxId = String(auxWindowId || "").trim();
     const convId = String(conversationId || "").trim();
@@ -5437,7 +5777,12 @@ function createAuxWorkspaceManager() {
     }
 
     for (const emptyId of res.emptiedAuxWindowIds || []) {
-      destroyAuxBrowserWindow(emptyId);
+      if (deferDestroy) {
+        const emptyRec = hostWindows.get(emptyId);
+        if (emptyRec) emptyRec.closing = true;
+      } else {
+        destroyAuxBrowserWindow(emptyId);
+      }
     }
 
     const reclaimed = res.reclaimed || [];
@@ -5735,13 +6080,145 @@ function createAuxWorkspaceManager() {
         stagedDeliveryId = ackRes.deliveryId;
       }
 
-      // D2b / Async CRDT Pre-Commit Final Live Verification right AFTER Stage ACK & BEFORE commit!
-      let finalDriftedByKey = new Map();
+      const finalizeWindowCommitSync = (finalDriftedByKey, { deferDestroy = false } = {}) => {
+        // Final C2a post-ACK mutation, live final-verify & CoBrowser re-check right before committing!
+        const droppedAfterAckKeys = [];
+        for (const key of [...verifiedKeys]) {
+          const tracker = trackersByKey.get(key);
+          const drifted = finalDriftedByKey.get(key);
+          const item = allItems.find((x) => x.itemKey === key);
+          let staleReason = "";
+          let staleMessage = "";
+          if (drifted || tracker?.tainted) {
+            staleReason = drifted?.reason || "stale_during_reclaim";
+            staleMessage = drifted?.userMessage || "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
+          } else if (item && item.kind === "cobrowser") {
+            const cbNow = validateCobrowserForReclaim(item);
+            if (!cbNow.ok) {
+              staleReason = cbNow.reason || "cobrowser_unavailable";
+              staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
+            }
+          }
+          if (staleReason) {
+            verifiedKeys.delete(key);
+            delete freshHandoffByKey[key];
+            droppedAfterAckKeys.push(key);
+            const entry = {
+              item: item || { itemKey: key },
+              ok: false,
+              blocked: true,
+              reason: staleReason,
+              userMessage: staleMessage,
+            };
+            blockedByKey.set(key, entry);
+            blockedEntries.push(entry);
+          }
+        }
+        // B2: If any staged key was dropped post-ACK, abort the old multi-key staged delivery BEFORE
+        // committing remaining items so blocked items' stale handoffs can NEVER merge into mainWin!
+        if (droppedAfterAckKeys.length > 0 && stagedDeliveryId) {
+          abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
+          stagedDeliveryId = "";
+        }
+
+        if (verifiedKeys.size === 0) {
+          if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
+          const blockedList = blockedEntries.map((e) => ({
+            itemKey: e.item.itemKey,
+            kind: e.item.kind,
+            itemId: e.item.itemId,
+            ownerConversationId: e.item.ownerConversationId,
+            title: e.item.title,
+            reason: e.reason,
+            userMessage: e.userMessage,
+          }));
+          const msg = formatBlockedReclaimSummary({ reclaimedCount: 0, blockedItems: blockedList });
+          if (blockedEntries[0]?.item) focusAuxOnBlockedItem(auxId, blockedEntries[0].item);
+          notifyAuxWindow(auxId, msg);
+          return {
+            committed: false,
+            terminalDestroy: false,
+            reclaimedKeys: [],
+            unlockKeys: nonBrowserToFinalVerify.map((it) => it.itemKey),
+            deferDestroyTasks: [],
+            result: {
+              ok: false,
+              blocked: true,
+              partial: false,
+              auxWindowId: auxId,
+              reason: blockedEntries[0]?.reason || "reclaim_blocked",
+              userMessage: msg,
+              reclaimed: [],
+              blockedItems: blockedList,
+              emptiedAuxWindowIds: [],
+            },
+          };
+        }
+
+        const res = reclaimWindowToMain({
+          auxWindowId: auxId,
+          activateInMain,
+          freshHandoffByKey,
+          verifiedKeys,
+          bypassMutationLock: true,
+          deliveryIdOverride: stagedDeliveryId,
+          deferDestroy,
+          extraCanReclaim: (rec) => {
+            if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
+            // C2b: Block ANY newly added item (all kinds including cobrowser!) during in-flight reclaim.
+            if (!inspectedKeys.has(rec.itemKey)) {
+              return {
+                ok: false,
+                blocked: true,
+                reason: "item_added_during_reclaim",
+                userMessage: "收回期间新移入的标签页尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
+              };
+            }
+            if (!verifiedKeys.has(rec.itemKey)) {
+              return {
+                ok: false,
+                blocked: true,
+                reason: "reclaim_unverified",
+                userMessage: "该标签页未能通过实时校验，已安全保留在当前窗口。",
+              };
+            }
+            return { ok: true };
+          },
+        });
+        if (!res?.reclaimed?.length && stagedDeliveryId) {
+          abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
+        }
+
+        if (res?.blocked) {
+          const msg = formatBlockedReclaimSummary({
+            reclaimedCount: (res.reclaimed || []).length,
+            blockedItems: res.blockedItems || [],
+          });
+          if (msg) res.userMessage = msg;
+          const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
+          if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
+          notifyAuxWindow(auxId, res.userMessage);
+        }
+        const reclaimedKeys = (res?.reclaimed || []).map((it) => it?.itemKey).filter(Boolean);
+        const reclaimedSet = new Set(reclaimedKeys);
+        const emptied = Array.isArray(res?.emptiedAuxWindowIds) ? res.emptiedAuxWindowIds : [];
+        return {
+          committed: reclaimedKeys.length > 0,
+          terminalDestroy: emptied.includes(auxId),
+          reclaimedKeys,
+          unlockKeys: nonBrowserToFinalVerify.map((it) => it.itemKey).filter((k) => !reclaimedSet.has(k)),
+          deferDestroyTasks: deferDestroy ? emptied.map((id) => () => destroyAuxBrowserWindow(id)) : [],
+          result: res,
+        };
+      };
+
+      // G1a / D2b / Async CRDT Pre-Commit Final Live Verification + Atomic Sync Commit right AFTER Stage ACK!
       const nonBrowserToFinalVerify = eligibleNonBrowser.filter((it) => verifiedKeys.has(it.itemKey));
       if (nonBrowserToFinalVerify.length > 0) {
         const finalCheck = await verifyItemsLiveBeforeCommit(auxId, nonBrowserToFinalVerify, trackersByKey, {
           startAccountEpoch,
           timeoutMs: 3500,
+          onAtomicCommit: ({ driftedByKey }) => finalizeWindowCommitSync(driftedByKey, { deferDestroy: true }),
         });
         if (finalCheck.abortedForAccountChange) {
           if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
@@ -5759,120 +6236,12 @@ function createAuxWorkspaceManager() {
           if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
           return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
         }
-        finalDriftedByKey = finalCheck.driftedByKey;
-      }
-
-      // Final C2a post-ACK mutation, live final-verify & CoBrowser re-check right before committing!
-      const droppedAfterAckKeys = [];
-      for (const key of [...verifiedKeys]) {
-        const tracker = trackersByKey.get(key);
-        const drifted = finalDriftedByKey.get(key);
-        const item = allItems.find((x) => x.itemKey === key);
-        let staleReason = "";
-        let staleMessage = "";
-        if (drifted || tracker?.tainted) {
-          staleReason = drifted?.reason || "stale_during_reclaim";
-          staleMessage = drifted?.userMessage || "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
-        } else if (item && item.kind === "cobrowser") {
-          const cbNow = validateCobrowserForReclaim(item);
-          if (!cbNow.ok) {
-            staleReason = cbNow.reason || "cobrowser_unavailable";
-            staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
-          }
+        if (finalCheck.atomicCommitted) {
+          return finalCheck.commitResult;
         }
-        if (staleReason) {
-          verifiedKeys.delete(key);
-          delete freshHandoffByKey[key];
-          droppedAfterAckKeys.push(key);
-          const entry = {
-            item: item || { itemKey: key },
-            ok: false,
-            blocked: true,
-            reason: staleReason,
-            userMessage: staleMessage,
-          };
-          blockedByKey.set(key, entry);
-          blockedEntries.push(entry);
-        }
+        return finalizeWindowCommitSync(finalCheck.driftedByKey, { deferDestroy: false }).result;
       }
-      // B2: If any staged key was dropped post-ACK, abort the old multi-key staged delivery BEFORE
-      // committing remaining items so blocked items' stale handoffs can NEVER merge into mainWin!
-      if (droppedAfterAckKeys.length > 0 && stagedDeliveryId) {
-        abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
-        stagedDeliveryId = "";
-      }
-
-      if (verifiedKeys.size === 0) {
-        if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
-        const blockedList = blockedEntries.map((e) => ({
-          itemKey: e.item.itemKey,
-          kind: e.item.kind,
-          itemId: e.item.itemId,
-          ownerConversationId: e.item.ownerConversationId,
-          title: e.item.title,
-          reason: e.reason,
-          userMessage: e.userMessage,
-        }));
-        const msg = formatBlockedReclaimSummary({ reclaimedCount: 0, blockedItems: blockedList });
-        if (blockedEntries[0]?.item) focusAuxOnBlockedItem(auxId, blockedEntries[0].item);
-        notifyAuxWindow(auxId, msg);
-        return {
-          ok: false,
-          blocked: true,
-          partial: false,
-          auxWindowId: auxId,
-          reason: blockedEntries[0]?.reason || "reclaim_blocked",
-          userMessage: msg,
-          reclaimed: [],
-          blockedItems: blockedList,
-          emptiedAuxWindowIds: [],
-        };
-      }
-
-      const res = reclaimWindowToMain({
-        auxWindowId: auxId,
-        activateInMain,
-        freshHandoffByKey,
-        verifiedKeys,
-        bypassMutationLock: true,
-        deliveryIdOverride: stagedDeliveryId,
-        extraCanReclaim: (rec) => {
-          if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
-          // C2b: Block ANY newly added item (all kinds including cobrowser!) during in-flight reclaim.
-          if (!inspectedKeys.has(rec.itemKey)) {
-            return {
-              ok: false,
-              blocked: true,
-              reason: "item_added_during_reclaim",
-              userMessage: "收回期间新移入的标签页尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
-            };
-          }
-          if (!verifiedKeys.has(rec.itemKey)) {
-            return {
-              ok: false,
-              blocked: true,
-              reason: "reclaim_unverified",
-              userMessage: "该标签页未能通过实时校验，已安全保留在当前窗口。",
-            };
-          }
-          return { ok: true };
-        },
-      });
-      if (!res?.reclaimed?.length && stagedDeliveryId) {
-        abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
-      }
-
-      if (res?.blocked) {
-        const msg = formatBlockedReclaimSummary({
-          reclaimedCount: (res.reclaimed || []).length,
-          blockedItems: res.blockedItems || [],
-        });
-        if (msg) res.userMessage = msg;
-        const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
-        if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
-        notifyAuxWindow(auxId, res.userMessage);
-      }
-      return res;
+      return finalizeWindowCommitSync(new Map(), { deferDestroy: false }).result;
     } catch (_err) {
       if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
       const msg = "收回窗口前校验页面状态失败，已安全保留当前窗口内所有标签页。";
@@ -5901,6 +6270,7 @@ function createAuxWorkspaceManager() {
     verifiedKeys = null,
     bypassMutationLock = false,
     deliveryIdOverride = "",
+    deferDestroy = false,
   } = {}) {
     const auxId = String(auxWindowId || "").trim();
     if (!auxId) {
@@ -5961,7 +6331,12 @@ function createAuxWorkspaceManager() {
     // L1: Do NOT call cancelPendingSlot here — only prune actually-reclaimed visible items
     // via markItemsExplicitlyClosed below so unresolved 503/encrypted pendingWindows stay safe!
     for (const emptyId of res.emptiedAuxWindowIds || []) {
-      destroyAuxBrowserWindow(emptyId);
+      if (deferDestroy) {
+        const emptyRec = hostWindows.get(emptyId);
+        if (emptyRec) emptyRec.closing = true;
+      } else {
+        destroyAuxBrowserWindow(emptyId);
+      }
     }
 
     const reclaimed = res.reclaimed || [];
@@ -7198,6 +7573,7 @@ function createAuxWorkspaceManager() {
         if (payload && typeof payload === "object" && payload.preloadInstanceId) {
           const nextPlId = String(payload.preloadInstanceId).trim();
           if (rec.preloadInstanceId && rec.preloadInstanceId !== nextPlId) {
+            rec.retiredPreloadInstanceIds?.add?.(rec.preloadInstanceId);
             resetAuxWindowCausalScope(auxId);
           }
           rec.preloadInstanceId = nextPlId;
@@ -7246,13 +7622,20 @@ function createAuxWorkspaceManager() {
       if (!rec || rec.hostWindowId !== auxId || !NON_COBROWSER_KINDS.has(rec.kind)) {
         return { ok: false, error: "forbidden" };
       }
+      const hostRecForReport = hostWindows.get(auxId);
+      const preloadInstanceId = String(payload?.preloadInstanceId || "").trim();
+      // G3a: Reject any lagged report emitted by a retired or mismatched preload instance BEFORE
+      // mutating `liveItemStatus`, `liveItemStatusEpoch`, or active reclaim trackers!
+      if (isStaleAuxPreloadInstance(hostRecForReport, preloadInstanceId)) {
+        return { ok: true, ignoredStalePreload: true, ignoredStaleSeq: true };
+      }
+
       const hasPrev = liveItemStatus.has(itemKey);
       const prev = liveItemStatus.get(itemKey) || {};
       const reportSeq =
         Number.isFinite(Number(payload?.reportSeq)) && Number(payload.reportSeq) > 0
           ? Math.floor(Number(payload.reportSeq))
           : 0;
-      const preloadInstanceId = String(payload?.preloadInstanceId || "").trim();
       const prevCausalSeq = Number(prev.lastCausalSeq || 0);
       const prevCausalHostId = String(prev.lastCausalHostId || "").trim();
       const prevCausalPreloadId = String(prev.lastCausalPreloadId || "").trim();
@@ -7288,7 +7671,6 @@ function createAuxWorkspaceManager() {
         (payload?.dirty === false || (incomingSnap && incomingSnap.dirty === false)) &&
         Number(incomingSnap?.pendingQueueCount || 0) === 0 &&
         !(Array.isArray(incomingSnap?.pendingQueueBase64) && incomingSnap.pendingQueueBase64.length > 0);
-      const hostRecForReport = hostWindows.get(auxId);
       // D3 (unsequenced safety net): An unsequenced report (`reportSeq === 0`) arriving after an
       // authoritative dirty/queued export on the same host MUST NOT downgrade `liveItemStatus.handoffSnapshot`
       // back to `clean` (preserving crash-recovery data!), while still tainting any active reclaim tracker!
@@ -7369,13 +7751,27 @@ function createAuxWorkspaceManager() {
     ipcMain.on("aux:export-item-handoff-result", (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (!auxId) return;
+      if (isStaleAuxPreloadInstance(hostWindows.get(auxId), payload?.result?.preloadInstanceId)) {
+        return;
+      }
       settleAuxWindowRelay(auxId, payload?.reqId, payload?.result);
     });
 
     ipcMain.on("aux:verify-items-final-result", (event, payload) => {
       const auxId = getAuxCallerId(event);
-      if (!auxId) return;
-      settleAuxWindowRelay(auxId, payload?.reqId, payload?.result);
+      const isSync = Boolean(payload?.syncCommit);
+      if (!auxId) {
+        if (isSync) event.returnValue = { ok: false, committed: false, terminalDestroy: false };
+        return;
+      }
+      if (isStaleAuxPreloadInstance(hostWindows.get(auxId), payload?.result?.preloadInstanceId)) {
+        if (isSync) event.returnValue = { ok: false, committed: false, terminalDestroy: false, stalePreload: true };
+        return;
+      }
+      const settled = settleAuxWindowRelay(auxId, payload?.reqId, payload?.result);
+      if (isSync) {
+        event.returnValue = settled?.returnValue || { ok: false, committed: false, terminalDestroy: false };
+      }
     });
 
     ipcMain.handle("aux:open-external", async (event, payload) => {

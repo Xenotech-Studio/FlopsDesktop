@@ -16,7 +16,10 @@ import {
   exportDocSessionUpdate,
   inspectDocSessionSyncState,
   isDocSessionMutatedWhileFrozen,
+  markDocSessionCommitLockTerminal,
+  markDocSessionInitialExportBaseline,
   seedDocSessionUpdate,
+  setDocSessionCommitLock,
   setDocSessionReclaimFreeze,
 } from "../flowdoc/cowriterDocSession.js";
 
@@ -35,6 +38,9 @@ export {
   consumeDocSessionUndoResetNotice,
   setDocSessionReclaimFreeze as setCowriterDocReclaimFreeze,
   isDocSessionMutatedWhileFrozen as isCowriterDocMutatedWhileFrozen,
+  markDocSessionInitialExportBaseline as markCowriterDocInitialExportBaseline,
+  setDocSessionCommitLock as setCowriterDocCommitLock,
+  markDocSessionCommitLockTerminal as markCowriterDocCommitLockTerminal,
 };
 
 const MAIN_HANDOFF_CLEAN_TTL_MS = 5 * 60 * 1000;
@@ -368,6 +374,114 @@ function findCocoderEditorViewInScope(scopeEl) {
   } catch (_e) {
     return null;
   }
+}
+
+function isDocMutatingCodeMirrorDispatch(args) {
+  for (const arg of args || []) {
+    if (!arg || typeof arg !== "object") continue;
+    // Transaction instance: check docChanged
+    if (arg.docChanged === true) return true;
+    // TransactionSpec: check `changes`
+    if (arg.changes !== undefined && arg.changes !== null) return true;
+  }
+  return false;
+}
+
+/**
+ * Genuine data-source write lock for CodeMirror 6 `EditorView` during cross-window commit (G1a):
+ * - Intercepts document-mutating `view.dispatch(...)` calls while commit-locked so neither
+ *   programmatic timers nor async writebacks can silently mutate the editor buffer and be lost
+ *   when the aux window closes.
+ * - During non-terminal verification, buffers doc-mutating dispatches and latches `mutatedWhileLocked`
+ *   so reclaim aborts and replays the buffered edits cleanly on unlock (zero data loss).
+ * - Once marked terminal (after main commits ownership), refuses all doc mutations with
+ *   `AUX_RECLAIM_COMMIT_LOCKED`.
+ */
+export function createCocoderCommitLockController() {
+  let locked = false;
+  let terminal = false;
+  let mutatedWhileLocked = false;
+  let lockedView = null;
+  let origDispatch = null;
+  const deferredDispatches = [];
+
+  const detachWrapper = () => {
+    if (lockedView && origDispatch && lockedView.dispatch !== origDispatch) {
+      try {
+        lockedView.dispatch = origDispatch;
+      } catch (_e) {}
+    }
+    const view = lockedView;
+    const orig = origDispatch;
+    lockedView = null;
+    origDispatch = null;
+    return { view, orig };
+  };
+
+  return {
+    lock(containerEl, { file = null, deviceName = "", terminal: nextTerminal = false } = {}) {
+      locked = true;
+      if (nextTerminal) {
+        terminal = true;
+        deferredDispatches.length = 0;
+      }
+      if (!lockedView && containerEl) {
+        const scope = findCocoderViewScopeForFile(containerEl, file, { deviceName });
+        const found = scope ? findCocoderEditorViewInScope(scope) : null;
+        if (found?.view && typeof found.view.dispatch === "function") {
+          lockedView = found.view;
+          origDispatch = found.view.dispatch.bind(found.view);
+          found.view.dispatch = (...args) => {
+            if (!locked) return origDispatch(...args);
+            if (!isDocMutatingCodeMirrorDispatch(args)) {
+              return origDispatch(...args);
+            }
+            mutatedWhileLocked = true;
+            if (terminal) {
+              const err = new Error("CoCoder EditorView is locked after cross-window handoff commit");
+              err.code = "AUX_RECLAIM_COMMIT_LOCKED";
+              throw err;
+            }
+            deferredDispatches.push(args);
+            return undefined;
+          };
+        }
+      }
+    },
+    markTerminal() {
+      locked = true;
+      terminal = true;
+      deferredDispatches.length = 0;
+    },
+    unlock() {
+      if (terminal) return false;
+      locked = false;
+      mutatedWhileLocked = false;
+      const { view, orig } = detachWrapper();
+      const pending = deferredDispatches.splice(0, deferredDispatches.length);
+      if (pending.length > 0 && view && orig) {
+        for (const args of pending) {
+          try {
+            orig(...args);
+          } catch (_e) {}
+        }
+      }
+      return true;
+    },
+    wasMutatedWhileLocked() {
+      return Boolean(mutatedWhileLocked || deferredDispatches.length > 0);
+    },
+    isLocked() {
+      return Boolean(locked);
+    },
+    destroy() {
+      locked = false;
+      terminal = false;
+      mutatedWhileLocked = false;
+      deferredDispatches.length = 0;
+      detachWrapper();
+    },
+  };
 }
 
 /**

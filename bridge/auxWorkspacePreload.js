@@ -13,9 +13,18 @@ let auxLiveSeqCounter = 0;
 let auxInternalReqSeq = 0;
 const auxItemSeqByKey = new Map();
 const auxExportReqMeta = new Map(); // reqId -> { itemKey, startSeq }
+const auxVerifyReqMeta = new Map(); // reqId -> { items, startSeqByKey, atomicCommit }
 const auxExportListeners = new Set();
 const auxVerifyFinalListeners = new Set();
 const auxInternalExportResolvers = new Map(); // subReqId -> resolve
+
+function canonicalHandoffKey(val) {
+  if (val === null || val === undefined) return "null";
+  if (typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(canonicalHandoffKey).join(",")}]`;
+  const keys = Object.keys(val).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalHandoffKey(val[k])}`).join(",")}}`;
+}
 
 function nextAuxLiveSeq(itemKey) {
   const k = String(itemKey || "").trim();
@@ -68,13 +77,22 @@ function runInternalSubExport(item, phase, timeoutMs = 3000) {
   });
 }
 
-// Single-batch atomic pre-commit final verification IPC listener (F2):
-// Dispatches to renderer's registered `onVerifyItemsFinal` (e.g. AuxWorkspaceWindowRoot) when present,
-// or orchestrates an atomic parallel batch + macrotask-drift confirmation pass across `onExportItemHandoff`.
+// Single-batch atomic pre-commit final verification IPC listener (F2 / G1b / G2):
+// Records per-item causal startSeq BEFORE dispatching to renderer's registered `onVerifyItemsFinal`
+// (so production `AuxWorkspaceWindowRoot` always carries exact `exportStartSeq`/`exportSeq` for G2),
+// or orchestrates an atomic parallel batch + full-batch convergence pass across `onExportItemHandoff`.
 ipcRenderer.on("aux:verify-items-final", (_e, data) => {
   const reqId = String(data?.reqId || "").trim();
   if (!reqId) return;
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const startSeqByKey = new Map();
+  for (const it of items) {
+    const k = String(it?.itemKey || "").trim();
+    if (k) startSeqByKey.set(k, auxItemSeqByKey.get(k) || 0);
+  }
+  const atomicCommit = Boolean(data?.atomicCommit);
   if (auxVerifyFinalListeners.size > 0) {
+    auxVerifyReqMeta.set(reqId, { items, startSeqByKey, atomicCommit });
     for (const cb of [...auxVerifyFinalListeners]) {
       try {
         cb(data);
@@ -82,65 +100,96 @@ ipcRenderer.on("aux:verify-items-final", (_e, data) => {
     }
     return;
   }
-  const items = Array.isArray(data?.items) ? data.items : [];
   const timeoutMs = Number(data?.timeoutMs) || 3000;
+  const sendVerifyReply = (resultObj) => {
+    const payload = { reqId, result: resultObj };
+    if (atomicCommit) {
+      try {
+        ipcRenderer.sendSync("aux:verify-items-final-result", { ...payload, syncCommit: true });
+      } catch (_err) {}
+      return;
+    }
+    ipcRenderer.send("aux:verify-items-final-result", payload);
+  };
   void (async () => {
     try {
-      let wave = 0;
-      Promise.resolve().then(() => {
-        if (wave === 0) wave = 1;
-      });
-      const macroTimer = setTimeout(() => {
-        wave += 10;
-      }, 0);
-      const wave1 = await Promise.all(
-        items.map(async (it) => {
-          const res = await runInternalSubExport(it, "final-verify", timeoutMs);
-          return { item: it, res, settledWave: wave };
-        }),
-      );
-      clearTimeout(macroTimer);
+      const runBatchWave = async (targetItems, phaseName) => {
+        let wave = 0;
+        Promise.resolve().then(() => {
+          if (wave === 0) wave = 1;
+        });
+        const macroTimer = setTimeout(() => {
+          wave += 10;
+        }, 0);
+        const entries = await Promise.all(
+          targetItems.map(async (it) => {
+            const res = await runInternalSubExport(it, phaseName, timeoutMs);
+            return { item: it, res, settledWave: wave };
+          }),
+        );
+        clearTimeout(macroTimer);
+        let maxWave = 0;
+        for (const entry of entries) {
+          if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+        }
+        return { entries, maxWave };
+      };
+
+      const w1 = await runBatchWave(items, "final-verify");
       const resultsByKey = {};
-      let maxWave = 0;
-      for (const entry of wave1) {
-        if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+      for (const entry of w1.entries) {
         resultsByKey[entry.item.itemKey] = entry.res;
       }
-      // If a multi-item batch spanned an async macrotask (e.g., item 2 took async delay while
-      // item 1 settled earlier), confirm all earlier-settled items in a fast wave-2 pass so
-      // any async CRDT/buffer write on item 1 during item 2's wait is guaranteed to be caught!
-      if (wave1.length > 1 && maxWave >= 10) {
-        const toConfirm = wave1.filter((e) => e.settledWave < maxWave && e.res?.ok === true);
-        if (toConfirm.length > 0) {
-          const wave2 = await Promise.all(
-            toConfirm.map(async (e) => ({
-              item: e.item,
-              res: await runInternalSubExport(e.item, "final-verify-confirm", timeoutMs),
-            })),
-          );
-          for (const confirmed of wave2) {
-            resultsByKey[confirmed.item.itemKey] = confirmed.res;
+
+      // G1b: If a multi-item batch spanned an async macrotask, re-verify ALL ok items in the batch
+      // (NEVER skip Item 2 / maxWave items!) and require simultaneous single-wave convergence.
+      let prevEntries = w1.entries;
+      let prevMaxWave = w1.maxWave;
+      for (let pass = 2; pass <= 3 && prevEntries.length > 1 && prevMaxWave >= 10; pass += 1) {
+        const okItems = prevEntries.filter((e) => e.res?.ok === true).map((e) => e.item);
+        if (okItems.length <= 1) break;
+        const nextW = await runBatchWave(okItems, `final-verify-confirm-${pass}`);
+        const prevByKey = new Map(prevEntries.map((e) => [e.item.itemKey, e.res]));
+        for (const entry of nextW.entries) {
+          const prevRes = prevByKey.get(entry.item.itemKey);
+          const same =
+            entry.res?.ok === true &&
+            prevRes?.ok === true &&
+            canonicalHandoffKey(prevRes?.handoff ?? null) === canonicalHandoffKey(entry.res?.handoff ?? null);
+          if (!same) {
+            resultsByKey[entry.item.itemKey] =
+              entry.res?.ok === false
+                ? entry.res
+                : {
+                    ok: false,
+                    blocked: true,
+                    reason: "stale_during_reclaim",
+                    handoff: entry.res?.handoff || null,
+                    exportSeq: entry.res?.exportSeq,
+                    exportStartSeq: entry.res?.exportStartSeq,
+                    preloadInstanceId: auxPreloadInstanceId,
+                    userMessage: "提交前多标签联合复核检测到异步写入变化，已安全保留当前窗口。",
+                  };
+          } else {
+            resultsByKey[entry.item.itemKey] = entry.res;
           }
         }
+        prevEntries = nextW.entries.map((e) => ({ ...e, res: resultsByKey[e.item.itemKey] }));
+        prevMaxWave = nextW.maxWave;
       }
-      ipcRenderer.send("aux:verify-items-final-result", {
-        reqId,
-        result: {
-          ok: true,
-          resultsByKey,
-          preloadInstanceId: auxPreloadInstanceId,
-        },
+
+      sendVerifyReply({
+        ok: true,
+        resultsByKey,
+        preloadInstanceId: auxPreloadInstanceId,
       });
     } catch (_err) {
-      ipcRenderer.send("aux:verify-items-final-result", {
-        reqId,
-        result: {
-          ok: false,
-          blocked: true,
-          reason: "final_verify_error",
-          userMessage: "提交前实时复核出现异常，已安全保留当前窗口。",
-          preloadInstanceId: auxPreloadInstanceId,
-        },
+      sendVerifyReply({
+        ok: false,
+        blocked: true,
+        reason: "final_verify_error",
+        userMessage: "提交前实时复核出现异常，已安全保留当前窗口。",
+        preloadInstanceId: auxPreloadInstanceId,
       });
     }
   })();
@@ -397,14 +446,57 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     return () => auxVerifyFinalListeners.delete(cb);
   },
   replyVerifyItemsFinal: (reqId, result) => {
+    const id = String(reqId || "").trim();
+    const meta = id ? auxVerifyReqMeta.get(id) : null;
+    if (id) auxVerifyReqMeta.delete(id);
     const base = result && typeof result === "object" ? result : {};
-    return ipcRenderer.send("aux:verify-items-final-result", {
-      reqId,
+    let stampedResultsByKey = base.resultsByKey;
+    if (base.resultsByKey && typeof base.resultsByKey === "object") {
+      stampedResultsByKey = {};
+      for (const [k, rawEntry] of Object.entries(base.resultsByKey)) {
+        const entry = rawEntry && typeof rawEntry === "object" ? rawEntry : {};
+        const explicitExportSeq = Number(entry.exportSeq);
+        const exportSeq =
+          Number.isFinite(explicitExportSeq) && explicitExportSeq > 0
+            ? Math.floor(explicitExportSeq)
+            : nextAuxLiveSeq(k);
+        const explicitStartSeq = Number(entry.exportStartSeq);
+        const recordedStartSeq = meta?.startSeqByKey?.has(k)
+          ? meta.startSeqByKey.get(k)
+          : auxItemSeqByKey.get(k) || 0;
+        const exportStartSeq =
+          Number.isFinite(explicitStartSeq) && explicitStartSeq >= 0
+            ? Math.floor(explicitStartSeq)
+            : recordedStartSeq;
+        stampedResultsByKey[k] = {
+          ...entry,
+          exportSeq,
+          exportStartSeq,
+          preloadInstanceId: auxPreloadInstanceId,
+        };
+      }
+    }
+    const payload = {
+      reqId: id,
       result: {
         ...base,
+        ...(stampedResultsByKey ? { resultsByKey: stampedResultsByKey } : {}),
         preloadInstanceId: auxPreloadInstanceId,
       },
-    });
+    };
+    if (meta?.atomicCommit) {
+      try {
+        const syncOutcome = ipcRenderer.sendSync("aux:verify-items-final-result", {
+          ...payload,
+          syncCommit: true,
+        });
+        return syncOutcome && typeof syncOutcome === "object" ? syncOutcome : { ok: false, committed: false };
+      } catch (_err) {
+        return { ok: false, committed: false, error: "sync_commit_failed" };
+      }
+    }
+    ipcRenderer.send("aux:verify-items-final-result", payload);
+    return { ok: true, async: true };
   },
   onReclaimFreeze: (cb) => {
     if (typeof cb !== "function") return () => {};

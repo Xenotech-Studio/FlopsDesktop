@@ -57,6 +57,9 @@ import {
   inspectAuxSlotPreBlurGuard,
   setCowriterDocReclaimFreeze,
   isCowriterDocMutatedWhileFrozen,
+  markCowriterDocInitialExportBaseline,
+  setCowriterDocCommitLock,
+  markCowriterDocCommitLockTerminal,
 } from "../lib/auxWorkspaceHandoff.js";
 import "./AuxWorkspaceWindowRoot.css";
 
@@ -550,6 +553,14 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     });
     const frozenKeysRef = { current: new Set() };
     const frozenCowriterDocsRef = { current: [] }; // Array<{ docId, convId }>
+    const commitLockedItemsRef = { current: new Map() }; // itemKey -> { itemKey, kind, itemId, ownerConversationId }
+    const canonicalPlainVal = (val) => {
+      if (val === null || val === undefined) return "null";
+      if (typeof val !== "object") return JSON.stringify(val);
+      if (Array.isArray(val)) return `[${val.map(canonicalPlainVal).join(",")}]`;
+      const keys = Object.keys(val).sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalPlainVal(val[k])}`).join(",")}}`;
+    };
     const parseCowriterItemKey = (itemKey) => {
       const k = String(itemKey || "").trim();
       if (!k.startsWith("cowriter:")) return null;
@@ -557,6 +568,71 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       const sep = rest.indexOf("::");
       if (sep <= 0) return null;
       return { convId: rest.slice(0, sep), docId: rest.slice(sep + 2) };
+    };
+    const lockItemDataSourceForCommit = (it) => {
+      const itemKey = String(it?.itemKey || "").trim();
+      if (!itemKey) return;
+      const kind = String(it?.kind || "").trim().toLowerCase();
+      commitLockedItemsRef.current.set(itemKey, {
+        itemKey,
+        kind,
+        itemId: String(it?.itemId || "").trim(),
+        ownerConversationId: String(it?.ownerConversationId || "").trim(),
+      });
+      if (kind === "cowriter") {
+        const parsed = parseCowriterItemKey(itemKey);
+        const docId = String(it?.itemId || parsed?.docId || "").trim();
+        const convId = String(it?.ownerConversationId || parsed?.convId || "").trim();
+        if (docId) {
+          try { setCowriterDocCommitLock?.(docId, convId, true); } catch (_e) {}
+        }
+      }
+      const handlers = hostHandlersRef.current.get(itemKey);
+      if (typeof handlers?.setReclaimCommitLock === "function") {
+        try { handlers.setReclaimCommitLock(true, { terminal: false }); } catch (_e) {}
+      }
+    };
+    const markItemCommitLockTerminal = (itOrKey) => {
+      const itemKey = typeof itOrKey === "string" ? itOrKey.trim() : String(itOrKey?.itemKey || "").trim();
+      if (!itemKey) return;
+      const info = commitLockedItemsRef.current.get(itemKey);
+      const parsed = parseCowriterItemKey(itemKey);
+      if (info?.kind === "cowriter" || parsed) {
+        const docId = String(info?.itemId || parsed?.docId || "").trim();
+        const convId = String(info?.ownerConversationId || parsed?.convId || "").trim();
+        if (docId) {
+          try { markCowriterDocCommitLockTerminal?.(docId, convId); } catch (_e) {}
+        }
+      }
+      const handlers = hostHandlersRef.current.get(itemKey);
+      if (typeof handlers?.markReclaimCommitTerminal === "function") {
+        try { handlers.markReclaimCommitTerminal(); } catch (_e) {}
+      } else if (typeof handlers?.setReclaimCommitLock === "function") {
+        try { handlers.setReclaimCommitLock(true, { terminal: true }); } catch (_e) {}
+      }
+    };
+    const unlockItemDataSourceAfterAbort = (itemKey) => {
+      const key = String(itemKey || "").trim();
+      if (!key) return;
+      const info = commitLockedItemsRef.current.get(key);
+      commitLockedItemsRef.current.delete(key);
+      const parsed = parseCowriterItemKey(key);
+      if (info?.kind === "cowriter" || parsed) {
+        const docId = String(info?.itemId || parsed?.docId || "").trim();
+        const convId = String(info?.ownerConversationId || parsed?.convId || "").trim();
+        if (docId) {
+          try { setCowriterDocCommitLock?.(docId, convId, false); } catch (_e) {}
+        }
+      }
+      const handlers = hostHandlersRef.current.get(key);
+      if (typeof handlers?.setReclaimCommitLock === "function") {
+        try { handlers.setReclaimCommitLock(false); } catch (_e) {}
+      }
+    };
+    const releaseAllNonTerminalCommitLocks = () => {
+      for (const key of [...commitLockedItemsRef.current.keys()]) {
+        unlockItemDataSourceAfterAbort(key);
+      }
     };
     const syncFrozenDomAttrs = () => {
       try {
@@ -639,6 +715,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         }
       } else {
         frozenKeysRef.current = new Set();
+        releaseAllNonTerminalCommitLocks();
         releaseCowriterDocFreezes();
         if (freezeListenersAttached && typeof document !== "undefined") {
           for (const type of reclaimFreezeEvents) {
@@ -656,7 +733,8 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     const exportSingleItemForVerify = async (it) => {
       const itemKey = String(it?.itemKey || "").trim();
       const kind = String(it?.kind || "").trim().toLowerCase();
-      const handler = hostHandlersRef.current.get(itemKey)?.exportHandoff;
+      const handlers = hostHandlersRef.current.get(itemKey);
+      const handler = handlers?.exportHandoff;
       let res;
       if (typeof handler !== "function") {
         res = { ok: true, handoff: null, notMounted: true };
@@ -670,7 +748,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           res = { ok: false, blocked: true, reason: "export_handoff_error", userMessage: "导出当前页面实时状态时出现异常，已阻止操作以防丢失改动。" };
         }
       }
-      // F2: Check real FlowDoc Y.Doc CRDT mutation latch (catches local & remote/async Y.applyUpdate during freeze!)
+      // G1a / F2: Check genuine data-source write-lock violation flags (Y.Doc CRDT + CodeMirror view.dispatch)
       if (kind === "cowriter" && isCowriterDocMutatedWhileFrozen?.(it?.itemId, it?.ownerConversationId)) {
         return {
           ok: false,
@@ -680,56 +758,121 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           userMessage: "收回冻结期间文档收到异步更新或编辑，已安全保留当前窗口以防丢失内容。",
         };
       }
+      if (typeof handlers?.wasMutatedWhileLocked === "function" && handlers.wasMutatedWhileLocked()) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "stale_during_reclaim",
+          handoff: res?.handoff || null,
+          userMessage: "收回锁定期间编辑器收到异步写入，已安全保留当前窗口以防丢失内容。",
+        };
+      }
       return res;
     };
     const offVerifyItemsFinal = aux.onVerifyItemsFinal?.(async (payload) => {
       const reqId = String(payload?.reqId || "").trim();
       if (!reqId) return;
       const items = Array.isArray(payload?.items) ? payload.items : [];
-      try {
-        let wave = 0;
-        Promise.resolve().then(() => {
-          if (wave === 0) wave = 1;
-        });
-        const macroTimer = setTimeout(() => {
-          wave += 10;
-        }, 0);
-        const wave1 = await Promise.all(
-          items.map(async (it) => ({
-            item: it,
-            res: await exportSingleItemForVerify(it),
-            settledWave: wave,
-          })),
-        );
-        clearTimeout(macroTimer);
-        const resultsByKey = {};
-        let maxWave = 0;
-        for (const entry of wave1) {
-          if (entry.settledWave > maxWave) maxWave = entry.settledWave;
-          resultsByKey[entry.item.itemKey] = entry.res;
+      // G1a: Engage genuine data-source write locks on ALL items in the batch BEFORE exporting!
+      for (const it of items) {
+        lockItemDataSourceForCommit(it);
+      }
+      const applyCommitOutcomeLocks = (outcome) => {
+        if (!outcome || typeof outcome !== "object" || outcome.async === true) return;
+        if (outcome.terminalDestroy === true) {
+          for (const it of items) {
+            markItemCommitLockTerminal(it);
+          }
+          return;
         }
-        if (wave1.length > 1 && maxWave >= 10) {
-          const toConfirm = wave1.filter((e) => e.settledWave < maxWave && e.res?.ok === true);
-          if (toConfirm.length > 0) {
-            const wave2 = await Promise.all(
-              toConfirm.map(async (e) => ({
-                item: e.item,
-                res: await exportSingleItemForVerify(e.item),
-              })),
-            );
-            for (const confirmed of wave2) {
-              resultsByKey[confirmed.item.itemKey] = confirmed.res;
-            }
+        const reclaimedSet = new Set(
+          (Array.isArray(outcome.reclaimedKeys) ? outcome.reclaimedKeys : []).map((k) => String(k || "").trim()),
+        );
+        for (const it of items) {
+          const k = String(it?.itemKey || "").trim();
+          if (!k) continue;
+          if (reclaimedSet.has(k)) {
+            markItemCommitLockTerminal(k);
+          } else {
+            unlockItemDataSourceAfterAbort(k);
           }
         }
-        aux.replyVerifyItemsFinal?.(reqId, { ok: true, resultsByKey });
+      };
+      try {
+        const runVerifyWave = async (targetItems) => {
+          let wave = 0;
+          Promise.resolve().then(() => {
+            if (wave === 0) wave = 1;
+          });
+          const macroTimer = setTimeout(() => {
+            wave += 10;
+          }, 0);
+          const entries = await Promise.all(
+            targetItems.map(async (it) => ({
+              item: it,
+              res: await exportSingleItemForVerify(it),
+              settledWave: wave,
+            })),
+          );
+          clearTimeout(macroTimer);
+          let maxWave = 0;
+          for (const entry of entries) {
+            if (entry.settledWave > maxWave) maxWave = entry.settledWave;
+          }
+          return { entries, maxWave };
+        };
+
+        const w1 = await runVerifyWave(items);
+        const resultsByKey = {};
+        for (const entry of w1.entries) {
+          resultsByKey[entry.item.itemKey] = entry.res;
+        }
+
+        // G1b: Full-batch convergence across ALL items (NEVER skip Item 2 / maxWave items!).
+        // A multi-item batch only succeeds when all ok items settle within a single synchronous wave
+        // (zero macrotask interleaving) with identical snapshots; otherwise fail-closed!
+        let prevEntries = w1.entries;
+        let prevMaxWave = w1.maxWave;
+        for (let pass = 2; pass <= 3 && prevEntries.length > 1 && prevMaxWave >= 10; pass += 1) {
+          const okItems = prevEntries.filter((e) => e.res?.ok === true).map((e) => e.item);
+          if (okItems.length <= 1) break;
+          const nextW = await runVerifyWave(okItems);
+          const prevByKey = new Map(prevEntries.map((e) => [e.item.itemKey, e.res]));
+          for (const entry of nextW.entries) {
+            const prevRes = prevByKey.get(entry.item.itemKey);
+            const same =
+              entry.res?.ok === true &&
+              prevRes?.ok === true &&
+              canonicalPlainVal(prevRes?.handoff ?? null) === canonicalPlainVal(entry.res?.handoff ?? null);
+            if (!same) {
+              resultsByKey[entry.item.itemKey] =
+                entry.res?.ok === false
+                  ? entry.res
+                  : {
+                      ok: false,
+                      blocked: true,
+                      reason: "stale_during_reclaim",
+                      handoff: entry.res?.handoff || null,
+                      userMessage: "提交前多标签联合复核检测到异步写入变化，已安全保留当前窗口以防丢失改动。",
+                    };
+            } else {
+              resultsByKey[entry.item.itemKey] = entry.res;
+            }
+          }
+          prevEntries = nextW.entries.map((e) => ({ ...e, res: resultsByKey[e.item.itemKey] }));
+          prevMaxWave = nextW.maxWave;
+        }
+
+        const commitOutcome = aux.replyVerifyItemsFinal?.(reqId, { ok: true, resultsByKey });
+        applyCommitOutcomeLocks(commitOutcome);
       } catch (_e) {
-        aux.replyVerifyItemsFinal?.(reqId, {
+        const commitOutcome = aux.replyVerifyItemsFinal?.(reqId, {
           ok: false,
           blocked: true,
           reason: "final_verify_error",
           userMessage: "提交前实时复核时出现异常，已安全保留当前窗口。",
         });
+        applyCommitOutcomeLocks(commitOutcome);
       }
     });
     const offExportHandoff = aux.onExportItemHandoff?.(async (payload) => {
@@ -744,12 +887,22 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       }
       try {
         const res = await handler();
-        aux.replyExportItemHandoff?.(
-          reqId,
+        const normalized =
           res && typeof res === "object"
             ? res
-            : { ok: false, blocked: true, reason: "export_invalid_result", userMessage: "导出当前页面实时状态失败，已阻止操作以防丢失改动。" },
-        );
+            : { ok: false, blocked: true, reason: "export_invalid_result", userMessage: "导出当前页面实时状态失败，已阻止操作以防丢失改动。" };
+        // G3b: After initial export completes for a FlowDoc item, baseline CRDT mutation tracking to the
+        // exact version already captured inside this initial snapshot (never false-blocking pre-export syncs!).
+        if (payload?.phase === "initial" && normalized.ok === true) {
+          const kind = String(payload?.kind || "").trim().toLowerCase();
+          const parsed = kind === "cowriter" || itemKey.startsWith("cowriter:") ? parseCowriterItemKey(itemKey) : null;
+          const docId = String(payload?.itemId || parsed?.docId || "").trim();
+          const convId = String(payload?.ownerConversationId || parsed?.convId || "").trim();
+          if (docId && (kind === "cowriter" || parsed)) {
+            try { markCowriterDocInitialExportBaseline?.(docId, convId); } catch (_e) {}
+          }
+        }
+        aux.replyExportItemHandoff?.(reqId, normalized);
       } catch (_e) {
         aux.replyExportItemHandoff?.(reqId, {
           ok: false,

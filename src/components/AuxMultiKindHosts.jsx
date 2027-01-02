@@ -47,6 +47,7 @@ import {
   clearCocoderCleanBaselines,
   clearMainReclaimHandoffs,
   createAuxKConvWireGetter,
+  createCocoderCommitLockController,
   extractCocoderDomHandoff,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
@@ -280,6 +281,13 @@ export function AuxCocoderItemHost({
   const draftRecoveryRef = useRef(draftRecovery);
   draftRecoveryRef.current = draftRecovery;
   const handoffConsumedRef = useRef(false);
+  const commitLockRef = useRef(null);
+  if (!commitLockRef.current) {
+    commitLockRef.current = createCocoderCommitLockController();
+  }
+  useEffect(() => () => {
+    try { commitLockRef.current?.destroy?.(); } catch (_e) {}
+  }, []);
 
   const file = useMemo(() => {
     const parsed = parseRootId(item?.itemId || "");
@@ -554,6 +562,19 @@ export function AuxCocoderItemHost({
       },
       exportHandoffSync: runExportSync,
       exportHandoff: async () => runExportSync(),
+      setReclaimCommitLock: (locked, opts = {}) => {
+        const ctrl = commitLockRef.current;
+        if (!ctrl) return;
+        if (locked) {
+          ctrl.lock(containerRef.current, { file, deviceName, terminal: Boolean(opts?.terminal) });
+        } else {
+          ctrl.unlock();
+        }
+      },
+      markReclaimCommitTerminal: () => {
+        commitLockRef.current?.markTerminal?.();
+      },
+      wasMutatedWhileLocked: () => Boolean(commitLockRef.current?.wasMutatedWhileLocked?.()),
     });
   }, [registerHandlers, item?.itemKey, file, deviceName]);
 
