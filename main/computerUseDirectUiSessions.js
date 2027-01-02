@@ -797,6 +797,12 @@ function createDirectUiSessionManager(deps = {}) {
         sess.humanControlState = "revoked";
         sess.pausedInfo = null;
         notifyHumanReleaseWaiters(sess, "abort", reason || "global_stop");
+        if (typeof onWindowPointerClear === "function") {
+          try { onWindowPointerClear(sess.bindingId, { releaseSlot: true }); } catch (_e) {}
+        }
+        if (typeof onWindowFrameClear === "function") {
+          try { onWindowFrameClear(sess.bindingId, { releaseSlot: true }); } catch (_e) {}
+        }
       }
       rememberInvalidatedBinding(sess.bindingId, reason);
     }
@@ -1901,22 +1907,16 @@ function createDirectUiSessionManager(deps = {}) {
         sess.frameSeq += 1;
         sess.elementRefs?.clear?.();
         if (sess.activeVisualPhase === "operating") {
-          sess.activeVisualPhase = "bound";
+          const nextPhase = sess.humanControlState === "paused_for_human" ? "paused" : "bound";
+          sess.activeVisualPhase = nextPhase;
           sess.activeActionName = null;
-          if (!sess.disposed && isEnabled() && !isDestroyed() && typeof onWindowFrameUpdate === "function") {
-            try {
-              onWindowFrameUpdate(sess.bindingId, {
-                bounds: sess.bounds,
-                phase: "bound",
-                actionName: null,
-                visibleOnScreen: sess.lastVisibleOnScreen !== false,
-                visibilityReason: sess.lastVisibilityReason || "visible",
-                occluderRects: Array.isArray(sess.lastOccluderRects) ? sess.lastOccluderRects : [],
-                displayId: sess.pinnedTarget.display_id || "",
-              });
-            } catch (_e) {
-              /* ignore */
-            }
+          if (
+            !sess.disposed &&
+            isEnabled() &&
+            !isDestroyed() &&
+            (nextPhase === "paused" || isBindingVisuallyActive(sess.bindingId))
+          ) {
+            pushProductWindowFrameState(sess, { phaseOverride: nextPhase, actionNameOverride: null });
           }
         }
         if (hudStarted) {
@@ -3586,24 +3586,16 @@ function createDirectUiSessionManager(deps = {}) {
         sess.frameSeq += 1;
         sess.elementRefs?.clear?.();
         if (sess.activeVisualPhase === "operating") {
-          sess.activeVisualPhase = "bound";
+          const nextPhase = sess.humanControlState === "paused_for_human" ? "paused" : "bound";
+          sess.activeVisualPhase = nextPhase;
           sess.activeActionName = null;
-          if (!sess.disposed && isEnabled() && !isDestroyed() && typeof onWindowFrameUpdate === "function") {
-            try {
-              onWindowFrameUpdate(sess.bindingId, {
-                bounds: sess.bounds,
-                phase: "bound",
-                actionName: null,
-                visibleOnScreen: sess.lastVisibleOnScreen !== false,
-                visibilityReason: sess.lastVisibilityReason || "visible",
-                occluderRects: Array.isArray(sess.lastOccluderRects) ? sess.lastOccluderRects : [],
-                visibleEdgeSegments: Array.isArray(sess.lastVisibleEdgeSegments) ? sess.lastVisibleEdgeSegments : null,
-                glowEdgeSegments: Array.isArray(sess.lastGlowEdgeSegments) ? sess.lastGlowEdgeSegments : null,
-                displayId: sess.pinnedTarget.display_id || "",
-              });
-            } catch (_e) {
-              /* ignore */
-            }
+          if (
+            !sess.disposed &&
+            isEnabled() &&
+            !isDestroyed() &&
+            (nextPhase === "paused" || isBindingVisuallyActive(sess.bindingId))
+          ) {
+            pushProductWindowFrameState(sess, { phaseOverride: nextPhase, actionNameOverride: null });
           }
         }
         if (hudStarted) {

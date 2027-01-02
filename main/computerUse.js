@@ -2072,9 +2072,11 @@ function createComputerUseController(deps = {}) {
       activeInputTask.cancelReason = reason;
     } else {
       // Global cancel (WS disconnect / lock-screen / emergency stop): invalidate any task awaiting safety gates,
-      // clear all visual holds, AND cancel all active independent scoped Direct-UI operations!
+      // clear all visual holds, bound window frames/paused bars, idle trackers, AND cancel all active scoped ops!
       globalCancelEpoch += 1;
+      stopWindowFrameTracker();
       clearAllVisualHolds(reason);
+      sessionPointers?.clearAllPointers?.(reason);
       if (activeInputTask) {
         activeInputTask.cancelled = true;
         activeInputTask.cancelReason = reason;
@@ -2087,7 +2089,7 @@ function createComputerUseController(deps = {}) {
     bumpFrameGeneration(reason);
     hideAiCursor();
     if (!tid) {
-      hideHud(reason);
+      hideAllHuds(reason);
     } else if (activeInputTask?.visualHoldKey) {
       deleteVisualHoldEntry(activeInputTask.visualHoldKey);
       if (activeVisualHolds.size === 0 && !directUiSessions?.hasInFlightOps?.()) {
@@ -2131,9 +2133,18 @@ function createComputerUseController(deps = {}) {
     const code = res.errorCode || res.error_code || "backend_error";
     if (code === "interrupted_by_user") {
       bumpFrameGeneration("interrupted_by_user");
-      clearAllVisualHolds("interrupted_by_user");
+      // Shared-hardware preemption MUST NOT wipe independent window visual holds belonging to other sessions!
+      const removedSharedHolds = clearSharedVisualHolds("interrupted_by_user");
+      if (removedSharedHolds === 0 && !hasIndependentVisualHolds()) {
+        visualEpoch += 1;
+      }
       hideAiCursor();
-      hud.onUserPreempted();
+      const hasIndepOnPrimary = hasActiveIndependentFrameOnDisplay(hud.getActiveDisplayId());
+      if (hud.getObservationInternal().border_mode === "fullscreen" || !hasIndepOnPrimary) {
+        hud.onUserPreempted();
+      } else if (removedSharedHolds > 0 && canSyncActiveVisualHud()) {
+        restoreHudFromRemainingVisualHolds();
+      }
       recordActivityOnly("user_preempted", {}, {
         phase: "interrupted",
         released_inputs: res.releasedInputs || [],
@@ -2144,7 +2155,14 @@ function createComputerUseController(deps = {}) {
       stopWindowFrameTracker();
       clearAllVisualHolds("listener_fault");
       hideAiCursor();
+      sessionPointers?.clearAllPointers?.("listener_fault");
+      if (directUiSessions) {
+        void directUiSessions.invalidateAllBindingsAndCancel("listener_fault").catch(() => {});
+      }
       hud.onListenerFault();
+      for (const sec of secondaryHudsByDisplayId.values()) {
+        sec.onListenerFault();
+      }
       recordActivityOnly("listener_fault", {}, {
         phase: "fault",
         released_inputs: res.releasedInputs || [],
@@ -2576,10 +2594,29 @@ function createComputerUseController(deps = {}) {
       const reqBid = typeof args.binding_id === "string" ? args.binding_id.trim() : "";
       const visualHoldKey = visualHold ? visualHold.key : null;
       const hadNoHoldTimerBefore = Boolean(reqBid && noHoldFrameTimersByBindingId.has(reqBid));
-      const hadFrameBefore = Boolean(
-        reqBid &&
-        sessionPointers?.getWindowFramesSnapshotInternal?.()?.frames?.some((f) => f.binding_id === reqBid),
-      );
+      const cleanupFailedIndependentOp = (targetBid, reasonTag) => {
+        const cleanBid = typeof targetBid === "string" ? targetBid.trim() : "";
+        if (!cleanBid) return;
+        const humanStateNow = directUiSessions?.getBindingHumanControlState?.(cleanBid);
+        if (humanStateNow === "paused_for_human") {
+          ensureWindowFrameTrackerRunning();
+          return;
+        }
+        const clearedDuringOp = Boolean(visualHoldKey && clearedVisualHoldKeys.has(visualHoldKey));
+        if (!hasActiveVisualHoldForBinding(cleanBid) && !hasNonClearedInFlightIndependentOpForBinding(cleanBid)) {
+          if (clearedDuringOp || !hadNoHoldTimerBefore) {
+            clearNoHoldFrameTimer(cleanBid);
+            sessionPointers?.clearSessionPointer?.(cleanBid);
+            sessionPointers?.clearSessionWindowFrame?.(cleanBid);
+            syncStopOnlyHudsForIndependentSessions(reasonTag);
+            if ((sessionPointers?.getWindowFramesSnapshotInternal?.()?.tracked_frame_count || 0) === 0) {
+              stopWindowFrameTracker();
+            }
+          } else {
+            armNoHoldFrameAutoHide(cleanBid);
+          }
+        }
+      };
       trackInFlightIndependentStart(reqBid, visualHoldKey);
       let obsRes;
       try {
@@ -2596,30 +2633,16 @@ function createComputerUseController(deps = {}) {
           waitForHumanRelease: Boolean(args.wait_for_human_release),
           waitTimeoutMs: args.wait_timeout_ms,
         });
-      } finally {
+      } catch (err) {
         trackInFlightIndependentEnd(reqBid, visualHoldKey);
+        cleanupFailedIndependentOp(reqBid, "window_observe_threw");
+        throw err;
       }
+      trackInFlightIndependentEnd(reqBid, visualHoldKey);
       const resBid = (obsRes && typeof obsRes.binding_id === "string" && obsRes.binding_id.trim()) || reqBid;
       const humanStateAfter = resBid ? directUiSessions?.getBindingHumanControlState?.(resBid) : null;
       if (!obsRes?.ok) {
-        const clearedDuringOp = Boolean(visualHoldKey && clearedVisualHoldKeys.has(visualHoldKey));
-        if (
-          resBid &&
-          humanStateAfter !== "paused_for_human" &&
-          !hasActiveVisualHoldForBinding(resBid) &&
-          !hasNonClearedInFlightIndependentOpForBinding(resBid)
-        ) {
-          if (clearedDuringOp || !hadFrameBefore) {
-            clearNoHoldFrameTimer(resBid);
-            sessionPointers?.clearSessionPointer?.(resBid);
-            sessionPointers?.clearSessionWindowFrame?.(resBid);
-            syncStopOnlyHudsForIndependentSessions("window_observe_failed");
-          } else if (hadNoHoldTimerBefore) {
-            armNoHoldFrameAutoHide(resBid);
-          }
-        } else if (humanStateAfter === "paused_for_human") {
-          ensureWindowFrameTrackerRunning();
-        }
+        cleanupFailedIndependentOp(resBid, "window_observe_failed");
         return obsRes;
       }
       const targetDisp = obsRes.targetDisplay || resolveDisplay(screen, obsRes.window?.display_id || null).display || null;
@@ -2683,6 +2706,31 @@ function createComputerUseController(deps = {}) {
       const startVisualEpoch = visualEpoch;
       const reqBid = typeof args.binding_id === "string" ? args.binding_id.trim() : "";
       const visualHoldKey = visualHold ? visualHold.key : null;
+      const hadNoHoldTimerBefore = Boolean(reqBid && noHoldFrameTimersByBindingId.has(reqBid));
+      const cleanupFailedActionOp = (targetBid, reasonTag) => {
+        const cleanBid = typeof targetBid === "string" ? targetBid.trim() : "";
+        if (!cleanBid) return;
+        const humanStateNow = directUiSessions?.getBindingHumanControlState?.(cleanBid);
+        if (humanStateNow === "paused_for_human") {
+          syncStopOnlyHudsForIndependentSessions("window_action_paused");
+          ensureWindowFrameTrackerRunning();
+          return;
+        }
+        const clearedDuringOp = Boolean(visualHoldKey && clearedVisualHoldKeys.has(visualHoldKey));
+        if (!hasActiveVisualHoldForBinding(cleanBid) && !hasNonClearedInFlightIndependentOpForBinding(cleanBid)) {
+          if (clearedDuringOp || !hadNoHoldTimerBefore) {
+            clearNoHoldFrameTimer(cleanBid);
+            sessionPointers?.clearSessionPointer?.(cleanBid);
+            sessionPointers?.clearSessionWindowFrame?.(cleanBid);
+            syncStopOnlyHudsForIndependentSessions(reasonTag);
+            if ((sessionPointers?.getWindowFramesSnapshotInternal?.()?.tracked_frame_count || 0) === 0) {
+              stopWindowFrameTracker();
+            }
+          } else {
+            armNoHoldFrameAutoHide(cleanBid);
+          }
+        }
+      };
       trackInFlightIndependentStart(reqBid, visualHoldKey);
       let actRes;
       try {
@@ -2690,9 +2738,12 @@ function createComputerUseController(deps = {}) {
           sessionOwner: meta?.sessionOwner,
           taskId,
         });
-      } finally {
+      } catch (err) {
         trackInFlightIndependentEnd(reqBid, visualHoldKey);
+        cleanupFailedActionOp(reqBid, "window_action_threw");
+        throw err;
       }
+      trackInFlightIndependentEnd(reqBid, visualHoldKey);
       const targetDisp = actRes?.targetDisplay || null;
       const resBid = (actRes && typeof actRes.binding_id === "string" && actRes.binding_id.trim()) || reqBid;
       const humanStateAfter = resBid ? directUiSessions?.getBindingHumanControlState?.(resBid) : null;
@@ -2756,20 +2807,7 @@ function createComputerUseController(deps = {}) {
           ensureWindowFrameTrackerRunning();
         }
       } else {
-        if (
-          resBid &&
-          humanStateAfter !== "paused_for_human" &&
-          !hasActiveVisualHoldForBinding(resBid) &&
-          !hasNonClearedInFlightIndependentOpForBinding(resBid)
-        ) {
-          clearNoHoldFrameTimer(resBid);
-          sessionPointers?.clearSessionPointer?.(resBid);
-          sessionPointers?.clearSessionWindowFrame?.(resBid);
-          syncStopOnlyHudsForIndependentSessions("window_action_failed");
-        } else if (humanStateAfter === "paused_for_human") {
-          syncStopOnlyHudsForIndependentSessions("window_action_paused");
-          ensureWindowFrameTrackerRunning();
-        }
+        cleanupFailedActionOp(resBid, "window_action_failed");
       }
       return publicAct;
     }
@@ -4009,12 +4047,15 @@ function createComputerUseController(deps = {}) {
         ? (activeVisualHolds.size > 0 || hasActiveIndependentFrameOnDisplay(targetDispId))
         : (hasVisualHoldOnDisplay(targetDispId) || hasActiveIndependentFrameOnDisplay(targetDispId));
       const hideIfEmpty = Boolean(
-        !info.dispatched &&
+        (!info.dispatched || info.lateDrained) &&
         targetHud.getActiveScopedCount() <= 1 &&
         !activeInputTask &&
         !hasHoldHere,
       );
       const remainingScoped = targetHud.removeScopedOp(opId, { hideIfEmpty });
+      if (info.lateDrained && remainingScoped === 0) {
+        syncStopOnlyHudsForIndependentSessions("late_drain_finished");
+      }
       if (targetHud === hud && remainingScoped === 0 && canSyncActiveVisualHud()) {
         restoreHudFromRemainingVisualHolds();
       }
