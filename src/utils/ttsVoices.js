@@ -347,6 +347,65 @@ export function saveTtsSpeechRatePreference(value, options) {
   return saveTtsPreference(TTS_SPEECH_RATE_PREF_KEY, value, options);
 }
 
+export async function fetchConversationTtsSpeechRate(
+  conversationId,
+  { session, fetchImpl = fetch } = {},
+) {
+  const cid = String(conversationId || "").trim();
+  const base = normalizeBaseUrl(session);
+  const headers = authHeadersFor(session);
+  if (!cid || !base || !headers.Authorization) return null;
+  const res = await fetchImpl(
+    `${base}/api/tts/conversations/${encodeURIComponent(cid)}/speech-rate`,
+    { headers },
+  );
+  if (!res.ok) return null;
+  const data = await res.json();
+  return {
+    conversationSpeechRate: isTtsSpeechRate(data?.conversation_speech_rate)
+      ? data.conversation_speech_rate
+      : null,
+    globalSpeechRate: isTtsSpeechRate(data?.global_speech_rate)
+      ? data.global_speech_rate
+      : 0,
+    effectiveSpeechRate: isTtsSpeechRate(data?.effective_speech_rate)
+      ? data.effective_speech_rate
+      : 0,
+  };
+}
+
+export async function saveConversationTtsSpeechRate(
+  conversationId,
+  value,
+  { session, fetchImpl = fetch } = {},
+) {
+  const cid = String(conversationId || "").trim();
+  if (!cid) throw new Error("conversationId is required");
+  if (value !== null && !isTtsSpeechRate(value)) {
+    throw new RangeError("语速必须是 -50 到 100 的整数或 null");
+  }
+  const base = normalizeBaseUrl(session);
+  const headers = authHeadersFor(session);
+  if (!base || !headers.Authorization) {
+    throw new Error("未登录或缺少服务地址");
+  }
+  const res = await fetchImpl(
+    `${base}/api/tts/conversations/${encodeURIComponent(cid)}/speech-rate`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...headers,
+      },
+      body: JSON.stringify({ speech_rate: value }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 async function saveTtsPreference(key, value, { session, coreApi, fetchImpl = fetch } = {}) {
   if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
     const res = await coreApi.setLayoutPreferences({ [key]: value });

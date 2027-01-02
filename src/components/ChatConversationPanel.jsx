@@ -65,6 +65,7 @@ import {
   ModelVisionContext,
   TtsPlaybackContext,
   messageAudioController,
+  resolveEffectiveSpeechRate,
   // show_visual 图卡回注：事件名/上限/溯源前缀都取共享契约，与 Web 宿主逐字一致
   WIDGET_ECHO_EVENT,
   WIDGET_ECHO_ACK_EVENT,
@@ -155,6 +156,12 @@ import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../li
 import { subscribeAppForeground, getForegroundEpoch } from "../lib/appForeground.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
+import {
+  fetchConversationTtsSpeechRate,
+  fetchTtsVoicesState,
+  isTtsSpeechRate,
+  saveConversationTtsSpeechRate,
+} from "../utils/ttsVoices.js";
 import { ConversationAudioProvider } from "../utils/conversationAudio.js";
 import { createComposerDraft, isComposerDraftEmpty, restoreComposerDraft } from "../utils/composerDraft.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
@@ -12276,6 +12283,72 @@ function ChatConversationPanel({
     }
   }, [panelId, session?.server_base_url, coreApi, getAuthHeaders]);
 
+  const [globalTtsSpeechRate, setGlobalTtsSpeechRate] = useState(0);
+  const [convTtsSpeechRateOverride, setConvTtsSpeechRateOverride] = useState(null);
+  const effectiveTtsSpeechRate = useMemo(
+    () => resolveEffectiveSpeechRate(convTtsSpeechRateOverride, globalTtsSpeechRate),
+    [convTtsSpeechRateOverride, globalTtsSpeechRate],
+  );
+
+  // 拉取对话级与账号级默认朗读语速（对话级覆盖全局默认）
+  useEffect(() => {
+    if (!session?.server_base_url || !session?.access_token) return undefined;
+    let cancelled = false;
+    const cid = String(panelId || "").trim();
+    if (cid) {
+      void fetchConversationTtsSpeechRate(cid, { session })
+        .then((res) => {
+          if (cancelled || !res) return;
+          setConvTtsSpeechRateOverride(res.conversationSpeechRate);
+          setGlobalTtsSpeechRate(res.globalSpeechRate);
+        })
+        .catch(() => {
+          void fetchTtsVoicesState({ session, coreApi })
+            .then((st) => {
+              if (!cancelled && isTtsSpeechRate(st?.speechRate)) {
+                setGlobalTtsSpeechRate(st.speechRate);
+              }
+            })
+            .catch(() => {});
+        });
+    } else {
+      void fetchTtsVoicesState({ session, coreApi })
+        .then((st) => {
+          if (!cancelled && isTtsSpeechRate(st?.speechRate)) {
+            setGlobalTtsSpeechRate(st.speechRate);
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [panelId, session, coreApi]);
+
+  // 聚焦 tab 同步生效语速到共享控制器与全局实时语音
+  useEffect(() => {
+    if (!isActive) return;
+    messageAudioController.setTargetSpeechRate(effectiveTtsSpeechRate);
+    globalVoiceAudio.setSpeechRate(effectiveTtsSpeechRate);
+  }, [isActive, effectiveTtsSpeechRate]);
+
+  const handleSetConversationSpeechRate = useCallback(
+    async (nextRate) => {
+      if (!isTtsSpeechRate(nextRate)) return;
+      setConvTtsSpeechRateOverride(nextRate);
+      messageAudioController.setTargetSpeechRate(nextRate);
+      globalVoiceAudio.setSpeechRate(nextRate);
+      const cid = String(panelId || "").trim();
+      if (!cid || !session) return;
+      try {
+        await saveConversationTtsSpeechRate(cid, nextRate, { session });
+      } catch (e) {
+        console.warn("[desktop tts speech rate] persist failed:", e?.message || e);
+      }
+    },
+    [panelId, session],
+  );
+
   const ttsPlaybackContextValue = useMemo(() => {
     const srv = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
     return {
@@ -12412,6 +12485,10 @@ function ChatConversationPanel({
       onQuoteSelection: (refPayload) => {
         if (refPayload) insertRefIntoComposer(refPayload);
       },
+      effectiveSpeechRate: effectiveTtsSpeechRate,
+      conversationSpeechRate: convTtsSpeechRateOverride,
+      globalSpeechRate: globalTtsSpeechRate,
+      onSetConversationSpeechRate: handleSetConversationSpeechRate,
     };
   }, [
     panelId,
@@ -12420,6 +12497,10 @@ function ChatConversationPanel({
     getAuthHeaders,
     getCurrentConversationKConvWire,
     insertRefIntoComposer,
+    effectiveTtsSpeechRate,
+    convTtsSpeechRateOverride,
+    globalTtsSpeechRate,
+    handleSetConversationSpeechRate,
   ]);
 
   const cowriterExternalTreeManager = useMemo(() => {
