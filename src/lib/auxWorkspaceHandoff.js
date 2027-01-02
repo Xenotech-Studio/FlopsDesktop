@@ -786,13 +786,19 @@ const FLOWDOC_PORTALED_EDIT_OVERLAYS = [
     kind: "feishu_sync",
     label: "飞书同步",
   },
+  {
+    selector: ".fdt-delete-dialog, [data-aux-tree-delete-dialog=\"true\"]",
+    kind: "tree_delete_dialog",
+    label: "删除确认",
+    allowConvScopeMatch: true,
+  },
 ];
 
 const FLOWDOC_IN_CONTAINER_DIALOG_SELECTOR =
-  '.paper-pdf-menu-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
+  '.paper-pdf-menu-dialog, .paper-html-translate-confirm-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
 
 const FLOWTASK_IN_CONTAINER_MODAL_SELECTOR =
-  '.edit-project-modal, .delete-project-modal, .node-json-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .ftc-modal, .ftc-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
+  '.edit-project-modal, .delete-project-modal, .add-member-modal, .node-json-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .modal-overlay > .modal-content, .ftc-modal, .ftc-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
 
 const FLOWTASK_PORTALED_MODALS = [
   {
@@ -804,6 +810,11 @@ const FLOWTASK_PORTALED_MODALS = [
     selector: ".delete-project-modal",
     kind: "delete_project_modal",
     label: "删除项目",
+  },
+  {
+    selector: ".add-member-modal",
+    kind: "add_member_modal",
+    label: "添加项目成员",
   },
   {
     selector: ".flow-chart-periodic-drop-dialog",
@@ -821,6 +832,18 @@ const FLOWTASK_PORTALED_MODALS = [
     label: "查看节点 JSON",
   },
 ];
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "search",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "hidden",
+  "file",
+  "image",
+]);
 
 function queryAllMatching(root, selector) {
   if (!root || !selector) return [];
@@ -884,6 +907,218 @@ function isDomNodeVisible(el) {
   return true;
 }
 
+function isEditableFormControl(el) {
+  if (!el || typeof el !== "object") return false;
+  if (el.readOnly || el.disabled) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const inputType = String(el.getAttribute?.("type") || el.type || "text").trim().toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  if (el.isContentEditable) return true;
+  return false;
+}
+
+function isFixedOverlayElement(el) {
+  if (!el || typeof el !== "object") return false;
+  const inlinePos = String(el.style?.position || "").trim().toLowerCase();
+  if (inlinePos === "fixed") return true;
+  const ownerWin = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null);
+  if (ownerWin && typeof ownerWin.getComputedStyle === "function" && el.nodeType === 1) {
+    try {
+      const cs = ownerWin.getComputedStyle(el);
+      if (cs && cs.position === "fixed") return true;
+    } catch (_e) {}
+  }
+  return false;
+}
+
+function getReactFiberForNode(el) {
+  if (!el || typeof el !== "object") return null;
+  try {
+    const keys = Object.keys(el);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+        return el[k] || null;
+      }
+    }
+  } catch (_e) {}
+  return null;
+}
+
+function readOwnerAttrsFromElement(node) {
+  if (!node || typeof node.getAttribute !== "function") {
+    return { convId: "", docId: "", docIds: [], projectId: "" };
+  }
+  const convId = String(node.getAttribute("data-aux-owner-conv") || "").trim();
+  const docId = String(node.getAttribute("data-aux-owner-doc") || "").trim();
+  const projectId = String(node.getAttribute("data-aux-owner-project") || "").trim();
+  const rawDocIds = String(node.getAttribute("data-aux-owner-doc-ids") || "").trim();
+  const docIds = rawDocIds ? rawDocIds.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  return { convId, docId, docIds, projectId };
+}
+
+function resolveElementOwner(el, roots = []) {
+  const validRoots = Array.isArray(roots) ? roots.filter(Boolean) : [];
+  let convId = "";
+  let docId = "";
+  let docIds = [];
+  let projectId = "";
+  let hasExplicitDomOwner = false;
+  let domInsideRoot = false;
+
+  // 1) Walk DOM ancestors for explicit data-aux-owner-* attributes and root containment.
+  let cur = el;
+  let domDepth = 0;
+  while (cur && domDepth < 64) {
+    domDepth += 1;
+    if (validRoots.some((r) => r === cur || (typeof r.contains === "function" && r.contains(cur)))) {
+      domInsideRoot = true;
+    }
+    const attrs = readOwnerAttrsFromElement(cur);
+    if (attrs.convId || attrs.docId || attrs.docIds.length || attrs.projectId) {
+      if (!convId && attrs.convId) convId = attrs.convId;
+      if (!docId && attrs.docId) docId = attrs.docId;
+      if (!docIds.length && attrs.docIds.length) docIds = attrs.docIds;
+      if (!projectId && attrs.projectId) projectId = attrs.projectId;
+      if (!domInsideRoot) hasExplicitDomOwner = true;
+    }
+    cur = cur.parentElement || null;
+  }
+
+  // 2) Walk React Fiber return chain (traces createPortal(..., document.body) straight back to its owning host!).
+  let hasFiber = false;
+  let fiberInsideRoot = false;
+  const componentNames = new Set();
+  let fiber = getReactFiberForNode(el);
+  if (fiber) {
+    hasFiber = true;
+    let fDepth = 0;
+    while (fiber && fDepth < 240) {
+      fDepth += 1;
+      const typeObj = fiber.type;
+      const compName =
+        typeof typeObj === "function"
+          ? typeObj.displayName || typeObj.name || ""
+          : typeof typeObj === "object" && typeObj
+            ? typeObj.displayName || typeObj.render?.displayName || typeObj.render?.name || ""
+            : "";
+      if (compName) componentNames.add(compName);
+
+      const sn = fiber.stateNode;
+      if (sn && typeof sn === "object" && sn.nodeType === 1) {
+        if (validRoots.some((r) => r === sn || (typeof r.contains === "function" && r.contains(sn)))) {
+          fiberInsideRoot = true;
+        }
+        const attrs = readOwnerAttrsFromElement(sn);
+        if (!convId && attrs.convId) convId = attrs.convId;
+        if (!docId && attrs.docId) docId = attrs.docId;
+        if (!docIds.length && attrs.docIds.length) docIds = attrs.docIds;
+        if (!projectId && attrs.projectId) projectId = attrs.projectId;
+      }
+      fiber = fiber.return || null;
+    }
+  }
+
+  return {
+    convId,
+    docId,
+    docIds,
+    projectId,
+    hasExplicitDomOwner,
+    domInsideRoot,
+    hasFiber,
+    fiberInsideRoot,
+    componentNames,
+  };
+}
+
+function hasMultipleWorkspaceHostsInDoc(ownerDoc) {
+  if (!ownerDoc || typeof ownerDoc.querySelectorAll !== "function") return false;
+  try {
+    if (ownerDoc.querySelectorAll(".chat-panel-layer").length > 1) return true;
+    if (ownerDoc.querySelectorAll("[data-aux-item-key]").length > 1) return true;
+    const convSet = new Set();
+    for (const el of ownerDoc.querySelectorAll("[data-aux-owner-conv]")) {
+      const c = String(el.getAttribute("data-aux-owner-conv") || "").trim();
+      if (c) convSet.add(c);
+      if (convSet.size > 1) return true;
+    }
+  } catch (_e) {}
+  return false;
+}
+
+function doesElementBelongToTarget(
+  el,
+  target = {},
+  roots = [],
+  { allowConvScopeMatch = false, allowUnattributedSingleHost = true } = {},
+) {
+  const info = resolveElementOwner(el, roots);
+  const targetConv = String(target.conversationId || "").trim();
+  const targetDoc = String(target.docId || "").trim();
+  const targetProj = String(target.projectId || "").trim();
+
+  // Hard mismatch checks: explicit/fiber owner NEVER leaks across conversations, docs, or projects!
+  if (targetConv && info.convId && info.convId !== targetConv) {
+    return { matched: false, info };
+  }
+  if (targetDoc) {
+    if (info.docId && info.docId !== targetDoc) {
+      return { matched: false, info };
+    }
+    if (!allowConvScopeMatch && info.docIds.length > 0 && !info.docIds.includes(targetDoc)) {
+      return { matched: false, info };
+    }
+  }
+  if (targetProj && info.projectId && info.projectId !== targetProj) {
+    return { matched: false, info };
+  }
+
+  // Element lives directly inside one of our DOM containers and didn't mismatch explicit owner.
+  if (info.domInsideRoot) {
+    return { matched: true, info };
+  }
+
+  // Element lives OUTSIDE roots (i.e., portaled to document.body).
+  if (info.hasExplicitDomOwner) {
+    const convMatched = Boolean(targetConv && info.convId && info.convId === targetConv);
+    const docMatched = Boolean(
+      targetDoc &&
+      ((info.docId && info.docId === targetDoc) ||
+        (info.docIds.length > 0 && info.docIds.includes(targetDoc))),
+    );
+    const projMatched = Boolean(targetProj && info.projectId && info.projectId === targetProj);
+    if (docMatched || projMatched || (allowConvScopeMatch && convMatched)) {
+      return { matched: true, info };
+    }
+    // If explicit owner only specified convId (no docId/projectId) and convId matches:
+    if (convMatched && !info.docId && !info.projectId && !info.docIds.length) {
+      return { matched: true, info };
+    }
+    return { matched: false, info };
+  }
+
+  if (info.hasFiber) {
+    if (info.fiberInsideRoot) {
+      return { matched: true, info };
+    }
+    if (targetDoc && info.docId === targetDoc) return { matched: true, info };
+    if (targetProj && info.projectId === targetProj) return { matched: true, info };
+    if (allowConvScopeMatch && targetConv && info.convId === targetConv) return { matched: true, info };
+    return { matched: false, info };
+  }
+
+  // Pure synthetic non-React DOM node with NO data-aux-owner-* and NO React Fiber:
+  const ownerDoc = el?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (hasMultipleWorkspaceHostsInDoc(ownerDoc)) {
+    return { matched: false, info };
+  }
+  return { matched: Boolean(allowUnattributedSingleHost), info };
+}
+
 function readDialogReadableLabel(el) {
   if (!el || typeof el !== "object") return "";
   const doc = el.ownerDocument || (typeof document !== "undefined" ? document : null);
@@ -913,8 +1148,15 @@ function readDialogReadableLabel(el) {
   return "";
 }
 
-function formatFlowdocBlockerMessage(blocker, action = "move") {
-  const verb = action === "close" ? "关闭标签页" : "移到独立窗口";
+function actionVerbFor(action) {
+  if (action === "close") return "关闭标签页";
+  if (action === "reclaim") return "收回主窗口";
+  if (action === "transfer") return "移出或收回";
+  return "移到独立窗口";
+}
+
+export function formatFlowdocBlockerMessage(blocker, action = "move") {
+  const verb = actionVerbFor(action);
   if (!blocker || !blocker.blocked) return "";
   switch (blocker.kind) {
     case "visual_edit":
@@ -927,6 +1169,25 @@ function formatFlowdocBlockerMessage(blocker, action = "move") {
       return `「飞书同步」弹窗尚未关闭，请先完成或关闭后再${verb}。`;
     case "paper_pdf_menu":
       return `「论文 PDF」弹窗尚未关闭，请先关闭后再${verb}。`;
+    case "paper_retranslate_confirm":
+      return `「重新翻译」确认弹窗尚未关闭，请先确认或取消后再${verb}。`;
+    case "image_crop":
+      return `图片裁剪尚未确认，请先按 Enter 确认或按 Esc 取消后再${verb}。`;
+    case "tree_delete_dialog":
+      return `「删除确认」弹窗尚未关闭，请先确认或取消后再${verb}。`;
+    case "title_saving":
+      return `文档标题正在保存中，请稍候片刻后再${verb}。`;
+    case "title_editing":
+      return `正在编辑文档标题，请先按 Enter 保存或按 Esc 取消后再${verb}。`;
+    case "flowbase_dialog":
+      if (blocker.label) {
+        return `「${blocker.label}」弹窗尚未关闭，请先保存或关闭后再${verb}。`;
+      }
+      return `表格配置弹窗尚未关闭，请先保存或关闭后再${verb}。`;
+    case "flowbase_inline_edit":
+      return `表格中有正在编辑的单元格或重命名输入框，请先按 Enter 保存或按 Esc 取消后再${verb}。`;
+    case "ime_composing":
+      return `输入法正在组合输入，请先确认上屏或按 Esc 取消后再${verb}。`;
     default:
       if (blocker.label) {
         return `「${blocker.label}」弹窗尚未关闭，请先确认或关闭后再${verb}。`;
@@ -935,31 +1196,203 @@ function formatFlowdocBlockerMessage(blocker, action = "move") {
   }
 }
 
-export function inspectCowriterBlockingState(containerEl, { isActiveDoc = true } = {}) {
-  const ownerDoc = containerEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
-  const containerVisible = containerEl ? isDomNodeVisible(containerEl) : false;
+function findTargetDocScope(containerEl, docId) {
+  if (!containerEl || !docId || typeof containerEl.querySelectorAll !== "function") {
+    return containerEl;
+  }
+  const layers = queryAllMatching(containerEl, ".cowriter-doc-session-layer");
+  for (const layer of layers) {
+    if (String(layer.getAttribute?.("data-aux-owner-doc") || "").trim() === String(docId)) {
+      return layer;
+    }
+  }
+  return containerEl;
+}
 
-  // 1) Visible dialogs directly inside the document container (ignoring hidden layers & directory tree drawer)
-  if (containerEl && containerVisible) {
-    const candidates = queryAllMatching(containerEl, FLOWDOC_IN_CONTAINER_DIALOG_SELECTOR);
+function findFlowbaseFixedDialogInside(scopeEl) {
+  if (!scopeEl || typeof scopeEl.querySelectorAll !== "function") return null;
+  const divs = queryAllMatching(scopeEl, "div");
+  for (const div of divs) {
+    if (isNavigationTreeDrawer(div)) continue;
+    if (!isDomNodeVisible(div)) continue;
+    if (!isFixedOverlayElement(div)) continue;
+    if (
+      div.classList?.contains?.("cowriter-doc-floating-bar") ||
+      div.classList?.contains?.("coplanner-focus-toast")
+    ) {
+      continue;
+    }
+    const hasForm = Boolean(
+      div.querySelector?.(
+        'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select',
+      ),
+    );
+    const textHead = String(div.textContent || "").slice(0, 60);
+    const isKnownFlowbaseModalText = /新增字段|编辑字段|字段配置|选择图标/.test(textHead);
+    if (!hasForm && !isKnownFlowbaseModalText) continue;
+    let label = "";
+    const match = textHead.match(/(新增字段|编辑字段|字段配置|选择图标)/);
+    if (match) label = match[1];
+    else label = readDialogReadableLabel(div);
+    return { blocked: true, kind: "flowbase_dialog", label, element: div };
+  }
+  return null;
+}
+
+function findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind = "" } = {}) {
+  if (!scopeEl || !isDomNodeVisible(scopeEl)) return null;
+
+  // 1) Active IME composition inside this doc scope
+  if (
+    scopeEl.getAttribute?.("data-aux-ime-composing") === "true" ||
+    queryAllMatching(scopeEl, '[data-aux-ime-composing="true"]').some((el) => isDomNodeVisible(el))
+  ) {
+    return { blocked: true, kind: "ime_composing", label: "输入法组合输入", element: scopeEl };
+  }
+
+  // 2) EditableTitle saving / dirty / focused (title does NOT sync via Yjs; blur triggers async HTTP save)
+  const savingTitles = queryAllMatching(scopeEl, '[data-editable-title-saving="true"]');
+  for (const t of savingTitles) {
+    if (isDomNodeVisible(t)) {
+      return { blocked: true, kind: "title_saving", label: "文档标题", element: t };
+    }
+  }
+  const dirtyTitles = queryAllMatching(scopeEl, '[data-editable-title-dirty="true"]');
+  for (const t of dirtyTitles) {
+    if (isDomNodeVisible(t)) {
+      return { blocked: true, kind: "title_editing", label: "文档标题", element: t };
+    }
+  }
+  const activeEl = ownerDoc ? ownerDoc.activeElement : null;
+  if (
+    activeEl &&
+    typeof scopeEl.contains === "function" &&
+    scopeEl.contains(activeEl) &&
+    !isNavigationTreeDrawer(activeEl) &&
+    isDomNodeVisible(activeEl)
+  ) {
+    if (
+      activeEl.classList?.contains?.("doc-title-display") ||
+      activeEl.getAttribute?.("data-editable-title-editing") === "true"
+    ) {
+      return { blocked: true, kind: "title_editing", label: "文档标题", element: activeEl };
+    }
+  }
+
+  // 3) ImageCropOverlay active local draftCrop
+  const crops = queryAllMatching(scopeEl, ".image-crop-overlay");
+  for (const crop of crops) {
+    if (isDomNodeVisible(crop)) {
+      return { blocked: true, kind: "image_crop", label: "图片裁剪", element: crop };
+    }
+  }
+
+  // 4) FlowBase (non-Yjs) field/config dialog + inline cell/rename edits
+  const isFlowbase = String(docKind || "").trim().toLowerCase() === "flowbase" ||
+    Boolean(scopeEl.querySelector?.(".flowbase-scroll"));
+  const fixedDlg = findFlowbaseFixedDialogInside(scopeEl);
+  if (fixedDlg) return fixedDlg;
+
+  if (isFlowbase) {
+    const inlineCells = queryAllMatching(
+      scopeEl,
+      'td [contenteditable="true"], td [contenteditable=""], td input, td textarea',
+    );
+    for (const el of inlineCells) {
+      if (isNavigationTreeDrawer(el) || !isDomNodeVisible(el)) continue;
+      if (el.tagName === "INPUT" && !isEditableFormControl(el)) continue;
+      return { blocked: true, kind: "flowbase_inline_edit", label: "表格编辑", element: el };
+    }
+    if (
+      activeEl &&
+      typeof scopeEl.contains === "function" &&
+      scopeEl.contains(activeEl) &&
+      !isNavigationTreeDrawer(activeEl) &&
+      isDomNodeVisible(activeEl) &&
+      isEditableFormControl(activeEl) &&
+      activeEl.getAttribute?.("data-slate-editor") !== "true"
+    ) {
+      return { blocked: true, kind: "flowbase_inline_edit", label: "表格编辑", element: activeEl };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Synchronous pre-blur snapshot helper for FlowDoc tab pointerdown:
+ * Captures loss-prone inline states (EditableTitle dirty/focused/saving, FlowBase inline edit,
+ * ImageCropOverlay, IME composing) BEFORE pointerdown shifts focus away.
+ * Intentionally does NOT snapshot EquationPopover here because real EquationPopover commits
+ * synchronously into Yjs on capture-phase mousedown right after pointerdown.
+ */
+export function inspectCowriterPreBlurBlocker(
+  containerEl,
+  { docId = "", conversationId = "", docKind = "", isActiveDoc = true } = {},
+) {
+  if (!containerEl || !isActiveDoc) {
+    return { blocked: false, kind: "", label: "", element: null };
+  }
+  const ownerDoc = containerEl.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const scopeEl = findTargetDocScope(containerEl, docId);
+  const hit = findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind });
+  if (hit) return hit;
+  return { blocked: false, kind: "", label: "", element: null };
+}
+
+export function inspectCowriterBlockingState(
+  containerEl,
+  { docId = "", conversationId = "", docKind = "", isActiveDoc = true } = {},
+) {
+  const ownerDoc = containerEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const target = {
+    conversationId: String(conversationId || "").trim(),
+    docId: String(docId || "").trim(),
+  };
+  const scopeEl = findTargetDocScope(containerEl, target.docId);
+  const roots = [scopeEl, containerEl].filter(Boolean);
+  const containerVisible = containerEl ? isDomNodeVisible(containerEl) : false;
+  const scopeVisible = scopeEl ? isDomNodeVisible(scopeEl) : false;
+
+  // 1) Visible dialogs directly inside the document scope (ignoring hidden layers & directory tree drawer)
+  if (scopeEl && scopeVisible) {
+    const candidates = queryAllMatching(scopeEl, FLOWDOC_IN_CONTAINER_DIALOG_SELECTOR);
     for (const el of candidates) {
       if (isNavigationTreeDrawer(el)) continue;
       if (!isDomNodeVisible(el)) continue;
+      const { matched } = doesElementBelongToTarget(el, target, roots);
+      if (!matched) continue;
       if (el.classList?.contains?.("paper-pdf-menu-dialog")) {
         return { blocked: true, kind: "paper_pdf_menu", label: "论文 PDF", element: el };
+      }
+      if (el.classList?.contains?.("paper-html-translate-confirm-dialog")) {
+        return { blocked: true, kind: "paper_retranslate_confirm", label: "重新翻译", element: el };
       }
       const label = readDialogReadableLabel(el);
       return { blocked: true, kind: "dialog", label, element: el };
     }
+
+    // 2) Active title editing/saving, IME composition, image crop, and FlowBase dialogs/inline edits
+    const inlineBlocker = findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind });
+    if (inlineBlocker) return inlineBlocker;
   }
 
-  // 2) Known FlowDoc editing overlays rendered via createPortal(..., document.body).
-  // Only checked when this document pane is visible and this tab is the active doc.
-  if (isActiveDoc && ownerDoc && (!containerEl || containerVisible)) {
+  // 3) Known FlowDoc editing overlays rendered via createPortal(..., document.body).
+  // Strictly scoped by explicit data-aux-owner-* OR React Fiber ancestry!
+  // Checked even when containerEl is hidden (e.g., background aux tab during Reclaim All / Close Window)
+  // so an inactive tab's still-open portaled modal is NEVER bypassed, while never leaking to other tabs/convs.
+  if (ownerDoc) {
+    const canFallbackUnattributed = Boolean(isActiveDoc && (!containerEl || containerVisible));
     for (const spec of FLOWDOC_PORTALED_EDIT_OVERLAYS) {
       const els = queryAllMatching(ownerDoc, spec.selector);
       for (const el of els) {
         if (!isDomNodeVisible(el)) continue;
+        const { matched, info } = doesElementBelongToTarget(el, target, roots, {
+          allowConvScopeMatch: Boolean(spec.allowConvScopeMatch),
+          allowUnattributedSingleHost: canFallbackUnattributed,
+        });
+        if (!matched) continue;
+        if (!canFallbackUnattributed && !info.hasExplicitDomOwner && !info.hasFiber) continue;
         return {
           blocked: true,
           kind: spec.kind,
@@ -988,7 +1421,12 @@ export function extractCowriterDocHandoff(
       userMessage: "内嵌网页类型 FlowDoc 文档暂不支持移到独立窗口（无法保留网页实时状态），已取消操作。",
     };
   }
-  const blocker = inspectCowriterBlockingState(containerEl, { isActiveDoc });
+  const blocker = inspectCowriterBlockingState(containerEl, {
+    docId,
+    conversationId,
+    docKind: cleanKind,
+    isActiveDoc,
+  });
   if (blocker.blocked) {
     return {
       ok: false,
@@ -1035,8 +1473,18 @@ export function applyCowriterDocHandoffBeforeMount(docId, conversationId, handof
   return seedDocSessionUpdate(docId, conversationId, handoff.yjsUpdateBase64 || "", handoff.pendingQueueBase64 || []);
 }
 
-export async function checkCowriterCloseSafety(docId, conversationId, containerEl, { isActiveDoc = true } = {}) {
-  const blocker = inspectCowriterBlockingState(containerEl, { isActiveDoc });
+export async function checkCowriterCloseSafety(
+  docId,
+  conversationId,
+  containerEl,
+  { docKind = "", isActiveDoc = true } = {},
+) {
+  const blocker = inspectCowriterBlockingState(containerEl, {
+    docId,
+    conversationId,
+    docKind,
+    isActiveDoc,
+  });
   if (blocker.blocked) {
     return {
       ok: false,
@@ -1135,36 +1583,80 @@ export async function checkCowriterCloseSafety(docId, conversationId, containerE
 
 /* ───────────────────────── FlowTask Real Editing Guard ───────────────────────── */
 
-function classifyFlowtaskModal(el) {
+function classifyFlowtaskModal(el, ownerInfo = null) {
   if (!el || typeof el !== "object") return { kind: "modal", label: "" };
-  if (el.classList?.contains?.("edit-project-modal")) return { kind: "edit_project_modal", label: "项目设置" };
-  if (el.classList?.contains?.("delete-project-modal")) return { kind: "delete_project_modal", label: "删除项目" };
-  if (el.classList?.contains?.("flow-chart-periodic-drop-dialog")) return { kind: "periodic_drop_modal", label: "确认周期槽位" };
-  if (el.classList?.contains?.("chore-region-calendar-modal")) {
+  const comps = ownerInfo?.componentNames;
+  if (el.classList?.contains?.("edit-project-modal") || comps?.has?.("EditProjectModal")) {
+    return { kind: "edit_project_modal", label: "项目设置" };
+  }
+  if (el.classList?.contains?.("delete-project-modal") || comps?.has?.("DeleteProjectModal")) {
+    return { kind: "delete_project_modal", label: "删除项目" };
+  }
+  if (el.classList?.contains?.("add-member-modal") || comps?.has?.("AddProjectMemberModal")) {
+    return { kind: "add_member_modal", label: readDialogReadableLabel(el) || "添加项目成员" };
+  }
+  if (el.classList?.contains?.("flow-chart-periodic-drop-dialog")) {
+    return { kind: "periodic_drop_modal", label: "确认周期槽位" };
+  }
+  if (el.classList?.contains?.("chore-region-calendar-modal") || comps?.has?.("ChoreRegionCalendarModal")) {
     return { kind: "chore_calendar_modal", label: readDialogReadableLabel(el) || "周期日历" };
   }
-  if (el.classList?.contains?.("node-json-modal")) return { kind: "node_json_modal", label: "查看节点 JSON" };
-  return { kind: "modal", label: readDialogReadableLabel(el) };
+  if (el.classList?.contains?.("node-json-modal") || comps?.has?.("NodeJsonModal")) {
+    return { kind: "node_json_modal", label: "查看节点 JSON" };
+  }
+  if (comps?.has?.("EditCompletedTimeModal")) {
+    return { kind: "task_completed_time_modal", label: "编辑完成时间" };
+  }
+  if (comps?.has?.("EditCreatorModal")) {
+    return { kind: "task_creator_modal", label: "编辑委托人" };
+  }
+  if (comps?.has?.("ProjectSelectModal")) {
+    return { kind: "project_select_modal", label: readDialogReadableLabel(el) || "选择项目" };
+  }
+  const heading = readDialogReadableLabel(el);
+  if (heading === "编辑完成时间") return { kind: "task_completed_time_modal", label: heading };
+  if (heading === "编辑委托人") return { kind: "task_creator_modal", label: heading };
+  if (el.querySelector?.('input[placeholder*="搜索任务标题"]')) {
+    return { kind: "task_pick_modal", label: "关联任务选择" };
+  }
+  if (el.querySelector?.('input[placeholder*="搜索用户"]')) {
+    return { kind: "task_delegated_modal", label: "选择被委托人" };
+  }
+  return { kind: "modal", label: heading };
 }
 
 export function formatFlowtaskBlockerMessage(st, action = "move") {
-  const verb = action === "close" ? "关闭标签页" : action === "reclaim" ? "收回主窗口" : "移到独立窗口";
+  const verb = actionVerbFor(action);
   if (!st || !st.editing) return "";
   switch (st.blockerKind) {
     case "edit_project_modal":
       return `「项目设置」弹窗尚未关闭，请先保存或关闭后再${verb}。`;
     case "delete_project_modal":
       return `「删除项目」确认弹窗尚未关闭，请先确认或取消后再${verb}。`;
+    case "add_member_modal":
+      return `「${st.blockerLabel || "添加项目成员"}」弹窗尚未关闭，请先确认或关闭后再${verb}。`;
+    case "project_select_modal":
+      return `「${st.blockerLabel || "移动任务"}」弹窗尚未关闭，请先确认或取消后再${verb}。`;
     case "periodic_drop_modal":
       return `「确认周期槽位」弹窗尚未关闭，请先点击确定或取消后再${verb}。`;
     case "chore_calendar_modal":
       return `「${st.blockerLabel || "周期日历"}」弹窗尚未关闭，请先关闭后再${verb}。`;
     case "node_json_modal":
       return `「查看节点 JSON」弹窗尚未关闭，请先关闭后再${verb}。`;
+    case "task_completed_time_modal":
+      return `「编辑完成时间」弹窗尚未关闭，请先保存或取消后再${verb}。`;
+    case "task_creator_modal":
+      return `「编辑委托人」弹窗尚未关闭，请先保存或取消后再${verb}。`;
+    case "task_delegated_modal":
+      return `「选择被委托人」弹窗尚未关闭，请先完成选择或关闭后再${verb}。`;
+    case "task_pick_modal":
+      return `「关联任务选择」弹窗尚未关闭，请先完成选择或关闭后再${verb}。`;
     case "canvas_node_edit":
       return `正在画布中编辑任务标题，请先按 Enter 提交或按 Esc 取消后再${verb}。`;
     case "inspector_inline_edit":
       return `正在编辑任务详情内容，请先点空白处保存或按 Esc 取消后再${verb}。`;
+    case "ime_composing":
+      return `输入法正在组合输入，请先确认上屏或按 Esc 取消后再${verb}。`;
     case "focused_input":
       return `当前项目中有正在输入的内容尚未提交，请先完成输入或点空白处失焦后再${verb}。`;
     case "modal":
@@ -1177,14 +1669,79 @@ export function formatFlowtaskBlockerMessage(st, action = "move") {
   }
 }
 
+function isHarmlessPortalChrome(el) {
+  if (!el || typeof el !== "object") return true;
+  const role = String(el.getAttribute?.("role") || "").trim().toLowerCase();
+  if (role === "tooltip" || role === "menu" || role === "status") return true;
+  if (
+    el.classList?.contains?.("tooltip-portal") ||
+    el.classList?.contains?.("edge-tooltip") ||
+    el.classList?.contains?.("coplanner-focus-toast") ||
+    el.classList?.contains?.("aux-nav-notice")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function findOwnedPortaledTaskInspectorOverlay(ownerDoc, visibleRoots, target) {
+  if (!ownerDoc?.body?.children) return null;
+  const bodyChildren = Array.from(ownerDoc.body.children);
+  for (const child of bodyChildren) {
+    if (!child || child.nodeType !== 1) continue;
+    if (visibleRoots.some((r) => r === child || (typeof r.contains === "function" && r.contains(child)))) {
+      continue;
+    }
+    if (isNavigationTreeDrawer(child) || isHarmlessPortalChrome(child)) continue;
+    if (!isDomNodeVisible(child)) continue;
+    if (!isFixedOverlayElement(child)) continue;
+
+    const { matched, info } = doesElementBelongToTarget(child, target, visibleRoots, {
+      allowUnattributedSingleHost: false,
+    });
+    if (matched) {
+      // Confirm it is actually an interactive modal overlay (not a passive floating tip)
+      const isModalLike =
+        Boolean(child.querySelector?.("input, textarea, select, [role='dialog'], [aria-modal='true']")) ||
+        info.componentNames.has("EditCompletedTimeModal") ||
+        info.componentNames.has("EditCreatorModal") ||
+        info.componentNames.has("ChoreRegionCalendarModal") ||
+        info.componentNames.has("EditProjectModal") ||
+        info.componentNames.has("DeleteProjectModal") ||
+        info.componentNames.has("NodeJsonModal") ||
+        String(child.style?.zIndex || "") === "10000";
+      if (isModalLike) {
+        return classifyFlowtaskModal(child, info);
+      }
+    } else if (!info.hasFiber && !info.hasExplicitDomOwner && !hasMultipleWorkspaceHostsInDoc(ownerDoc)) {
+      // Non-React synthetic DOM fallback for known TaskInspector portaled modals (e.g. EditCompletedTimeModal)
+      const heading = readDialogReadableLabel(child);
+      if (
+        heading === "编辑完成时间" ||
+        heading === "编辑委托人" ||
+        child.querySelector?.('input[placeholder*="搜索任务标题"], input[placeholder*="搜索用户"]')
+      ) {
+        return classifyFlowtaskModal(child, info);
+      }
+    }
+  }
+  return null;
+}
+
 export function inspectFlowtaskEditingState(
   containerEl,
-  { extraContainers = [], isActiveProject = true, includePortals = true } = {},
+  {
+    conversationId = "",
+    projectId = "",
+    extraContainers = [],
+    isActiveProject = true,
+    includePortals = true,
+  } = {},
 ) {
   const roots = [containerEl, ...(Array.isArray(extraContainers) ? extraContainers : [])].filter(
     (el) => el && typeof el.querySelector === "function",
   );
-  if (!roots.length || !isActiveProject) {
+  if (!roots.length) {
     return {
       editing: false,
       hasModal: false,
@@ -1196,7 +1753,95 @@ export function inspectFlowtaskEditingState(
   }
 
   const visibleRoots = roots.filter((r) => isDomNodeVisible(r));
+  const target = {
+    conversationId: String(conversationId || "").trim(),
+    projectId: String(projectId || "").trim(),
+  };
+
   if (!visibleRoots.length) {
+    // Even if the FlowTask host container is hidden (e.g., background aux tab during Close Window / Reclaim All),
+    // check visible portaled modals in document.body that explicitly or via React Fiber belong to this host.
+    const ownerDoc = roots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (includePortals && ownerDoc && target.projectId) {
+      for (const spec of FLOWTASK_PORTALED_MODALS) {
+        for (const el of queryAllMatching(ownerDoc, spec.selector)) {
+          if (!isDomNodeVisible(el)) continue;
+          const { matched, info } = doesElementBelongToTarget(el, target, roots, {
+            allowUnattributedSingleHost: false,
+          });
+          if (matched && (info.hasExplicitDomOwner || info.hasFiber)) {
+            return {
+              editing: true,
+              hasModal: true,
+              inlineEditingDom: false,
+              focusedEditableInside: false,
+              blockerKind: spec.kind,
+              blockerLabel: readDialogReadableLabel(el) || spec.label,
+            };
+          }
+        }
+      }
+    }
+    return {
+      editing: false,
+      hasModal: false,
+      inlineEditingDom: false,
+      focusedEditableInside: false,
+      blockerKind: "",
+      blockerLabel: "",
+    };
+  }
+
+  // Even for an INACTIVE project tab (isActiveProject === false), ALWAYS check modals explicitly
+  // owned by this projectId (e.g. proj-2's open EditProjectModal while proj-1 is active!).
+  if (!isActiveProject) {
+    if (target.projectId) {
+      for (const root of visibleRoots) {
+        const modalCandidates = queryAllMatching(root, FLOWTASK_IN_CONTAINER_MODAL_SELECTOR);
+        for (const el of modalCandidates) {
+          if (isNavigationTreeDrawer(el) || !isDomNodeVisible(el)) continue;
+          const info = resolveElementOwner(el, visibleRoots);
+          if (
+            info.projectId === target.projectId &&
+            (!target.conversationId || !info.convId || info.convId === target.conversationId)
+          ) {
+            const cls = classifyFlowtaskModal(el, info);
+            return {
+              editing: true,
+              hasModal: true,
+              inlineEditingDom: false,
+              focusedEditableInside: false,
+              blockerKind: cls.kind,
+              blockerLabel: cls.label,
+            };
+          }
+        }
+      }
+      if (includePortals) {
+        const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
+        if (ownerDoc) {
+          for (const spec of FLOWTASK_PORTALED_MODALS) {
+            for (const el of queryAllMatching(ownerDoc, spec.selector)) {
+              if (!isDomNodeVisible(el)) continue;
+              const info = resolveElementOwner(el, visibleRoots);
+              if (
+                info.projectId === target.projectId &&
+                (!target.conversationId || !info.convId || info.convId === target.conversationId)
+              ) {
+                return {
+                  editing: true,
+                  hasModal: true,
+                  inlineEditingDom: false,
+                  focusedEditableInside: false,
+                  blockerKind: spec.kind,
+                  blockerLabel: readDialogReadableLabel(el) || spec.label,
+                };
+              }
+            }
+          }
+        }
+      }
+    }
     return {
       editing: false,
       hasModal: false,
@@ -1213,32 +1858,50 @@ export function inspectFlowtaskEditingState(
     for (const el of modalCandidates) {
       if (isNavigationTreeDrawer(el)) continue;
       if (!isDomNodeVisible(el)) continue;
-      modalBlocker = classifyFlowtaskModal(el);
+      const { matched, info } = doesElementBelongToTarget(el, target, visibleRoots);
+      if (!matched) continue;
+      modalBlocker = classifyFlowtaskModal(el, info);
       break;
     }
     if (modalBlocker) break;
   }
 
-  if (!modalBlocker && includePortals) {
-    const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
-    if (ownerDoc) {
-      for (const spec of FLOWTASK_PORTALED_MODALS) {
-        const els = queryAllMatching(ownerDoc, spec.selector);
-        for (const el of els) {
-          if (!isDomNodeVisible(el)) continue;
-          modalBlocker = { kind: spec.kind, label: readDialogReadableLabel(el) || spec.label };
-          break;
-        }
-        if (modalBlocker) break;
+  const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (!modalBlocker && includePortals && ownerDoc) {
+    for (const spec of FLOWTASK_PORTALED_MODALS) {
+      const els = queryAllMatching(ownerDoc, spec.selector);
+      for (const el of els) {
+        if (!isDomNodeVisible(el)) continue;
+        const { matched, info } = doesElementBelongToTarget(el, target, visibleRoots, {
+          allowUnattributedSingleHost: true,
+        });
+        if (!matched) continue;
+        modalBlocker = {
+          kind: spec.kind,
+          label: readDialogReadableLabel(el) || spec.label,
+        };
+        break;
       }
+      if (modalBlocker) break;
     }
   }
 
-  // Real FlowTask inline editing components:
+  if (!modalBlocker && includePortals && ownerDoc) {
+    modalBlocker = findOwnedPortaledTaskInspectorOverlay(ownerDoc, visibleRoots, target);
+  }
+
+  // Real FlowTask inline editing components & IME:
   // - EditableNode.jsx renders `.editable-node textarea` (with class `nowheel`)
   // - EditableText.jsx renders `<textarea class="et-edit ...">`
   let inlineKind = "";
   for (const root of visibleRoots) {
+    if (
+      root.getAttribute?.("data-aux-ime-composing") === "true" ||
+      queryAllMatching(root, '[data-aux-ime-composing="true"]').some((el) => isDomNodeVisible(el))
+    ) {
+      inlineKind = "ime_composing";
+      break;
+    }
     const canvasEdits = queryAllMatching(root, ".editable-node textarea");
     if (canvasEdits.some((el) => !isNavigationTreeDrawer(el) && isDomNodeVisible(el))) {
       inlineKind = "canvas_node_edit";
@@ -1252,20 +1915,27 @@ export function inspectFlowtaskEditingState(
   }
   const inlineEditingDom = Boolean(inlineKind);
 
-  const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
   const activeEl = ownerDoc ? ownerDoc.activeElement : null;
-  const focusedEditableInside = Boolean(
+  let focusedEditableInside = false;
+  if (
     activeEl &&
-    visibleRoots.some((root) => typeof root.contains === "function" && root.contains(activeEl)) &&
     !isNavigationTreeDrawer(activeEl) &&
     isDomNodeVisible(activeEl) &&
-    !activeEl.readOnly &&
-    !activeEl.disabled &&
-    (activeEl.tagName === "INPUT" ||
-      activeEl.tagName === "TEXTAREA" ||
-      activeEl.isContentEditable) &&
-    activeEl.getAttribute?.("type") !== "search",
-  );
+    isEditableFormControl(activeEl)
+  ) {
+    if (visibleRoots.some((root) => typeof root.contains === "function" && root.contains(activeEl))) {
+      const { matched } = doesElementBelongToTarget(activeEl, target, visibleRoots);
+      focusedEditableInside = matched;
+    } else if (includePortals) {
+      // Focused editable control inside a portaled modal owned by this FlowTask host!
+      const { matched } = doesElementBelongToTarget(activeEl, target, visibleRoots, {
+        allowUnattributedSingleHost: false,
+      });
+      if (matched) {
+        focusedEditableInside = true;
+      }
+    }
+  }
 
   const activeModal = Boolean(modalBlocker);
   let blockerKind = "";
@@ -1292,6 +1962,7 @@ export function inspectFlowtaskEditingState(
 export function extractFlowtaskHandoff(
   containerEl,
   {
+    conversationId = "",
     projectId = "",
     title = "",
     activeSubTab = "",
@@ -1302,6 +1973,8 @@ export function extractFlowtaskHandoff(
   } = {},
 ) {
   const st = inspectFlowtaskEditingState(containerEl, {
+    conversationId,
+    projectId,
     extraContainers,
     isActiveProject,
     includePortals,

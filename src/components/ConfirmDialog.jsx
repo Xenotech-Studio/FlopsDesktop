@@ -26,7 +26,8 @@ export default function ConfirmDialog({
   onCancel,
   children,
   busy = false,
-  className = ''
+  className = '',
+  portalAttrs = null,
 }) {
   useEscClaim(isOpen)
   useEffect(() => {
@@ -68,7 +69,14 @@ export default function ConfirmDialog({
 
   return createPortal(
     <div className={`confirm-dialog-overlay ${className}`} {...backdropDismiss(() => { if (!busy) onCancel?.() })}>
-      <div className="confirm-dialog-modal" role="dialog" aria-modal="true" aria-label={title} aria-busy={busy}>
+      <div
+        className="confirm-dialog-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        aria-busy={busy}
+        {...(portalAttrs && typeof portalAttrs === 'object' ? portalAttrs : {})}
+      >
         <div className="confirm-dialog-header">
           <h3 className="confirm-dialog-title">{title}</h3>
         </div>

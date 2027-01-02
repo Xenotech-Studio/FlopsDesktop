@@ -50,7 +50,9 @@ import {
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
   findCocoderViewScopeForFile,
+  formatFlowdocBlockerMessage,
   formatFlowtaskBlockerMessage,
+  inspectCowriterBlockingState,
   inspectCocoderDomState,
   inspectFlowtaskEditingState,
   pickLatestCocoderDeviceStatus,
@@ -863,14 +865,32 @@ export function AuxFlowDocItemHost({
     [aux, convId, docId, treeManager, onNotify],
   );
 
-  // Sync dirty & modal blocker indicator periodically (actual close/reclaim/move uses real-time exportHandoff RPC).
+  // Sync dirty & modal blocker indicator immediately on DOM/focus/portal mutations + periodic fallback.
+  const activeRef = useRef(active);
+  activeRef.current = active;
   useEffect(() => {
     if (!active || !handoffReady || !aux?.reportItemLiveState || !item?.itemKey) return undefined;
-    const syncHandoff = () => {
+    let disposed = false;
+    let rafId = 0;
+    const syncHandoff = (isActiveNow = activeRef.current) => {
+      if (disposed) return;
+      const blocker = inspectCowriterBlockingState(containerRef.current, {
+        docId,
+        conversationId: convId,
+        docKind: item.meta?.docKind || "",
+        isActiveDoc: Boolean(isActiveNow),
+      });
+      if (blocker.blocked) {
+        void aux.reportItemLiveState(item.itemKey, {
+          blockedReason: "cowriter_active_modal_blocked",
+          blockedMessage: formatFlowdocBlockerMessage(blocker, "transfer"),
+        }).catch(() => {});
+        return;
+      }
       const res = extractCowriterDocHandoff(docId, convId, containerRef.current, {
         docKind: item.meta?.docKind || "",
         title: item.title || "",
-        isActiveDoc: true,
+        isActiveDoc: Boolean(isActiveNow),
       });
       if (res.ok) {
         void aux.reportItemLiveState(item.itemKey, {
@@ -879,18 +899,56 @@ export function AuxFlowDocItemHost({
           blockedMessage: "",
           handoffSnapshot: res.handoff,
         }).catch(() => {});
-      } else if (res.reason === "cowriter_active_modal_blocked") {
-        void aux.reportItemLiveState(item.itemKey, {
-          blockedReason: res.reason,
-          blockedMessage: res.userMessage || "",
-        }).catch(() => {});
       }
     };
-    syncHandoff();
-    const timer = setInterval(syncHandoff, 600);
+    const scheduleSync = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncHandoff();
+      });
+    };
+    const el = containerRef.current;
+    const onCompStart = () => {
+      el?.setAttribute?.("data-aux-ime-composing", "true");
+      scheduleSync();
+    };
+    const clearIme = () => {
+      el?.removeAttribute?.("data-aux-ime-composing");
+      scheduleSync();
+    };
+    el?.addEventListener?.("focusin", scheduleSync, true);
+    el?.addEventListener?.("focusout", scheduleSync, true);
+    el?.addEventListener?.("compositionstart", onCompStart, true);
+    el?.addEventListener?.("compositionend", clearIme, true);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(scheduleSync) : null;
+    if (mo && el) mo.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "data-editable-title-dirty", "data-editable-title-saving", "data-editable-title-editing", "data-aux-ime-composing"] });
+    if (mo && typeof document !== "undefined" && document.body) {
+      mo.observe(document.body, { childList: true });
+    }
+    syncHandoff(true);
+    const timer = setInterval(() => syncHandoff(), 600);
     return () => {
+      disposed = true;
+      if (rafId) cancelAnimationFrame(rafId);
       clearInterval(timer);
-      syncHandoff();
+      mo?.disconnect();
+      el?.removeEventListener?.("focusin", scheduleSync, true);
+      el?.removeEventListener?.("focusout", scheduleSync, true);
+      el?.removeEventListener?.("compositionstart", onCompStart, true);
+      el?.removeEventListener?.("compositionend", clearIme, true);
+      el?.removeAttribute?.("data-aux-ime-composing");
+      // Push latest clean/owned status without mis-attributing another tab's portal.
+      const blocker = inspectCowriterBlockingState(containerRef.current, {
+        docId,
+        conversationId: convId,
+        docKind: item.meta?.docKind || "",
+        isActiveDoc: false,
+      });
+      void aux.reportItemLiveState(item.itemKey, {
+        blockedReason: blocker.blocked ? "cowriter_active_modal_blocked" : "",
+        blockedMessage: blocker.blocked ? formatFlowdocBlockerMessage(blocker, "transfer") : "",
+      }).catch(() => {});
     };
   }, [active, handoffReady, aux, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId]);
 
@@ -898,7 +956,10 @@ export function AuxFlowDocItemHost({
     if (!registerHandlers || !item?.itemKey) return undefined;
     return registerHandlers(item.itemKey, {
       beforeClose: async () =>
-        checkCowriterCloseSafety(docId, convId, containerRef.current, { isActiveDoc: active }),
+        checkCowriterCloseSafety(docId, convId, containerRef.current, {
+          docKind: item.meta?.docKind || "",
+          isActiveDoc: active,
+        }),
       exportHandoff: async () =>
         extractCowriterDocHandoff(docId, convId, containerRef.current, {
           docKind: item.meta?.docKind || "",
@@ -947,6 +1008,8 @@ export function AuxFlowDocItemHost({
       className="aux-kind-slot aux-kind-slot--cowriter"
       data-aux-kind="cowriter"
       data-aux-item-key={item.itemKey}
+      data-aux-owner-conv={convId || undefined}
+      data-aux-owner-doc={docId || undefined}
       data-cowriter-chrome-text-preset={chromeTextPreset}
       style={{ display: active ? "flex" : "none" }}
     >
@@ -1087,11 +1150,15 @@ export function AuxFlowTaskItemHost({
     };
   }, [session, projectId, aux, item?.itemKey]);
 
-  // Track real inline editing / modal state so live status mirrors active editor state
-  // immediately (no 350ms stale editing residue on modal close or tab switch).
+  // Track real inline editing / modal state IMMEDIATELY on DOM/focus/portal mutations
+  // (plus periodic fallback) so live status has zero 350ms stale residue on modal close or tab switch.
+  const ownerConvId = String(item?.ownerConversationId || "").trim();
   useEffect(() => {
     if (!active || !aux?.reportItemLiveState || !item?.itemKey) return undefined;
-    const syncEditing = () => {
+    let disposed = false;
+    let rafId = 0;
+    const syncEditing = (isActiveNow = true) => {
+      if (disposed) return;
       if (deletedProjectRef.current) {
         void aux.reportItemLiveState(item.itemKey, {
           editing: false,
@@ -1104,25 +1171,76 @@ export function AuxFlowTaskItemHost({
         void aux.reportItemLiveState(item.itemKey, {
           editing: true,
           blockedReason: "coplanner_editing_in_progress",
-          blockedMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
+          blockedMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
         }).catch(() => {});
         return;
       }
-      const st = inspectFlowtaskEditingState(containerRef.current);
+      const st = inspectFlowtaskEditingState(containerRef.current, {
+        conversationId: ownerConvId,
+        projectId,
+        isActiveProject: isActiveNow,
+      });
       const isEditingNow = Boolean(st.editing);
       void aux.reportItemLiveState(item.itemKey, {
         editing: isEditingNow,
         blockedReason: isEditingNow ? "coplanner_editing_in_progress" : "",
-        blockedMessage: isEditingNow ? formatFlowtaskBlockerMessage(st, "move") : "",
+        blockedMessage: isEditingNow ? formatFlowtaskBlockerMessage(st, "transfer") : "",
       }).catch(() => {});
     };
-    syncEditing();
-    const timer = setInterval(syncEditing, 350);
-    return () => {
-      clearInterval(timer);
-      syncEditing();
+    const scheduleSync = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncEditing(true);
+      });
     };
-  }, [active, aux, item?.itemKey, editingProject]);
+    const el = containerRef.current;
+    const onCompStart = () => {
+      el?.setAttribute?.("data-aux-ime-composing", "true");
+      scheduleSync();
+    };
+    const clearIme = () => {
+      el?.removeAttribute?.("data-aux-ime-composing");
+      scheduleSync();
+    };
+    el?.addEventListener?.("focusin", scheduleSync, true);
+    el?.addEventListener?.("focusout", scheduleSync, true);
+    el?.addEventListener?.("compositionstart", onCompStart, true);
+    el?.addEventListener?.("compositionend", clearIme, true);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(scheduleSync) : null;
+    if (mo && el) {
+      mo.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "class", "data-aux-ime-composing"] });
+    }
+    if (mo && typeof document !== "undefined" && document.body) {
+      mo.observe(document.body, { childList: true });
+    }
+    syncEditing(true);
+    const timer = setInterval(() => syncEditing(true), 350);
+    return () => {
+      disposed = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      clearInterval(timer);
+      mo?.disconnect();
+      el?.removeEventListener?.("focusin", scheduleSync, true);
+      el?.removeEventListener?.("focusout", scheduleSync, true);
+      el?.removeEventListener?.("compositionstart", onCompStart, true);
+      el?.removeEventListener?.("compositionend", clearIme, true);
+      el?.removeAttribute?.("data-aux-ime-composing");
+      const st = editingProject
+        ? { editing: true, blockerKind: "edit_project_modal", blockerLabel: "项目设置" }
+        : inspectFlowtaskEditingState(containerRef.current, {
+            conversationId: ownerConvId,
+            projectId,
+            isActiveProject: false,
+          });
+      const isEditingNow = Boolean(st.editing && !deletedProjectRef.current);
+      void aux.reportItemLiveState(item.itemKey, {
+        editing: isEditingNow,
+        blockedReason: isEditingNow ? "coplanner_editing_in_progress" : "",
+        blockedMessage: isEditingNow ? formatFlowtaskBlockerMessage(st, "transfer") : "",
+      }).catch(() => {});
+    };
+  }, [active, aux, item?.itemKey, editingProject, ownerConvId, projectId]);
 
   useEffect(() => {
     if (!registerHandlers || !item?.itemKey) return undefined;
@@ -1137,7 +1255,11 @@ export function AuxFlowTaskItemHost({
             userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再关闭标签页。",
           };
         }
-        const st = inspectFlowtaskEditingState(containerRef.current, { isActiveProject: active });
+        const st = inspectFlowtaskEditingState(containerRef.current, {
+          conversationId: ownerConvId,
+          projectId,
+          isActiveProject: active,
+        });
         if (st.editing) {
           return {
             ok: false,
@@ -1159,10 +1281,11 @@ export function AuxFlowTaskItemHost({
             ok: false,
             blocked: true,
             reason: "coplanner_editing_in_progress",
-            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
+            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
           };
         }
         return extractFlowtaskHandoff(containerRef.current, {
+          conversationId: ownerConvId,
           projectId,
           title: projectMeta?.name || item.title || projectId,
           activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
@@ -1170,7 +1293,7 @@ export function AuxFlowTaskItemHost({
         });
       },
     });
-  }, [registerHandlers, item?.itemKey, item?.title, projectId, projectMeta?.name, editingProject, isStandaloneProject, active]);
+  }, [registerHandlers, item?.itemKey, item?.title, ownerConvId, projectId, projectMeta?.name, editingProject, isStandaloneProject, active]);
 
   const handleOpenConversationFromProject = useCallback(
     (cid) => {
@@ -1253,6 +1376,8 @@ export function AuxFlowTaskItemHost({
       className="aux-kind-slot aux-kind-slot--coplanner"
       data-aux-kind="coplanner"
       data-aux-item-key={item.itemKey}
+      data-aux-owner-conv={ownerConvId || undefined}
+      data-aux-owner-project={projectId || undefined}
       data-aux-flowtask-scope={isStandaloneProject ? "standalone" : "conversation"}
       style={{ display: active ? "flex" : "none" }}
     >
@@ -1346,7 +1471,11 @@ export function AuxFlowTaskItemHost({
         )}
       </div>
       {editingProject ? (
-        <div className="ftc-root">
+        <div
+          className="ftc-root"
+          data-aux-owner-conv={ownerConvId || undefined}
+          data-aux-owner-project={projectId || undefined}
+        >
           <EditProjectModal
             visible
             project={editingProject}

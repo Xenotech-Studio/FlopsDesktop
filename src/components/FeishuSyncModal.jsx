@@ -43,6 +43,7 @@ export default function FeishuSyncModal({
   onClose,
   docId,
   parentDocId = null,
+  ownerConversationId = '',
   api,
   onOpenExternal,
   onChanged,
@@ -672,7 +673,13 @@ export default function FeishuSyncModal({
         {...backdropDismiss(onClose)}
         onContextMenu={(e) => e.stopPropagation()}
       >
-        <div className="feishu-sync-modal" role="dialog" aria-modal="true">
+        <div
+          className="feishu-sync-modal"
+          role="dialog"
+          aria-modal="true"
+          data-aux-owner-conv={ownerConversationId || undefined}
+          data-aux-owner-doc={docId || undefined}
+        >
           <div className="feishu-sync-modal__header">
             <span className="feishu-sync-modal__title">
               {view === 'add' ? '添加同步目标' : view === 'auth' ? '授权飞书账号' : '同步管理'}

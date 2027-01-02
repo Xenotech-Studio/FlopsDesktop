@@ -677,3 +677,205 @@ test("Cross-modal drag lifecycle: blocked while editing -> notice shown -> close
   assert.equal(attempt2.blockedNotices.length, 0);
   assert.ok(auxApi.getGlobalSnapshot().placements["cowriter:conv-1::doc-life-1"], "retry after modal close must succeed");
 });
+
+test("Review regressions: strict cross-conversation/project portal ownership, inactive project modal protection, FlowTask detail modals, FlowDoc title/FlowBase/Paper/ImageCrop/TreeDelete/IME", () => {
+  // 1) Cross-conversation portal isolation + multi-project EditProjectModal ownership (Review #1a, #1b, #1c, #1d)
+  {
+    const dom = new JSDOM(`<!doctype html><html><head><style>
+      .chat-panel-layer { visibility: hidden; }
+      .chat-panel-layer.is-active { visibility: visible; }
+    </style></head><body>
+      <div id="conv-A-layer" class="chat-panel-layer" inert aria-hidden="true" data-aux-owner-conv="conv-A">
+        <div id="conv-A-cowriter" data-aux-owner-conv="conv-A"></div>
+      </div>
+      <div id="conv-B-layer" class="chat-panel-layer is-active" data-aux-owner-conv="conv-B">
+        <div id="conv-B-cowriter" data-aux-owner-conv="conv-B">
+          <div class="cowriter-doc-session-layer" data-aux-owner-conv="conv-B" data-aux-owner-doc="doc-B"></div>
+        </div>
+        <div id="conv-B-coplanner">
+          <aside id="conv-B-pane" data-aux-owner-conv="conv-B" data-aux-active-project="proj-1">
+            <div class="ftc-root" data-aux-owner-conv="conv-B" data-aux-owner-project="proj-2">
+              <div class="modal-overlay"><div class="modal-content edit-project-modal" role="dialog" aria-modal="true"></div></div>
+            </div>
+          </aside>
+          <div id="conv-B-detail-slot" data-aux-owner-conv="conv-B" data-aux-owner-project="proj-1"></div>
+        </div>
+      </div>
+      <!-- Portals owned by conv-A (either explicit attrs or unattributed in multi-host doc) -->
+      <div class="flowdoc-visual-panel" role="dialog" aria-modal="true" aria-label="编辑可视化代码" data-aux-owner-conv="conv-A" data-aux-owner-doc="doc-A"></div>
+      <div class="chore-region-calendar-modal" role="dialog" aria-modal="true" aria-label="周期日历" data-aux-owner-conv="conv-A" data-aux-owner-project="proj-A"></div>
+      <!-- Unattributed orphan portal in multi-conv document MUST NOT cross-leak to conv-B -->
+      <div class="feishu-sync-modal" role="dialog" aria-modal="true"></div>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+
+    const convBCowriter = dom.window.document.getElementById("conv-B-cowriter");
+    const convBPane = dom.window.document.getElementById("conv-B-pane");
+    const convBDetail = dom.window.document.getElementById("conv-B-detail-slot");
+
+    // 1a: conv-B idle FlowDoc MUST NOT be blocked by conv-A's VisualEditPanel or unattributed portal
+    assert.equal(
+      extractCowriterDocHandoff("doc-B", "conv-B", convBCowriter, { docKind: "rich", title: "Doc B", isActiveDoc: true }).ok,
+      true,
+    );
+    // 1b & 1c: conv-B proj-1 MUST NOT be blocked by conv-A's ChoreRegionCalendarModal OR proj-2's EditProjectModal
+    assert.equal(
+      extractFlowtaskHandoff(convBPane, {
+        conversationId: "conv-B",
+        projectId: "proj-1",
+        title: "Proj 1",
+        extraContainers: [convBDetail],
+        isActiveProject: true,
+      }).ok,
+      true,
+    );
+    // 1d: Inactive proj-2 detach MUST STILL BE BLOCKED by proj-2's open EditProjectModal!
+    const inactiveProj2 = extractFlowtaskHandoff(convBPane, {
+      conversationId: "conv-B",
+      projectId: "proj-2",
+      title: "Proj 2",
+      extraContainers: [convBDetail],
+      isActiveProject: false,
+    });
+    assert.equal(inactiveProj2.ok, false);
+    assert.equal(inactiveProj2.blockerKind, "edit_project_modal");
+    assert.match(inactiveProj2.userMessage, /项目设置/);
+  }
+
+  // 2) FlowTask ProjectSelectModal, AddProjectMemberModal, and portaled EditCompletedTimeModal / EditCreatorModal (Review #2)
+  {
+    const dom = new JSDOM(`<!doctype html><html><body>
+      <aside id="pane" data-aux-owner-conv="conv-1" data-aux-active-project="p1">
+        <div id="proj-sel" class="modal-overlay">
+          <div class="modal-content">
+            <div class="modal-header"><h3>移动任务到其他项目</h3></div>
+            <form class="modal-form"><select><option>P2</option></select></form>
+          </div>
+        </div>
+      </aside>
+      <div id="detail-slot"></div>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    const pane = dom.window.document.getElementById("pane");
+    const detailSlot = dom.window.document.getElementById("detail-slot");
+
+    const selRes = extractFlowtaskHandoff(pane, { conversationId: "conv-1", projectId: "p1", extraContainers: [detailSlot] });
+    assert.equal(selRes.ok, false);
+    assert.match(selRes.userMessage, /移动任务到其他项目/);
+    dom.window.document.getElementById("proj-sel").remove();
+
+    // AddProjectMemberModal
+    const addMem = dom.window.document.createElement("div");
+    addMem.className = "add-member-modal";
+    addMem.innerHTML = "<h3>添加项目成员</h3>";
+    pane.appendChild(addMem);
+    const addMemRes = extractFlowtaskHandoff(pane, { conversationId: "conv-1", projectId: "p1", extraContainers: [detailSlot] });
+    assert.equal(addMemRes.ok, false);
+    assert.match(addMemRes.userMessage, /添加项目成员/);
+    addMem.remove();
+
+    // Portaled EditCompletedTimeModal (zero role, zero class)
+    const ctPortal = dom.window.document.createElement("div");
+    ctPortal.style.position = "fixed";
+    ctPortal.style.inset = "0";
+    ctPortal.innerHTML = '<div><h3>编辑完成时间</h3><input id="ct-inp" type="datetime-local" /></div>';
+    dom.window.document.body.appendChild(ctPortal);
+    dom.window.document.getElementById("ct-inp").focus();
+    const ctRes = extractFlowtaskHandoff(pane, { conversationId: "conv-1", projectId: "p1", extraContainers: [detailSlot] });
+    assert.equal(ctRes.ok, false);
+    assert.equal(ctRes.blockerKind, "task_completed_time_modal");
+    assert.match(ctRes.userMessage, /编辑完成时间/);
+    ctPortal.remove();
+
+    assert.equal(extractFlowtaskHandoff(pane, { conversationId: "conv-1", projectId: "p1", extraContainers: [detailSlot] }).ok, true);
+  }
+
+  // 3) FlowDoc EditableTitle, Paper retranslate confirm, ImageCropOverlay, FlowBase FieldDialog + cell edit (but NOT idle checkbox!), TreeDeleteDialog, IME (Review #3a)
+  {
+    const dom = new JSDOM(`<!doctype html><html><body>
+      <div id="cowriter-shell" data-aux-owner-conv="conv-1">
+        <div id="layer" class="cowriter-doc-session-layer" data-aux-owner-conv="conv-1" data-aux-owner-doc="doc-1">
+          <div class="doc-title-container">
+            <h1 id="doc-title" class="doc-title-display" contenteditable="true">标题</h1>
+          </div>
+          <div class="flowbase-scroll">
+            <table><tr><td><input id="cb" type="checkbox" /></td><td id="cell-td">静态文本</td></tr></table>
+          </div>
+        </div>
+      </div>
+    </body></html>`, { url: "http://localhost/" });
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    const shell = dom.window.document.getElementById("cowriter-shell");
+    const layer = dom.window.document.getElementById("layer");
+    const titleEl = dom.window.document.getElementById("doc-title");
+
+    // Idle FlowBase with checkbox MUST NOT false-block
+    assert.equal(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "flowbase", isActiveDoc: true }).ok, true);
+
+    // EditableTitle focused / dirty / saving
+    titleEl.focus();
+    const titleEditRes = extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true });
+    assert.equal(titleEditRes.ok, false);
+    assert.match(titleEditRes.userMessage, /文档标题/);
+    titleEl.blur();
+
+    titleEl.setAttribute("data-editable-title-saving", "true");
+    const titleSavingRes = extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true });
+    assert.equal(titleSavingRes.ok, false);
+    assert.match(titleSavingRes.userMessage, /正在保存/);
+    titleEl.removeAttribute("data-editable-title-saving");
+
+    // FlowBase inline cell contenteditable
+    const cellTd = dom.window.document.getElementById("cell-td");
+    cellTd.innerHTML = '<span contenteditable="true">editing cell</span>';
+    assert.equal(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "flowbase", isActiveDoc: true }).ok, false);
+    cellTd.innerHTML = "静态文本";
+
+    // FlowBase FieldDialog (inline position:fixed, zero role=dialog)
+    const fbOverlay = dom.window.document.createElement("div");
+    fbOverlay.style.position = "fixed";
+    fbOverlay.innerHTML = '<div><div><span>编辑字段</span></div><input value="成本" /><textarea>SUM(A)</textarea></div>';
+    layer.appendChild(fbOverlay);
+    const fbDlgRes = extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "flowbase", isActiveDoc: true });
+    assert.equal(fbDlgRes.ok, false);
+    assert.match(fbDlgRes.userMessage, /编辑字段/);
+    fbOverlay.remove();
+
+    // Paper retranslate confirm dialog (zero role=dialog)
+    const paperDlg = dom.window.document.createElement("div");
+    paperDlg.className = "paper-html-translate-confirm-dialog";
+    paperDlg.innerHTML = '<div class="paper-html-translate-confirm-title">重新翻译</div>';
+    layer.appendChild(paperDlg);
+    assert.match(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "paper", isActiveDoc: true }).userMessage, /重新翻译/);
+    paperDlg.remove();
+
+    // ImageCropOverlay
+    const crop = dom.window.document.createElement("div");
+    crop.className = "image-crop-overlay";
+    layer.appendChild(crop);
+    assert.match(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true }).userMessage, /图片裁剪/);
+    crop.remove();
+
+    // TreeDeleteDialog scoped to conv-1 vs conv-2
+    const delDlg = dom.window.document.createElement("div");
+    delDlg.className = "confirm-dialog-modal fdt-delete-dialog";
+    delDlg.setAttribute("role", "dialog");
+    delDlg.setAttribute("aria-modal", "true");
+    delDlg.setAttribute("data-aux-tree-delete-dialog", "true");
+    delDlg.setAttribute("data-aux-owner-conv", "conv-1");
+    dom.window.document.body.appendChild(delDlg);
+    assert.equal(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true }).ok, false);
+    assert.equal(extractCowriterDocHandoff("doc-2", "conv-2", shell, { docKind: "rich", isActiveDoc: true }).ok, true);
+    delDlg.remove();
+
+    // IME composing
+    layer.setAttribute("data-aux-ime-composing", "true");
+    assert.match(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true }).userMessage, /输入法正在组合输入/);
+    layer.removeAttribute("data-aux-ime-composing");
+
+    assert.equal(extractCowriterDocHandoff("doc-1", "conv-1", shell, { docKind: "rich", isActiveDoc: true }).ok, true);
+  }
+});

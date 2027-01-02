@@ -62,6 +62,10 @@ import {
   getUntransformedTabRect,
   serializeClientRect,
 } from '../lib/cobrowserPointerTabDrag.mjs';
+import {
+  formatFlowdocBlockerMessage,
+  inspectCowriterPreBlurBlocker,
+} from '../lib/auxWorkspaceHandoff.js';
 import { createTabDragClickSuppressor } from './CobrowserChromeShared.jsx';
 
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于 tab 右键菜单外链 */
@@ -1520,6 +1524,8 @@ function CowriterConnectedDocSession({
         className="cowriter-doc-session-layer"
         role="tabpanel"
         aria-labelledby={`cowriter-tab-${id}`}
+        data-aux-owner-conv={conversationId || undefined}
+        data-aux-owner-doc={id || undefined}
         hidden={hidden}
       >
         {missingTokenMsg ? (
@@ -2556,6 +2562,30 @@ export default function CowriterDocPane({
     });
   }, [reorderEnabled]);
 
+  useEffect(() => {
+    const el = paneRef.current;
+    if (!el) return undefined;
+    const clearIme = () => {
+      el.removeAttribute('data-aux-ime-composing');
+      for (const layer of el.querySelectorAll('[data-aux-ime-composing="true"]')) {
+        layer.removeAttribute('data-aux-ime-composing');
+      }
+    };
+    const onCompStart = (ev) => {
+      const layer = ev.target?.closest?.('.cowriter-doc-session-layer') || el;
+      layer.setAttribute('data-aux-ime-composing', 'true');
+    };
+    el.addEventListener('compositionstart', onCompStart, true);
+    el.addEventListener('compositionend', clearIme, true);
+    el.addEventListener('blur', clearIme, true);
+    return () => {
+      el.removeEventListener('compositionstart', onCompStart, true);
+      el.removeEventListener('compositionend', clearIme, true);
+      el.removeEventListener('blur', clearIme, true);
+      clearIme();
+    };
+  }, []);
+
   const handlePointerDocTabDown = useCallback(
     (e, clickSuppressor, docId, meta = null) => {
       const id = String(docId || '').trim();
@@ -2564,6 +2594,18 @@ export default function CowriterDocPane({
       const refTitle = String(meta?.title || '').trim() || id;
       const docType = docMetaById[id]?.type || '';
       const docKind = docType === 'document' ? 'rich' : docType;
+      const isThisActiveDoc = id === String(activeDocId || '').trim();
+      // Snapshot pre-blur loss-prone inline states (EditableTitle dirty/editing/saving, FlowBase
+      // inline edit, ImageCropOverlay, IME composing) synchronously on pointerdown BEFORE focus shifts.
+      // EquationPopover is intentionally NOT snapshotted here because it commits synchronously on mousedown.
+      const preBlurBlocker = !isCowriterCreateDraftDocId(id)
+        ? inspectCowriterPreBlurBlocker(paneRef.current, {
+            docId: id,
+            conversationId,
+            docKind,
+            isActiveDoc: isThisActiveDoc,
+          })
+        : { blocked: false };
       pointerTabDragRef.current.begin(e, {
         getSourceTabStripRect: () =>
           serializeClientRect(paneRef.current?.querySelector?.('.cowriter-doc-floating-bar') || tabsTrackRef.current),
@@ -2573,11 +2615,29 @@ export default function CowriterDocPane({
           return r ? { width: r.width, height: r.height } : { width: 920, height: 660 };
         },
         buildStartPayload: () => {
+          if (preBlurBlocker?.blocked) {
+            return {
+              kind: 'cowriter',
+              itemId: id,
+              ownerConversationId: conversationId,
+              title: refTitle,
+              url: '',
+              meta: { docKind },
+              handoffState: null,
+              canLosslessTransfer: false,
+              blockedCode: 'cowriter_active_modal_blocked',
+              blockedReason: formatFlowdocBlockerMessage(preBlurBlocker, 'move'),
+              refDescriptor:
+                canRef && typeof onPickDocAsChatRef === 'function'
+                  ? { kind: 'flowdoc_full', docId: id, title: refTitle, ...(docType ? { docType } : {}) }
+                  : null,
+            };
+          }
           const built = onAuxBuildDragPayloadDoc?.(id, {
             title: refTitle,
             docKind,
             isDraft: isCowriterCreateDraftDocId(id),
-            isActiveDoc: id === String(activeDocId || '').trim(),
+            isActiveDoc: isThisActiveDoc,
           });
           return {
             kind: 'cowriter',
@@ -2812,6 +2872,8 @@ export default function CowriterDocPane({
           : undefined
       }
       aria-label="文档区"
+      data-aux-owner-conv={conversationId || undefined}
+      data-aux-active-doc={activeDocId || undefined}
     >
       {!hideInlineTreeUI ? (
         <CowriterFlowDocTreeSidebar
@@ -2893,6 +2955,8 @@ export default function CowriterDocPane({
                 className="cowriter-doc-session-layer"
                 role="tabpanel"
                 aria-labelledby={`cowriter-tab-${docId}`}
+                data-aux-owner-conv={conversationId || undefined}
+                data-aux-owner-doc={docId || undefined}
                 hidden
                 aria-hidden="true"
               />
@@ -3273,6 +3337,8 @@ export default function CowriterDocPane({
                 role="dialog"
                 aria-modal="true"
                 aria-label="配置网页"
+                data-aux-owner-conv={conversationId || undefined}
+                data-aux-owner-doc={webPageConfig.docId || undefined}
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="cowriter-webpage-config-header">
@@ -3349,6 +3415,7 @@ export default function CowriterDocPane({
               isOpen
               docId={feishuSyncDocId}
               parentDocId={feishuSyncParentDocId || null}
+              ownerConversationId={conversationId || ''}
               api={feishuSyncApi}
               onOpenExternal={openExternalUrl}
               onClose={() => setFeishuSyncDocId('')}

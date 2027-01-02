@@ -12,6 +12,8 @@ export default function EditableTitle({
   style,
 }) {
   const [isSaving, setIsSaving] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
   const titleRef = useRef(null);
   const lastSavedTitleRef = useRef(title || "");
 
@@ -23,6 +25,7 @@ export default function EditableTitle({
     } else {
       titleRef.current.classList.remove("empty");
     }
+    setIsDirty(text !== lastSavedTitleRef.current);
   }, []);
 
   useEffect(() => {
@@ -55,6 +58,7 @@ export default function EditableTitle({
       try {
         await onSave(textContent);
         lastSavedTitleRef.current = textContent;
+        setIsDirty(false);
       } catch {
         if (titleRef.current) {
           titleRef.current.textContent = lastSaved;
@@ -170,7 +174,13 @@ export default function EditableTitle({
     }
   }, [getTextContent]);
 
+  const handleFocus = useCallback(() => {
+    setIsFocused(true);
+    updateEmptyState();
+  }, [updateEmptyState]);
+
   const handleBlur = useCallback(() => {
+    setIsFocused(false);
     if (titleRef.current) {
       const cleanedText = getTextContent();
       titleRef.current.textContent = cleanedText;
@@ -203,7 +213,11 @@ export default function EditableTitle({
         onPaste={handlePaste}
         onKeyDown={handleKeyDown}
         onClick={handleClick}
+        onFocus={handleFocus}
         onBlur={handleBlur}
+        data-editable-title-editing={isFocused ? "true" : undefined}
+        data-editable-title-dirty={isDirty ? "true" : undefined}
+        data-editable-title-saving={isSaving ? "true" : undefined}
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();

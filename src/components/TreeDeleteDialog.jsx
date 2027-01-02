@@ -4,7 +4,7 @@ import { selectionRoots } from "./useTreeSelection.js";
 import "./treeSelection.css";
 
 /** One confirmation, one batch request. Keep this outside the context-menu lifetime. */
-export default function TreeDeleteDialog({ request, flat, treeManager, onClose, onChanged }) {
+export default function TreeDeleteDialog({ request, flat, treeManager, onClose, onChanged, ownerConversationId = "" }) {
   // Freeze the confirmed scope while background tree refreshes continue.
   const [items] = useState(() => request.ids.map(id => flat.find(node => String(node.id) === String(id))).filter(Boolean));
   const [roots] = useState(() => selectionRoots(flat, items.map(node => String(node.id))));
@@ -32,6 +32,11 @@ export default function TreeDeleteDialog({ request, flat, treeManager, onClose, 
   }
   return <ConfirmDialog isOpen title={`删除${items.length}项？`} className="fdt-delete-dialog"
     confirmText={busy ? "删除中…" : "删除"} cancelText="取消" busy={busy}
+    portalAttrs={{
+      "data-aux-tree-delete-dialog": "true",
+      ...(ownerConversationId ? { "data-aux-owner-conv": String(ownerConversationId) } : {}),
+      ...(roots.length ? { "data-aux-owner-doc-ids": roots.map((r) => String(r.id)).join(",") } : {}),
+    }}
     onConfirm={remove} onCancel={cancel}>
     <ul className="fdt-delete-names" tabIndex={0} aria-label="待删除项目">
       {items.map(node => { const name = node.name || node.title || String(node.id);

@@ -307,6 +307,31 @@ export default function CoplannerPane({
   // DOM 节点（callback ref），挂载后触发一次重渲染把节点交给 ProjectGraphPanel。
   const [detailCardSlot, setDetailCardSlot] = useState(null);
 
+  useEffect(() => {
+    const targets = [paneRef.current, detailCardSlot].filter(Boolean);
+    if (!targets.length) return undefined;
+    const onCompStart = (ev) => {
+      const host = targets.find((t) => t.contains(ev.target)) || targets[0];
+      host?.setAttribute?.("data-aux-ime-composing", "true");
+    };
+    const clearIme = () => {
+      for (const t of targets) t.removeAttribute("data-aux-ime-composing");
+    };
+    for (const t of targets) {
+      t.addEventListener("compositionstart", onCompStart, true);
+      t.addEventListener("compositionend", clearIme, true);
+      t.addEventListener("blur", clearIme, true);
+    }
+    return () => {
+      for (const t of targets) {
+        t.removeEventListener("compositionstart", onCompStart, true);
+        t.removeEventListener("compositionend", clearIme, true);
+        t.removeEventListener("blur", clearIme, true);
+      }
+      clearIme();
+    };
+  }, [detailCardSlot]);
+
   return (
     <>
     <aside
@@ -315,6 +340,8 @@ export default function CoplannerPane({
         showInlineTree && treeOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""
       }`}
       aria-label="项目工作区"
+      data-aux-owner-conv={conversationId || undefined}
+      data-aux-active-project={activeId || undefined}
     >
       {showInlineTree ? (
         <CoplannerProjectTreeSidebar
@@ -376,6 +403,7 @@ export default function CoplannerPane({
                                     userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。",
                                   }
                                 : extractFlowtaskHandoff(paneRef.current, {
+                                    conversationId,
                                     projectId: pid,
                                     title: nameById[pid] || pid,
                                     extraContainers,
@@ -402,6 +430,7 @@ export default function CoplannerPane({
                                     : !extractedAtDown.ok
                                       ? extractedAtDown
                                       : extractFlowtaskHandoff(paneRef.current, {
+                                          conversationId,
                                           projectId: pid,
                                           title: nameById[pid] || pid,
                                           extraContainers,
@@ -504,7 +533,12 @@ export default function CoplannerPane({
                       const pid = tabCtxMenu.pid;
                       const lbl = tabCtxMenu.label;
                       setTabCtxMenu(null);
-                      if (pid) onAuxDetachProject(pid, { title: lbl, isActiveProject: pid === activeId });
+                      if (!pid) return;
+                      if (editingProject && String(editingProject?.id || "") === String(pid)) {
+                        onAuxNoticeRef.current?.("「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。");
+                        return;
+                      }
+                      onAuxDetachProject(pid, { title: lbl, isActiveProject: pid === activeId });
                     }}
                   >
                     <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
@@ -520,7 +554,12 @@ export default function CoplannerPane({
                         const pid = tabCtxMenu.pid;
                         const lbl = tabCtxMenu.label;
                         setTabCtxMenu(null);
-                        if (pid) onAuxDetachProject(pid, { title: lbl, targetAuxWindowId: aw.auxWindowId, isActiveProject: pid === activeId });
+                        if (!pid) return;
+                        if (editingProject && String(editingProject?.id || "") === String(pid)) {
+                          onAuxNoticeRef.current?.("「项目设置」弹窗尚未关闭，请先保存或关闭后再移到独立窗口。");
+                          return;
+                        }
+                        onAuxDetachProject(pid, { title: lbl, targetAuxWindowId: aw.auxWindowId, isActiveProject: pid === activeId });
                       }}
                     >
                       <ArrowUpRight className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
@@ -568,7 +607,11 @@ export default function CoplannerPane({
           )
         : null}
       {editingProject ? (
-        <div className="ftc-root">
+        <div
+          className="ftc-root"
+          data-aux-owner-conv={conversationId || undefined}
+          data-aux-owner-project={editingProject?.id != null ? String(editingProject.id) : undefined}
+        >
           <EditProjectModal
             visible
             project={editingProject}
@@ -591,7 +634,12 @@ export default function CoplannerPane({
         </div>
       ) : null}
     </aside>
-    <div className="coplanner-detail-slot" ref={setDetailCardSlot} />
+    <div
+      className="coplanner-detail-slot"
+      ref={setDetailCardSlot}
+      data-aux-owner-conv={conversationId || undefined}
+      data-aux-owner-project={activeId || undefined}
+    />
     </>
   );
 }

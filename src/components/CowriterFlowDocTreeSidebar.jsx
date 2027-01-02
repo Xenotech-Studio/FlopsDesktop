@@ -1600,6 +1600,7 @@ export default function CowriterFlowDocTreeSidebar({
         ) : null}
       </div>
       {deleteRequest ? <TreeDeleteDialog request={deleteRequest} flat={flat} treeManager={treeManager}
+        ownerConversationId={currentConversationId || ""}
         onClose={() => setDeleteRequest(null)} onChanged={notifyTreeChanged} /> : null}
       {editable && ctxMenu
         ? createPortal(
