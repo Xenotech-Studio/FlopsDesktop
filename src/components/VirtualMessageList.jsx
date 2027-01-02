@@ -10,6 +10,7 @@ import {
   ThinkingHeartbeatSlot,
   ContextCompressDivider,
   UserMessageBubbleRow,
+  TtsReadingControlHost,
   isStreamResumeContinuation,
   resolveAssistantTurnState,
 } from '../flops-chat-ui';
@@ -979,6 +980,52 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     }
   }
 
+  const resolveTtsOffscreenEdge = useCallback(
+    (snap) => {
+      if (!snap || !virtualRows.length) return null;
+      const runId = String(snap.runId || '');
+      const msgId = String(snap.msgId || '');
+      let targetRowIdx = -1;
+      for (let idx = 0; idx < virtualRows.length; idx += 1) {
+        const r = virtualRows[idx];
+        if (r.k === 'asst') {
+          const m = messages[r.i];
+          if (!m) continue;
+          if (runId && String(m.run_id ?? '') === runId) {
+            targetRowIdx = idx;
+            break;
+          }
+          if (msgId && String(m.id ?? '') === msgId) {
+            targetRowIdx = idx;
+            break;
+          }
+        } else if (r.k === 'stream' && snap.mode === 'live') {
+          targetRowIdx = idx;
+        }
+      }
+      if (targetRowIdx < 0) return null;
+      if (nonVirtual) {
+        const scrollEl = chatMessagesScrollRef?.current;
+        const row = virtualRows[targetRowIdx];
+        if (!scrollEl || !row) return null;
+        const key = computeRowKey(row);
+        const rowEl = scrollEl.querySelector(`[data-row-key="${key}"]`);
+        if (!rowEl) return null;
+        const rr = rowEl.getBoundingClientRect();
+        const sr = scrollEl.getBoundingClientRect();
+        if (rr.bottom <= sr.top) return 'top';
+        if (rr.top >= sr.bottom) return 'bottom';
+        return null;
+      }
+      const items = virtualizer.getVirtualItems();
+      if (!items || items.length === 0) return null;
+      if (targetRowIdx < items[0].index) return 'top';
+      if (targetRowIdx > items[items.length - 1].index) return 'bottom';
+      return null;
+    },
+    [virtualRows, messages, nonVirtual, chatMessagesScrollRef, virtualizer, messageKeyOffset],
+  );
+
   if (virtualRows.length === 0) {
     return null;
   }
@@ -986,54 +1033,68 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   if (nonVirtual) {
     // 停用虚拟化：所有行按文档流渲染（无绝对定位/transform），让浏览器 overflow-anchor 原生维持位置
     return (
-      <div className="chat-virtual-outer" style={{ position: 'relative', width: '100%' }}>
-        {virtualRows.map((row, index) => (
-          <div
-            key={computeRowKey(row)}
-            data-row-key={computeRowKey(row)}
-            className={
-              index < virtualRows.length - 1 ? 'chat-virtual-row chat-virtual-row--gapped' : 'chat-virtual-row'
-            }
-          >
-            {renderVRow(row)}
-          </div>
-        ))}
-        {menuPortal}
-      </div>
+      <TtsReadingControlHost
+        scrollRootRef={chatMessagesScrollRef}
+        conversationId={conversationId}
+        onStopLive={handleStopLiveVoice}
+        resolveOffscreenEdge={resolveTtsOffscreenEdge}
+      >
+        <div className="chat-virtual-outer" style={{ position: 'relative', width: '100%' }}>
+          {virtualRows.map((row, index) => (
+            <div
+              key={computeRowKey(row)}
+              data-row-key={computeRowKey(row)}
+              className={
+                index < virtualRows.length - 1 ? 'chat-virtual-row chat-virtual-row--gapped' : 'chat-virtual-row'
+              }
+            >
+              {renderVRow(row)}
+            </div>
+          ))}
+          {menuPortal}
+        </div>
+      </TtsReadingControlHost>
     );
   }
 
   return (
-    <div
-      className="chat-virtual-outer"
-      style={{
-        position: 'relative',
-        width: '100%',
-        height: virtualizer.getTotalSize(),
-      }}
+    <TtsReadingControlHost
+      scrollRootRef={chatMessagesScrollRef}
+      conversationId={conversationId}
+      onStopLive={handleStopLiveVoice}
+      resolveOffscreenEdge={resolveTtsOffscreenEdge}
     >
-      {virtualizer.getVirtualItems().map((vi) => {
-        const gapped = vi.index < virtualRows.length - 1;
-        return (
-          <div
-            key={String(vi.key)}
-            className={gapped ? 'chat-virtual-row chat-virtual-row--gapped' : 'chat-virtual-row'}
-            data-index={vi.index}
-            ref={virtualizer.measureElement}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: '100%',
-              transform: `translateY(${vi.start}px)`,
-            }}
-          >
-            {renderVRow(virtualRows[vi.index])}
-          </div>
-        );
-      })}
-      {menuPortal}
-    </div>
+      <div
+        className="chat-virtual-outer"
+        style={{
+          position: 'relative',
+          width: '100%',
+          height: virtualizer.getTotalSize(),
+        }}
+      >
+        {virtualizer.getVirtualItems().map((vi) => {
+          const gapped = vi.index < virtualRows.length - 1;
+          return (
+            <div
+              key={String(vi.key)}
+              className={gapped ? 'chat-virtual-row chat-virtual-row--gapped' : 'chat-virtual-row'}
+              data-index={vi.index}
+              ref={virtualizer.measureElement}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                transform: `translateY(${vi.start}px)`,
+              }}
+            >
+              {renderVRow(virtualRows[vi.index])}
+            </div>
+          );
+        })}
+        {menuPortal}
+      </div>
+    </TtsReadingControlHost>
   );
 });
 

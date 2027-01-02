@@ -33,6 +33,68 @@ export function createConversationAudioReporter(kind, conversationId) {
   };
 }
 
+export function bindMessageAudioConversationReporter(controller, options = {}) {
+  if (
+    !controller ||
+    typeof controller.subscribe !== "function" ||
+    typeof controller.getSnapshot !== "function"
+  ) {
+    return () => {};
+  }
+  const kind = options.kind || "tts";
+  const getApi =
+    typeof options.getApi === "function"
+      ? options.getApi
+      : () => (typeof window !== "undefined" ? window.flopsCore?.conversationAudio : null);
+  const sourceId = nextSourceId(`${kind}-msg`);
+  let activeConversationId = "";
+
+  const sync = (snapshot) => {
+    const api = getApi();
+    const snap = snapshot || controller.getSnapshot();
+    const mode = String(snap?.mode || "idle");
+    const state = String(snap?.state || "idle");
+    const convId = String(snap?.conversationId || "").trim();
+    // Live streaming playback is reported directly from real PCM output by `globalVoiceAudio`.
+    // `messageAudioController` owns on-demand stream, selection/drag, slice, and cached replay.
+    const shouldBeAudible =
+      Boolean(convId) &&
+      state === "playing" &&
+      mode !== "idle" &&
+      mode !== "live";
+
+    if (shouldBeAudible) {
+      if (activeConversationId !== convId) {
+        api?.report?.({ sourceId, conversationId: convId, audible: true, kind });
+        activeConversationId = convId;
+      }
+      return;
+    }
+
+    if (activeConversationId) {
+      const prevConvId = activeConversationId;
+      activeConversationId = "";
+      api?.report?.({ sourceId, conversationId: prevConvId, audible: false, kind });
+    }
+  };
+
+  sync(controller.getSnapshot());
+  const unsubscribe = controller.subscribe(() => {
+    sync(controller.getSnapshot());
+  });
+
+  return () => {
+    unsubscribe?.();
+    if (activeConversationId) {
+      const prevConvId = activeConversationId;
+      activeConversationId = "";
+      const api = getApi();
+      api?.report?.({ sourceId, conversationId: prevConvId, audible: false, kind });
+      api?.release?.(sourceId);
+    }
+  };
+}
+
 export function useConversationAudioReporter(kind, explicitConversationId) {
   const inherited = useContext(ConversationAudioContext);
   const conversationId = String(explicitConversationId || inherited.conversationId || "");

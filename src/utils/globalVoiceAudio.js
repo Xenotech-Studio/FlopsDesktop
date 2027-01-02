@@ -1,4 +1,7 @@
-import { createConversationAudioReporter } from './conversationAudio.js';
+import {
+  bindMessageAudioConversationReporter,
+  createConversationAudioReporter,
+} from './conversationAudio.js';
 import { messageAudioController } from '../flops-chat-ui/tts/messageAudioController.js';
 import { PcmStreamPlayer } from '../flops-chat-ui/tts/pcmStreamPlayer.js';
 import {
@@ -571,3 +574,4 @@ messageAudioController.registerLiveControls({
   stop: () => globalVoiceAudio.stopIfPlaying(),
   setSpeechRate: (rate) => globalVoiceAudio.setSpeechRate(rate),
 });
+bindMessageAudioConversationReporter(messageAudioController);
