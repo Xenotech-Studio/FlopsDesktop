@@ -864,6 +864,21 @@ function createAuxWorkspaceManager() {
       prevEntries = nextW.entries.map((e) => ({ ...e, res: resultsByKey.get(e.item.itemKey) }));
       prevMaxWave = nextW.maxWave;
     }
+    // H5: Strict fail-closed guard — never allow unconverged multi-item async batches to commit!
+    if (prevEntries.length > 1 && prevMaxWave >= 10) {
+      const stillOk = prevEntries.filter((e) => resultsByKey.get(e.item.itemKey)?.ok === true);
+      if (stillOk.length > 1) {
+        for (const e of stillOk) {
+          resultsByKey.set(e.item.itemKey, {
+            ok: false,
+            blocked: true,
+            reason: "stale_during_reclaim",
+            handoff: e.res?.handoff || null,
+            userMessage: "提交前多标签联合复核未能同步收敛，已安全保留当前窗口以防丢失改动。",
+          });
+        }
+      }
+    }
 
     const combinedDrifted = new Map(preDriftedByKey);
     const evalDrifted = evaluateFinalVerifyResults(auxId, eligible, resultsByKey, "");
@@ -3677,7 +3692,7 @@ function createAuxWorkspaceManager() {
     syncMacDockAfterAuxClose();
   }
 
-  function reclaimWholeAuxSafely(auxId, reason = "aux-window-closed", { freshHandoffByKey = null } = {}) {
+  function reclaimWholeAuxSafely(auxId, reason = "aux-window-closed", { freshHandoffByKey = null, deferPersist = false } = {}) {
     try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, reason); } catch (_e) {}
     const rec = hostWindows.get(auxId);
     if (rec) {
@@ -3752,7 +3767,9 @@ function createAuxWorkspaceManager() {
       if (closedIds.length > 0) sessionCtrl?.markItemsExplicitlyClosed?.(closedIds);
       sessionCtrl?.cancelPendingSlot?.(closedSlotId, reason);
     }
-    sessionCtrl?.persistNow?.(reason);
+    if (!deferPersist) {
+      sessionCtrl?.persistNow?.(reason);
+    }
     syncMacDockAfterAuxClose();
     return res;
   }
@@ -4146,7 +4163,7 @@ function createAuxWorkspaceManager() {
                 }
                 rec.closing = true;
                 rec.visible = false;
-                reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey: collected.freshHandoffByKey });
+                reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey: collected.freshHandoffByKey, deferPersist: true });
                 return {
                   committed: true,
                   terminalDestroy: true,
@@ -4154,6 +4171,7 @@ function createAuxWorkspaceManager() {
                   unlockKeys: [],
                   deferDestroyTasks: [
                     () => {
+                      sessionCtrl?.persistNow?.("aux-window-closed");
                       if (!bw.isDestroyed()) {
                         try { bw.destroy(); } catch (_e) {}
                       }
@@ -5236,7 +5254,9 @@ function createAuxWorkspaceManager() {
     if (res.itemId && !sessionCtrl?.isWriteFrozen?.()) {
       sessionCtrl?.markItemsExplicitlyClosed?.([res.itemId]);
     }
-    sessionCtrl?.persistNow?.("reclaim-item");
+    if (!deferDestroy) {
+      sessionCtrl?.persistNow?.("reclaim-item");
+    }
 
     return { ok: true, ...res };
   }
@@ -5374,7 +5394,10 @@ function createAuxWorkspaceManager() {
                   terminalDestroy: emptied.includes(existing.hostWindowId),
                   reclaimedKeys: committedRes?.ok ? [existing.itemKey] : [],
                   unlockKeys: committedRes?.ok ? [] : [existing.itemKey],
-                  deferDestroyTasks: emptied.map((id) => () => destroyAuxBrowserWindow(id)),
+                  deferDestroyTasks: [
+                    ...(committedRes?.ok ? [() => sessionCtrl?.persistNow?.("reclaim-item")] : []),
+                    ...emptied.map((id) => () => destroyAuxBrowserWindow(id)),
+                  ],
                   result: committedRes,
                 };
               },
@@ -5679,7 +5702,12 @@ function createAuxWorkspaceManager() {
           terminalDestroy: emptied.includes(auxId),
           reclaimedKeys,
           unlockKeys: convVerifyItems.map((it) => it.itemKey).filter((k) => !reclaimedSet.has(k)),
-          deferDestroyTasks: deferDestroy ? emptied.map((id) => () => destroyAuxBrowserWindow(id)) : [],
+          deferDestroyTasks: deferDestroy
+            ? [
+                ...(reclaimedKeys.length > 0 ? [() => sessionCtrl?.persistNow?.("reclaim-conversation")] : []),
+                ...emptied.map((id) => () => destroyAuxBrowserWindow(id)),
+              ]
+            : [],
           result: res,
         };
       };
@@ -5831,7 +5859,9 @@ function createAuxWorkspaceManager() {
         const reclaimedIds = reclaimed.map((it) => it?.itemId).filter(Boolean);
         if (reclaimedIds.length > 0) sessionCtrl?.markItemsExplicitlyClosed?.(reclaimedIds);
       }
-      sessionCtrl?.persistNow?.("reclaim-conversation");
+      if (!deferDestroy) {
+        sessionCtrl?.persistNow?.("reclaim-conversation");
+      }
     }
 
     return res;
@@ -6207,7 +6237,12 @@ function createAuxWorkspaceManager() {
           terminalDestroy: emptied.includes(auxId),
           reclaimedKeys,
           unlockKeys: nonBrowserToFinalVerify.map((it) => it.itemKey).filter((k) => !reclaimedSet.has(k)),
-          deferDestroyTasks: deferDestroy ? emptied.map((id) => () => destroyAuxBrowserWindow(id)) : [],
+          deferDestroyTasks: deferDestroy
+            ? [
+                ...(reclaimedKeys.length > 0 ? [() => sessionCtrl?.persistNow?.("reclaim-window")] : []),
+                ...emptied.map((id) => () => destroyAuxBrowserWindow(id)),
+              ]
+            : [],
           result: res,
         };
       };
@@ -6397,7 +6432,9 @@ function createAuxWorkspaceManager() {
         const reclaimedIds = reclaimed.map((it) => it?.itemId).filter(Boolean);
         if (reclaimedIds.length > 0) sessionCtrl?.markItemsExplicitlyClosed?.(reclaimedIds);
       }
-      sessionCtrl?.persistNow?.("reclaim-window");
+      if (!deferDestroy) {
+        sessionCtrl?.persistNow?.("reclaim-window");
+      }
     }
 
     if (res.blocked) {

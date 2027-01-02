@@ -177,6 +177,24 @@ ipcRenderer.on("aux:verify-items-final", (_e, data) => {
         prevEntries = nextW.entries.map((e) => ({ ...e, res: resultsByKey[e.item.itemKey] }));
         prevMaxWave = nextW.maxWave;
       }
+      // H5: Strict fail-closed guard — never allow unconverged multi-item async batches to commit!
+      if (prevEntries.length > 1 && prevMaxWave >= 10) {
+        const stillOk = prevEntries.filter((e) => resultsByKey[e.item.itemKey]?.ok === true);
+        if (stillOk.length > 1) {
+          for (const e of stillOk) {
+            resultsByKey[e.item.itemKey] = {
+              ok: false,
+              blocked: true,
+              reason: "stale_during_reclaim",
+              handoff: e.res?.handoff || null,
+              exportSeq: e.res?.exportSeq,
+              exportStartSeq: e.res?.exportStartSeq,
+              preloadInstanceId: auxPreloadInstanceId,
+              userMessage: "提交前多标签联合复核未能同步收敛，已安全保留当前窗口以防丢失改动。",
+            };
+          }
+        }
+      }
 
       sendVerifyReply({
         ok: true,

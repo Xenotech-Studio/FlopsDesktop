@@ -553,7 +553,9 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     });
     const frozenKeysRef = { current: new Set() };
     const frozenCowriterDocsRef = { current: [] }; // Array<{ docId, convId }>
-    const commitLockedItemsRef = { current: new Map() }; // itemKey -> { itemKey, kind, itemId, ownerConversationId }
+    const activeFreezeReclaimIdRef = { current: "" };
+    const commitLockEpochRef = { current: 0 };
+    const commitLockedItemsRef = { current: new Map() }; // itemKey -> { itemKey, kind, itemId, ownerConversationId, ownerReqId, lockEpoch }
     const canonicalPlainVal = (val) => {
       if (val === null || val === undefined) return "null";
       if (typeof val !== "object") return JSON.stringify(val);
@@ -569,7 +571,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       if (sep <= 0) return null;
       return { convId: rest.slice(0, sep), docId: rest.slice(sep + 2) };
     };
-    const lockItemDataSourceForCommit = (it) => {
+    const lockItemDataSourceForCommit = (it, ownerReqId, lockEpoch) => {
       const itemKey = String(it?.itemKey || "").trim();
       if (!itemKey) return;
       const kind = String(it?.kind || "").trim().toLowerCase();
@@ -578,6 +580,8 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         kind,
         itemId: String(it?.itemId || "").trim(),
         ownerConversationId: String(it?.ownerConversationId || "").trim(),
+        ownerReqId: String(ownerReqId || ""),
+        lockEpoch: Number(lockEpoch || 0),
       });
       if (kind === "cowriter") {
         const parsed = parseCowriterItemKey(itemKey);
@@ -592,9 +596,15 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         try { handlers.setReclaimCommitLock(true, { terminal: false }); } catch (_e) {}
       }
     };
-    const markItemCommitLockTerminal = (itOrKey) => {
+    const isStillLockOwner = (itemKey, ownerReqId, lockEpoch) => {
+      if (!ownerReqId) return true;
+      const cur = commitLockedItemsRef.current.get(itemKey);
+      return Boolean(cur && cur.ownerReqId === ownerReqId && cur.lockEpoch === lockEpoch);
+    };
+    const markItemCommitLockTerminal = (itOrKey, ownerReqId = "", lockEpoch = 0) => {
       const itemKey = typeof itOrKey === "string" ? itOrKey.trim() : String(itOrKey?.itemKey || "").trim();
       if (!itemKey) return;
+      if (ownerReqId && !isStillLockOwner(itemKey, ownerReqId, lockEpoch)) return;
       const info = commitLockedItemsRef.current.get(itemKey);
       const parsed = parseCowriterItemKey(itemKey);
       if (info?.kind === "cowriter" || parsed) {
@@ -611,9 +621,11 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
         try { handlers.setReclaimCommitLock(true, { terminal: true }); } catch (_e) {}
       }
     };
-    const unlockItemDataSourceAfterAbort = (itemKey) => {
+    const unlockItemDataSourceAfterAbort = (itemKey, ownerReqId = "", lockEpoch = 0) => {
       const key = String(itemKey || "").trim();
       if (!key) return;
+      // H4: NEVER allow a timed-out / superseded reclaim to strip a newer reclaim's live commit lock!
+      if (ownerReqId && !isStillLockOwner(key, ownerReqId, lockEpoch)) return;
       const info = commitLockedItemsRef.current.get(key);
       commitLockedItemsRef.current.delete(key);
       const parsed = parseCowriterItemKey(key);
@@ -691,8 +703,10 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       }
       frozenCowriterDocsRef.current = [];
     };
-    const setReclaimFreezeActive = (active, itemKeys) => {
+    const setReclaimFreezeActive = (active, itemKeys, reclaimId = "") => {
+      const rid = String(reclaimId || "").trim();
       if (active) {
+        activeFreezeReclaimIdRef.current = rid;
         const nextSet = new Set(
           (Array.isArray(itemKeys) ? itemKeys : []).map((k) => String(k || "").trim()).filter(Boolean),
         );
@@ -714,6 +728,11 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           freezeListenersAttached = true;
         }
       } else {
+        // H4: Ignore stale unfreeze from an older reclaimId when a newer reclaim has already taken freeze ownership!
+        if (rid && activeFreezeReclaimIdRef.current && rid !== activeFreezeReclaimIdRef.current) {
+          return;
+        }
+        activeFreezeReclaimIdRef.current = "";
         frozenKeysRef.current = new Set();
         releaseAllNonTerminalCommitLocks();
         releaseCowriterDocFreezes();
@@ -728,7 +747,7 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
     };
     const offReclaimFreeze = aux.onReclaimFreeze?.((payload) => {
       if (!alive || !payload || typeof payload !== "object") return;
-      setReclaimFreezeActive(Boolean(payload.active), payload.itemKeys);
+      setReclaimFreezeActive(Boolean(payload.active), payload.itemKeys, payload.reclaimId);
     });
     const exportSingleItemForVerify = async (it) => {
       const itemKey = String(it?.itemKey || "").trim();
@@ -773,15 +792,16 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
       const reqId = String(payload?.reqId || "").trim();
       if (!reqId) return;
       const items = Array.isArray(payload?.items) ? payload.items : [];
-      // G1a: Engage genuine data-source write locks on ALL items in the batch BEFORE exporting!
+      const myEpoch = ++commitLockEpochRef.current;
+      // G1a / H4: Engage genuine data-source write locks stamped with (reqId, myEpoch) BEFORE exporting!
       for (const it of items) {
-        lockItemDataSourceForCommit(it);
+        lockItemDataSourceForCommit(it, reqId, myEpoch);
       }
       const applyCommitOutcomeLocks = (outcome) => {
         if (!outcome || typeof outcome !== "object" || outcome.async === true) return;
         if (outcome.terminalDestroy === true) {
           for (const it of items) {
-            markItemCommitLockTerminal(it);
+            markItemCommitLockTerminal(it, reqId, myEpoch);
           }
           return;
         }
@@ -792,9 +812,9 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           const k = String(it?.itemKey || "").trim();
           if (!k) continue;
           if (reclaimedSet.has(k)) {
-            markItemCommitLockTerminal(k);
+            markItemCommitLockTerminal(k, reqId, myEpoch);
           } else {
-            unlockItemDataSourceAfterAbort(k);
+            unlockItemDataSourceAfterAbort(k, reqId, myEpoch);
           }
         }
       };
@@ -828,9 +848,10 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           resultsByKey[entry.item.itemKey] = entry.res;
         }
 
-        // G1b: Full-batch convergence across ALL items (NEVER skip Item 2 / maxWave items!).
-        // A multi-item batch only succeeds when all ok items settle within a single synchronous wave
-        // (zero macrotask interleaving) with identical snapshots; otherwise fail-closed!
+        // G1b / H5: Full-batch convergence across ALL items (NEVER skip Item 2 / maxWave items!).
+        // A multi-item batch ONLY succeeds when all ok items settle within a single synchronous wave
+        // (zero macrotask interleaving) with identical snapshots; if pass 3 still spans async
+        // macrotasks across multiple items, FAIL-CLOSED (`stale_during_reclaim`)!
         let prevEntries = w1.entries;
         let prevMaxWave = w1.maxWave;
         for (let pass = 2; pass <= 3 && prevEntries.length > 1 && prevMaxWave >= 10; pass += 1) {
@@ -861,6 +882,46 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
           }
           prevEntries = nextW.entries.map((e) => ({ ...e, res: resultsByKey[e.item.itemKey] }));
           prevMaxWave = nextW.maxWave;
+        }
+        // H5: Strict fail-closed guard — never allow unconverged multi-item async batches to commit!
+        if (prevEntries.length > 1 && prevMaxWave >= 10) {
+          const stillOk = prevEntries.filter((e) => resultsByKey[e.item.itemKey]?.ok === true);
+          if (stillOk.length > 1) {
+            for (const e of stillOk) {
+              resultsByKey[e.item.itemKey] = {
+                ok: false,
+                blocked: true,
+                reason: "stale_during_reclaim",
+                handoff: e.res?.handoff || null,
+                userMessage: "提交前多标签联合复核未能同步收敛，已安全保留当前窗口以防丢失改动。",
+              };
+            }
+          }
+        }
+
+        // H1/H2/H5 Final synchronous pre-sendSync mutation sweep on the exact same tick as sendSync:
+        for (const it of items) {
+          const k = String(it?.itemKey || "").trim();
+          if (!k || resultsByKey[k]?.ok !== true) continue;
+          const kind = String(it?.kind || "").trim().toLowerCase();
+          const handlers = hostHandlersRef.current.get(k);
+          if (kind === "cowriter" && isCowriterDocMutatedWhileFrozen?.(it?.itemId, it?.ownerConversationId)) {
+            resultsByKey[k] = {
+              ok: false,
+              blocked: true,
+              reason: "stale_during_reclaim",
+              handoff: resultsByKey[k]?.handoff || null,
+              userMessage: "收回锁定期间文档发生异步写入，已安全保留当前窗口以防丢失内容。",
+            };
+          } else if (typeof handlers?.wasMutatedWhileLocked === "function" && handlers.wasMutatedWhileLocked()) {
+            resultsByKey[k] = {
+              ok: false,
+              blocked: true,
+              reason: "stale_during_reclaim",
+              handoff: resultsByKey[k]?.handoff || null,
+              userMessage: "收回锁定期间页面发生异步写入或状态变更，已安全保留当前窗口以防丢失内容。",
+            };
+          }
         }
 
         const commitOutcome = aux.replyVerifyItemsFinal?.(reqId, { ok: true, resultsByKey });

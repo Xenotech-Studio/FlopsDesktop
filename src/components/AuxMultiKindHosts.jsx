@@ -48,6 +48,7 @@ import {
   clearMainReclaimHandoffs,
   createAuxKConvWireGetter,
   createCocoderCommitLockController,
+  createDomMutationCommitLockController,
   extractCocoderDomHandoff,
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
@@ -735,6 +736,13 @@ export function AuxFlowDocItemHost({
   const [handoffReady, setHandoffReady] = useState(false);
   const pendingScrollRef = useRef(null);
   const [chromeTextPreset, setChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
+  const docDomCommitLockRef = useRef(null);
+  if (!docDomCommitLockRef.current) {
+    docDomCommitLockRef.current = createDomMutationCommitLockController();
+  }
+  useEffect(() => () => {
+    try { docDomCommitLockRef.current?.destroy?.(); } catch (_e) {}
+  }, []);
   const docId = String(item?.itemId || "").trim();
   const convId = String(item?.ownerConversationId || "").trim();
 
@@ -1007,6 +1015,16 @@ export function AuxFlowDocItemHost({
           title: item.title || "",
           isActiveDoc: active,
         }),
+      setReclaimCommitLock: (locked, opts = {}) => {
+        const ctrl = docDomCommitLockRef.current;
+        if (!ctrl) return;
+        if (locked) ctrl.lock(containerRef.current, { terminal: Boolean(opts?.terminal) });
+        else ctrl.unlock();
+      },
+      markReclaimCommitTerminal: () => {
+        docDomCommitLockRef.current?.markTerminal?.();
+      },
+      wasMutatedWhileLocked: () => Boolean(docDomCommitLockRef.current?.wasMutatedWhileLocked?.()),
     });
   }, [registerHandlers, item?.itemKey, item?.meta?.docKind, item?.title, docId, convId, active]);
 
@@ -1097,6 +1115,13 @@ export function AuxFlowTaskItemHost({
   onNotify,
 }) {
   const containerRef = useRef(null);
+  const taskDomCommitLockRef = useRef(null);
+  if (!taskDomCommitLockRef.current) {
+    taskDomCommitLockRef.current = createDomMutationCommitLockController();
+  }
+  useEffect(() => () => {
+    try { taskDomCommitLockRef.current?.destroy?.(); } catch (_e) {}
+  }, []);
   const [detailCardSlot, setDetailCardSlot] = useState(null);
   const [projectMeta, setProjectMeta] = useState(null);
   const [editingProject, setEditingProject] = useState(null);
@@ -1355,6 +1380,16 @@ export function AuxFlowTaskItemHost({
           isActiveProject: active,
         });
       },
+      setReclaimCommitLock: (locked, opts = {}) => {
+        const ctrl = taskDomCommitLockRef.current;
+        if (!ctrl) return;
+        if (locked) ctrl.lock(containerRef.current, { terminal: Boolean(opts?.terminal) });
+        else ctrl.unlock();
+      },
+      markReclaimCommitTerminal: () => {
+        taskDomCommitLockRef.current?.markTerminal?.();
+      },
+      wasMutatedWhileLocked: () => Boolean(taskDomCommitLockRef.current?.wasMutatedWhileLocked?.()),
     });
   }, [registerHandlers, item?.itemKey, item?.title, ownerConvId, projectId, projectMeta?.name, editingProject, isStandaloneProject, active]);
 

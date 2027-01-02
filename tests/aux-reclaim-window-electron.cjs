@@ -1174,6 +1174,51 @@ async function run() {
   mgr.destroyAll();
   console.error("[PASS] Scenario 9 (G1a/G1b/G2/G3a): real Electron 45 atomic sendSync commit, Item 2 wave2 drift, preload exportStartSeq, and dead-preload rejection");
 
+  // =========================================================================
+  // SCENARIO 10 (H5): Real Electron 45 multi-item pass-3 non-convergence MUST fail-closed!
+  // =========================================================================
+  const d10a = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "task-h5-e2e-1",
+    ownerConversationId: "conv-A",
+    title: "Task H5 1",
+    activateWindow: false,
+  });
+  const aux10Bw = mgr.getHostBrowserWindow(d10a.auxWindowId);
+  aux10Bw.hide();
+  const d10b = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "task-h5-e2e-2",
+    ownerConversationId: "conv-A",
+    title: "Task H5 2",
+    targetAuxWindowId: d10a.auxWindowId,
+    activateWindow: false,
+  });
+  await waitUntil(() => !aux10Bw.isDestroyed() && !aux10Bw.webContents.isLoading(), 5000);
+  await aux10Bw.webContents.executeJavaScript(`
+    window.__h5State = { "task-h5-e2e-1": "T1_V1", "task-h5-e2e-2": "T2_V1" };
+    window.__h5Calls = { "task-h5-e2e-1": 0, "task-h5-e2e-2": 0 };
+    window.flopsAuxWindow.onExportItemHandoff(async (p) => {
+      window.__h5Calls[p.itemId] = (window.__h5Calls[p.itemId] || 0) + 1;
+      const c = window.__h5Calls[p.itemId];
+      if (p.itemId === "task-h5-e2e-2" && c >= 2) {
+        await new Promise((r) => setTimeout(r, 25));
+        if (c === 4) window.__h5State["task-h5-e2e-1"] = "T1_V2_AFTER_PASS3";
+      }
+      window.flopsAuxWindow.replyExportItemHandoff(p.reqId, {
+        ok: true,
+        handoff: { kind: "coplanner", projectId: p.itemId, state: window.__h5State[p.itemId] },
+      });
+    });
+    window.flopsAuxWindow.ready({ supportsMultiKindHosts: true });
+  `);
+  const r10 = await aux10Bw.webContents.executeJavaScript(`window.flopsAuxWindow.reclaimWindow(true)`);
+  assert.equal(r10.ok, false, "H5: unconverged multi-item pass-3 batch MUST fail-closed");
+  assert.equal(r10.blocked, true);
+  assert.equal(aux10Bw.isDestroyed(), false, "H5: aux10Bw MUST stay alive when pass-3 fails to converge");
+  mgr.destroyAll();
+  console.error("[PASS] Scenario 10 (H5): real Electron 45 multi-item pass-3 non-convergence fails closed");
+
   clearTimeout(hardTimeout);
   for (const w of createdMains) {
     try { if (!w.isDestroyed()) w.destroy(); } catch (_e) {}

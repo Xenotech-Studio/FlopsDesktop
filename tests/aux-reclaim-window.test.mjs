@@ -2720,20 +2720,24 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
     );
     assert.equal(isDocSessionMutatedWhileFrozen("doc-g1a", "conv-1"), true);
 
-    // (b) Direct ytext.insert / Y.applyUpdate bypassing doc.transact is hard-blocked by beforeTransaction & leaves ydoc healthy!
-    assert.throws(
-      () => entry.ydoc.getText("content").insert(0, "BYPASS_"),
-      (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
-      "G1a: direct ytext.insert MUST be blocked by beforeTransaction",
+    // (b) H1: Direct ytext.insert / Y.applyUpdate during NON-TERMINAL lock MUST NOT throw or drop edits,
+    //     MUST preserve 1:1 beforeAllTransactions/afterAllTransactions pairing, AND MUST latch mutatedWhileFrozen=true!
+    let beforeAllCount = 0;
+    let afterAllCount = 0;
+    entry.ydoc.on("beforeAllTransactions", () => { beforeAllCount += 1; });
+    entry.ydoc.on("afterAllTransactions", () => { afterAllCount += 1; });
+    entry.ydoc.getText("content").insert(entry.ydoc.getText("content").length, "+DIRECT_YTEXT");
+    assert.equal(beforeAllCount, 1);
+    assert.equal(afterAllCount, 1, "H1: beforeAllTransactions & afterAllTransactions MUST remain 1:1 paired");
+    assert.equal(isDocSessionMutatedWhileFrozen("doc-g1a", "conv-1"), true);
+    assert.ok(
+      entry.ydoc.getText("content").toString().includes("+DIRECT_YTEXT"),
+      "H1: direct ytext.insert MUST be preserved (never dropped on abort)",
     );
+
     const remoteDoc = new Y.Doc();
     remoteDoc.getText("content").insert(0, "[WS_PAUSED]");
     const remoteU8 = Y.encodeStateAsUpdate(remoteDoc);
-    assert.throws(
-      () => Y.applyUpdate(entry.ydoc, remoteU8, "remote"),
-      (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
-      "G1a: direct Y.applyUpdate MUST be blocked by beforeTransaction",
-    );
 
     // (c) WS provider inbound frames & _flushQueue pause cleanly while commit-locked!
     const prevWsApplied = wsAppliedCount;
@@ -2747,15 +2751,24 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
     setDocSessionCommitLock("doc-g1a", "conv-1", false);
     const textAfterUnlock = entry.ydoc.getText("content").toString();
     assert.ok(textAfterUnlock.includes("Q1_OFFLINE+REMOTE_PRE_INITIAL"), "original text preserved");
+    assert.ok(textAfterUnlock.includes("+DIRECT_YTEXT"), "direct ytext write preserved on abort");
     assert.ok(textAfterUnlock.includes("+DEFERRED_TX"), "deferred transaction replayed on unlock");
     assert.ok(textAfterUnlock.includes("[WS_PAUSED]"), "paused WS frame replayed on unlock");
     assert.equal(flushCalled, prevFlush + 1, "WS queue flushed on unlock");
 
-    // (e) Terminal commit lock (after main commits ownership): refuses ALL writes & cannot be unlocked!
+    // (e) Terminal commit lock (after main commits ownership): refuses ALL writes (transact, ytext.insert, Y.applyUpdate) & cannot be unlocked!
     markDocSessionCommitLockTerminal("doc-g1a", "conv-1");
     assert.equal(setDocSessionCommitLock("doc-g1a", "conv-1", false), false, "terminal lock must refuse unlock");
     assert.throws(
       () => entry.ydoc.transact(() => entry.ydoc.getText("content").insert(0, "LATE"), "local"),
+      (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
+    );
+    assert.throws(
+      () => entry.ydoc.getText("content").insert(0, "LATE_YTEXT"),
+      (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
+    );
+    assert.throws(
+      () => Y.applyUpdate(entry.ydoc, remoteU8, "remote"),
       (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
     );
     assert.equal(entry.ydoc.getText("content").toString(), textAfterUnlock, "terminal ydoc stays immutable");
@@ -2773,13 +2786,27 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
     __resetDocSessionPool();
   }
 
-  // 2. G1a: CodeMirror createCocoderCommitLockController genuine view.dispatch lock + replay + terminal reject
+  // 2. G1a + H2 + H3: Real CM6 EditorState lock covering dispatch([tr]), setState, update([tr]),
+  //    AND lossless ChangeSet.map replay of 2+ pre-built Transactions on unlock (zero RangeError drops!)
   {
-    let docText = "CODE_V1";
-    const fakeView = {
-      dispatch(spec) {
-        if (spec?.changes?.insert) docText += spec.changes.insert;
+    const { EditorState } = await import("@codemirror/state");
+    const { EditorView } = await import("@codemirror/view");
+    let liveState = EditorState.create({ doc: "BASE" });
+    const fakeCmView = {
+      get state() { return liveState; },
+      dispatch(...specs) {
+        const items = Array.isArray(specs[0]) ? specs[0] : specs;
+        for (const it of items) {
+          if (it && it.startState) {
+            if (it.startState !== liveState) throw new RangeError("Trying to update state with a transaction that doesn't start from the previous state.");
+            liveState = it.state;
+          } else if (it) {
+            liveState = liveState.update(it).state;
+          }
+        }
       },
+      setState(next) { liveState = next; },
+      update(trs) { this.dispatch(trs); },
     };
     const fakeContainer = {
       querySelectorAll(sel) {
@@ -2788,7 +2815,7 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
             classList: { contains: () => false },
             style: {},
             querySelector(s) {
-              if (s === ".cm-editor") return { __view: fakeView };
+              if (s === ".cm-editor") return { __view: fakeCmView };
               return null;
             },
           }];
@@ -2796,34 +2823,115 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
         return [];
       },
     };
-    // Exercise lock controller directly with a mock EditorView-style dispatch
-    const { EditorView } = await import("@codemirror/view");
     const origFind = EditorView.findFromDOM;
     EditorView.findFromDOM = (el) => el?.__view || null;
     try {
       const ctrl = createCocoderCommitLockController();
       ctrl.lock(fakeContainer, {});
-      // Selection-only dispatch still allowed; doc-mutating dispatch deferred & latched!
-      fakeView.dispatch({ selection: { anchor: 0, head: 0 } });
+      // Selection-only dispatch allowed
+      fakeCmView.dispatch({ selection: { anchor: 0, head: 0 } });
       assert.equal(ctrl.wasMutatedWhileLocked(), false);
-      fakeView.dispatch({ changes: { from: 7, to: 7, insert: "+LSP_EDIT" } });
-      assert.equal(docText, "CODE_V1", "CodeMirror doc MUST NOT mutate while commit-locked");
-      assert.equal(ctrl.wasMutatedWhileLocked(), true);
-      // Unlock replays deferred edit cleanly!
-      ctrl.unlock();
-      assert.equal(docText, "CODE_V1+LSP_EDIT", "deferred CodeMirror edit MUST replay on unlock");
 
-      // Terminal lock rejects doc-mutating dispatch with AUX_RECLAIM_COMMIT_LOCKED!
+      // H2 + H3: dispatch([tr1]), pre-built tr2, update([tr3]) -> ALL buffered cleanly without mutating liveState!
+      const tr1 = fakeCmView.state.update({ changes: { from: 4, insert: "_TX1" } });
+      const tr2 = fakeCmView.state.update({ changes: { from: 4, insert: "_TX2" } });
+      const tr3 = fakeCmView.state.update({ changes: { from: 4, insert: "_UPD3" } });
+      fakeCmView.dispatch([tr1]);
+      fakeCmView.dispatch(tr2);
+      fakeCmView.update([tr3]);
+      assert.equal(liveState.doc.toString(), "BASE", "H2: dispatch([tr]) & update([tr]) MUST NOT mutate while locked");
+      assert.equal(ctrl.wasMutatedWhileLocked(), true);
+
+      // H3: Unlock MUST losslessly replay ALL 3 pre-built Transactions with zero RangeError!
+      const unlockOk = ctrl.unlock();
+      assert.equal(unlockOk, true, "H3: unlock replay MUST succeed with zero errors");
+      assert.deepEqual(ctrl.getReplayErrors(), []);
+      assert.equal(liveState.doc.toString(), "BASE_TX1_TX2_UPD3", "H3: ALL pre-built Transactions MUST replay losslessly in order");
+
+      // H2: setState buffered on non-terminal lock and applied on unlock; rejected on terminal lock!
+      ctrl.lock(fakeContainer, {});
+      fakeCmView.setState(EditorState.create({ doc: "REMOTE_APPLIED" }));
+      assert.equal(liveState.doc.toString(), "BASE_TX1_TX2_UPD3", "H2: setState MUST NOT mutate while locked");
+      assert.equal(ctrl.wasMutatedWhileLocked(), true);
+      ctrl.unlock();
+      assert.equal(liveState.doc.toString(), "REMOTE_APPLIED", "H2: deferred setState MUST apply on unlock");
+
+      // Terminal lock rejects dispatch([tr]), setState, AND update([tr]) with AUX_RECLAIM_COMMIT_LOCKED!
       ctrl.lock(fakeContainer, { terminal: true });
       assert.throws(
-        () => fakeView.dispatch({ changes: { from: 0, to: 0, insert: "LATE" } }),
+        () => fakeCmView.dispatch([fakeCmView.state.update({ changes: { from: 0, insert: "X" } })]),
         (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
       );
-      assert.equal(docText, "CODE_V1+LSP_EDIT");
+      assert.throws(
+        () => fakeCmView.setState(EditorState.create({ doc: "BAD" })),
+        (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
+      );
+      assert.throws(
+        () => fakeCmView.update([fakeCmView.state.update({ changes: { from: 0, insert: "Y" } })]),
+        (err) => err?.code === "AUX_RECLAIM_COMMIT_LOCKED",
+      );
+      assert.equal(liveState.doc.toString(), "REMOTE_APPLIED");
       ctrl.destroy();
     } finally {
       EditorView.findFromDOM = origFind;
     }
+  }
+
+  // 2b. H5: Embedded subdoc (unpooled subdocYdoc/subdocProvider) MUST fail-closed in inspectCowriterBlockingState!
+  {
+    const { inspectCowriterBlockingState, extractCowriterDocHandoff } = await import("../src/lib/auxWorkspaceHandoff.js");
+    await withDom(async ({ doc }) => {
+      const slot = doc.createElement("div");
+      slot.className = "aux-kind-slot";
+      slot.innerHTML = `<div class="cowriter-doc-session-layer" data-aux-owner-conv="conv-1" data-aux-owner-doc="doc-anchor" data-aux-subdoc-active="true"><div class="cowriter-doc-pane-body cowriter-doc-pane-body--subdoc">Subdoc Editor</div></div>`;
+      doc.body.appendChild(slot);
+      const blocker = inspectCowriterBlockingState(slot, { docId: "doc-anchor", conversationId: "conv-1", docKind: "rich", isActiveDoc: true });
+      assert.equal(blocker.blocked, true, "H5: active embedded subdoc MUST block transfer/reclaim");
+      assert.equal(blocker.kind, "embedded_subdoc");
+      const exp = extractCowriterDocHandoff("doc-anchor", "conv-1", slot, { docKind: "rich", isActiveDoc: true });
+      assert.equal(exp.ok, false);
+      assert.equal(exp.blocked, true);
+      assert.equal(exp.blockerKind, "embedded_subdoc");
+    });
+  }
+
+  // 2c. H5: Pass-3 non-convergence across multi-item batch MUST fail-closed (`stale_during_reclaim`)!
+  {
+    const h = makeManagerHarness();
+    const pT1 = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "task-h5-a", ownerConversationId: "conv-1", title: "Task A" });
+    const pT2 = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "task-h5-b", ownerConversationId: "conv-1", title: "Task B", targetAuxWindowId: pT1.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    const taskState = { [pT1.itemKey]: "T1_V1", [pT2.itemKey]: "T2_V1" };
+    const counts = { [pT1.itemKey]: 0, [pT2.itemKey]: 0 };
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      counts[data.itemKey] = (counts[data.itemKey] || 0) + 1;
+      const c = counts[data.itemKey];
+      if (data.itemKey === pT2.itemKey && c >= 2) {
+        setTimeout(() => {
+          if (c === 4) taskState[pT1.itemKey] = "T1_V2_AFTER_PASS3";
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "coplanner", projectId: data.itemId, state: taskState[data.itemKey] } },
+          });
+        }, 20);
+        return;
+      }
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { kind: "coplanner", projectId: data.itemId, state: taskState[data.itemKey] } },
+        });
+      });
+    };
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, false, "H5: pass-3 unconverged multi-item batch MUST fail-closed");
+    assert.equal(res.blocked, true);
+    assert.equal(bw.isDestroyed(), false);
+    h.mgr.destroyAll();
   }
 
   // 3. G1b (Unit mock fallback): Multi-item wave2 MUST also re-verify Item 2 (never skip maxWave item)!

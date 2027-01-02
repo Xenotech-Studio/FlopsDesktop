@@ -1563,6 +1563,7 @@ function CowriterConnectedDocSession({
         aria-labelledby={`cowriter-tab-${id}`}
         data-aux-owner-conv={conversationId || undefined}
         data-aux-owner-doc={id || undefined}
+        data-aux-subdoc-active={subdocActiveTab !== 'main' ? 'true' : undefined}
         hidden={hidden}
       >
         {missingTokenMsg ? (

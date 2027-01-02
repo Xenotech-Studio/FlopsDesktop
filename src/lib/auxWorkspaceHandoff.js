@@ -9,6 +9,7 @@
  * disk, cleared immediately upon consumption or logout).
  */
 
+import { ChangeSet } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { base64ToBytes, wrapKConvForWire } from "../flops-chat-ui/crypto/index.js";
 import {
@@ -376,26 +377,63 @@ function findCocoderEditorViewInScope(scopeEl) {
   }
 }
 
+function isDocMutatingCodeMirrorArg(arg) {
+  if (!arg || typeof arg !== "object") return false;
+  if (Array.isArray(arg)) {
+    return arg.some(isDocMutatingCodeMirrorArg);
+  }
+  // Transaction instance: check docChanged
+  if (arg.docChanged === true) return true;
+  // TransactionSpec: check `changes`
+  if (arg.changes !== undefined && arg.changes !== null) return true;
+  return false;
+}
+
 function isDocMutatingCodeMirrorDispatch(args) {
   for (const arg of args || []) {
-    if (!arg || typeof arg !== "object") continue;
-    // Transaction instance: check docChanged
-    if (arg.docChanged === true) return true;
-    // TransactionSpec: check `changes`
-    if (arg.changes !== undefined && arg.changes !== null) return true;
+    if (isDocMutatingCodeMirrorArg(arg)) return true;
   }
   return false;
 }
 
+function flattenCodeMirrorArgs(args) {
+  const out = [];
+  for (const arg of args || []) {
+    if (Array.isArray(arg)) {
+      for (const item of arg) {
+        if (item !== undefined && item !== null) out.push(item);
+      }
+    } else if (arg !== undefined && arg !== null) {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+function isRealCm6Transaction(item) {
+  return Boolean(
+    item &&
+      typeof item === "object" &&
+      item.startState &&
+      item.changes &&
+      typeof item.changes.map === "function" &&
+      typeof item.changes.compose === "function",
+  );
+}
+
 /**
- * Genuine data-source write lock for CodeMirror 6 `EditorView` during cross-window commit (G1a):
- * - Intercepts document-mutating `view.dispatch(...)` calls while commit-locked so neither
- *   programmatic timers nor async writebacks can silently mutate the editor buffer and be lost
- *   when the aux window closes.
- * - During non-terminal verification, buffers doc-mutating dispatches and latches `mutatedWhileLocked`
- *   so reclaim aborts and replays the buffered edits cleanly on unlock (zero data loss).
- * - Once marked terminal (after main commits ownership), refuses all doc mutations with
- *   `AUX_RECLAIM_COMMIT_LOCKED`.
+ * Genuine data-source write lock for CodeMirror 6 `EditorView` during cross-window commit (G1a / H2 / H3):
+ * - Intercepts ALL 3 CM6 mutation entry points: `view.dispatch(...)` (including official array
+ *   overload `view.dispatch([tr])`), `view.setState(newState)` (used by `CocoderFileView.applyRemoteDoc`),
+ *   and `view.update(transactions)`.
+ * - During non-terminal verification, buffers doc-mutating ops and latches `mutatedWhileLocked`
+ *   without mutating the editor buffer.
+ * - On `unlock()`, replays ALL buffered ops losslessly using `@codemirror/state` `ChangeSet.map`
+ *   composition so multiple pre-built `Transaction`s or shrinking `TransactionSpec`s built against
+ *   the locked state NEVER throw `RangeError` or get silently dropped! Any unexpected replay error
+ *   is surfaced (never silently swallowed).
+ * - Once marked terminal (after main commits ownership), refuses all doc mutations across all 3
+ *   entry points with `AUX_RECLAIM_COMMIT_LOCKED`.
  */
 export function createCocoderCommitLockController() {
   let locked = false;
@@ -403,19 +441,51 @@ export function createCocoderCommitLockController() {
   let mutatedWhileLocked = false;
   let lockedView = null;
   let origDispatch = null;
-  const deferredDispatches = [];
+  let origSetState = null;
+  let origUpdate = null;
+  let lockedBaseState = null;
+  let reentrantInternal = false;
+  const deferredOps = [];
+  const replayErrors = [];
 
-  const detachWrapper = () => {
-    if (lockedView && origDispatch && lockedView.dispatch !== origDispatch) {
-      try {
-        lockedView.dispatch = origDispatch;
-      } catch (_e) {}
-    }
+  const detachWrappers = () => {
     const view = lockedView;
-    const orig = origDispatch;
+    const orig = {
+      dispatch: origDispatch,
+      setState: origSetState,
+      update: origUpdate,
+    };
+    if (view) {
+      if (origDispatch && view.dispatch !== origDispatch) {
+        try { view.dispatch = origDispatch; } catch (_e) {}
+      }
+      if (origSetState && view.setState !== origSetState) {
+        try { view.setState = origSetState; } catch (_e) {}
+      }
+      if (origUpdate && view.update !== origUpdate) {
+        try { view.update = origUpdate; } catch (_e) {}
+      }
+    }
     lockedView = null;
     origDispatch = null;
+    origSetState = null;
+    origUpdate = null;
     return { view, orig };
+  };
+
+  const makeTerminalErr = () => {
+    const err = new Error("CoCoder EditorView is locked after cross-window handoff commit");
+    err.code = "AUX_RECLAIM_COMMIT_LOCKED";
+    return err;
+  };
+
+  const callInternal = (fn, ...args) => {
+    reentrantInternal = true;
+    try {
+      return fn(...args);
+    } finally {
+      reentrantInternal = false;
+    }
   };
 
   return {
@@ -423,53 +493,163 @@ export function createCocoderCommitLockController() {
       locked = true;
       if (nextTerminal) {
         terminal = true;
-        deferredDispatches.length = 0;
+        deferredOps.length = 0;
       }
       if (!lockedView && containerEl) {
         const scope = findCocoderViewScopeForFile(containerEl, file, { deviceName });
         const found = scope ? findCocoderEditorViewInScope(scope) : null;
         if (found?.view && typeof found.view.dispatch === "function") {
-          lockedView = found.view;
-          origDispatch = found.view.dispatch.bind(found.view);
-          found.view.dispatch = (...args) => {
-            if (!locked) return origDispatch(...args);
+          const view = found.view;
+          lockedView = view;
+          lockedBaseState = view.state || null;
+          origDispatch = view.dispatch.bind(view);
+          origSetState = typeof view.setState === "function" ? view.setState.bind(view) : null;
+          origUpdate = typeof view.update === "function" ? view.update.bind(view) : null;
+
+          view.dispatch = (...args) => {
+            if (!locked || reentrantInternal) return callInternal(origDispatch, ...args);
             if (!isDocMutatingCodeMirrorDispatch(args)) {
-              return origDispatch(...args);
+              return callInternal(origDispatch, ...args);
             }
             mutatedWhileLocked = true;
             if (terminal) {
-              const err = new Error("CoCoder EditorView is locked after cross-window handoff commit");
-              err.code = "AUX_RECLAIM_COMMIT_LOCKED";
-              throw err;
+              throw makeTerminalErr();
             }
-            deferredDispatches.push(args);
+            deferredOps.push({ kind: "dispatch", args });
             return undefined;
           };
+
+          if (origSetState) {
+            view.setState = (nextState) => {
+              if (!locked || reentrantInternal) return callInternal(origSetState, nextState);
+              mutatedWhileLocked = true;
+              if (terminal) {
+                throw makeTerminalErr();
+              }
+              deferredOps.push({ kind: "setState", state: nextState });
+              return undefined;
+            };
+          }
+
+          if (origUpdate) {
+            view.update = (transactions) => {
+              if (!locked || reentrantInternal) return callInternal(origUpdate, transactions);
+              if (!isDocMutatingCodeMirrorArg(transactions)) {
+                return callInternal(origUpdate, transactions);
+              }
+              mutatedWhileLocked = true;
+              if (terminal) {
+                throw makeTerminalErr();
+              }
+              deferredOps.push({
+                kind: "update",
+                transactions: Array.isArray(transactions) ? transactions.slice() : [transactions],
+              });
+              return undefined;
+            };
+          }
         }
       }
     },
     markTerminal() {
       locked = true;
       terminal = true;
-      deferredDispatches.length = 0;
+      deferredOps.length = 0;
     },
     unlock() {
       if (terminal) return false;
       locked = false;
       mutatedWhileLocked = false;
-      const { view, orig } = detachWrapper();
-      const pending = deferredDispatches.splice(0, deferredDispatches.length);
-      if (pending.length > 0 && view && orig) {
-        for (const args of pending) {
+      const baseStateInit = lockedBaseState;
+      lockedBaseState = null;
+      const { view, orig } = detachWrappers();
+      const pending = deferredOps.splice(0, deferredOps.length);
+      replayErrors.length = 0;
+
+      if (pending.length > 0 && view && orig.dispatch) {
+        const hasRealState = Boolean(
+          baseStateInit &&
+            baseStateInit.doc &&
+            typeof baseStateInit.doc.length === "number" &&
+            typeof baseStateInit.changes === "function",
+        );
+        let curBaseState = hasRealState ? baseStateInit : null;
+        let accChanges = hasRealState ? ChangeSet.empty(baseStateInit.doc.length) : null;
+
+        for (const op of pending) {
           try {
-            orig(...args);
-          } catch (_e) {}
+            if (op.kind === "setState") {
+              if (orig.setState) {
+                orig.setState(op.state);
+                if (view.state?.doc && typeof view.state.doc.length === "number" && typeof view.state.changes === "function") {
+                  curBaseState = view.state;
+                  accChanges = ChangeSet.empty(view.state.doc.length);
+                }
+              }
+              continue;
+            }
+
+            const items = op.kind === "update" ? flattenCodeMirrorArgs([op.transactions]) : flattenCodeMirrorArgs(op.args);
+            if (!hasRealState || !curBaseState || !accChanges) {
+              if (op.kind === "update" && orig.update) orig.update(op.transactions);
+              else orig.dispatch(...(op.args || []));
+              continue;
+            }
+
+            for (const item of items) {
+              if (isRealCm6Transaction(item)) {
+                if (item.startState === view.state) {
+                  if (op.kind === "update" && orig.update) orig.update([item]);
+                  else orig.dispatch(item);
+                  accChanges = accChanges.compose(item.changes);
+                } else {
+                  // Remap pre-built Transaction built against locked startState onto current live view.state!
+                  const mappedChanges = item.changes.map(accChanges, false);
+                  const spec = { changes: mappedChanges };
+                  if (item.selection && typeof item.selection.map === "function") {
+                    spec.selection = item.selection.map(accChanges);
+                  }
+                  if (Array.isArray(item.effects) && item.effects.length > 0) {
+                    spec.effects = item.effects;
+                  }
+                  if (item.scrollIntoView) spec.scrollIntoView = true;
+                  orig.dispatch(spec);
+                  accChanges = accChanges.compose(mappedChanges);
+                }
+              } else if (item && typeof item === "object" && item.changes !== undefined && item.changes !== null) {
+                const rawCs = curBaseState.changes(item.changes);
+                const mappedChanges = rawCs.map(accChanges, false);
+                const spec = { ...item, changes: mappedChanges };
+                if (item.selection && typeof item.selection === "object") {
+                  if (typeof item.selection.map === "function") {
+                    spec.selection = item.selection.map(accChanges);
+                  } else if (Number.isFinite(item.selection.anchor)) {
+                    const anchor = accChanges.mapPos(item.selection.anchor, 1);
+                    const head = Number.isFinite(item.selection.head)
+                      ? accChanges.mapPos(item.selection.head, 1)
+                      : anchor;
+                    spec.selection = { anchor, head };
+                  }
+                }
+                orig.dispatch(spec);
+                accChanges = accChanges.compose(mappedChanges);
+              } else {
+                orig.dispatch(item);
+              }
+            }
+          } catch (err) {
+            replayErrors.push(err);
+            console.error("[aux] CoCoder commit-lock unlock replay failed:", err);
+          }
         }
       }
-      return true;
+      return replayErrors.length === 0;
     },
     wasMutatedWhileLocked() {
-      return Boolean(mutatedWhileLocked || deferredDispatches.length > 0);
+      return Boolean(mutatedWhileLocked || deferredOps.length > 0);
+    },
+    getReplayErrors() {
+      return replayErrors.slice();
     },
     isLocked() {
       return Boolean(locked);
@@ -478,8 +658,96 @@ export function createCocoderCommitLockController() {
       locked = false;
       terminal = false;
       mutatedWhileLocked = false;
-      deferredDispatches.length = 0;
-      detachWrapper();
+      lockedBaseState = null;
+      deferredOps.length = 0;
+      replayErrors.length = 0;
+      detachWrappers();
+    },
+  };
+}
+
+/**
+ * Lightweight DOM & Portal mutation watcher for hosts without a single in-memory CRDT/CM6 model
+ * (e.g. non-Yjs FlowBase views and FlowTask project hosts). Detects any DOM/attribute/portal/input
+ * mutation occurring while commit-locked so final verification fails closed (`stale_during_reclaim`)
+ * and preserves the aux window safely.
+ */
+export function createDomMutationCommitLockController() {
+  let locked = false;
+  let terminal = false;
+  let mutatedWhileLocked = false;
+  let observer = null;
+  let bodyObserver = null;
+  let watchedContainer = null;
+  const onDomMutate = () => {
+    if (locked) mutatedWhileLocked = true;
+  };
+  const detachObservers = () => {
+    try { observer?.disconnect?.(); } catch (_e) {}
+    try { bodyObserver?.disconnect?.(); } catch (_e) {}
+    observer = null;
+    bodyObserver = null;
+    if (watchedContainer) {
+      try { watchedContainer.removeEventListener?.("input", onDomMutate, true); } catch (_e) {}
+      try { watchedContainer.removeEventListener?.("change", onDomMutate, true); } catch (_e) {}
+      watchedContainer = null;
+    }
+  };
+  return {
+    lock(containerEl, { terminal: nextTerminal = false } = {}) {
+      locked = true;
+      if (nextTerminal) terminal = true;
+      if (!observer && containerEl && typeof MutationObserver !== "undefined") {
+        watchedContainer = containerEl;
+        try {
+          observer = new MutationObserver(() => {
+            if (locked) mutatedWhileLocked = true;
+          });
+          observer.observe(containerEl, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            characterData: true,
+          });
+        } catch (_e) {}
+        try {
+          const doc = containerEl.ownerDocument || (typeof document !== "undefined" ? document : null);
+          if (doc?.body) {
+            bodyObserver = new MutationObserver(() => {
+              if (locked) mutatedWhileLocked = true;
+            });
+            bodyObserver.observe(doc.body, { childList: true });
+          }
+        } catch (_e) {}
+        try { containerEl.addEventListener?.("input", onDomMutate, true); } catch (_e) {}
+        try { containerEl.addEventListener?.("change", onDomMutate, true); } catch (_e) {}
+      }
+    },
+    markMutated() {
+      if (locked) mutatedWhileLocked = true;
+    },
+    markTerminal() {
+      locked = true;
+      terminal = true;
+    },
+    unlock() {
+      if (terminal) return false;
+      locked = false;
+      mutatedWhileLocked = false;
+      detachObservers();
+      return true;
+    },
+    wasMutatedWhileLocked() {
+      return Boolean(mutatedWhileLocked);
+    },
+    isLocked() {
+      return Boolean(locked);
+    },
+    destroy() {
+      locked = false;
+      terminal = false;
+      mutatedWhileLocked = false;
+      detachObservers();
     },
   };
 }
@@ -1323,6 +1591,8 @@ export function formatFlowdocBlockerMessage(blocker, action = "move") {
       return `表格中有正在编辑的单元格或重命名输入框，请先按 Enter 保存或按 Esc 取消后再${verb}。`;
     case "ime_composing":
       return `输入法正在组合输入，请先确认上屏或按 Esc 取消后再${verb}。`;
+    case "embedded_subdoc":
+      return `当前正在查看或编辑内嵌子文档，暂不支持无损跨窗迁移，请先切回主文档或保留在当前窗口后再${verb}。`;
     default:
       if (blocker.label) {
         return `「${blocker.label}」弹窗尚未关闭，请先确认或关闭后再${verb}。`;
@@ -1420,6 +1690,18 @@ function findFlowdocInlineOrTitleBlocker(scopeEl, containerEl, ownerDoc, { docKi
   // 1) Active IME composition inside this doc scope (or AuxFlowDocItemHost wrapper)
   if (hasImeComposingInScope(scopeEl, containerEl)) {
     return { blocked: true, kind: "ime_composing", label: "输入法组合输入", element: scopeEl };
+  }
+
+  // 1b) Embedded subdocument active (`subdocYdoc` / `subdocProvider` are per-mount & outside cowriterDocSession POOL):
+  // Fail-closed so unpooled subdoc edits/sessions are NEVER silently dropped on window transfer/reclaim!
+  const hasActiveSubdoc =
+    scopeEl.getAttribute?.("data-aux-subdoc-active") === "true" ||
+    queryAllMatching(
+      scopeEl,
+      '[data-aux-subdoc-active="true"], .cowriter-doc-pane-body--subdoc, .paper-subdoc-embed, .flowbase-subdoc-embed',
+    ).some((el) => !isNavigationTreeDrawer(el) && isDomNodeVisible(el));
+  if (hasActiveSubdoc) {
+    return { blocked: true, kind: "embedded_subdoc", label: "内嵌子文档", element: scopeEl };
   }
 
   // 2) EditableTitle saving / dirty (title does NOT sync via Yjs; blur triggers async HTTP save).
