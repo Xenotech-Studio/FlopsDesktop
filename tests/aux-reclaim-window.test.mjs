@@ -114,45 +114,112 @@ async function withDom(fn) {
   }
 }
 
-function makeManagerHarness() {
+function makeManagerHarness({ autoMainReady = true, autoAckMain = true, mainReadyTimeoutMs = 120, mainReclaimAckTimeoutMs = 120 } = {}) {
   const ipcHandlers = new Map();
   const ipcOnHandlers = new Map();
   const ipcMain = {
     handle: (ch, fn) => ipcHandlers.set(ch, fn),
+    removeHandler: (ch) => ipcHandlers.delete(ch),
     on: (ch, fn) => ipcOnHandlers.set(ch, fn),
+    removeListener: (ch) => ipcOnHandlers.delete(ch),
   };
 
+  let nextMainWcId = 1;
   const mainSent = [];
   const mainAttachedViews = new Set();
-  const mainWin = {
-    id: "main-bw",
-    _destroyed: false,
-    _visible: true,
-    _bounds: { x: 0, y: 0, width: 1200, height: 800 },
-    contentView: {
-      get children() { return Array.from(mainAttachedViews); },
-      addChildView(v) { mainAttachedViews.add(v); },
-      removeChildView(v) { mainAttachedViews.delete(v); },
-    },
-    isDestroyed() { return this._destroyed; },
-    isVisible() { return this._visible; },
-    isMinimized() { return false; },
-    isMaximized() { return false; },
-    isFocused() { return true; },
-    getBounds() { return { ...this._bounds }; },
-    getContentBounds() { return { ...this._bounds }; },
-    show() { this._visible = true; },
-    focus() {},
-    on() {},
-    once() {},
-    webContents: {
-      mainFrame: { id: "main-frame" },
-      isDestroyed: () => false,
-      getZoomFactor: () => 1,
-      send: (ch, data) => mainSent.push({ ch, data }),
-      on() {},
-    },
-  };
+  const mainStagedDeliveries = new Map();
+  const mainCommittedAcks = [];
+  const createdMainWins = [];
+  let autoAckEnabled = autoAckMain;
+
+  function createFakeMainWindow({ url = "http://localhost:4000/index.html", loading = false } = {}) {
+    const wcId = nextMainWcId++;
+    const listeners = new Map();
+    const wcListeners = new Map();
+    const win = {
+      id: `main-bw-${wcId}`,
+      _destroyed: false,
+      _visible: true,
+      _loading: loading,
+      _bounds: { x: 0, y: 0, width: 1200, height: 800 },
+      contentView: {
+        get children() { return Array.from(mainAttachedViews); },
+        addChildView(v) { mainAttachedViews.add(v); },
+        removeChildView(v) { mainAttachedViews.delete(v); },
+      },
+      isDestroyed() { return this._destroyed; },
+      isVisible() { return this._visible; },
+      isMinimized() { return false; },
+      isMaximized() { return false; },
+      isFocused() { return true; },
+      getBounds() { return { ...this._bounds }; },
+      getContentBounds() { return { ...this._bounds }; },
+      show() { this._visible = true; },
+      focus() {},
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      once(ev, fn) { this.on(ev, fn); },
+      emit(ev, ...args) {
+        for (const fn of (listeners.get(ev) || []).slice()) fn(...args);
+      },
+      destroy() {
+        this._destroyed = true;
+        this._visible = false;
+        this.emit("closed");
+        this.webContents.emit("destroyed");
+      },
+      webContents: {
+        id: wcId,
+        mainFrame: { id: `main-frame-${wcId}` },
+        _url: url,
+        getURL() { return this._url; },
+        isLoading() { return win._loading; },
+        isDestroyed: () => win._destroyed,
+        getZoomFactor: () => 1,
+        on(ev, fn) {
+          if (!wcListeners.has(ev)) wcListeners.set(ev, []);
+          wcListeners.get(ev).push(fn);
+        },
+        emit(ev, ...args) {
+          for (const fn of (wcListeners.get(ev) || []).slice()) fn(...args);
+        },
+        send: (ch, data) => {
+          mainSent.push({ wcId, ch, data });
+          if (ch === "aux:reclaim-handoff-stage" && data?.deliveryId) {
+            mainStagedDeliveries.set(data.deliveryId, data.reclaimHandoffByKey || {});
+            if (autoAckEnabled && ipcHandlers.has("aux:ack-reclaim-delivery")) {
+              queueMicrotask(() => {
+                if (!win.isDestroyed()) {
+                  void ipcHandlers.get("aux:ack-reclaim-delivery")(
+                    { sender: win.webContents, senderFrame: win.webContents.mainFrame },
+                    { deliveryId: data.deliveryId, stage: "staged" },
+                  );
+                }
+              });
+            }
+          } else if (ch === "aux:reclaim-handoff-abort" && data?.deliveryId) {
+            mainStagedDeliveries.delete(data.deliveryId);
+          } else if (ch === "aux:global-state" && data?.reclaimDeliveryId && autoAckEnabled && ipcHandlers.has("aux:ack-reclaim-delivery")) {
+            mainCommittedAcks.push(data.reclaimDeliveryId);
+            queueMicrotask(() => {
+              if (!win.isDestroyed()) {
+                void ipcHandlers.get("aux:ack-reclaim-delivery")(
+                  { sender: win.webContents, senderFrame: win.webContents.mainFrame },
+                  { deliveryId: data.reclaimDeliveryId, stage: "committed" },
+                );
+              }
+            });
+          }
+        },
+      },
+    };
+    createdMainWins.push(win);
+    return win;
+  }
+
+  let mainWin = createFakeMainWindow();
 
   const auxWins = [];
   const detachedChildEvents = [];
@@ -182,13 +249,20 @@ function makeManagerHarness() {
       this.webContents = {
         mainFrame: { id: `aux-frame-${auxWins.length + 1}` },
         _url: "http://localhost:4000/?auxId=aux#/aux-workspace",
+        _wcListeners: new Map(),
         getURL: () => this.webContents._url,
         isDestroyed: () => this._destroyed,
         getZoomFactor: () => 1,
         setWindowOpenHandler() {},
         setVisualZoomLevelLimits() { return Promise.resolve(); },
         setZoomFactor() {},
-        on() {},
+        on: (ev, fn) => {
+          if (!this.webContents._wcListeners.has(ev)) this.webContents._wcListeners.set(ev, []);
+          this.webContents._wcListeners.get(ev).push(fn);
+        },
+        emit: (ev, ...args) => {
+          for (const fn of (this.webContents._wcListeners.get(ev) || []).slice()) fn(...args);
+        },
         send: (ch, data) => {
           this._sent.push({ ch, data });
           if (typeof this.webContents._onSend === "function") this.webContents._onSend(ch, data);
@@ -309,9 +383,17 @@ function makeManagerHarness() {
     ipcMain,
     appRoot: ROOT,
     stateFilePath: path.join(os.tmpdir(), `flops-reclaim-window-test-${Date.now()}-${Math.random().toString(36).slice(2)}.json`),
-    getMainWindow: () => mainWin,
+    getMainWindow: () => (mainWin && !mainWin.isDestroyed() ? mainWin : null),
+    ensureMainWindow: () => {
+      if (!mainWin || mainWin.isDestroyed()) {
+        mainWin = createFakeMainWindow({ url: "about:blank", loading: true });
+      }
+      return mainWin;
+    },
     browserView,
     enableSpareAuxPrewarm: false,
+    mainReadyTimeoutMs,
+    mainReclaimAckTimeoutMs,
   });
   mgr.registerIpcHandlers(ipcMain);
 
@@ -319,20 +401,34 @@ function makeManagerHarness() {
     sender: bw.webContents,
     senderFrame: bw.webContents.mainFrame,
   });
-  const makeMainEvent = () => ({
-    sender: mainWin.webContents,
-    senderFrame: mainWin.webContents.mainFrame,
-  });
+  const makeMainEvent = (winOverride = null) => {
+    const w = winOverride || mainWin;
+    return {
+      sender: w.webContents,
+      senderFrame: w.webContents.mainFrame,
+    };
+  };
+
+  if (autoMainReady) {
+    ipcHandlers.get("aux:main-ready")(makeMainEvent(), { supportsReclaimAck: true });
+  }
 
   return {
     mgr,
     ipcHandlers,
     ipcOnHandlers,
-    mainWin,
+    get mainWin() { return mainWin; },
+    setMainWin: (w) => { mainWin = w; },
+    createFakeMainWindow,
+    createdMainWins,
+    setAutoAckMain: (v) => { autoAckEnabled = Boolean(v); },
+    mainStagedDeliveries,
+    mainCommittedAcks,
     mainSent,
     mainAttachedViews,
     auxWins,
     liveViews,
+    browserLive,
     detachedChildEvents,
     zoomSyncedIds,
     activatedTabs,
@@ -459,8 +555,10 @@ test("aux:reclaim-window reclaims ALL tabs across conversations & modalities, pr
   assert.ok(h.zoomSyncedIds.includes("web-a1"));
   assert.ok(h.zoomSyncedIds.includes("web-b1"));
   assert.ok(h.zoomSyncedIds.includes("web-g1"));
-  assert.ok(h.activatedTabs.some((t) => t.id === "web-a1" && t.conversationId === "conv-A"));
-  assert.ok(h.activatedTabs.some((t) => t.id === "web-b1" && t.conversationId === "conv-B"));
+  // H2: Only __global__ (whose preferred active item IS cobrowser web-g1) gets tab.activate!
+  // conv-A (preferred CoCoder) and conv-B (preferred FlowDoc) MUST NOT dispatch tab.activate and clobber layout!
+  assert.equal(h.activatedTabs.some((t) => t.id === "web-a1" && t.conversationId === "conv-A"), false);
+  assert.equal(h.activatedTabs.some((t) => t.id === "web-b1" && t.conversationId === "conv-B"), false);
   assert.ok(h.activatedTabs.some((t) => t.id === "web-g1" && t.conversationId === "__global__"));
 
   // Main window received ONE atomic aux:global-state with all 6 items under original owners + all 3 fresh handoffs
@@ -596,22 +694,42 @@ test("aux:reclaim-window guards concurrent reclaim, mid-reclaim newly added item
   assert.equal(closePrevented, true);
   assert.equal(bw1.isDestroyed(), false);
 
-  // Add a brand-new FlowDoc item into aux1 WHILE export RPC is in-flight -> must NOT bypass export!
-  const midAdded = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-mid", ownerConversationId: "conv-A", title: "Mid Doc", targetAuxWindowId: auxId });
-  assert.equal(midAdded.ok, true);
+  // C2b: Concurrent detach/close/reclaim-conv/drag into aux1 WHILE export RPC is in-flight MUST be rejected!
+  const midDetachBlocked = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-mid-blocked", ownerConversationId: "conv-A", title: "Mid Blocked", targetAuxWindowId: auxId });
+  assert.equal(midDetachBlocked.ok, false);
+  assert.equal(midDetachBlocked.reason, "reclaim_in_progress");
+
+  const midReclaimConvBlocked = await h.ipcHandlers.get("aux:reclaim-conversation")(auxEv1, { conversationId: "conv-A" });
+  assert.equal(midReclaimConvBlocked.ok, false);
+  assert.equal(midReclaimConvBlocked.reason, "reclaim_in_progress");
+
+  const midCloseItemBlocked = await h.ipcHandlers.get("aux:close-item")(auxEv1, { itemKey: pWebA.itemKey });
+  assert.equal(midCloseItemBlocked.ok, false);
+  assert.equal(midCloseItemBlocked.reason, "reclaim_in_progress");
+
+  // Belt-and-suspenders: even if state mutated directly mid-reclaim (ALL kinds including cobrowser!),
+  // reclaimWindow MUST block uninspected items with `item_added_during_reclaim`!
+  const directDoc = h.mgr.__state.placeItemInAux({ kind: "cowriter", itemId: "doc-mid", ownerConversationId: "conv-A", title: "Mid Doc", targetAuxWindowId: auxId });
+  h.browserLive.set("web-mid", { id: "web-mid", ownerConversationId: "conv-A", title: "Mid Web", url: "https://mid.example", live: true });
+  const directWeb = h.mgr.__state.placeItemInAux({ kind: "cobrowser", itemId: "web-mid", ownerConversationId: "conv-A", title: "Mid Web", targetAuxWindowId: auxId });
+  assert.equal(directDoc.ok && directWeb.ok, true);
 
   releaseExport();
   const firstRes = await firstPromise;
   assert.equal(firstRes.partial, true);
   assert.equal(firstRes.reclaimed.length, 2);
-  assert.equal(firstRes.blockedItems.length, 1);
-  assert.equal(firstRes.blockedItems[0].itemKey, midAdded.itemKey);
-  assert.equal(firstRes.blockedItems[0].reason, "item_added_during_reclaim");
+  assert.equal(firstRes.blockedItems.length, 2);
+  assert.deepEqual(
+    firstRes.blockedItems.map((b) => [b.itemKey, b.reason]).sort(),
+    [
+      [directWeb.itemKey, "item_added_during_reclaim"],
+      [directDoc.itemKey, "item_added_during_reclaim"],
+    ].sort(),
+  );
   assert.equal(bw1.isDestroyed(), false);
 
   // Native close button existing behavior: when doc-mid blocks live export, bw.on("close") cancels close atomically
-  // and preserves ALL remaining tabs (including another cobrowser tab placed back in bw1).
-  h.mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "web-g1", ownerConversationId: "__global__", title: "Global", targetAuxWindowId: auxId });
+  // and preserves ALL remaining tabs (including web-mid in bw1).
   bw1.webContents._onSend = (ch, data) => {
     if (ch === "aux:export-item-handoff") {
       h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv1, {
@@ -626,7 +744,7 @@ test("aux:reclaim-window guards concurrent reclaim, mid-reclaim newly added item
   assert.equal(nativeClosePrevented, true);
   assert.equal(bw1.isDestroyed(), false);
   const stillInBw1 = await h.ipcHandlers.get("aux:get-state")(auxEv1);
-  // Both doc-mid and web-g1 stay in bw1 (atomic native close gate unchanged!)
+  // Both doc-mid and web-mid stay in bw1 (atomic native close gate unchanged!)
   assert.equal(stillInBw1.state.allHostedItemKeys.length, 2);
 
   // Unauthorized caller cannot invoke aux:reclaim-window
@@ -637,8 +755,15 @@ test("aux:reclaim-window guards concurrent reclaim, mid-reclaim newly added item
   assert.equal(badRes.ok, false);
   assert.equal(badRes.error, "forbidden");
 
-  // Sibling aux2 calling aux:reclaim-window reclaims ONLY aux2, never aux1!
-  const aux2Res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv2, { auxWindowId: auxId, activateInMain: true });
+  // H4: Sibling aux2 passing mismatched auxWindowId (aux1) MUST return forbidden and NOT destroy aux2!
+  const crossAuxRes = await h.ipcHandlers.get("aux:reclaim-window")(auxEv2, { auxWindowId: auxId, activateInMain: true });
+  assert.equal(crossAuxRes.ok, false);
+  assert.equal(crossAuxRes.error, "forbidden");
+  assert.equal(bw2.isDestroyed(), false);
+  assert.equal(bw1.isDestroyed(), false);
+
+  // Sibling aux2 calling aux:reclaim-window without target (or targeting itself) reclaims ONLY aux2, never aux1!
+  const aux2Res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv2, { activateInMain: true });
   assert.equal(aux2Res.ok, true);
   assert.equal(aux2Res.auxWindowId, pWebB.auxWindowId);
   assert.equal(bw2.isDestroyed(), true);
@@ -920,4 +1045,384 @@ test("AuxWorkspaceWindowRoot pointerdown synchronously captures real host editin
     await act(async () => { root.unmount(); });
   });
 });
+
+test("C1: Closed/recreated mainWin fails closed when unready or un-ACKed (0 data loss), and succeeds with full handoff once ready + ACKed", async () => {
+  const h = makeManagerHarness({ autoMainReady: true, autoAckMain: false, mainReadyTimeoutMs: 80, mainReclaimAckTimeoutMs: 80 });
+  const pCode = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/app.js", ownerConversationId: "conv-1", title: "app.js" });
+  const auxId = pCode.auxWindowId;
+  const pDoc = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-1", title: "Spec Doc", targetAuxWindowId: auxId });
+  const bw = h.auxWins[0];
+  const auxEv = h.makeAuxEvent(bw);
+  await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+  bw.webContents._onSend = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      const handoff = data.kind === "cocoder"
+        ? { kind: "cocoder", filePath: "/app.js", content: "UNSAVED_CODE_V99", safeMode: true, dirty: true }
+        : { kind: "cowriter", docId: "doc-1", pendingQueueBase64: ["T0ZGTElORQ=="], pendingQueueCount: 1 };
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, { reqId: data.reqId, result: { ok: true, handoff } });
+      });
+    }
+  };
+
+  // 1a) Destroy mainWin -> ensureMainWindow spawns unloaded about:blank -> MUST fail-closed & NOT destroy auxBw!
+  h.mainWin.destroy();
+  assert.equal(h.mainWin.isDestroyed(), true);
+  const blockedUnready = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+  assert.equal(blockedUnready.ok, false);
+  assert.equal(blockedUnready.blocked, true);
+  assert.equal(blockedUnready.reason, "main_window_not_ready");
+  assert.equal(bw.isDestroyed(), false, "auxBw MUST NOT be destroyed when recreated mainWin is not ready");
+  assert.equal(Object.keys(h.mgr.getGlobalSnapshot().placements).length, 2, "items MUST remain safely in aux state");
+
+  // 1b) Recreated mainWin finishes loading and calls aux:main-ready, but WITHHOLDS ACK -> MUST fail-closed!
+  const newMain = h.mainWin;
+  newMain._loading = false;
+  newMain.webContents._url = "http://localhost:4000/index.html";
+  await h.ipcHandlers.get("aux:main-ready")(h.makeMainEvent(newMain), { supportsReclaimAck: true });
+  const blockedNoAck = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+  assert.equal(blockedNoAck.ok, false);
+  assert.equal(blockedNoAck.blocked, true);
+  assert.equal(blockedNoAck.reason, "main_window_ack_timeout");
+  assert.equal(bw.isDestroyed(), false, "auxBw MUST NOT be destroyed without explicit main ACK");
+  assert.equal(Object.keys(h.mgr.getGlobalSnapshot().placements).length, 2);
+
+  // 1c) MainWin enables ACK -> reclaim succeeds, hands off 100% of drafts!
+  h.setAutoAckMain(true);
+  const okRes = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.reclaimed.length, 2);
+  assert.equal(bw.isDestroyed(), true);
+  const delivered = [...h.mainSent].reverse().find((m) => m.wcId === newMain.webContents.id && m.ch === "aux:global-state" && m.data?.reclaimHandoffByKey);
+  assert.ok(delivered);
+  assert.equal(delivered.data.reclaimHandoffByKey[pCode.itemKey]?.content, "UNSAVED_CODE_V99");
+  assert.equal(delivered.data.reclaimHandoffByKey[pDoc.itemKey]?.pendingQueueCount, 1);
+  h.mgr.destroyAll();
+});
+
+test("C2a + C2c: Mid-reclaim edit/modal invalidates stale t=0 export (stale_during_reclaim), and account switch aborts with zero cross-account leak", async () => {
+  // C2a: Tab 1 exports v1 at t=0, user edits Tab 1 & opens modal while Tab 2 is awaiting export -> Tab 1 preserved!
+  {
+    const h = makeManagerHarness();
+    const p1 = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/a.js", ownerConversationId: "conv-1", title: "a.js" });
+    const auxId = p1.auxWindowId;
+    const p2 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-b", ownerConversationId: "conv-1", title: "doc-b", targetAuxWindowId: auxId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    let releaseTab2 = null;
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      if (data.itemKey === p1.itemKey) {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cocoder", content: "v1-STALE" } },
+          });
+        });
+      } else {
+        releaseTab2 = () => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-b" } },
+          });
+        };
+      }
+    };
+
+    const reclaimP = h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(releaseTab2, "Tab 2 export must be in flight");
+
+    // User edits Tab 1 and opens modal mid-reclaim!
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+      itemKey: p1.itemKey,
+      editing: true,
+      blockedReason: "unsaved_modal_open",
+      blockedMessage: "弹窗未关闭",
+      handoffSnapshot: { kind: "cocoder", content: "v2-FRESH-USER-EDIT" },
+    });
+
+    releaseTab2();
+    const res = await reclaimP;
+    assert.equal(res.ok, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.partial, true);
+    assert.equal(bw.isDestroyed(), false, "auxBw MUST stay alive to protect Tab 1's v2 edit");
+    assert.equal(res.blockedItems.length, 1);
+    assert.equal(res.blockedItems[0].itemKey, p1.itemKey);
+    assert.equal(res.blockedItems[0].reason, "stale_during_reclaim");
+    assert.deepEqual(res.reclaimed.map((r) => r.itemKey), [p2.itemKey]);
+    h.mgr.destroyAll();
+  }
+
+  // C2c: Account switch during in-flight reclaim aborts and NEVER leaks Account A draft into Account B!
+  {
+    const h = makeManagerHarness();
+    const pG = h.mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "web-g1", ownerConversationId: "__global__", title: "Global" });
+    const auxId = pG.auxWindowId;
+    h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/secret.ts", ownerConversationId: "conv-acct-A", title: "secret.ts", targetAuxWindowId: auxId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    let reqSecret = null;
+    bw.webContents._onSend = (ch, data) => {
+      if (ch === "aux:export-item-handoff") reqSecret = data;
+    };
+
+    const reclaimP = h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(reqSecret);
+
+    await h.ipcHandlers.get("aux:reset-for-account-change")(h.makeMainEvent(), {
+      authenticated: true,
+      reason: "account-switch",
+      incomingAccountKey: "acct-B",
+    });
+
+    h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+      reqId: reqSecret.reqId,
+      result: { ok: true, handoff: { kind: "cocoder", content: "ACCOUNT_A_PRIVATE_DRAFT" } },
+    });
+    const res = await reclaimP;
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "account_changed_during_reclaim");
+    assert.equal(res.reclaimed.length, 0);
+
+    // Re-detach same key under Account B -> MUST NEVER receive Account A draft!
+    const pB = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev1:/secret.ts", ownerConversationId: "conv-acct-A", title: "secret.ts" });
+    const auxBwB = h.auxWins[h.auxWins.length - 1];
+    const auxEvB = h.makeAuxEvent(auxBwB);
+    await h.ipcHandlers.get("aux:ready")(auxEvB, { supportsMultiKindHosts: true });
+    auxBwB.webContents._onSend = (ch, data) => {
+      if (ch === "aux:export-item-handoff") {
+        queueMicrotask(() => {
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEvB, { reqId: data.reqId, result: { ok: true, handoff: null } });
+        });
+      }
+    };
+    h.mainSent.length = 0;
+    await h.ipcHandlers.get("aux:reclaim-window")(auxEvB, { activateInMain: false });
+    const leaked = h.mainSent.find((m) => m.data?.reclaimHandoffByKey?.[pB.itemKey]?.content === "ACCOUNT_A_PRIVATE_DRAFT");
+    assert.equal(leaked, undefined, "Account A draft MUST NEVER leak into Account B");
+    h.mgr.destroyAll();
+  }
+});
+
+test("C3 + H1a: Unready/reloading aux fails closed (never skips live export), and destroyed/pendingDialog CoBrowser is blocked", async () => {
+  // C3: ready=false fails closed!
+  {
+    const h = makeManagerHarness();
+    const p1 = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "proj-1", ownerConversationId: "conv-1", title: "Proj 1" });
+    const p2 = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-1", title: "Doc 1", targetAuxWindowId: p1.auxWindowId });
+    const bw = h.auxWins[0];
+    let exportCalls = 0;
+    bw.webContents._onSend = (ch) => { if (ch === "aux:export-item-handoff") exportCalls++; };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(h.makeMainEvent(), { auxWindowId: p1.auxWindowId, activateInMain: true });
+    assert.equal(exportCalls, 0);
+    assert.equal(res.ok, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.reason, "aux_window_not_ready");
+    assert.equal(bw.isDestroyed(), false);
+
+    // After aux:ready, a reload (`did-start-loading`) drops ready=false again -> MUST fail closed!
+    await h.ipcHandlers.get("aux:ready")(h.makeAuxEvent(bw), { supportsMultiKindHosts: true });
+    bw.webContents.emit("did-start-loading");
+    const resReloading = await h.ipcHandlers.get("aux:reclaim-window")(h.makeMainEvent(), { auxWindowId: p1.auxWindowId, activateInMain: true });
+    assert.equal(resReloading.ok, false);
+    assert.equal(resReloading.reason, "aux_window_not_ready");
+    assert.equal(bw.isDestroyed(), false);
+    assert.equal(p2.ok, true);
+    h.mgr.destroyAll();
+  }
+
+  // H1a: Destroyed CoBrowser & CoBrowser with pendingDialog MUST be blocked and NEVER invoke tab.activate!
+  {
+    const h = makeManagerHarness();
+    const pBad = h.mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "web-a1", ownerConversationId: "conv-A", title: "Bad" });
+    const pDlg = h.mgr.detachOrMoveItem({ kind: "cobrowser", itemId: "web-b1", ownerConversationId: "conv-B", title: "Dialog", targetAuxWindowId: pBad.auxWindowId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    h.browserLive.delete("web-a1");
+    h.browserLive.set("web-b1", { id: "web-b1", ownerConversationId: "conv-B", title: "Dialog", url: "https://b.example", live: true, pendingDialog: { requestId: "dlg-1", type: "confirm", message: "Leave?" } });
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.reclaimed.length, 0);
+    assert.equal(res.blockedItems.length, 2);
+    assert.equal(res.blockedItems.find((b) => b.itemId === "web-a1")?.reason, "cobrowser_unavailable");
+    assert.equal(res.blockedItems.find((b) => b.itemId === "web-b1")?.reason, "cobrowser_pending_dialog_blocked");
+    assert.equal(h.activatedTabs.length, 0);
+    assert.equal(bw.isDestroyed(), false);
+    assert.equal(pDlg.ok, true);
+    h.mgr.destroyAll();
+  }
+});
+
+test("H1b + H2 + H3 + M1 + M2 + L1 regression checks (browserView/fullscreen reparent, layout activation, special convs, static shell, pending slot)", () => {
+  const browserViewSrc = fs.readFileSync(path.join(ROOT, "main/browserView.js"), "utf8");
+  const fullscreenSrc = fs.readFileSync(path.join(ROOT, "main/cobrowserFullscreen.js"), "utf8");
+  const cobrowserPaneSrc = fs.readFileSync(path.join(ROOT, "src/components/CobrowserPane.jsx"), "utf8");
+  const standalonePaneSrc = fs.readFileSync(path.join(ROOT, "src/components/StandaloneCobrowserPane.jsx"), "utf8");
+  const indexSrc = fs.readFileSync(path.join(ROOT, "src/index.js"), "utf8");
+  const chatPanelSrc = fs.readFileSync(path.join(ROOT, "src/components/ChatConversationPanel.jsx"), "utf8");
+  const staticShellSrc = fs.readFileSync(path.join(ROOT, "bridge/aux-workspace-window.js"), "utf8");
+  const mgrSrc = fs.readFileSync(path.join(ROOT, "main/auxWorkspaceManager.js"), "utf8");
+
+  // H1b: browserView detaches reclaimed views from auxBw under navigationOverlay, htmlFullscreen, privatePresented, close-pending
+  assert.match(browserViewSrc, /function detachFromNonMainHosts/);
+  assert.match(browserViewSrc, /detachFromNonMainHosts\(win,\s*"aux-reclaim-nav-overlay"\)/);
+  assert.match(browserViewSrc, /detachFromNonMainHosts\(win,\s*"aux-reclaim-reconcile"\)/);
+  assert.match(browserViewSrc, /detachFromNonMainHosts\(win,\s*'aux-reclaim-private-presentation'\)/);
+  assert.match(fullscreenSrc, /expectedShell && r\.shell !== expectedShell/);
+
+  // H2 & M1: CobrowserPane & ChatConversationPanel agree on single deterministic activation winner without clobber/thrash
+  assert.match(cobrowserPaneSrc, /const activationWinner = preferredInConv \|\| mineInConv\[0\] \|\| null/);
+  assert.match(cobrowserPaneSrc, /if \(activationWinner && activationWinner\.kind === "cobrowser"\)/);
+  assert.match(chatPanelSrc, /const activationTarget = preferredInConv \|\| mine\[0\] \|\| null/);
+  assert.match(chatPanelSrc, /extractFlowtaskHandoff\(coplannerPaneShellRef\.current,\s*\{\s*conversationId:\s*cid/);
+
+  // H3: index.js gates __flowtask__ on preferredActiveItemKey and opens standalone browser for __global__
+  assert.match(indexSrc, /shouldActivateFt/);
+  assert.match(indexSrc, /shouldActivateGlobal/);
+  assert.match(indexSrc, /setStandaloneBrowserOpen\(true\)/);
+  assert.match(standalonePaneSrc, /st\.reclaimedItems\.filter/);
+
+  // C1: index.js completes mainReady + stage/abort + ackReclaimDelivery handshake
+  assert.match(indexSrc, /auxApi\.mainReady\(\{\s*supportsReclaimAck:\s*true\s*\}\)/);
+  assert.match(indexSrc, /auxApi\.onReclaimHandoffStage/);
+  assert.match(indexSrc, /auxApi\.ackReclaimDelivery/);
+
+  // M2: static shell guards double-click and prevents mousedown focus blur
+  assert.match(staticShellSrc, /let reclaimingWindow = false/);
+  assert.match(staticShellSrc, /btnReclaimActive\.addEventListener\("mousedown"/);
+
+  // L1: reclaimWindowToMain does NOT invoke cancelPendingSlot
+  const reclaimFnStart = mgrSrc.indexOf("function reclaimWindowToMain(");
+  const reclaimFnBody = mgrSrc.slice(reclaimFnStart, mgrSrc.indexOf("function syncActiveConversation(", reclaimFnStart));
+  assert.equal(/cancelPendingSlot\s*\??\.\s*\(|cancelPendingSlot\s*\(/.test(reclaimFnBody), false, "reclaimWindowToMain must not wipe pending 503 restore slots");
+});
+
+test("C4c + M2: AuxWorkspaceWindowRoot pre-blur guard catches unattributed portaled modals without calling heavy FlowDoc exportHandoff on plain tab clicks", async () => {
+  await withDom(async ({ win, doc }) => {
+    const { default: AuxWorkspaceWindowRoot } = loadJsxModule(
+      path.join(ROOT, "src/components/AuxWorkspaceWindowRoot.jsx"),
+    );
+
+    let stateCb = null;
+    let cowriterExportCalls = 0;
+    const ptrDragStarts = [];
+
+    function FakeFlowDocHost({ item, registerHandlers }) {
+      React.useEffect(() => {
+        if (!registerHandlers || !item?.itemKey) return undefined;
+        return registerHandlers(item.itemKey, {
+          exportHandoff: async () => {
+            cowriterExportCalls += 1;
+            return { ok: true, handoff: { kind: "cowriter", docId: item.itemId } };
+          },
+        });
+      }, [registerHandlers, item?.itemKey, item?.itemId]);
+      return React.createElement("div", { className: "fake-flowdoc-host" }, "Doc Body");
+    }
+
+    win.flopsAuxWindow = {
+      platform: "darwin",
+      getState: async () => ({ ok: false }),
+      ready: async () => ({ ok: true }),
+      onState: (cb) => { stateCb = cb; return () => {}; },
+      onThemeChanged: () => () => {},
+      onDragState: () => () => {},
+      onPtrDragFeedback: () => () => {},
+      onPtrDragCancelled: () => () => {},
+      onSessionContext: () => () => {},
+      onPreloadKind: () => () => {},
+      onNotify: () => () => {},
+      onBeforeCloseItem: () => () => {},
+      onExportItemHandoff: () => () => {},
+      onHandoffPlay: () => () => {},
+      listBookmarks: async () => ({ bookmarks: [] }),
+      getProxyState: async () => ({ state: { mode: "direct", buttonEnabled: false } }),
+      getZoom: async () => ({ zoom: 1 }),
+      getSessionContext: async () => ({ ok: false }),
+      setViewportBounds: async () => ({ ok: true }),
+      updateDropSurfaces: async () => ({ ok: true }),
+      reclaimWindow: async () => ({ ok: true }),
+      selectInnerTab: async () => ({ ok: true }),
+      ptrDragStart: async (payload) => {
+        ptrDragStarts.push(payload);
+        return { ok: true, dragId: `d-${ptrDragStarts.length}` };
+      },
+      ptrDragMove: async () => ({ ok: true, phase: "detached" }),
+      ptrDragEnd: async () => ({ ok: true }),
+      ptrDragCancel: async () => ({ ok: true }),
+    };
+
+    const root = createRoot(doc.getElementById("root"));
+    await act(async () => {
+      root.render(
+        React.createElement(AuxWorkspaceWindowRoot, {
+          loadMultiKindHosts: async () => ({ AuxFlowDocItemHost: FakeFlowDocHost }),
+        }),
+      );
+    });
+
+    await act(async () => {
+      stateCb?.({
+        auxWindowId: "aux-1",
+        activeConversationId: "conv-A",
+        displayedConversationId: "conv-A",
+        displayedConversationTitle: "对话 A",
+        displayMode: "active",
+        showConversationBar: false,
+        conversations: [{ conversationId: "conv-A", title: "对话 A", itemCount: 1, active: true }],
+        items: [
+          { itemKey: "cowriter:conv-A::doc-1", kind: "cowriter", itemId: "doc-1", ownerConversationId: "conv-A", title: "Spec Doc", url: "", meta: { docKind: "rich" } },
+        ],
+        allHostedItemKeys: ["cowriter:conv-A::doc-1"],
+        activeItemKey: "cowriter:conv-A::doc-1",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const tabEl = doc.querySelector('[data-item-key="cowriter:conv-A::doc-1"]');
+    assert.ok(tabEl);
+    tabEl.getBoundingClientRect = () => ({ left: 10, top: 10, width: 120, height: 32, right: 130, bottom: 42 });
+    const PointerEv = win.PointerEvent || win.MouseEvent;
+
+    // 1. M2: Plain click (pointerdown -> pointerup without drag) on FlowDoc tab MUST NOT run heavy exportHandoff!
+    await act(async () => {
+      tabEl.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
+      win.dispatchEvent(new PointerEv("pointerup", { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
+    });
+    assert.equal(cowriterExportCalls, 0, "M2: plain FlowDoc tab click must NOT trigger heavy Yjs exportHandoff");
+
+    // 2. C4c: Unattributed portaled .visual-edit-panel in document.body blocks FlowDoc drag synchronously at pointerdown!
+    const portal = doc.createElement("div");
+    portal.className = "visual-edit-panel";
+    portal.textContent = "Edit Image";
+    doc.body.appendChild(portal);
+    await act(async () => {
+      tabEl.dispatchEvent(new PointerEv("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 40, clientY: 20, screenX: 140, screenY: 120 }));
+      await Promise.resolve();
+      win.dispatchEvent(new PointerEv("pointermove", { bubbles: true, cancelable: true, buttons: 1, clientX: 60, clientY: 80, screenX: 160, screenY: 180 }));
+      win.dispatchEvent(new PointerEv("pointerup", { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 60, clientY: 80, screenX: 160, screenY: 180 }));
+    });
+    assert.equal(ptrDragStarts.length, 1);
+    assert.equal(ptrDragStarts[0].canLosslessTransfer, false, "C4c: unattributed .visual-edit-panel portal must block drag");
+    assert.equal(ptrDragStarts[0].blockedCode, "cowriter_active_modal_blocked");
+    portal.remove();
+
+    await act(async () => { root.unmount(); });
+  });
+});
+
 

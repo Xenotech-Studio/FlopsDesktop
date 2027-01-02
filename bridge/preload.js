@@ -294,6 +294,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   auxWorkspace: {
     getState: (auxWindowId) =>
       ipcRenderer.invoke("aux:get-state", auxWindowId ? { auxWindowId } : {}),
+    mainReady: (opts) => ipcRenderer.invoke("aux:main-ready", opts || { supportsReclaimAck: true }),
+    ackReclaimDelivery: (payload) => ipcRenderer.invoke("aux:ack-reclaim-delivery", payload || {}),
     setConversationTitles: (titleMap) =>
       ipcRenderer.invoke("aux:set-conversation-titles", titleMap),
     syncConversation: (conversationId, { userInitiated = true } = {}) =>
@@ -356,6 +358,26 @@ contextBridge.exposeInMainWorld("flopsCore", {
       };
       ipcRenderer.on("aux:global-state", listener);
       return () => ipcRenderer.removeListener("aux:global-state", listener);
+    },
+    onReclaimHandoffStage: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:reclaim-handoff-stage", listener);
+      return () => ipcRenderer.removeListener("aux:reclaim-handoff-stage", listener);
+    },
+    onReclaimHandoffAbort: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("aux:reclaim-handoff-abort", listener);
+      return () => ipcRenderer.removeListener("aux:reclaim-handoff-abort", listener);
     },
     onConversationSync: (cb) => {
       if (typeof cb !== "function") return () => {};

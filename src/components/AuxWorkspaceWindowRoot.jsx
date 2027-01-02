@@ -85,19 +85,34 @@ function formatAddressUrl(raw) {
 function isAuxDomVisible(el) {
   if (!el || typeof el !== "object") return false;
   if (el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
+  const view = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null);
   let cur = el;
   while (cur && cur.nodeType === 1) {
     if (cur.hidden || cur.getAttribute?.("aria-hidden") === "true") return false;
     if (cur.style?.display === "none" || cur.style?.visibility === "hidden") return false;
+    try {
+      if (view && typeof view.getComputedStyle === "function") {
+        const cs = view.getComputedStyle(cur);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      }
+    } catch (_e) {}
     cur = cur.parentElement;
   }
-  try {
-    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-      const cs = window.getComputedStyle(el);
-      if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
-    }
-  } catch (_e) {}
   return true;
+}
+
+function isPortalOwnedByDifferentTarget(el, ownerConv, kind, itemId) {
+  if (!el || typeof el.getAttribute !== "function") return false;
+  const pConv = String(el.getAttribute("data-aux-owner-conv") || "").trim();
+  if (pConv && ownerConv && pConv !== ownerConv) return true;
+  if (kind === "coplanner") {
+    const pProj = String(el.getAttribute("data-aux-owner-project") || "").trim();
+    if (pProj && itemId && pProj !== itemId) return true;
+  } else if (kind === "cowriter") {
+    const pDoc = String(el.getAttribute("data-aux-owner-doc") || "").trim();
+    if (pDoc && itemId && pDoc !== itemId) return true;
+  }
+  return false;
 }
 
 function escapeAttrVal(raw) {
@@ -181,17 +196,41 @@ function capturePreBlurAuxNonBrowserGuard(viewportEl, item) {
     if (doc && ownerConv && itemId) {
       const ownedPortals = Array.from(
         doc.querySelectorAll(
-          `[data-aux-owner-conv="${escapeAttrVal(ownerConv)}"][data-aux-owner-project="${escapeAttrVal(itemId)}"]`,
+          `[data-aux-owner-conv="${escapeAttrVal(ownerConv)}"][data-aux-owner-project="${escapeAttrVal(itemId)}"], [data-aux-portal-guard="true"]`,
         ),
       );
-      const modalHit = ownedPortals.some(
+      const ownedHit = ownedPortals.some(
         (el) =>
           !slotEl?.contains(el) &&
+          !isPortalOwnedByDifferentTarget(el, ownerConv, "coplanner", itemId) &&
           isAuxDomVisible(el) &&
-          (el.matches?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog, .edit-project-modal, .delete-project-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .node-json-modal') ||
-            Boolean(el.querySelector?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog'))),
+          (el.matches?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog, .ft-modal-backdrop, .ft-modal-dialog, .edit-project-modal, .delete-project-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .node-json-modal') ||
+            Boolean(el.querySelector?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog, .ft-modal-dialog'))),
       );
-      if (modalHit) {
+      if (ownedHit) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "当前项目有尚未关闭的弹窗，请先关闭后再移出或收回。",
+        };
+      }
+      // C4c fail-closed fallback for unattributed FlowTask portals (e.g. EditCompletedTimeModal, ProjectSelectModal)
+      const globalModals = Array.from(
+        doc.querySelectorAll(
+          '.ft-modal-backdrop, .ft-modal-dialog, .ftc-modal, .ftc-dialog, .edit-project-modal, .delete-project-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .node-json-modal, [aria-modal="true"], [role="dialog"]',
+        ),
+      );
+      const unattributedHit = globalModals.some(
+        (el) =>
+          !slotEl?.contains(el) &&
+          !el.closest?.(".aux-kind-slot") &&
+          !el.hasAttribute?.("data-aux-nav-drawer") &&
+          !el.closest?.("[data-aux-nav-drawer]") &&
+          !isPortalOwnedByDifferentTarget(el, ownerConv, "coplanner", itemId) &&
+          isAuxDomVisible(el),
+      );
+      if (unattributedHit) {
         return {
           ok: false,
           blocked: true,
@@ -245,17 +284,41 @@ function capturePreBlurAuxNonBrowserGuard(viewportEl, item) {
     if (doc && ownerConv && itemId) {
       const ownedPortals = Array.from(
         doc.querySelectorAll(
-          `[data-aux-owner-conv="${escapeAttrVal(ownerConv)}"][data-aux-owner-doc="${escapeAttrVal(itemId)}"]`,
+          `[data-aux-owner-conv="${escapeAttrVal(ownerConv)}"][data-aux-owner-doc="${escapeAttrVal(itemId)}"], [data-aux-portal-guard="true"]`,
         ),
       );
       const modalHit = ownedPortals.some(
         (el) =>
           !slotEl?.contains(el) &&
+          !isPortalOwnedByDifferentTarget(el, ownerConv, "cowriter", itemId) &&
           isAuxDomVisible(el) &&
-          (el.matches?.('[aria-modal="true"], [role="dialog"]') ||
-            Boolean(el.querySelector?.('[aria-modal="true"], [role="dialog"]'))),
+          (el.matches?.('[aria-modal="true"], [role="dialog"], .visual-edit-panel, .equation-popover') ||
+            Boolean(el.querySelector?.('[aria-modal="true"], [role="dialog"], .visual-edit-panel, .equation-popover'))),
       );
       if (modalHit) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "cowriter_active_modal_blocked",
+          userMessage: "当前 FlowDoc 文档有尚未关闭的编辑弹窗，请先确认或关闭后再移出或收回。",
+        };
+      }
+      // C4c fail-closed fallback for unattributed FlowDoc popovers/modals (e.g. VisualEditPanel, EquationPopover)
+      const docPopovers = Array.from(
+        doc.querySelectorAll('.visual-edit-panel, .equation-popover, [data-flowdoc-modal="true"], [aria-modal="true"], [role="dialog"]'),
+      );
+      const popoverHit = docPopovers.some(
+        (el) =>
+          !slotEl?.contains(el) &&
+          !el.closest?.(".aux-kind-slot") &&
+          !el.hasAttribute?.("data-aux-nav-drawer") &&
+          !el.closest?.("[data-aux-nav-drawer]") &&
+          el.id !== "cowriter-flowdoc-tree-panel" &&
+          !isPortalOwnedByDifferentTarget(el, ownerConv, "cowriter", itemId) &&
+          isAuxDomVisible(el) &&
+          (slotVisible || el.matches?.('.visual-edit-panel, .equation-popover, [data-flowdoc-modal="true"]')),
+      );
+      if (popoverHit) {
         return {
           ok: false,
           blocked: true,
@@ -2039,8 +2102,13 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                                 let preBlurExport = null;
                                 let preBlurFallback = null;
                                 if (!isBrowser) {
+                                  preBlurFallback = capturePreBlurAuxNonBrowserGuard(viewportRef.current, item);
                                   const handlers = hostHandlersRef.current.get(item.itemKey);
-                                  if (typeof handlers?.exportHandoffSync === "function") {
+                                  // M2: Skip heavy Yjs full-state encoding on plain FlowDoc tab-switch clicks;
+                                  // `capturePreBlurAuxNonBrowserGuard` captures pre-blur focus/IME/modals/portals
+                                  // synchronously, and main-process drop commit still performs full live export.
+                                  const skipHeavyClickExport = String(item.kind || "").toLowerCase() === "cowriter";
+                                  if (preBlurFallback.ok !== false && typeof handlers?.exportHandoffSync === "function") {
                                     try {
                                       const syncRes = handlers.exportHandoffSync();
                                       if (syncRes && typeof syncRes === "object") preBlurExport = syncRes;
@@ -2052,10 +2120,14 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                                         userMessage: "导出当前页面实时状态时出现异常，已阻止移出以防丢失改动。",
                                       };
                                     }
-                                  } else if (typeof handlers?.exportHandoff === "function") {
+                                  } else if (
+                                    preBlurFallback.ok !== false &&
+                                    !skipHeavyClickExport &&
+                                    typeof handlers?.exportHandoff === "function"
+                                  ) {
                                     // Invoke the host's real exportHandoff synchronously on pointerdown BEFORE blur.
-                                    // All multi-kind hosts perform DOM/owner inspection synchronously before returning
-                                    // the Promise, so preBlurExport settles in the next microtask before 5px pointermove.
+                                    // CoPlanner/CoCoder hosts perform lightweight DOM/owner inspection synchronously
+                                    // before returning the Promise, settling in the next microtask before 5px pointermove.
                                     try {
                                       void Promise.resolve(handlers.exportHandoff())
                                         .then((res) => {
@@ -2078,7 +2150,6 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                                       };
                                     }
                                   }
-                                  preBlurFallback = capturePreBlurAuxNonBrowserGuard(viewportRef.current, item);
                                 }
                                 pointerDragRef.current?.begin(e, {
                                   getSourceTabStripRect: () => serializeClientRect(tabBarRef.current || innerTabsTrackRef.current),

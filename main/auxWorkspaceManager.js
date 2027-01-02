@@ -190,8 +190,305 @@ function createAuxWorkspaceManager() {
 
   // Strictly in-memory session & live-state handoff stores (NEVER written to disk, cleared on logout/account switch).
   let currentSessionContext = null;
+  let accountEpoch = 0;
+  let liveStatusEpochSeq = 0;
   const handoffSnapshots = new Map(); // itemKey -> { kind, itemId, ownerConversationId, data, createdAt }
-  const liveItemStatus = new Map(); // itemKey -> { dirty, editing, blockedReason, handoffSnapshot, updatedAt }
+  const liveItemStatus = new Map(); // itemKey -> { dirty, editing, blockedReason, handoffSnapshot, statusEpoch, updatedAt }
+  const liveItemStatusEpoch = new Map(); // itemKey -> monotonic epoch bumped on every status/dialog mutation
+
+  // Main-window renderer handshake & durable reclaim-handoff ACK store (C1).
+  let mainRendererReadyWcId = null;
+  let mainRendererAckSupportedWcId = null;
+  let mainRendererEverRegisteredAck = false;
+  const mainReadyWaiters = new Set(); // { resolve, timer }
+  let reclaimDeliverySeq = 0;
+  const pendingMainReclaimDeliveries = new Map(); // deliveryId -> deliveryRecord
+  const pendingReclaimAckWaiters = new Map(); // deliveryId -> { resolve, timer, expectedWcId, expectedStage }
+
+  function bumpLiveStatusEpoch(itemKey) {
+    const k = String(itemKey || "").trim();
+    const next = ++liveStatusEpochSeq;
+    if (k) liveItemStatusEpoch.set(k, next);
+    return next;
+  }
+
+  function isAuxWindowMutating(auxId) {
+    const id = String(auxId || "").trim();
+    if (!id || id === MAIN_HOST_ID) return false;
+    const rec = hostWindows.get(id);
+    return Boolean(rec && (rec.reclaimInFlight || rec.closeCheckInFlight || rec.closing));
+  }
+
+  function invalidateMainRendererReady(wcId = null, reason = "main_renderer_reset") {
+    if (wcId == null || mainRendererReadyWcId === wcId) {
+      mainRendererReadyWcId = null;
+    }
+    if (wcId == null || mainRendererAckSupportedWcId === wcId) {
+      mainRendererAckSupportedWcId = null;
+    }
+    for (const [deliveryId, waiter] of pendingReclaimAckWaiters.entries()) {
+      if (wcId == null || waiter.expectedWcId == null || waiter.expectedWcId === wcId) {
+        clearTimeout(waiter.timer);
+        pendingReclaimAckWaiters.delete(deliveryId);
+        waiter.resolve({ ok: false, reason });
+      }
+    }
+  }
+
+  function markMainRendererReady(mw, { supportsReclaimAck = false } = {}) {
+    if (!mw || mw.isDestroyed() || !mw.webContents || mw.webContents.isDestroyed?.()) return;
+    const wcId = mainWebContentsKey(mw);
+    mainRendererReadyWcId = wcId;
+    if (supportsReclaimAck) {
+      mainRendererAckSupportedWcId = wcId;
+      mainRendererEverRegisteredAck = true;
+    }
+    for (const waiter of [...mainReadyWaiters]) {
+      mainReadyWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.resolve({ ok: true, wcId });
+    }
+  }
+
+  function isMainWindowUnloaded(mw) {
+    if (!mw || mw.isDestroyed() || !mw.webContents || mw.webContents.isDestroyed?.()) return true;
+    try {
+      if (typeof mw.webContents.isLoading === "function" && mw.webContents.isLoading()) return true;
+    } catch (_e) {}
+    try {
+      if (typeof mw.webContents.getURL === "function") {
+        const u = String(mw.webContents.getURL() || "").trim();
+        if (!u || u === "about:blank") return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function mainWebContentsKey(mw) {
+    if (!mw || !mw.webContents) return null;
+    return mw.webContents.id != null ? mw.webContents.id : mw.webContents;
+  }
+
+  function isMainRendererReady(mw) {
+    if (isMainWindowUnloaded(mw)) return false;
+    const key = mainWebContentsKey(mw);
+    return key != null && mainRendererReadyWcId != null && mainRendererReadyWcId === key;
+  }
+
+  function waitForMainRendererReady(mw, timeoutMs = 4500) {
+    if (!mw || mw.isDestroyed()) {
+      return Promise.resolve({ ok: false, reason: "main_window_unavailable" });
+    }
+    if (isMainRendererReady(mw)) {
+      return Promise.resolve({ ok: true, wcId: mainWebContentsKey(mw) });
+    }
+    const ms =
+      Number.isFinite(Number(deps?.mainReadyTimeoutMs)) && Number(deps.mainReadyTimeoutMs) >= 0
+        ? Number(deps.mainReadyTimeoutMs)
+        : timeoutMs;
+    return new Promise((resolve) => {
+      const entry = {
+        resolve: (res) => {
+          clearTimeout(entry.timer);
+          mainReadyWaiters.delete(entry);
+          resolve(res);
+        },
+        timer: setTimeout(() => {
+          mainReadyWaiters.delete(entry);
+          const curMw = getMainWindow();
+          if (curMw && isMainRendererReady(curMw)) {
+            resolve({ ok: true, wcId: mainWebContentsKey(curMw) });
+          } else {
+            resolve({ ok: false, reason: "main_window_not_ready" });
+          }
+        }, ms),
+      };
+      mainReadyWaiters.add(entry);
+    });
+  }
+
+  function recordCommittedReclaimDelivery(
+    {
+      auxWindowId = "",
+      reclaimedItems = [],
+      reclaimHandoffByKey = null,
+      activateInMain = true,
+      preferredActiveItemKey = "",
+      preferredActiveItemByConv = null,
+      reclaimReason = "",
+    } = {},
+    deliveryIdOverride = "",
+  ) {
+    const items = Array.isArray(reclaimedItems) ? reclaimedItems : [];
+    const handoffs = reclaimHandoffByKey && typeof reclaimHandoffByKey === "object" ? { ...reclaimHandoffByKey } : {};
+    if (items.length === 0 && Object.keys(handoffs).length === 0) return "";
+    const deliveryId = String(deliveryIdOverride || "").trim() || `reclaim-del-${++reclaimDeliverySeq}-${Date.now()}`;
+    pendingMainReclaimDeliveries.set(deliveryId, {
+      deliveryId,
+      accountEpoch,
+      createdAt: Date.now(),
+      committed: true,
+      auxWindowId: String(auxWindowId || ""),
+      reclaimedItems: items.map((it) => ({ ...it })),
+      reclaimHandoffByKey: handoffs,
+      activateInMain: Boolean(activateInMain),
+      preferredActiveItemKey: String(preferredActiveItemKey || ""),
+      ...(preferredActiveItemByConv && typeof preferredActiveItemByConv === "object"
+        ? { preferredActiveItemByConv: { ...preferredActiveItemByConv } }
+        : {}),
+      reclaimReason: String(reclaimReason || ""),
+    });
+    return deliveryId;
+  }
+
+  function buildPendingReclaimPayloadForMain() {
+    const committed = [];
+    const mergedHandoffs = {};
+    const mergedItems = [];
+    const deliveryIds = [];
+    let activateInMain = false;
+    let preferredActiveItemKey = "";
+    const preferredActiveItemByConv = {};
+    let reclaimReason = "";
+    for (const rec of pendingMainReclaimDeliveries.values()) {
+      if (!rec || !rec.committed || rec.accountEpoch !== accountEpoch) continue;
+      committed.push(rec);
+      deliveryIds.push(rec.deliveryId);
+      if (rec.reclaimHandoffByKey) {
+        Object.assign(mergedHandoffs, rec.reclaimHandoffByKey);
+      }
+      for (const it of rec.reclaimedItems || []) {
+        if (it) mergedItems.push(it);
+      }
+      if (rec.activateInMain) activateInMain = true;
+      if (rec.preferredActiveItemKey) preferredActiveItemKey = rec.preferredActiveItemKey;
+      if (rec.preferredActiveItemByConv) {
+        Object.assign(preferredActiveItemByConv, rec.preferredActiveItemByConv);
+      }
+      if (rec.reclaimReason) reclaimReason = rec.reclaimReason;
+    }
+    if (committed.length === 0) return null;
+    return {
+      pendingReclaimDeliveries: committed,
+      pendingReclaimDeliveryIds: deliveryIds,
+      ...(Object.keys(mergedHandoffs).length > 0 ? { reclaimHandoffByKey: mergedHandoffs } : {}),
+      ...(mergedItems.length > 0 ? { reclaimedItems: mergedItems } : {}),
+      activateInMain,
+      ...(preferredActiveItemKey ? { preferredActiveItemKey } : {}),
+      ...(Object.keys(preferredActiveItemByConv).length > 0 ? { preferredActiveItemByConv } : {}),
+      ...(reclaimReason ? { reclaimReason } : {}),
+    };
+  }
+
+  function abortStagedReclaimDelivery(mw, deliveryId) {
+    const id = String(deliveryId || "").trim();
+    if (!id) return;
+    const waiter = pendingReclaimAckWaiters.get(id);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      pendingReclaimAckWaiters.delete(id);
+    }
+    const rec = pendingMainReclaimDeliveries.get(id);
+    if (rec && !rec.committed) {
+      pendingMainReclaimDeliveries.delete(id);
+    }
+    if (mw && !mw.isDestroyed() && !mw.webContents?.isDestroyed?.()) {
+      try {
+        mw.webContents.send("aux:reclaim-handoff-abort", { deliveryId: id });
+      } catch (_e) {}
+    }
+  }
+
+  function stageAndAckReclaimDeliveryToMain(
+    mw,
+    { auxWindowId = "", items = [], reclaimHandoffByKey = {}, startAccountEpoch = accountEpoch, timeoutMs = 3500 } = {},
+  ) {
+    if (!mw || mw.isDestroyed() || mw.webContents?.isDestroyed?.()) {
+      return Promise.resolve({ ok: false, reason: "main_window_unavailable" });
+    }
+    if (accountEpoch !== startAccountEpoch) {
+      return Promise.resolve({ ok: false, reason: "account_changed_during_reclaim" });
+    }
+    const deliveryId = `reclaim-del-${++reclaimDeliverySeq}-${Date.now()}`;
+    const handoffs = reclaimHandoffByKey && typeof reclaimHandoffByKey === "object" ? { ...reclaimHandoffByKey } : {};
+    pendingMainReclaimDeliveries.set(deliveryId, {
+      deliveryId,
+      accountEpoch: startAccountEpoch,
+      createdAt: Date.now(),
+      committed: false,
+      auxWindowId: String(auxWindowId || ""),
+      reclaimedItems: (items || []).map((it) => ({
+        itemKey: it.itemKey,
+        kind: it.kind,
+        itemId: it.itemId,
+        ownerConversationId: it.ownerConversationId,
+        title: it.title || "",
+      })),
+      reclaimHandoffByKey: handoffs,
+    });
+    const ackMs =
+      Number.isFinite(Number(deps?.mainReclaimAckTimeoutMs)) && Number(deps.mainReclaimAckTimeoutMs) >= 0
+        ? Number(deps.mainReclaimAckTimeoutMs)
+        : timeoutMs;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingReclaimAckWaiters.delete(deliveryId);
+        abortStagedReclaimDelivery(mw, deliveryId);
+        resolve({ ok: false, reason: "main_window_ack_timeout" });
+      }, ackMs);
+      pendingReclaimAckWaiters.set(deliveryId, {
+        expectedWcId: mainWebContentsKey(mw),
+        expectedStage: "staged",
+        timer,
+        resolve: (res) => {
+          clearTimeout(timer);
+          pendingReclaimAckWaiters.delete(deliveryId);
+          resolve(res);
+        },
+      });
+      try {
+        mw.webContents.send("aux:reclaim-handoff-stage", {
+          deliveryId,
+          auxWindowId: String(auxWindowId || ""),
+          items: (items || []).map((it) => ({
+            itemKey: it.itemKey,
+            kind: it.kind,
+            itemId: it.itemId,
+            ownerConversationId: it.ownerConversationId,
+            title: it.title || "",
+          })),
+          reclaimHandoffByKey: handoffs,
+        });
+      } catch (_err) {
+        clearTimeout(timer);
+        pendingReclaimAckWaiters.delete(deliveryId);
+        abortStagedReclaimDelivery(mw, deliveryId);
+        resolve({ ok: false, reason: "main_window_send_failed" });
+      }
+    });
+  }
+
+  function acknowledgeMainReclaimDelivery(deliveryIds, stage = "committed") {
+    const list = Array.isArray(deliveryIds) ? deliveryIds : [deliveryIds];
+    let acked = 0;
+    for (const raw of list) {
+      const id = String(raw || "").trim();
+      if (!id) continue;
+      const waiter = pendingReclaimAckWaiters.get(id);
+      if (waiter) {
+        waiter.resolve({ ok: true, deliveryId: id, stage });
+        acked += 1;
+      }
+      const rec = pendingMainReclaimDeliveries.get(id);
+      if (rec) {
+        if (stage !== "staged" || rec.committed) {
+          pendingMainReclaimDeliveries.delete(id);
+          acked += 1;
+        }
+      }
+    }
+    return acked;
+  }
 
   function sanitizeCocoderDeviceStatus(raw) {
     if (!raw || typeof raw !== "object" || raw.loaded !== true) return null;
@@ -258,14 +555,33 @@ function createAuxWorkspaceManager() {
     } catch (_e) {}
   }
 
-  async function prepareLiveHandoffFromAux(sourceAuxId, item, timeoutMs = 3500) {
+  async function prepareLiveHandoffFromAux(sourceAuxId, item, timeoutMs = 3500, { failClosedWhenUnready = false } = {}) {
     const auxId = String(sourceAuxId || "").trim();
     const kind = String(item?.kind || "").trim().toLowerCase();
     if (!auxId || auxId === MAIN_HOST_ID || !NON_COBROWSER_KINDS.has(kind)) {
       return { ok: true, handoff: null };
     }
     const srcRec = hostWindows.get(auxId);
-    if (!srcRec || !srcRec.supportsMultiKindHosts || !srcRec.ready) {
+    const mustFailClosed =
+      failClosedWhenUnready ||
+      !srcRec ||
+      srcRec.closing ||
+      Boolean(srcRec.everReady) ||
+      Boolean(srcRec.ready && !srcRec.supportsMultiKindHosts) ||
+      Boolean(srcRec.consumedHandoffKeys?.has?.(item?.itemKey)) ||
+      liveItemStatus.has(item?.itemKey);
+    if (!srcRec || !srcRec.supportsMultiKindHosts || !srcRec.ready || srcRec.closing || !srcRec.bw || srcRec.bw.isDestroyed()) {
+      if (mustFailClosed) {
+        const isNotReady = Boolean(srcRec && !srcRec.ready && !srcRec.closing);
+        return {
+          ok: false,
+          blocked: true,
+          reason: isNotReady ? "aux_window_not_ready" : "aux_live_export_unavailable",
+          userMessage: isNotReady
+            ? "辅助窗口尚未加载完成，暂无法校验未保存编辑状态，已安全保留标签页，请稍后重试。"
+            : "当前窗口暂不支持实时校验该类型页面的编辑状态，已安全保留标签页以防丢失改动。",
+        };
+      }
       return { ok: true, handoff: null };
     }
     const exported = await requestAuxWindowRelay(
@@ -389,6 +705,14 @@ function createAuxWorkspaceManager() {
   function clearVolatileRuntimeState() {
     handoffSnapshots.clear();
     liveItemStatus.clear();
+    liveItemStatusEpoch.clear();
+    ++liveStatusEpochSeq;
+    pendingMainReclaimDeliveries.clear();
+    for (const [deliveryId, waiter] of pendingReclaimAckWaiters.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ ok: false, reason: "cleared" });
+      pendingReclaimAckWaiters.delete(deliveryId);
+    }
     for (const [reqId, entry] of pendingAuxRelays.entries()) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, blocked: true, reason: "cleared" });
@@ -545,7 +869,14 @@ function createAuxWorkspaceManager() {
       if (!mw.isDestroyed() && mw.isVisible?.()) return;
       cancelIfMainDrag("main-hidden");
     });
+    const wcKey = mainWebContentsKey(mw);
     mw.on("close", () => cancelIfMainDrag("main-closed"));
+    mw.on("closed", () => invalidateMainRendererReady(wcKey, "main-closed"));
+    try {
+      mw.webContents?.on?.("did-start-loading", () => invalidateMainRendererReady(wcKey, "main-reloading"));
+      mw.webContents?.on?.("render-process-gone", () => invalidateMainRendererReady(wcKey, "main-renderer-gone"));
+      mw.webContents?.on?.("destroyed", () => invalidateMainRendererReady(wcKey, "main-wc-destroyed"));
+    } catch (_e) {}
     if (mw.isFocused?.()) mainZOrder = ++zOrderCounter;
   }
 
@@ -1459,6 +1790,7 @@ function createAuxWorkspaceManager() {
   }
 
   function handleAccountScopeChanged({ authenticated = false, reason = "account-change", incomingAccountKey = "" } = {}) {
+    accountEpoch += 1;
     cancelAllDragsForSystemEvent(`account:${reason}`);
     mainChatSurface = null;
     updateSessionContext(null);
@@ -2634,9 +2966,19 @@ function createAuxWorkspaceManager() {
       }
     }
     deps?.browserView?.applyBounds?.();
+    const deliveryId = recordCommittedReclaimDelivery({
+      auxWindowId: auxId,
+      reclaimedItems: res.reclaimed || [],
+      reclaimHandoffByKey,
+      activateInMain: false,
+      preferredActiveItemKey: res.previousActiveItemKey || "",
+      preferredActiveItemByConv: res.previousActiveItemByConv || null,
+      reclaimReason: reason,
+    });
     broadcastGlobalStateToMain({
       reclaimedItems: res.reclaimed || [],
       ...(Object.keys(reclaimHandoffByKey).length > 0 ? { reclaimHandoffByKey } : {}),
+      ...(deliveryId ? { reclaimDeliveryId: deliveryId } : {}),
       reclaimReason: reason,
     });
     // N3 + B-2: Manual close cancels any remaining pending convs for that slotId and marks
@@ -2797,6 +3139,8 @@ function createAuxWorkspaceManager() {
       restoreMaximized: Boolean(restoreMaximized),
       viewportBounds: null,
       ready: Boolean(claimedSpare?.ready),
+      everReady: Boolean(claimedSpare?.ready),
+      consumedHandoffKeys: new Set(),
       supportsViewportStill: Boolean(claimedSpare?.supportsViewportStill),
       supportsMultiKindHosts: Boolean(claimedSpare?.supportsMultiKindHosts),
       promotedFromSpare: Boolean(claimedSpare),
@@ -2862,6 +3206,14 @@ function createAuxWorkspaceManager() {
       if (rec.handoff.watchdogTimer.unref) rec.handoff.watchdogTimer.unref();
     }
     hostWindows.set(auxId, rec);
+
+    // If the aux renderer starts reloading after boot, drop `ready` so reclaim fails closed until `aux:ready` completes again.
+    try {
+      bw.webContents.on("did-start-loading", () => {
+        if (rec.closing || shuttingDown) return;
+        rec.ready = false;
+      });
+    } catch (_e) {}
 
     // Shell renderer crash recovery: safely detach live CoBrowser views and reclaim to main!
     bw.webContents.on("render-process-gone", () => {
@@ -2952,12 +3304,18 @@ function createAuxWorkspaceManager() {
       if (nonBrowserItems.length > 0 && rec.supportsMultiKindHosts && rec.ready && typeof event?.preventDefault === "function") {
         event.preventDefault();
         rec.closeCheckInFlight = true;
+        const closeStartAccountEpoch = accountEpoch;
         void (async () => {
           try {
             const collected = await collectLiveHandoffsForAuxItems(auxId, nonBrowserItems, {
               stopOnFirstBlock: true,
               timeoutMs: 3500,
+              startAccountEpoch: closeStartAccountEpoch,
             });
+            if (accountEpoch !== closeStartAccountEpoch || collected.abortedForAccountChange) {
+              rec.closeCheckInFlight = false;
+              return;
+            }
             if (collected.blockedEntries.length > 0) {
               rec.closeCheckInFlight = false;
               const first = collected.blockedEntries[0];
@@ -3313,7 +3671,16 @@ function createAuxWorkspaceManager() {
 
     const prevPlacement = state.getItemPlacement(kind, itemId, validated.ownerConversationId);
     const sourceHostId = prevPlacement?.hostWindowId || MAIN_HOST_ID;
+    if (isAuxWindowMutating(targetAuxWindowId) || isAuxWindowMutating(sourceHostId)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "reclaim_in_progress",
+        userMessage: "目标或来源辅助窗口正在收回或关闭校验中，请稍候再试。",
+      };
+    }
     const itemKey = state.makeItemKey(kind, itemId, validated.ownerConversationId);
+    bumpLiveStatusEpoch(itemKey);
     const carryHandoff =
       handoffState && typeof handoffState === "object"
         ? handoffState
@@ -3447,6 +3814,9 @@ function createAuxWorkspaceManager() {
     if (!existing || existing.hostWindowId !== auxId) {
       return { ok: false, blocked: true, reason: "forbidden", userMessage: "该标签页不在此辅助窗口中。" };
     }
+    if (isAuxWindowMutating(auxId)) {
+      return { ok: false, blocked: true, reason: "reclaim_in_progress", userMessage: "当前窗口正在收回或关闭校验中，请稍候。" };
+    }
     const check = validateCloseItem(existing);
     if (!check.ok) return check;
     try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-close-item"); } catch (_e) {}
@@ -3550,6 +3920,16 @@ function createAuxWorkspaceManager() {
     if (!snap || !snap.conversations.some((c) => c.conversationId === convId)) {
       return { ok: false, blocked: true, reason: "conversation_not_in_aux", closedItems: [], blockedItems: [] };
     }
+    if (isAuxWindowMutating(auxId)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "reclaim_in_progress",
+        userMessage: "当前窗口正在收回或关闭校验中，请稍候。",
+        closedItems: [],
+        blockedItems: [],
+      };
+    }
     const placements = Object.values(state.getGlobalSnapshot().placements).filter(
       (p) => p && p.hostWindowId === auxId && p.ownerConversationId === convId,
     );
@@ -3577,6 +3957,55 @@ function createAuxWorkspaceManager() {
     };
   }
 
+  function validateCobrowserForReclaim(rec) {
+    if (!rec || rec.kind !== "cobrowser") return { ok: true };
+    const id = String(rec.itemId || "").trim();
+    if (!id) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cobrowser_unavailable",
+        userMessage: "缺少网页标签标识，暂无法安全收回。",
+      };
+    }
+    let summary = null;
+    if (typeof deps?.browserView?.isWindowAuxEligible === "function") {
+      const check = deps.browserView.isWindowAuxEligible(id);
+      if (!check || check.ok !== true) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: String(check?.reason || "cobrowser_unavailable"),
+          userMessage:
+            String(check?.blockedReason || "").trim() ||
+            "该网页标签当前不可用（实例已关闭或会话已失效），已阻止收回以避免异常状态。",
+        };
+      }
+      summary = check.summary || null;
+    }
+    if (!summary && typeof deps?.browserView?.getAuxWindowSummary === "function") {
+      summary = deps.browserView.getAuxWindowSummary(id) || null;
+    }
+    if (summary?.ownerConversationId && rec.ownerConversationId && summary.ownerConversationId !== rec.ownerConversationId) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cobrowser_owner_mismatch",
+        userMessage: "该网页标签的归属对话与当前状态不一致，已阻止收回以保护会话隔离。",
+      };
+    }
+    const pendingDialog = summary?.pendingDialog || rec.meta?.pendingDialog || null;
+    if (pendingDialog) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cobrowser_pending_dialog_blocked",
+        userMessage: "该网页有尚未处理的确认/提示对话框，请先处理对话框后再收回主窗口。",
+      };
+    }
+    return { ok: true, summary };
+  }
+
   function validateReclaim(rec, { forceForAccountChange = false, liveVerified = false } = {}) {
     if (!rec) {
       return { ok: false, blocked: true, reason: "item_not_in_aux", userMessage: "未找到待收回的标签页。" };
@@ -3588,6 +4017,10 @@ function createAuxWorkspaceManager() {
         reason: "lossless_reclaim_unavailable",
         userMessage: `暂不支持将 ${rec.kind} 类型标签无损收回，已安全保留以防丢失未保存内容。`,
       };
+    }
+    if (!forceForAccountChange && rec.kind === "cobrowser") {
+      const cbCheck = validateCobrowserForReclaim(rec);
+      if (!cbCheck.ok) return cbCheck;
     }
     if (!forceForAccountChange && !liveVerified && NON_COBROWSER_KINDS.has(rec.kind)) {
       const liveSt = liveItemStatus.get(rec.itemKey);
@@ -3648,15 +4081,32 @@ function createAuxWorkspaceManager() {
    * reclaim, and whole-window reclaim so every path enforces the exact same
    * draft/modal/conflict/timeout protections.
    */
-  async function collectLiveHandoffsForAuxItems(auxId, itemsList, { stopOnFirstBlock = false, timeoutMs = 3500 } = {}) {
+  async function collectLiveHandoffsForAuxItems(
+    auxId,
+    itemsList,
+    { stopOnFirstBlock = false, timeoutMs = 3500, startAccountEpoch = accountEpoch } = {},
+  ) {
     const freshHandoffByKey = {};
     const blockedByKey = new Map();
     const blockedEntries = [];
     const verifiedKeys = new Set();
+    const exportedEpochByKey = new Map();
+    let abortedForAccountChange = false;
     const srcRec = hostWindows.get(String(auxId || "").trim());
-    const canLiveQuery = Boolean(srcRec && srcRec.supportsMultiKindHosts && srcRec.ready);
+    const canLiveQuery = Boolean(
+      srcRec &&
+      !srcRec.closing &&
+      srcRec.supportsMultiKindHosts &&
+      srcRec.ready &&
+      srcRec.bw &&
+      !srcRec.bw.isDestroyed(),
+    );
 
     for (const it of itemsList || []) {
+      if (accountEpoch !== startAccountEpoch) {
+        abortedForAccountChange = true;
+        break;
+      }
       if (!it || !it.itemKey) continue;
       if (!SUPPORTED_COLLAB_KINDS.has(it.kind)) {
         const chk = validateReclaim(it);
@@ -3673,45 +4123,124 @@ function createAuxWorkspaceManager() {
         continue;
       }
       if (!NON_COBROWSER_KINDS.has(it.kind)) {
-        verifiedKeys.add(it.itemKey);
-        continue;
-      }
-      if (canLiveQuery) {
-        const exported = await prepareLiveHandoffFromAux(auxId, it, timeoutMs);
-        if (!exported.ok) {
+        const cbCheck = validateCobrowserForReclaim(it);
+        if (!cbCheck.ok) {
           const entry = {
             item: it,
             ok: false,
             blocked: true,
-            reason: exported.reason || "export_handoff_failed",
-            userMessage:
-              exported.userMessage ||
-              "未能安全导出当前页面的实时编辑状态，已阻止收回以保护内容。",
+            reason: cbCheck.reason || "cobrowser_unavailable",
+            userMessage: cbCheck.userMessage || "该网页标签当前不可用，已阻止收回。",
           };
           blockedByKey.set(it.itemKey, entry);
           blockedEntries.push(entry);
           if (stopOnFirstBlock) break;
           continue;
         }
+        exportedEpochByKey.set(it.itemKey, liveItemStatusEpoch.get(it.itemKey) || 0);
         verifiedKeys.add(it.itemKey);
-        if (exported.handoff) {
-          freshHandoffByKey[it.itemKey] = exported.handoff;
+        continue;
+      }
+      // C3 Fail-Closed: NEVER fall back to stale/empty liveItemStatus when aux renderer cannot
+      // answer real-time export queries (unready, reloading, or static fallback shell).
+      if (!canLiveQuery) {
+        const isNotReady = Boolean(srcRec && !srcRec.ready && !srcRec.closing);
+        const entry = {
+          item: it,
+          ok: false,
+          blocked: true,
+          reason: isNotReady ? "aux_window_not_ready" : "aux_live_export_unavailable",
+          userMessage: isNotReady
+            ? "辅助窗口尚未加载完成，暂无法校验未保存编辑状态，已安全保留标签页，请稍后重试。"
+            : "当前窗口不支持实时校验该类型页面的编辑状态，已安全保留标签页以防丢失改动。",
+        };
+        blockedByKey.set(it.itemKey, entry);
+        blockedEntries.push(entry);
+        if (stopOnFirstBlock) break;
+        continue;
+      }
+
+      const preExportEpoch = liveItemStatusEpoch.get(it.itemKey) || 0;
+      const exported = await prepareLiveHandoffFromAux(auxId, it, timeoutMs, { failClosedWhenUnready: true });
+      if (accountEpoch !== startAccountEpoch) {
+        abortedForAccountChange = true;
+        break;
+      }
+      if (!exported.ok) {
+        const entry = {
+          item: it,
+          ok: false,
+          blocked: true,
+          reason: exported.reason || "export_handoff_failed",
+          userMessage:
+            exported.userMessage ||
+            "未能安全导出当前页面的实时编辑状态，已阻止收回以保护内容。",
+        };
+        blockedByKey.set(it.itemKey, entry);
+        blockedEntries.push(entry);
+        if (stopOnFirstBlock) break;
+        continue;
+      }
+      const postExportEpoch = liveItemStatusEpoch.get(it.itemKey) || 0;
+      if (postExportEpoch !== preExportEpoch) {
+        const entry = {
+          item: it,
+          ok: false,
+          blocked: true,
+          reason: "stale_during_reclaim",
+          userMessage: "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
+        };
+        blockedByKey.set(it.itemKey, entry);
+        blockedEntries.push(entry);
+        if (stopOnFirstBlock) break;
+        continue;
+      }
+      exportedEpochByKey.set(it.itemKey, preExportEpoch);
+      verifiedKeys.add(it.itemKey);
+      if (exported.handoff) {
+        freshHandoffByKey[it.itemKey] = exported.handoff;
+      }
+    }
+
+    // C2a post-collection sweep: if an earlier item changed while a later item was awaiting export,
+    // invalidate its stale export and safely block it instead of clobbering newer edits/modals!
+    if (!abortedForAccountChange && accountEpoch === startAccountEpoch) {
+      const itemsByKey = new Map();
+      for (const it of itemsList || []) {
+        if (it?.itemKey) itemsByKey.set(it.itemKey, it);
+      }
+      for (const key of [...verifiedKeys]) {
+        const expEpoch = exportedEpochByKey.get(key) || 0;
+        const nowEpoch = liveItemStatusEpoch.get(key) || 0;
+        const item = itemsByKey.get(key);
+        let staleReason = "";
+        let staleMessage = "";
+        if (nowEpoch !== expEpoch) {
+          staleReason = "stale_during_reclaim";
+          staleMessage = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
+        } else if (item && item.kind === "cobrowser") {
+          const cbNow = validateCobrowserForReclaim(item);
+          if (!cbNow.ok) {
+            staleReason = cbNow.reason || "cobrowser_unavailable";
+            staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
+          }
         }
-      } else {
-        const chk = validateReclaim(it);
-        if (!chk.ok) {
+        if (staleReason) {
+          verifiedKeys.delete(key);
+          delete freshHandoffByKey[key];
           const entry = {
-            item: it,
+            item: item || { itemKey: key },
             ok: false,
             blocked: true,
-            reason: chk.reason || "reclaim_blocked",
-            userMessage: chk.userMessage || "当前页面暂不能无损收回，已安全保留在当前窗口。",
+            reason: staleReason,
+            userMessage: staleMessage,
           };
-          blockedByKey.set(it.itemKey, entry);
+          blockedByKey.set(key, entry);
           blockedEntries.push(entry);
-          if (stopOnFirstBlock) break;
         }
       }
+    } else {
+      abortedForAccountChange = true;
     }
 
     return {
@@ -3719,14 +4248,25 @@ function createAuxWorkspaceManager() {
       blockedByKey,
       blockedEntries,
       verifiedKeys,
+      exportedEpochByKey,
+      abortedForAccountChange,
     };
   }
 
-  function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey, activateInMain = true, handoffOverride = null, forceForAccountChange = false } = {}) {
+  function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey, activateInMain = true, handoffOverride = null, forceForAccountChange = false, bypassMutationLock = false, deliveryIdOverride = "" } = {}) {
     const existing = itemKey
       ? (state.getItemByKey(itemKey) || Object.values(state.getGlobalSnapshot().placements).find((p) => p.itemKey === itemKey))
       : state.getItemPlacement(kind, itemId, ownerConversationId);
     if (!existing) return { ok: false, reason: "item_not_in_aux" };
+
+    if (!forceForAccountChange && !bypassMutationLock && isAuxWindowMutating(existing.hostWindowId)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "reclaim_in_progress",
+        userMessage: "当前窗口正在收回或关闭校验中，请稍候。",
+      };
+    }
 
     const reclaimCheck = validateReclaim(existing, { forceForAccountChange });
     if (!reclaimCheck.ok) return reclaimCheck;
@@ -3767,16 +4307,32 @@ function createAuxWorkspaceManager() {
     }
     deps?.browserView?.applyBounds?.();
     broadcastAllAuxSnapshots();
+    const reclaimedList = [
+      {
+        itemKey: res.itemKey,
+        kind: res.kind,
+        itemId: res.itemId,
+        ownerConversationId: res.ownerConversationId,
+      },
+    ];
+    const handoffMap = carryHandoff ? { [res.itemKey]: carryHandoff } : null;
+    const deliveryId = !forceForAccountChange
+      ? recordCommittedReclaimDelivery(
+          {
+            auxWindowId: existing.hostWindowId,
+            reclaimedItems: reclaimedList,
+            reclaimHandoffByKey: handoffMap,
+            activateInMain: Boolean(activateInMain),
+            preferredActiveItemKey: res.itemKey,
+            reclaimReason: "user-reclaim",
+          },
+          deliveryIdOverride,
+        )
+      : "";
     broadcastGlobalStateToMain({
-      reclaimedItems: [
-        {
-          itemKey: res.itemKey,
-          kind: res.kind,
-          itemId: res.itemId,
-          ownerConversationId: res.ownerConversationId,
-        },
-      ],
-      ...(carryHandoff ? { reclaimHandoffByKey: { [res.itemKey]: carryHandoff } } : {}),
+      reclaimedItems: reclaimedList,
+      ...(handoffMap ? { reclaimHandoffByKey: handoffMap } : {}),
+      ...(deliveryId ? { reclaimDeliveryId: deliveryId } : {}),
       activateInMain: Boolean(activateInMain),
       reclaimReason: "user-reclaim",
     });
@@ -3794,33 +4350,110 @@ function createAuxWorkspaceManager() {
       : state.getItemPlacement(kind, itemId, ownerConversationId);
     if (!existing) return { ok: false, reason: "item_not_in_aux" };
 
+    const hostRec = hostWindows.get(existing.hostWindowId);
+    if (isAuxWindowMutating(existing.hostWindowId)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "reclaim_in_progress",
+        userMessage: "当前窗口正在收回或关闭校验中，请稍候。",
+      };
+    }
+
+    const startAccountEpoch = accountEpoch;
+    const preEpoch = liveItemStatusEpoch.get(existing.itemKey) || 0;
     let handoffOverride = null;
-    if (NON_COBROWSER_KINDS.has(existing.kind)) {
-      const exported = await prepareLiveHandoffFromAux(existing.hostWindowId, existing, 3500);
-      if (!exported.ok) {
-        notifyAuxWindow(existing.hostWindowId, exported.userMessage);
-        return exported;
-      }
-      handoffOverride = exported.handoff;
-      const srcRec = hostWindows.get(existing.hostWindowId);
-      if (srcRec && srcRec.supportsMultiKindHosts && srcRec.ready) {
-        const prev = liveItemStatus.get(existing.itemKey);
-        if (prev) {
-          liveItemStatus.set(existing.itemKey, {
-            ...prev,
-            blockedReason: "",
-            blockedMessage: "",
-            editing: false,
-            ...(handoffOverride ? { handoffSnapshot: handoffOverride } : {}),
+    let deliveryId = "";
+    if (hostRec) hostRec.reclaimInFlight = true;
+    try {
+      if (NON_COBROWSER_KINDS.has(existing.kind)) {
+        const exported = await prepareLiveHandoffFromAux(existing.hostWindowId, existing, 3500);
+        if (accountEpoch !== startAccountEpoch) {
+          return { ok: false, blocked: true, reason: "account_changed_during_reclaim", userMessage: "登录账号已切换，已取消收回操作。" };
+        }
+        if (!exported.ok) {
+          notifyAuxWindow(existing.hostWindowId, exported.userMessage);
+          return exported;
+        }
+        if ((liveItemStatusEpoch.get(existing.itemKey) || 0) !== preEpoch) {
+          const msg = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
+          notifyAuxWindow(existing.hostWindowId, msg);
+          return { ok: false, blocked: true, reason: "stale_during_reclaim", userMessage: msg };
+        }
+        handoffOverride = exported.handoff;
+
+        const mainExistedBefore = Boolean(getMainWindow());
+        const mw = ensureMainWindowAvailable();
+        if (!mw || mw.isDestroyed()) {
+          const msg = "主窗口不可用，已安全保留标签页。";
+          notifyAuxWindow(existing.hostWindowId, msg);
+          return { ok: false, blocked: true, reason: "main_window_unavailable", userMessage: msg };
+        }
+        const needMainAck = !mainExistedBefore || isMainWindowUnloaded(mw) || mainRendererEverRegisteredAck;
+        if (needMainAck) {
+          const readyRes = await waitForMainRendererReady(mw, 4500);
+          if (accountEpoch !== startAccountEpoch) {
+            return { ok: false, blocked: true, reason: "account_changed_during_reclaim", userMessage: "登录账号已切换，已取消收回操作。" };
+          }
+          if (!readyRes.ok) {
+            const msg = "主窗口尚未就绪，已安全保留标签页，请稍后重试。";
+            notifyAuxWindow(existing.hostWindowId, msg);
+            return { ok: false, blocked: true, reason: "main_window_not_ready", userMessage: msg };
+          }
+          const peekSnap =
+            handoffOverride ||
+            liveItemStatus.get(existing.itemKey)?.handoffSnapshot ||
+            handoffSnapshots.get(existing.itemKey)?.data ||
+            null;
+          const ackRes = await stageAndAckReclaimDeliveryToMain(mw, {
+            auxWindowId: existing.hostWindowId,
+            items: [existing],
+            reclaimHandoffByKey: peekSnap ? { [existing.itemKey]: peekSnap } : {},
+            startAccountEpoch,
+            timeoutMs: 3500,
           });
+          if (accountEpoch !== startAccountEpoch) {
+            abortStagedReclaimDelivery(mw, ackRes?.deliveryId);
+            return { ok: false, blocked: true, reason: "account_changed_during_reclaim", userMessage: "登录账号已切换，已取消收回操作。" };
+          }
+          if (!ackRes.ok) {
+            const msg = "主窗口未确认接收页面草稿，已安全保留标签页，请稍后重试。";
+            notifyAuxWindow(existing.hostWindowId, msg);
+            return { ok: false, blocked: true, reason: ackRes.reason || "main_window_ack_timeout", userMessage: msg };
+          }
+          if ((liveItemStatusEpoch.get(existing.itemKey) || 0) !== preEpoch) {
+            abortStagedReclaimDelivery(mw, ackRes.deliveryId);
+            const msg = "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
+            notifyAuxWindow(existing.hostWindowId, msg);
+            return { ok: false, blocked: true, reason: "stale_during_reclaim", userMessage: msg };
+          }
+          deliveryId = ackRes.deliveryId;
+        }
+
+        const srcRec = hostWindows.get(existing.hostWindowId);
+        if (srcRec && srcRec.supportsMultiKindHosts && srcRec.ready && state.getItemByKey(existing.itemKey)?.hostWindowId === existing.hostWindowId) {
+          const prev = liveItemStatus.get(existing.itemKey);
+          if (prev) {
+            liveItemStatus.set(existing.itemKey, {
+              ...prev,
+              blockedReason: "",
+              blockedMessage: "",
+              editing: false,
+              ...(handoffOverride ? { handoffSnapshot: handoffOverride } : {}),
+            });
+          }
         }
       }
+      return reclaimItemToMain({
+        itemKey: existing.itemKey,
+        activateInMain,
+        handoffOverride,
+        bypassMutationLock: true,
+        deliveryIdOverride: deliveryId,
+      });
+    } finally {
+      if (hostRec) hostRec.reclaimInFlight = false;
     }
-    return reclaimItemToMain({
-      itemKey: existing.itemKey,
-      activateInMain,
-      handoffOverride,
-    });
   }
 
   async function reclaimConversationToMainAsync({ auxWindowId, conversationId, activateInMain = true } = {}) {
@@ -3829,77 +4462,245 @@ function createAuxWorkspaceManager() {
     if (!auxId || !convId) {
       return { ok: false, reason: "invalid_args", reclaimed: [], blockedItems: [] };
     }
-    const fullLayout = state.getAuxWindowFullLayout(auxId);
-    const itemsInConv = fullLayout?.itemsByConv?.[convId] || [];
-    const collected = await collectLiveHandoffsForAuxItems(auxId, itemsInConv, {
-      stopOnFirstBlock: false,
-      timeoutMs: 3500,
-    });
-    const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys } = collected;
-    if (blockedByKey.size > 0 && blockedByKey.size === itemsInConv.length) {
-      const first = blockedEntries[0];
-      const msg = formatBlockedReclaimSummary({
-        reclaimedCount: 0,
-        blockedItems: blockedEntries.map((e) => ({
-          itemKey: e.item.itemKey,
-          itemId: e.item.itemId,
-          title: e.item.title,
-          reason: e.reason,
-          userMessage: e.userMessage,
-        })),
-      });
-      focusAuxOnBlockedItem(auxId, first.item);
-      notifyAuxWindow(auxId, msg);
+    const hostRec = hostWindows.get(auxId);
+    if (isAuxWindowMutating(auxId) || shuttingDown) {
       return {
         ok: false,
         blocked: true,
         partial: false,
-        reason: first.reason,
-        userMessage: msg,
+        reason: "reclaim_in_progress",
+        userMessage: "当前窗口正在收回或关闭校验中，请稍候。",
         reclaimed: [],
-        blockedItems: blockedEntries.map((e) => ({
-          itemKey: e.item.itemKey,
-          kind: e.item.kind,
-          itemId: e.item.itemId,
-          ownerConversationId: e.item.ownerConversationId,
-          title: e.item.title,
-          reason: e.reason,
-          userMessage: e.userMessage,
-        })),
+        blockedItems: [],
       };
     }
-    for (const [k, h] of Object.entries(freshHandoffByKey)) {
-      const prev = liveItemStatus.get(k) || {};
-      liveItemStatus.set(k, { ...prev, blockedReason: "", blockedMessage: "", editing: false, handoffSnapshot: h });
-    }
-    const res = reclaimConversationToMain({
-      auxWindowId: auxId,
-      conversationId: convId,
-      activateInMain,
-      verifiedKeys,
-      extraCanReclaim: (rec) => {
-        if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
-        return { ok: true };
-      },
-    });
-    if (res?.blocked) {
-      const msg = formatBlockedReclaimSummary({
-        reclaimedCount: (res.reclaimed || []).length,
-        blockedItems: res.blockedItems || [],
+    const fullLayout = state.getAuxWindowFullLayout(auxId);
+    const itemsInConv = fullLayout?.itemsByConv?.[convId] || [];
+    const inspectedKeys = new Set(itemsInConv.map((it) => it?.itemKey).filter(Boolean));
+    const startAccountEpoch = accountEpoch;
+    if (hostRec) hostRec.reclaimInFlight = true;
+    try {
+      const collected = await collectLiveHandoffsForAuxItems(auxId, itemsInConv, {
+        stopOnFirstBlock: false,
+        timeoutMs: 3500,
+        startAccountEpoch,
       });
-      if (msg) res.userMessage = msg;
-      const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
-      if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
-      notifyAuxWindow(auxId, res.userMessage);
+      if (accountEpoch !== startAccountEpoch || collected.abortedForAccountChange) {
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          reason: "account_changed_during_reclaim",
+          userMessage: "登录账号已切换，已取消本次收回操作，请重试。",
+          reclaimed: [],
+          blockedItems: [],
+        };
+      }
+      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys, exportedEpochByKey } = collected;
+      if (blockedByKey.size > 0 && blockedByKey.size === itemsInConv.length) {
+        const first = blockedEntries[0];
+        const msg = formatBlockedReclaimSummary({
+          reclaimedCount: 0,
+          blockedItems: blockedEntries.map((e) => ({
+            itemKey: e.item.itemKey,
+            itemId: e.item.itemId,
+            title: e.item.title,
+            reason: e.reason,
+            userMessage: e.userMessage,
+          })),
+        });
+        focusAuxOnBlockedItem(auxId, first.item);
+        notifyAuxWindow(auxId, msg);
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          reason: first.reason,
+          userMessage: msg,
+          reclaimed: [],
+          blockedItems: blockedEntries.map((e) => ({
+            itemKey: e.item.itemKey,
+            kind: e.item.kind,
+            itemId: e.item.itemId,
+            ownerConversationId: e.item.ownerConversationId,
+            title: e.item.title,
+            reason: e.reason,
+            userMessage: e.userMessage,
+          })),
+        };
+      }
+
+      const eligibleNonBrowser = itemsInConv.filter(
+        (it) => it && NON_COBROWSER_KINDS.has(it.kind) && verifiedKeys.has(it.itemKey) && !blockedByKey.has(it.itemKey),
+      );
+      const mainExistedBefore = Boolean(getMainWindow());
+      const mw = ensureMainWindowAvailable();
+      if (!mw || mw.isDestroyed()) {
+        const msg = "主窗口不可用，已安全保留当前窗口内所有标签页。";
+        notifyAuxWindow(auxId, msg);
+        return { ok: false, blocked: true, partial: false, reason: "main_window_unavailable", userMessage: msg, reclaimed: [], blockedItems: [] };
+      }
+      let deliveryId = "";
+      const needMainAck = eligibleNonBrowser.length > 0 && (!mainExistedBefore || isMainWindowUnloaded(mw) || mainRendererEverRegisteredAck);
+      if (needMainAck || !mainExistedBefore || isMainWindowUnloaded(mw)) {
+        const readyRes = await waitForMainRendererReady(mw, 4500);
+        if (accountEpoch !== startAccountEpoch) {
+          return { ok: false, blocked: true, partial: false, reason: "account_changed_during_reclaim", userMessage: "登录账号已切换，已取消收回操作。", reclaimed: [], blockedItems: [] };
+        }
+        if (!readyRes.ok) {
+          const msg = "主窗口尚未就绪，暂不能安全收回标签页，已保留在当前窗口，请稍后重试。";
+          notifyAuxWindow(auxId, msg);
+          return { ok: false, blocked: true, partial: false, reason: "main_window_not_ready", userMessage: msg, reclaimed: [], blockedItems: [] };
+        }
+      }
+      if (needMainAck) {
+        const stagedHandoffs = {};
+        for (const it of eligibleNonBrowser) {
+          const snap =
+            freshHandoffByKey[it.itemKey] ||
+            liveItemStatus.get(it.itemKey)?.handoffSnapshot ||
+            handoffSnapshots.get(it.itemKey)?.data ||
+            null;
+          if (snap) stagedHandoffs[it.itemKey] = snap;
+        }
+        const ackRes = await stageAndAckReclaimDeliveryToMain(mw, {
+          auxWindowId: auxId,
+          items: eligibleNonBrowser,
+          reclaimHandoffByKey: stagedHandoffs,
+          startAccountEpoch,
+          timeoutMs: 3500,
+        });
+        if (accountEpoch !== startAccountEpoch) {
+          abortStagedReclaimDelivery(mw, ackRes?.deliveryId);
+          return { ok: false, blocked: true, partial: false, reason: "account_changed_during_reclaim", userMessage: "登录账号已切换，已取消收回操作。", reclaimed: [], blockedItems: [] };
+        }
+        if (!ackRes.ok) {
+          const msg = "主窗口未确认接收页面草稿，已安全保留当前窗口内所有标签页，请稍后重试。";
+          notifyAuxWindow(auxId, msg);
+          return { ok: false, blocked: true, partial: false, reason: ackRes.reason || "main_window_ack_timeout", userMessage: msg, reclaimed: [], blockedItems: [] };
+        }
+        deliveryId = ackRes.deliveryId;
+        for (const key of [...verifiedKeys]) {
+          if ((liveItemStatusEpoch.get(key) || 0) !== (exportedEpochByKey.get(key) || 0)) {
+            verifiedKeys.delete(key);
+            delete freshHandoffByKey[key];
+            const item = itemsInConv.find((x) => x?.itemKey === key) || { itemKey: key };
+            const entry = {
+              item,
+              ok: false,
+              blocked: true,
+              reason: "stale_during_reclaim",
+              userMessage: "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。",
+            };
+            blockedByKey.set(key, entry);
+            blockedEntries.push(entry);
+          }
+        }
+      }
+
+      if (verifiedKeys.size === 0) {
+        if (deliveryId) abortStagedReclaimDelivery(mw, deliveryId);
+        const first = blockedEntries[0];
+        const msg = formatBlockedReclaimSummary({
+          reclaimedCount: 0,
+          blockedItems: blockedEntries.map((e) => ({
+            itemKey: e.item.itemKey,
+            itemId: e.item.itemId,
+            title: e.item.title,
+            reason: e.reason,
+            userMessage: e.userMessage,
+          })),
+        });
+        if (first?.item) focusAuxOnBlockedItem(auxId, first.item);
+        notifyAuxWindow(auxId, msg);
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          reason: first?.reason || "reclaim_blocked",
+          userMessage: msg,
+          reclaimed: [],
+          blockedItems: blockedEntries.map((e) => ({
+            itemKey: e.item.itemKey,
+            kind: e.item.kind,
+            itemId: e.item.itemId,
+            ownerConversationId: e.item.ownerConversationId,
+            title: e.item.title,
+            reason: e.reason,
+            userMessage: e.userMessage,
+          })),
+        };
+      }
+
+      const res = reclaimConversationToMain({
+        auxWindowId: auxId,
+        conversationId: convId,
+        activateInMain,
+        freshHandoffByKey,
+        verifiedKeys,
+        bypassMutationLock: true,
+        deliveryIdOverride: deliveryId,
+        extraCanReclaim: (rec) => {
+          if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
+          if (!inspectedKeys.has(rec.itemKey)) {
+            return {
+              ok: false,
+              blocked: true,
+              reason: "item_added_during_reclaim",
+              userMessage: "收回期间新移入的标签页尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
+            };
+          }
+          if (!verifiedKeys.has(rec.itemKey)) {
+            return {
+              ok: false,
+              blocked: true,
+              reason: "reclaim_unverified",
+              userMessage: "该标签页未能通过实时校验，已安全保留在当前窗口。",
+            };
+          }
+          return { ok: true };
+        },
+      });
+      if (res?.blocked) {
+        const msg = formatBlockedReclaimSummary({
+          reclaimedCount: (res.reclaimed || []).length,
+          blockedItems: res.blockedItems || [],
+        });
+        if (msg) res.userMessage = msg;
+        const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
+        if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
+        notifyAuxWindow(auxId, res.userMessage);
+      }
+      return res;
+    } finally {
+      if (hostRec) hostRec.reclaimInFlight = false;
     }
-    return res;
   }
 
-  function reclaimConversationToMain({ auxWindowId, conversationId, activateInMain = true, extraCanReclaim = null, verifiedKeys = null } = {}) {
+  function reclaimConversationToMain({
+    auxWindowId,
+    conversationId,
+    activateInMain = true,
+    freshHandoffByKey = null,
+    extraCanReclaim = null,
+    verifiedKeys = null,
+    bypassMutationLock = false,
+    deliveryIdOverride = "",
+  } = {}) {
     const auxId = String(auxWindowId || "").trim();
     const convId = String(conversationId || "").trim();
     if (!auxId || !convId) {
       return { ok: false, reason: "invalid_args", reclaimed: [], blockedItems: [] };
+    }
+    if (!bypassMutationLock && isAuxWindowMutating(auxId)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "reclaim_in_progress",
+        userMessage: "当前窗口正在收回或关闭校验中，请稍候。",
+        reclaimed: [],
+        blockedItems: [],
+      };
     }
     const auxSnapBefore = state.getAuxWindowSnapshot(auxId);
     if (!auxSnapBefore || !auxSnapBefore.conversations.some((c) => c.conversationId === convId)) {
@@ -3926,32 +4727,33 @@ function createAuxWorkspaceManager() {
     const reclaimHandoffByKey = {};
     for (const item of res.reclaimed || []) {
       if (!NON_COBROWSER_KINDS.has(item.kind)) continue;
-      const liveSnap = liveItemStatus.get(item.itemKey)?.handoffSnapshot || consumeHandoffSnapshot(item.itemKey);
+      const liveSnap =
+        (freshHandoffByKey && Object.prototype.hasOwnProperty.call(freshHandoffByKey, item.itemKey)
+          ? freshHandoffByKey[item.itemKey]
+          : null) ||
+        liveItemStatus.get(item.itemKey)?.handoffSnapshot ||
+        consumeHandoffSnapshot(item.itemKey);
       if (liveSnap) reclaimHandoffByKey[item.itemKey] = liveSnap;
       liveItemStatus.delete(item.itemKey);
       handoffSnapshots.delete(item.itemKey);
     }
 
     for (const emptyId of res.emptiedAuxWindowIds || []) {
-      const closedSlotId = hostWindows.get(emptyId)?.slotId || emptyId;
       destroyAuxBrowserWindow(emptyId);
-      if (!sessionCtrl?.isWriteFrozen?.()) {
-        sessionCtrl?.cancelPendingSlot?.(closedSlotId, "reclaim-conversation");
-      }
     }
 
     const reclaimed = res.reclaimed || [];
     if (reclaimed.length > 0) {
       if (activateInMain && deps?.browserView?.execCommand) {
-        const preferred =
-          reclaimed.find((r) => r.itemKey === res.previousActiveItemKey && r.kind === "cobrowser") ||
-          reclaimed.find((r) => r.kind === "cobrowser");
-        if (preferred) {
+        const preferredInConv =
+          (res.previousActiveItemKey ? reclaimed.find((r) => r.itemKey === res.previousActiveItemKey) : null) ||
+          reclaimed[0];
+        if (preferredInConv && preferredInConv.kind === "cobrowser") {
           void deps.browserView
             .execCommand(
               "tab.activate",
-              { id: preferred.itemId },
-              { origin: "user", conversationId: preferred.ownerConversationId },
+              { id: preferredInConv.itemId },
+              { origin: "user", conversationId: preferredInConv.ownerConversationId },
             )
             .catch(() => {});
         }
@@ -3963,9 +4765,21 @@ function createAuxWorkspaceManager() {
       }
       deps?.browserView?.applyBounds?.();
       broadcastAllAuxSnapshots();
+      const deliveryId = recordCommittedReclaimDelivery(
+        {
+          auxWindowId: auxId,
+          reclaimedItems: reclaimed,
+          reclaimHandoffByKey,
+          activateInMain: Boolean(activateInMain),
+          preferredActiveItemKey: res.previousActiveItemKey || "",
+          reclaimReason: "user-reclaim-conversation",
+        },
+        deliveryIdOverride,
+      );
       broadcastGlobalStateToMain({
         reclaimedItems: reclaimed,
         ...(Object.keys(reclaimHandoffByKey).length > 0 ? { reclaimHandoffByKey } : {}),
+        ...(deliveryId ? { reclaimDeliveryId: deliveryId } : {}),
         activateInMain: Boolean(activateInMain),
         preferredActiveItemKey: res.previousActiveItemKey || "",
         reclaimReason: "user-reclaim-conversation",
@@ -3986,6 +4800,9 @@ function createAuxWorkspaceManager() {
    * original `ownerConversationId`.
    * - Preserves live `WebContentsView` for all CoBrowser tabs (zero reload).
    * - Performs real-time live handoff export for CoCoder / FlowDoc / FlowTask.
+   * - Fail-closed when aux renderer is unready/unsupported (C3), when main
+   *   window is unready or does not ACK staged handoffs (C1), or when item
+   *   state/account epoch changes mid-reclaim (C2).
    * - Any item that cannot safely migrate is preserved inside the aux window
    *   (never closed or destroyed) with a clear user-facing summary; the aux
    *   window closes automatically ONLY when all items are reclaimed.
@@ -3999,7 +4816,7 @@ function createAuxWorkspaceManager() {
     if (hostRec?.closing || shuttingDown) {
       return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
     }
-    if (hostRec && (hostRec.reclaimInFlight || hostRec.closeCheckInFlight)) {
+    if (isAuxWindowMutating(auxId)) {
       return {
         ok: false,
         blocked: true,
@@ -4026,22 +4843,254 @@ function createAuxWorkspaceManager() {
       return { ok: true, blocked: false, partial: false, auxWindowId: auxId, reclaimed: [], blockedItems: [], emptiedAuxWindowIds: [] };
     }
 
+    const startAccountEpoch = accountEpoch;
     try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-reclaim-window"); } catch (_e) {}
     if (hostRec) hostRec.reclaimInFlight = true;
+    let stagedDeliveryId = "";
+    let stagedMw = null;
     try {
       const inspectedKeys = new Set(allItems.map((it) => it.itemKey));
       const collected = await collectLiveHandoffsForAuxItems(auxId, allItems, {
         stopOnFirstBlock: false,
         timeoutMs: 3500,
+        startAccountEpoch,
       });
+      if (accountEpoch !== startAccountEpoch || collected.abortedForAccountChange) {
+        const msg = "登录账号已切换，已取消本次收回操作，请重试。";
+        notifyAuxWindow(auxId, msg);
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          reason: "account_changed_during_reclaim",
+          userMessage: msg,
+          reclaimed: [],
+          blockedItems: [],
+        };
+      }
       if (hostRec?.closing || shuttingDown) {
         return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
       }
 
-      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys } = collected;
-      for (const [k, h] of Object.entries(freshHandoffByKey)) {
-        const prev = liveItemStatus.get(k) || {};
-        liveItemStatus.set(k, { ...prev, blockedReason: "", blockedMessage: "", editing: false, handoffSnapshot: h });
+      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys, exportedEpochByKey } = collected;
+      const eligibleItems = allItems.filter((it) => verifiedKeys.has(it.itemKey) && !blockedByKey.has(it.itemKey));
+
+      if (eligibleItems.length === 0) {
+        const blockedList = blockedEntries.map((e) => ({
+          itemKey: e.item.itemKey,
+          kind: e.item.kind,
+          itemId: e.item.itemId,
+          ownerConversationId: e.item.ownerConversationId,
+          title: e.item.title,
+          reason: e.reason,
+          userMessage: e.userMessage,
+        }));
+        const msg = formatBlockedReclaimSummary({ reclaimedCount: 0, blockedItems: blockedList });
+        if (blockedEntries[0]?.item) focusAuxOnBlockedItem(auxId, blockedEntries[0].item);
+        notifyAuxWindow(auxId, msg);
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          auxWindowId: auxId,
+          reason: blockedEntries[0]?.reason || "reclaim_blocked",
+          userMessage: msg,
+          reclaimed: [],
+          blockedItems: blockedList,
+          emptiedAuxWindowIds: [],
+        };
+      }
+
+      // C1: Ensure main window exists, is ready, and explicitly ACKs non-browser handoffs
+      // BEFORE removing any items from state or destroying the aux window!
+      const mainExistedBefore = Boolean(getMainWindow());
+      const mw = ensureMainWindowAvailable();
+      if (!mw || mw.isDestroyed()) {
+        const msg = "主窗口不可用，已安全保留当前窗口内所有标签页。";
+        notifyAuxWindow(auxId, msg);
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          auxWindowId: auxId,
+          reason: "main_window_unavailable",
+          userMessage: msg,
+          reclaimed: [],
+          blockedItems: eligibleItems.map((it) => ({
+            itemKey: it.itemKey,
+            kind: it.kind,
+            itemId: it.itemId,
+            ownerConversationId: it.ownerConversationId,
+            title: it.title,
+            reason: "main_window_unavailable",
+            userMessage: msg,
+          })),
+          emptiedAuxWindowIds: [],
+        };
+      }
+
+      const eligibleNonBrowser = eligibleItems.filter((it) => NON_COBROWSER_KINDS.has(it.kind));
+      const requireMainReady = eligibleNonBrowser.length > 0 || !mainExistedBefore || isMainWindowUnloaded(mw);
+      if (requireMainReady) {
+        const readyRes = await waitForMainRendererReady(mw, 4500);
+        if (accountEpoch !== startAccountEpoch) {
+          return {
+            ok: false,
+            blocked: true,
+            partial: false,
+            reason: "account_changed_during_reclaim",
+            userMessage: "登录账号已切换，已取消本次收回操作，请重试。",
+            reclaimed: [],
+            blockedItems: [],
+          };
+        }
+        if (hostRec?.closing || shuttingDown) {
+          return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
+        }
+        if (!readyRes.ok) {
+          const msg = "主窗口尚未就绪并确认接收页面状态，已安全保留当前窗口内所有标签页，请稍后重试。";
+          notifyAuxWindow(auxId, msg);
+          return {
+            ok: false,
+            blocked: true,
+            partial: false,
+            auxWindowId: auxId,
+            reason: readyRes.reason || "main_window_not_ready",
+            userMessage: msg,
+            reclaimed: [],
+            blockedItems: eligibleItems.map((it) => ({
+              itemKey: it.itemKey,
+              kind: it.kind,
+              itemId: it.itemId,
+              ownerConversationId: it.ownerConversationId,
+              title: it.title,
+              reason: readyRes.reason || "main_window_not_ready",
+              userMessage: msg,
+            })),
+            emptiedAuxWindowIds: [],
+          };
+        }
+      }
+
+      if (eligibleNonBrowser.length > 0) {
+        const stagedHandoffByKey = {};
+        for (const it of eligibleNonBrowser) {
+          const snap =
+            (Object.prototype.hasOwnProperty.call(freshHandoffByKey, it.itemKey)
+              ? freshHandoffByKey[it.itemKey]
+              : null) ||
+            liveItemStatus.get(it.itemKey)?.handoffSnapshot ||
+            handoffSnapshots.get(it.itemKey)?.data ||
+            null;
+          if (snap) stagedHandoffByKey[it.itemKey] = snap;
+        }
+        stagedMw = mw;
+        const ackRes = await stageAndAckReclaimDeliveryToMain(mw, {
+          auxWindowId: auxId,
+          items: eligibleNonBrowser,
+          reclaimHandoffByKey: stagedHandoffByKey,
+          startAccountEpoch,
+          timeoutMs: 3500,
+        });
+        if (accountEpoch !== startAccountEpoch) {
+          abortStagedReclaimDelivery(mw, ackRes?.deliveryId);
+          return {
+            ok: false,
+            blocked: true,
+            partial: false,
+            reason: "account_changed_during_reclaim",
+            userMessage: "登录账号已切换，已取消本次收回操作，请重试。",
+            reclaimed: [],
+            blockedItems: [],
+          };
+        }
+        if (hostRec?.closing || shuttingDown) {
+          abortStagedReclaimDelivery(mw, ackRes?.deliveryId);
+          return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
+        }
+        if (!ackRes.ok) {
+          const msg = "主窗口未确认接收页面草稿，已安全保留当前窗口内所有标签页，请稍后重试。";
+          notifyAuxWindow(auxId, msg);
+          return {
+            ok: false,
+            blocked: true,
+            partial: false,
+            auxWindowId: auxId,
+            reason: ackRes.reason || "main_window_ack_timeout",
+            userMessage: msg,
+            reclaimed: [],
+            blockedItems: eligibleItems.map((it) => ({
+              itemKey: it.itemKey,
+              kind: it.kind,
+              itemId: it.itemId,
+              ownerConversationId: it.ownerConversationId,
+              title: it.title,
+              reason: ackRes.reason || "main_window_ack_timeout",
+              userMessage: msg,
+            })),
+            emptiedAuxWindowIds: [],
+          };
+        }
+        stagedDeliveryId = ackRes.deliveryId;
+      }
+
+      // Final C2a post-ACK epoch & CoBrowser re-check right before committing!
+      for (const key of [...verifiedKeys]) {
+        const expEpoch = exportedEpochByKey.get(key) || 0;
+        const nowEpoch = liveItemStatusEpoch.get(key) || 0;
+        const item = allItems.find((x) => x.itemKey === key);
+        let staleReason = "";
+        let staleMessage = "";
+        if (nowEpoch !== expEpoch) {
+          staleReason = "stale_during_reclaim";
+          staleMessage = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
+        } else if (item && item.kind === "cobrowser") {
+          const cbNow = validateCobrowserForReclaim(item);
+          if (!cbNow.ok) {
+            staleReason = cbNow.reason || "cobrowser_unavailable";
+            staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
+          }
+        }
+        if (staleReason) {
+          verifiedKeys.delete(key);
+          delete freshHandoffByKey[key];
+          const entry = {
+            item: item || { itemKey: key },
+            ok: false,
+            blocked: true,
+            reason: staleReason,
+            userMessage: staleMessage,
+          };
+          blockedByKey.set(key, entry);
+          blockedEntries.push(entry);
+        }
+      }
+
+      if (verifiedKeys.size === 0) {
+        if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
+        const blockedList = blockedEntries.map((e) => ({
+          itemKey: e.item.itemKey,
+          kind: e.item.kind,
+          itemId: e.item.itemId,
+          ownerConversationId: e.item.ownerConversationId,
+          title: e.item.title,
+          reason: e.reason,
+          userMessage: e.userMessage,
+        }));
+        const msg = formatBlockedReclaimSummary({ reclaimedCount: 0, blockedItems: blockedList });
+        if (blockedEntries[0]?.item) focusAuxOnBlockedItem(auxId, blockedEntries[0].item);
+        notifyAuxWindow(auxId, msg);
+        return {
+          ok: false,
+          blocked: true,
+          partial: false,
+          auxWindowId: auxId,
+          reason: blockedEntries[0]?.reason || "reclaim_blocked",
+          userMessage: msg,
+          reclaimed: [],
+          blockedItems: blockedList,
+          emptiedAuxWindowIds: [],
+        };
       }
 
       const res = reclaimWindowToMain({
@@ -4049,19 +5098,33 @@ function createAuxWorkspaceManager() {
         activateInMain,
         freshHandoffByKey,
         verifiedKeys,
+        bypassMutationLock: true,
+        deliveryIdOverride: stagedDeliveryId,
         extraCanReclaim: (rec) => {
           if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
-          if (NON_COBROWSER_KINDS.has(rec.kind) && !inspectedKeys.has(rec.itemKey)) {
+          // C2b: Block ANY newly added item (all kinds including cobrowser!) during in-flight reclaim.
+          if (!inspectedKeys.has(rec.itemKey)) {
             return {
               ok: false,
               blocked: true,
               reason: "item_added_during_reclaim",
-              userMessage: "收回期间新移入的页面尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
+              userMessage: "收回期间新移入的标签页尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
+            };
+          }
+          if (!verifiedKeys.has(rec.itemKey)) {
+            return {
+              ok: false,
+              blocked: true,
+              reason: "reclaim_unverified",
+              userMessage: "该标签页未能通过实时校验，已安全保留在当前窗口。",
             };
           }
           return { ok: true };
         },
       });
+      if (!res?.reclaimed?.length && stagedDeliveryId) {
+        abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
+      }
 
       if (res?.blocked) {
         const msg = formatBlockedReclaimSummary({
@@ -4075,6 +5138,7 @@ function createAuxWorkspaceManager() {
       }
       return res;
     } catch (_err) {
+      if (stagedDeliveryId) abortStagedReclaimDelivery(stagedMw, stagedDeliveryId);
       const msg = "收回窗口前校验页面状态失败，已安全保留当前窗口内所有标签页。";
       notifyAuxWindow(auxId, msg);
       return {
@@ -4097,10 +5161,23 @@ function createAuxWorkspaceManager() {
     freshHandoffByKey = null,
     extraCanReclaim = null,
     verifiedKeys = null,
+    bypassMutationLock = false,
+    deliveryIdOverride = "",
   } = {}) {
     const auxId = String(auxWindowId || "").trim();
     if (!auxId) {
       return { ok: false, blocked: false, partial: false, reason: "invalid_args", reclaimed: [], blockedItems: [] };
+    }
+    if (!bypassMutationLock && isAuxWindowMutating(auxId)) {
+      return {
+        ok: false,
+        blocked: true,
+        partial: false,
+        reason: "reclaim_in_progress",
+        userMessage: "当前窗口正在收回或关闭校验中，请稍候。",
+        reclaimed: [],
+        blockedItems: [],
+      };
     }
     const auxSnapBefore = state.getAuxWindowSnapshot(auxId);
     if (!auxSnapBefore) {
@@ -4143,32 +5220,32 @@ function createAuxWorkspaceManager() {
       handoffSnapshots.delete(item.itemKey);
     }
 
+    // L1: Do NOT call cancelPendingSlot here — only prune actually-reclaimed visible items
+    // via markItemsExplicitlyClosed below so unresolved 503/encrypted pendingWindows stay safe!
     for (const emptyId of res.emptiedAuxWindowIds || []) {
-      const closedSlotId = hostWindows.get(emptyId)?.slotId || emptyId;
       destroyAuxBrowserWindow(emptyId);
-      if (!sessionCtrl?.isWriteFrozen?.()) {
-        sessionCtrl?.cancelPendingSlot?.(closedSlotId, "reclaim-window");
-      }
     }
 
     const reclaimed = res.reclaimed || [];
     if (reclaimed.length > 0) {
       if (activateInMain && deps?.browserView?.execCommand) {
-        const reclaimedBrowserByConv = new Map();
+        const reclaimedByConv = new Map();
         for (const r of reclaimed) {
-          if (r.kind !== "cobrowser") continue;
           const cid = r.ownerConversationId;
-          if (!reclaimedBrowserByConv.has(cid)) reclaimedBrowserByConv.set(cid, []);
-          reclaimedBrowserByConv.get(cid).push(r);
+          if (!reclaimedByConv.has(cid)) reclaimedByConv.set(cid, []);
+          reclaimedByConv.get(cid).push(r);
         }
-        for (const [cid, list] of reclaimedBrowserByConv.entries()) {
+        // H2: Only dispatch browser tab.activate when cobrowser is the preferred active modality for that conv!
+        for (const [cid, convList] of reclaimedByConv.entries()) {
           const prevKeyForConv = res.previousActiveItemByConv?.[cid] || "";
-          const preferred = list.find((r) => r.itemKey === prevKeyForConv) || list[0];
-          if (preferred) {
+          const preferredInConv =
+            (prevKeyForConv ? convList.find((r) => r.itemKey === prevKeyForConv) : null) ||
+            convList[0];
+          if (preferredInConv && preferredInConv.kind === "cobrowser") {
             void deps.browserView
               .execCommand(
                 "tab.activate",
-                { id: preferred.itemId },
+                { id: preferredInConv.itemId },
                 { origin: "user", conversationId: cid },
               )
               .catch(() => {});
@@ -4182,9 +5259,22 @@ function createAuxWorkspaceManager() {
       }
       deps?.browserView?.applyBounds?.();
       broadcastAllAuxSnapshots();
+      const deliveryId = recordCommittedReclaimDelivery(
+        {
+          auxWindowId: auxId,
+          reclaimedItems: reclaimed,
+          reclaimHandoffByKey,
+          activateInMain: Boolean(activateInMain),
+          preferredActiveItemKey: res.previousActiveItemKey || "",
+          preferredActiveItemByConv: res.previousActiveItemByConv || null,
+          reclaimReason: "user-reclaim-window",
+        },
+        deliveryIdOverride,
+      );
       broadcastGlobalStateToMain({
         reclaimedItems: reclaimed,
         ...(Object.keys(reclaimHandoffByKey).length > 0 ? { reclaimHandoffByKey } : {}),
+        ...(deliveryId ? { reclaimDeliveryId: deliveryId } : {}),
         activateInMain: Boolean(activateInMain),
         preferredActiveItemKey: res.previousActiveItemKey || "",
         ...(res.previousActiveItemByConv ? { preferredActiveItemByConv: res.previousActiveItemByConv } : {}),
@@ -4867,6 +5957,7 @@ function createAuxWorkspaceManager() {
     onDialogChanged(wid, pendingDialog) {
       const p = state.getItemPlacement("cobrowser", wid);
       if (!p) return;
+      bumpLiveStatusEpoch(p.itemKey);
       state.updateItemMetadata({
         kind: "cobrowser",
         itemId: wid,
@@ -5262,13 +6353,41 @@ function createAuxWorkspaceManager() {
         const snap = state.getAuxWindowSnapshot(reqAux);
         return snap ? { ok: true, state: enrichAuxSnapshot(snap) } : { ok: false, error: "not_found" };
       }
+      const pendingReclaim = buildPendingReclaimPayloadForMain();
       return {
         ok: true,
         state: {
           ...state.getGlobalSnapshot(),
           persistenceWarning: buildPersistenceWarning(),
+          ...(pendingReclaim || {}),
         },
       };
+    });
+
+    // Main-window ONLY: explicit readiness handshake & reclaim delivery ACK (C1).
+    ipcMain.handle("aux:main-ready", (event, payload) => {
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      const mw = getMainWindow();
+      markMainRendererReady(mw, { supportsReclaimAck: payload?.supportsReclaimAck !== false });
+      const pendingReclaim = buildPendingReclaimPayloadForMain();
+      return {
+        ok: true,
+        state: {
+          ...state.getGlobalSnapshot(),
+          persistenceWarning: buildPersistenceWarning(),
+          ...(pendingReclaim || {}),
+        },
+      };
+    });
+
+    ipcMain.handle("aux:ack-reclaim-delivery", (event, payload) => {
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      const ids = Array.isArray(payload?.deliveryIds)
+        ? payload.deliveryIds
+        : (payload?.deliveryId ? [payload.deliveryId] : []);
+      const stage = String(payload?.stage || "committed");
+      const acked = acknowledgeMainReclaimDelivery(ids, stage);
+      return { ok: true, acked };
     });
 
     ipcMain.handle("aux:ready", (event, payload) => {
@@ -5302,6 +6421,7 @@ function createAuxWorkspaceManager() {
       const rec = hostWindows.get(auxId);
       if (rec) {
         rec.ready = true;
+        rec.everReady = true;
         if (payload && typeof payload === "object" && payload.supportsViewportStill === true) {
           rec.supportsViewportStill = true;
         }
@@ -5339,6 +6459,8 @@ function createAuxWorkspaceManager() {
         return { ok: false, error: "forbidden" };
       }
       const handoff = consumeHandoffSnapshot(itemKey);
+      const hostRec = hostWindows.get(auxId);
+      if (hostRec?.consumedHandoffKeys) hostRec.consumedHandoffKeys.add(itemKey);
       return { ok: true, handoff };
     });
 
@@ -5350,6 +6472,7 @@ function createAuxWorkspaceManager() {
       if (!rec || rec.hostWindowId !== auxId || !NON_COBROWSER_KINDS.has(rec.kind)) {
         return { ok: false, error: "forbidden" };
       }
+      const nextEpoch = bumpLiveStatusEpoch(itemKey);
       const prev = liveItemStatus.get(itemKey) || {};
       const next = {
         ...prev,
@@ -5364,6 +6487,7 @@ function createAuxWorkspaceManager() {
         ...(payload?.handoffSnapshot && typeof payload.handoffSnapshot === "object"
           ? { handoffSnapshot: payload.handoffSnapshot }
           : {}),
+        statusEpoch: nextEpoch,
         updatedAt: Date.now(),
       };
       liveItemStatus.set(itemKey, next);
@@ -5680,6 +6804,10 @@ function createAuxWorkspaceManager() {
       const cid = String(payload?.conversationId || "").trim();
       if (!cid) return { ok: false, error: "invalid_conversation_id" };
       if (auxId) {
+        const reqAuxId = String(payload?.auxWindowId || "").trim();
+        if (reqAuxId && reqAuxId !== auxId) {
+          return { ok: false, error: "forbidden" };
+        }
         try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-conv-switch"); } catch (_e) {}
         const snap = state.getAuxWindowSnapshot(auxId);
         const holdsConv = Boolean(snap?.conversations?.some((c) => c.conversationId === cid));
@@ -5704,6 +6832,10 @@ function createAuxWorkspaceManager() {
     ipcMain.handle("aux:reclaim-window", async (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (auxId) {
+        const reqAuxId = String(payload?.auxWindowId || "").trim();
+        if (reqAuxId && reqAuxId !== auxId) {
+          return { ok: false, error: "forbidden" };
+        }
         return reclaimWindowToMainAsync({
           auxWindowId: auxId,
           activateInMain: payload?.activateInMain !== false,
@@ -5734,6 +6866,9 @@ function createAuxWorkspaceManager() {
     ipcMain.handle("aux:open-subdoc-in-aux", (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
+      if (isAuxWindowMutating(auxId)) {
+        return { ok: false, blocked: true, reason: "reclaim_in_progress", userMessage: "当前窗口正在收回或关闭校验中，请稍候。" };
+      }
       const docId = String(payload?.docId || "").trim();
       const convId = String(payload?.ownerConversationId || "").trim();
       if (!docId || !convId || convId === "__global__" || convId === STANDALONE_FLOWTASK_CONV_ID) {
@@ -6050,6 +7185,9 @@ function createAuxWorkspaceManager() {
 
       // Aux window may only initiate drag for an item it currently hosts.
       if (auxId) {
+        if (isAuxWindowMutating(auxId)) {
+          return { ok: false, blocked: true, reason: "reclaim_in_progress", userMessage: "当前窗口正在收回或关闭校验中，请稍候。" };
+        }
         const existing = state.getItemPlacement(payload?.kind, payload?.itemId, payload?.ownerConversationId);
         if (!existing || existing.hostWindowId !== auxId) {
           return { ok: false, error: "forbidden" };
@@ -6108,6 +7246,9 @@ function createAuxWorkspaceManager() {
     ipcMain.handle("aux:accept-external-drop", (event, payload) => {
       const auxId = getAuxCallerId(event);
       if (!auxId) return { ok: false, error: "forbidden" };
+      if (isAuxWindowMutating(auxId)) {
+        return { ok: false, blocked: true, reason: "reclaim_in_progress", userMessage: "目标辅助窗口正在收回或关闭校验中，请稍候。" };
+      }
       return acceptExternalDropOnAux(auxId, {
         dragId: payload?.dragId || "",
         activateWindow: payload?.activateWindow !== false,
@@ -6191,6 +7332,9 @@ function createAuxWorkspaceManager() {
       if (!auxId && !isMain) return { ok: false, error: "forbidden" };
       const callerId = auxId || MAIN_HOST_ID;
       if (auxId) {
+        if (isAuxWindowMutating(auxId)) {
+          return { ok: false, blocked: true, reason: "reclaim_in_progress", userMessage: "当前窗口正在收回或关闭校验中，请稍候。" };
+        }
         const existing = state.getItemPlacement(payload?.kind, payload?.itemId, payload?.ownerConversationId);
         if (!existing || existing.hostWindowId !== auxId) {
           return { ok: false, error: "forbidden" };

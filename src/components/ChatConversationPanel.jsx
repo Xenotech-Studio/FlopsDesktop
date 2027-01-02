@@ -12993,11 +12993,11 @@ function ChatConversationPanel({
         const mine = snap.reclaimedItems.filter((it) => it && String(it.ownerConversationId) === cid);
         const prefKey = String(snap.preferredActiveItemByConv?.[cid] || snap.preferredActiveItemKey || "").trim();
         const preferredInConv = prefKey ? mine.find((it) => it.itemKey === prefKey) : null;
-        const shouldActivateItem = (it) => {
-          if (snap.activateInMain === false) return false;
-          if (!preferredInConv) return true;
-          return preferredInConv.itemKey === it.itemKey;
-        };
+        // M1: Pick ONE deterministic activation target per conversation so partial multi-modality
+        // reclaim (when the original active tab was blocked in aux) never thrashes `chatLayoutMode`.
+        const activationTarget = preferredInConv || mine[0] || null;
+        const shouldActivateItem = (it) =>
+          snap.activateInMain !== false && Boolean(activationTarget && activationTarget.itemKey === it.itemKey);
         for (const it of mine) {
           if (it.kind === "cocoder") {
             auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, cocoder: false };
@@ -13427,6 +13427,7 @@ function ChatConversationPanel({
       const cid = String(panelId || "").trim();
       if (!auxApi?.detachItem || !cid || !pid) return;
       const extracted = extractFlowtaskHandoff(coplannerPaneShellRef.current, {
+        conversationId: cid,
         projectId: String(pid),
         title: opts.title || String(pid),
         isActiveProject: opts.isActiveProject !== false,

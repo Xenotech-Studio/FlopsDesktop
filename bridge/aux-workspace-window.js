@@ -773,14 +773,26 @@
     });
   }
 
+  let reclaimingWindow = false;
+  btnReclaimActive.addEventListener("mousedown", (e) => {
+    // M2: Prevent mousedown from stealing focus and blurring active inputs before reclaim runs.
+    e.preventDefault();
+  });
   btnReclaimActive.addEventListener("click", () => {
+    if (reclaimingWindow) return;
     if (typeof aux.reclaimWindow === "function") {
+      reclaimingWindow = true;
+      btnReclaimActive.disabled = true;
       void Promise.resolve(aux.reclaimWindow(true))
         .then((res) => {
           if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
         })
         .catch(() => {
           showNavNotice("收回全部页面失败");
+        })
+        .finally(() => {
+          reclaimingWindow = false;
+          btnReclaimActive.disabled = false;
         });
       return;
     }

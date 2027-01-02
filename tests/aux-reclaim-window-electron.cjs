@@ -1,0 +1,638 @@
+"use strict";
+
+/**
+ * Isolated Real Electron 45 E2E regression suite for whole-window reclaim safety
+ * (C1, C2a, C2b, C2c, C3, H1a, H1b, H2, H4):
+ * - Real BrowserWindow + real WebContentsView (zero reload verified via webContents.id + JS state)
+ * - Real main window close/recreate + aux:main-ready + aux:ack-reclaim-delivery 2-phase ACK
+ * - Real mid-reclaim edits/modals, concurrent close/reclaim/detach, and account switch isolation
+ * - Real unready/reloading aux BrowserWindow fail-closed guard
+ * - Real CoBrowser pendingDialog block & real cobrowserFullscreen shell-switch exit on partial reclaim
+ * - Bounded 30s hard timeout, isolated os.tmpdir() userData, ephemeral 127.0.0.1:0 server, zero real user data.
+ */
+
+const { app, BrowserWindow, WebContentsView, ipcMain, screen } = require("electron");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager.js");
+const { createFullscreenController } = require("../main/cobrowserFullscreen.js");
+
+app.commandLine.appendSwitch("no-proxy-server");
+
+const profile = app.commandLine.getSwitchValue("user-data-dir");
+if (!profile || !path.resolve(profile).startsWith(path.resolve(os.tmpdir()) + path.sep)) {
+  console.error("isolated --user-data-dir inside os.tmpdir() is required");
+  app.exit(2);
+}
+fs.mkdirSync(profile, { recursive: true });
+app.setPath("userData", profile);
+app.setPath("sessionData", profile);
+app.on("window-all-closed", () => {});
+
+const APP_ROOT = path.resolve(__dirname, "..");
+
+function startLocalServer() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/live-page") {
+        const tag = u.searchParams.get("tag") || "A";
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          `<!doctype html><html><body><h1 id="tag">${tag}</h1><script>window.__LIVE_TAG=${JSON.stringify(tag)};window.__LOAD_COUNT=(window.__LOAD_COUNT||0)+1;</script></body></html>`,
+        );
+        return;
+      }
+      if (u.pathname === "/main-shell") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body><div id="main-app">Main Shell</div></body></html>`);
+        return;
+      }
+      // Lightweight aux shell served at /?auxId=...#/aux-workspace
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><body><div id="aux-shell">Aux Shell</div></body></html>`);
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      resolve({ server: srv, origin: `http://127.0.0.1:${srv.address().port}` });
+    });
+  });
+}
+
+async function waitUntil(fn, timeoutMs = 6000, stepMs = 30) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  throw new Error(`waitUntil timeout after ${timeoutMs}ms`);
+}
+
+async function run() {
+  const hardTimeout = setTimeout(() => {
+    console.error("AUX_RECLAIM_ELECTRON_E2E_TIMEOUT");
+    process.exit(3);
+  }, 15000);
+
+  console.error("[E2E] waiting for app.whenReady...");
+  await app.whenReady();
+  const { server, origin } = await startLocalServer();
+  console.error("[E2E] server ready at", origin);
+
+  ipcMain.on("core:settings:getMotionPreferenceSync", (ev) => {
+    ev.returnValue = { motionPreference: "all" };
+  });
+
+  const capturedHandlers = new Map();
+  const capturedOn = new Map();
+  const ipcProxy = {
+    handle(ch, fn) {
+      capturedHandlers.set(ch, fn);
+      try { ipcMain.removeHandler(ch); } catch (_e) {}
+      return ipcMain.handle(ch, fn);
+    },
+    removeHandler(ch) {
+      capturedHandlers.delete(ch);
+      return ipcMain.removeHandler(ch);
+    },
+    on(ch, fn) {
+      capturedOn.set(ch, fn);
+      return ipcMain.on(ch, fn);
+    },
+    removeListener(ch, fn) {
+      capturedOn.delete(ch);
+      return ipcMain.removeListener(ch, fn);
+    },
+  };
+
+  let mainWin = null;
+  let recreateMainMode = "unloaded"; // "unloaded" | "no-ack" | "ready-ack"
+  let mainAutoAck = true;
+  const mainReceivedStaged = [];
+  const mainReceivedGlobal = [];
+  const createdMains = [];
+
+  function spawnMainWindow({ loadShell = true, autoReady = true, autoAck = true } = {}) {
+    const w = new BrowserWindow({
+      show: false,
+      width: 900,
+      height: 650,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    const origSend = w.webContents.send.bind(w.webContents);
+    w.webContents.send = (ch, data) => {
+      const ev = { sender: w.webContents, senderFrame: w.webContents.mainFrame };
+      if (ch === "aux:reclaim-handoff-stage") {
+        mainReceivedStaged.push({ wcId: w.webContents.id, data });
+        if (mainAutoAck && autoAck && data?.deliveryId) {
+          queueMicrotask(() => {
+            if (!w.isDestroyed()) {
+              void capturedHandlers.get("aux:ack-reclaim-delivery")(ev, {
+                deliveryId: data.deliveryId,
+                stage: "staged",
+              });
+            }
+          });
+        }
+      } else if (ch === "aux:global-state") {
+        mainReceivedGlobal.push({ wcId: w.webContents.id, data });
+        if (mainAutoAck && autoAck && data?.reclaimDeliveryId) {
+          queueMicrotask(() => {
+            if (!w.isDestroyed()) {
+              void capturedHandlers.get("aux:ack-reclaim-delivery")(ev, {
+                deliveryId: data.reclaimDeliveryId,
+                stage: "committed",
+              });
+            }
+          });
+        }
+      }
+      return origSend(ch, data);
+    };
+    createdMains.push(w);
+    mainWin = w;
+    if (loadShell) {
+      void w.loadURL(`${origin}/main-shell`).then(() => {
+        if (autoReady && !w.isDestroyed()) {
+          void capturedHandlers.get("aux:main-ready")(
+            { sender: w.webContents, senderFrame: w.webContents.mainFrame },
+            { supportsReclaimAck: true },
+          );
+        }
+      });
+    }
+    return w;
+  }
+
+  // Create real live WebContentsViews
+  const liveViewA = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  const liveViewB = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  await liveViewA.webContents.loadURL(`${origin}/live-page?tag=ALPHA`);
+  await liveViewB.webContents.loadURL(`${origin}/live-page?tag=BETA`);
+  const origWcIdA = liveViewA.webContents.id;
+  const origWcIdB = liveViewB.webContents.id;
+  await liveViewA.webContents.executeJavaScript(`window.__RUNTIME_TOKEN = "TOKEN_A_42"; true`);
+  await liveViewB.webContents.executeJavaScript(`window.__RUNTIME_TOKEN = "TOKEN_B_99"; true`);
+
+  const liveMap = new Map([
+    ["web-a", { id: "web-a", view: liveViewA, ownerConversationId: "conv-A", title: "Alpha", url: `${origin}/live-page?tag=ALPHA`, pendingDialog: null }],
+    ["web-b", { id: "web-b", view: liveViewB, ownerConversationId: "conv-B", title: "Beta", url: `${origin}/live-page?tag=BETA`, pendingDialog: null }],
+  ]);
+
+  let hostBridge = null;
+  const activatedTabs = [];
+  const browserView = {
+    isWindowAuxEligible(wid) {
+      const rec = liveMap.get(wid);
+      if (!rec || rec.view.webContents.isDestroyed()) return { ok: false, reason: "not_found" };
+      return {
+        ok: true,
+        summary: {
+          id: rec.id,
+          ownerConversationId: rec.ownerConversationId,
+          title: rec.title,
+          url: rec.url,
+          pendingDialog: rec.pendingDialog,
+          live: true,
+        },
+      };
+    },
+    getAuxWindowSummary(wid) {
+      const rec = liveMap.get(wid);
+      if (!rec) return null;
+      return {
+        id: rec.id,
+        ownerConversationId: rec.ownerConversationId,
+        title: rec.title,
+        url: rec.url,
+        pendingDialog: rec.pendingDialog,
+        live: true,
+      };
+    },
+    applyBounds() {
+      for (const [wid, rec] of liveMap.entries()) {
+        if (rec.view.webContents.isDestroyed()) continue;
+        const hosted = Boolean(hostBridge?.isHosted?.(wid));
+        const destBw = hosted ? hostBridge.getHostWindow(hostBridge.getHostAuxId(wid)) : (mainWin && !mainWin.isDestroyed() ? mainWin : null);
+        if (!destBw || destBw.isDestroyed()) continue;
+        for (const w of BrowserWindow.getAllWindows()) {
+          if (w !== destBw && !w.isDestroyed()) {
+            try {
+              if (w.contentView.children.includes(rec.view)) w.contentView.removeChildView(rec.view);
+            } catch (_e) {}
+          }
+        }
+        try {
+          if (!destBw.contentView.children.includes(rec.view)) destBw.contentView.addChildView(rec.view);
+        } catch (_e) {}
+        rec.view.setBounds({ x: 0, y: 0, width: 320, height: 220 });
+      }
+    },
+    syncWindowZoom() {},
+    hideAuxChromeIfHosted() {},
+    execCommand(cmd, args, ctx) {
+      if (cmd === "tab.activate") activatedTabs.push({ id: args?.id, conversationId: ctx?.conversationId });
+      return Promise.resolve({ ok: true });
+    },
+    setAuxHostBridge(b) { hostBridge = b; },
+  };
+
+  const mgr = createAuxWorkspaceManager();
+  mgr.configure({
+    app,
+    BrowserWindow,
+    ipcMain: ipcProxy,
+    screen,
+    appRoot: APP_ROOT,
+    devServerOrigin: origin,
+    enableSpareAuxPrewarm: false,
+    stateFilePath: path.join(profile, "reclaim-electron-state.json"),
+    getMainWindow: () => (mainWin && !mainWin.isDestroyed() ? mainWin : null),
+    ensureMainWindow: () => {
+      if (mainWin && !mainWin.isDestroyed()) return mainWin;
+      if (recreateMainMode === "unloaded") {
+        return spawnMainWindow({ loadShell: false, autoReady: false, autoAck: false });
+      }
+      if (recreateMainMode === "no-ack") {
+        return spawnMainWindow({ loadShell: true, autoReady: true, autoAck: false });
+      }
+      return spawnMainWindow({ loadShell: true, autoReady: true, autoAck: true });
+    },
+    browserView,
+    mainReadyTimeoutMs: 250,
+    mainReclaimAckTimeoutMs: 250,
+  });
+  mgr.registerIpcHandlers(ipcProxy);
+
+  // Boot initial real mainWin
+  spawnMainWindow({ loadShell: true, autoReady: true, autoAck: true });
+  await waitUntil(() => mainWin && !mainWin.isDestroyed() && mainWin.webContents.getURL().includes("/main-shell"), 5000);
+  console.error("[E2E] mainWin ready, starting Scenario 1");
+  const mainEv = () => ({ sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame });
+  const auxEv = (bw) => ({ sender: bw.webContents, senderFrame: bw.webContents.mainFrame });
+
+  // =========================================================================
+  // SCENARIO 1 (C1): Real Main Window Closed & Recreated -> Unready/No-ACK Fails Closed, Ready+ACK Zero Data Loss + Live WebContentsView Zero Reload
+  // =========================================================================
+  const dWebA = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cobrowser",
+    itemId: "web-a",
+    ownerConversationId: "conv-A",
+    title: "Alpha",
+    activateWindow: false,
+  });
+  assert.equal(dWebA.ok, true);
+  const aux1Id = dWebA.auxWindowId;
+  const aux1Bw = mgr.getHostBrowserWindow(aux1Id);
+  aux1Bw.hide();
+  const dCode = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cocoder",
+    itemId: "dev1:/main.ts",
+    ownerConversationId: "conv-A",
+    title: "main.ts",
+    targetAuxWindowId: aux1Id,
+    activateWindow: false,
+  });
+  const dDoc = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-offline-1",
+    ownerConversationId: "conv-A",
+    title: "Offline Spec",
+    targetAuxWindowId: aux1Id,
+    activateWindow: false,
+  });
+  assert.equal(dCode.ok && dDoc.ok, true);
+  await waitUntil(() => !aux1Bw.isDestroyed() && !aux1Bw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux1Bw), { supportsMultiKindHosts: true, supportsViewportStill: true });
+
+  // Hook live export replies on real aux1Bw
+  const origAux1Send = aux1Bw.webContents.send.bind(aux1Bw.webContents);
+  aux1Bw.webContents.send = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      const handoff =
+        data.kind === "cocoder"
+          ? { kind: "cocoder", path: "/main.ts", content: "REAL_UNSAVED_DRAFT_C1", safeMode: true, dirty: true }
+          : { kind: "cowriter", docId: "doc-offline-1", pendingQueueBase64: ["T0ZGTElORV9DMSA="], pendingQueueCount: 1 };
+      queueMicrotask(() => {
+        capturedOn.get("aux:export-item-handoff-result")(auxEv(aux1Bw), {
+          reqId: data.reqId,
+          result: { ok: true, handoff },
+        });
+      });
+    }
+    return origAux1Send(ch, data);
+  };
+
+  assert.equal(aux1Bw.contentView.children.includes(liveViewA), true, "liveViewA must be hosted in aux1Bw");
+  console.error("[E2E] Scenario 1a starting, aux1 url=", aux1Bw.webContents.getURL(), "isLoading=", aux1Bw.webContents.isLoading());
+
+  // 1a) Close real mainWin; recreated mainWin stays unloaded (about:blank) -> MUST FAIL CLOSED & keep aux1Bw + liveViewA alive!
+  console.error("[E2E] destroying mainWin...");
+  mainWin.destroy();
+  console.error("[E2E] mainWin destroyed, invoking aux:reclaim-window 1a...");
+  recreateMainMode = "unloaded";
+  const r1a = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux1Bw), { activateInMain: true });
+  console.error("[E2E] r1a =", JSON.stringify(r1a));
+  assert.equal(r1a.ok, false);
+  assert.equal(r1a.blocked, true);
+  assert.equal(r1a.reason, "main_window_not_ready");
+  assert.equal(aux1Bw.isDestroyed(), false, "C1: aux1Bw MUST NOT be destroyed when mainWin is unloaded");
+  assert.equal(liveViewA.webContents.isDestroyed(), false);
+
+  // 1b) Close unloaded mainWin; recreated mainWin boots & sends aux:main-ready, but WITHHOLDS ACK -> MUST FAIL CLOSED!
+  mainWin.destroy();
+  recreateMainMode = "no-ack";
+  mainAutoAck = false;
+  console.error("[E2E] Scenario 1b starting");
+  const r1b = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux1Bw), { activateInMain: true });
+  console.error("[E2E] r1b =", JSON.stringify(r1b));
+  assert.equal(r1b.ok, false);
+  assert.equal(r1b.blocked, true);
+  assert.equal(r1b.reason, "main_window_ack_timeout");
+  assert.equal(aux1Bw.isDestroyed(), false, "C1: aux1Bw MUST NOT be destroyed without ACK");
+  assert.equal(Object.keys(mgr.getGlobalSnapshot().placements).length, 3);
+
+  // 1c) Close no-ack mainWin; recreated mainWin boots, signals aux:main-ready, AND ACKs -> succeeds with ZERO data loss & ZERO WebContentsView reload!
+  mainWin.destroy();
+  recreateMainMode = "ready-ack";
+  mainAutoAck = true;
+  mainReceivedStaged.length = 0;
+  mainReceivedGlobal.length = 0;
+  console.error("[E2E] Scenario 1c starting");
+  const r1c = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux1Bw), { activateInMain: true });
+  console.error("[E2E] r1c =", JSON.stringify(r1c));
+  assert.equal(r1c.ok, true, `C1 ready+ACK reclaim should succeed: ${JSON.stringify(r1c)}`);
+  assert.equal(r1c.reclaimed.length, 3);
+  assert.equal(aux1Bw.isDestroyed(), true);
+  assert.equal(mainReceivedStaged.length, 1, "mainWin must receive staged handoff before commit");
+  const commitEvt = mainReceivedGlobal.find((e) => e.data?.reclaimReason === "user-reclaim-window");
+  assert.ok(commitEvt);
+  assert.equal(commitEvt.data.reclaimHandoffByKey[dCode.itemKey]?.content, "REAL_UNSAVED_DRAFT_C1");
+  assert.equal(commitEvt.data.reclaimHandoffByKey[dDoc.itemKey]?.pendingQueueCount, 1);
+  // Real WebContentsView zero reload verification!
+  assert.equal(liveViewA.webContents.id, origWcIdA);
+  assert.equal(mainWin.contentView.children.includes(liveViewA), true);
+  const tokA = await liveViewA.webContents.executeJavaScript("window.__RUNTIME_TOKEN");
+  const loadsA = await liveViewA.webContents.executeJavaScript("window.__LOAD_COUNT");
+  assert.equal(tokA, "TOKEN_A_42");
+  assert.equal(loadsA, 1, "liveViewA must have 0 reloads across detach + failed reclaims + recreated-main reclaim");
+  console.error("[PASS] Scenario 1 (C1): real mainWin close/recreate fail-closed + ready/ACK zero data loss + live WebContentsView 0-reload");
+
+  // =========================================================================
+  // SCENARIO 2 (C2a + C2b + C2c): Mid-reclaim edit/modal, concurrent mutators, and account switch
+  // =========================================================================
+  const d2a = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cocoder",
+    itemId: "dev1:/tab1.js",
+    ownerConversationId: "conv-A",
+    title: "tab1.js",
+    activateWindow: false,
+  });
+  const aux2Id = d2a.auxWindowId;
+  const aux2Bw = mgr.getHostBrowserWindow(aux2Id);
+  aux2Bw.hide();
+  const d2b = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cowriter",
+    itemId: "doc-tab2",
+    ownerConversationId: "conv-A",
+    title: "Tab 2 Doc",
+    targetAuxWindowId: aux2Id,
+    activateWindow: false,
+  });
+  await waitUntil(() => !aux2Bw.isDestroyed() && !aux2Bw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux2Bw), { supportsMultiKindHosts: true });
+
+  let releaseTab2 = null;
+  const origAux2Send = aux2Bw.webContents.send.bind(aux2Bw.webContents);
+  aux2Bw.webContents.send = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      if (data.itemKey === d2a.itemKey) {
+        queueMicrotask(() => {
+          capturedOn.get("aux:export-item-handoff-result")(auxEv(aux2Bw), {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cocoder", content: "STALE_V1" } },
+          });
+        });
+      } else {
+        releaseTab2 = () => {
+          capturedOn.get("aux:export-item-handoff-result")(auxEv(aux2Bw), {
+            reqId: data.reqId,
+            result: { ok: true, handoff: { kind: "cowriter", docId: "doc-tab2" } },
+          });
+        };
+      }
+    }
+    return origAux2Send(ch, data);
+  };
+
+  const reclaim2P = capturedHandlers.get("aux:reclaim-window")(auxEv(aux2Bw), { activateInMain: true });
+  await waitUntil(() => Boolean(releaseTab2), 3000);
+
+  // C2b: Concurrent close-item, reclaim-conversation, detach-item MUST ALL be blocked with reclaim_in_progress!
+  const concClose = await capturedHandlers.get("aux:close-item")(auxEv(aux2Bw), { itemKey: d2a.itemKey });
+  const concConv = await capturedHandlers.get("aux:reclaim-conversation")(auxEv(aux2Bw), { conversationId: "conv-A" });
+  const concDetach = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cobrowser",
+    itemId: "web-b",
+    ownerConversationId: "conv-B",
+    targetAuxWindowId: aux2Id,
+    activateWindow: false,
+  });
+  assert.equal(concClose.reason, "reclaim_in_progress");
+  assert.equal(concConv.reason, "reclaim_in_progress");
+  assert.equal(concDetach.reason, "reclaim_in_progress");
+
+  // C2a: User edits Tab 1 & opens modal while Tab 2 is awaiting export!
+  await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux2Bw), {
+    itemKey: d2a.itemKey,
+    editing: true,
+    blockedReason: "unsaved_modal_open",
+    blockedMessage: "编辑中弹窗未关闭",
+    handoffSnapshot: { kind: "cocoder", content: "FRESH_V2" },
+  });
+
+  releaseTab2();
+  const res2 = await reclaim2P;
+  assert.equal(res2.partial, true);
+  assert.equal(aux2Bw.isDestroyed(), false, "C2a: aux2Bw must remain open protecting Tab 1");
+  assert.equal(res2.blockedItems.length, 1);
+  assert.equal(res2.blockedItems[0].itemKey, d2a.itemKey);
+  assert.equal(res2.blockedItems[0].reason, "stale_during_reclaim");
+  assert.deepEqual(res2.reclaimed.map((r) => r.itemKey), [d2b.itemKey]);
+
+  // C2c: Account switch during in-flight reclaim aborts cleanly (even when __global__ keeps aux2Bw alive!)
+  const liveViewG = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  await liveViewG.webContents.loadURL(`${origin}/live-page?tag=GLOBAL`);
+  liveMap.set("web-g", { id: "web-g", view: liveViewG, ownerConversationId: "__global__", title: "Global", url: `${origin}/live-page?tag=GLOBAL`, pendingDialog: null });
+  const d2g = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cobrowser",
+    itemId: "web-g",
+    ownerConversationId: "__global__",
+    title: "Global",
+    targetAuxWindowId: aux2Id,
+    activateWindow: false,
+  });
+  assert.equal(d2g.ok, true);
+
+  let releaseAcctExport = null;
+  const savedAux2Ev = auxEv(aux2Bw);
+  aux2Bw.webContents.send = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      releaseAcctExport = () => {
+        capturedOn.get("aux:export-item-handoff-result")(savedAux2Ev, {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { kind: "cocoder", content: "ACCT_A_SECRET" } },
+        });
+      };
+    }
+    return origAux2Send(ch, data);
+  };
+  const acctReclaimP = capturedHandlers.get("aux:reclaim-window")(savedAux2Ev, { activateInMain: false });
+  await waitUntil(() => Boolean(releaseAcctExport), 3000);
+  await capturedHandlers.get("aux:reset-for-account-change")(mainEv(), {
+    authenticated: true,
+    reason: "account-switch",
+    incomingAccountKey: "acct-B",
+  });
+  assert.equal(aux2Bw.isDestroyed(), false, "__global__ tab keeps aux2Bw alive across account switch");
+  releaseAcctExport();
+  const acctRes = await acctReclaimP;
+  assert.equal(acctRes.ok, false);
+  assert.equal(acctRes.reason, "account_changed_during_reclaim");
+  // Clean up aux2Bw's global tab so Scenario 3/4 start fresh
+  await capturedHandlers.get("aux:reclaim-window")(savedAux2Ev, { activateInMain: false });
+  console.error("[PASS] Scenario 2 (C2a/C2b/C2c): mid-reclaim edit invalidation, full mutator exclusion, and account-switch abort");
+
+  // =========================================================================
+  // SCENARIO 3 (C3): Unready / Reloading Real Aux BrowserWindow Fails Closed
+  // =========================================================================
+  const d3 = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "proj-unready",
+    ownerConversationId: "conv-A",
+    title: "Unready Project",
+    activateWindow: false,
+  });
+  const aux3Id = d3.auxWindowId;
+  const aux3Bw = mgr.getHostBrowserWindow(aux3Id);
+  aux3Bw.hide();
+  // Do NOT send aux:ready -> MUST fail closed!
+  const res3Unready = await capturedHandlers.get("aux:reclaim-window")(mainEv(), { auxWindowId: aux3Id, activateInMain: true });
+  assert.equal(res3Unready.ok, false);
+  assert.equal(res3Unready.reason, "aux_window_not_ready");
+  assert.equal(aux3Bw.isDestroyed(), false);
+  console.error("[PASS] Scenario 3 (C3): unready aux BrowserWindow fails closed without destroying window");
+
+  // =========================================================================
+  // SCENARIO 4 (H1a + H1b + H4): pendingDialog block, real cobrowserFullscreen shell-switch exit on partial reclaim, cross-aux forbidden
+  // =========================================================================
+  const d4WebB = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cobrowser",
+    itemId: "web-b",
+    ownerConversationId: "conv-B",
+    title: "Beta",
+    targetAuxWindowId: aux3Id,
+    activateWindow: false,
+  });
+  assert.equal(d4WebB.ok, true);
+  assert.equal(aux3Bw.contentView.children.includes(liveViewB), true);
+
+  // H4: Spawn a second aux window and verify cross-aux auxWindowId targeting is forbidden!
+  const d4Sibling = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cobrowser",
+    itemId: "web-a",
+    ownerConversationId: "conv-A",
+    title: "Alpha",
+    activateWindow: false,
+  });
+  const aux4Id = d4Sibling.auxWindowId;
+  const aux4Bw = mgr.getHostBrowserWindow(aux4Id);
+  aux4Bw.hide();
+  await waitUntil(() => !aux4Bw.isDestroyed() && !aux4Bw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux4Bw), { supportsMultiKindHosts: true });
+
+  const h4Res = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux4Bw), { auxWindowId: aux3Id, activateInMain: true });
+  assert.equal(h4Res.ok, false);
+  assert.equal(h4Res.error, "forbidden");
+  assert.equal(aux4Bw.isDestroyed(), false);
+  assert.equal(aux3Bw.isDestroyed(), false);
+
+  // H1a: Set pendingDialog on web-b -> partial reclaim of aux3 (proj-unready also blocked) MUST block web-b too!
+  liveMap.get("web-b").pendingDialog = { requestId: "dlg-real-1", type: "confirm", message: "Unsaved form" };
+  const h1aRes = await capturedHandlers.get("aux:reclaim-window")(mainEv(), { auxWindowId: aux3Id, activateInMain: true });
+  assert.equal(h1aRes.ok, false);
+  assert.equal(h1aRes.reclaimed.length, 0);
+  assert.equal(h1aRes.blockedItems.find((b) => b.itemId === "web-b")?.reason, "cobrowser_pending_dialog_blocked");
+
+  // H1b: Clear pendingDialog, enter REAL cobrowserFullscreen bound to aux3Bw, then partial-reclaim web-b while aux3Bw stays alive!
+  liveMap.get("web-b").pendingDialog = null;
+  let webBInAux = true;
+  const fsWinObj = { view: liveViewB, _radius: 0, _shown: true };
+  const fsCtrl = createFullscreenController({
+    main: () => mainWin,
+    hostForWindow: () => (webBInAux ? aux3Bw : mainWin),
+    presented: () => true,
+    casting: () => false,
+    mount: (w, host) => {
+      for (const bw of BrowserWindow.getAllWindows()) {
+        if (bw !== host && !bw.isDestroyed() && bw.contentView.children.includes(w.view)) {
+          bw.contentView.removeChildView(w.view);
+        }
+      }
+      if (!host.contentView.children.includes(w.view)) host.contentView.addChildView(w.view);
+      return true;
+    },
+    layout: () => {},
+    hideChrome: () => {},
+  });
+  // Enter fullscreen while hosted in aux3Bw
+  fsCtrl.track(fsWinObj);
+  liveViewB.webContents.emit("enter-html-full-screen");
+  const fsHostWhileAux = fsCtrl.hostFor(fsWinObj);
+  assert.ok(fsHostWhileAux && !fsHostWhileAux.isDestroyed(), "fullscreen host created for aux3Bw");
+  fsHostWhileAux.hide();
+
+  // Partial reclaim aux3: web-b reclaims to main, proj-unready stays blocked -> aux3Bw stays ALIVE!
+  const h1bRes = await capturedHandlers.get("aux:reclaim-window")(mainEv(), { auxWindowId: aux3Id, activateInMain: true });
+  assert.equal(h1bRes.partial, true);
+  assert.deepEqual(h1bRes.reclaimed.map((r) => r.itemId), ["web-b"]);
+  assert.equal(aux3Bw.isDestroyed(), false, "aux3Bw must remain alive for blocked proj-unready");
+
+  // Simulate applyBounds() checking htmlFullscreen.present(fsWinObj) after webBInAux flipped to false!
+  webBInAux = false;
+  const stillFullscreen = fsCtrl.present(fsWinObj);
+  assert.equal(stillFullscreen, false, "H1b: cobrowserFullscreen.present() MUST exit aux fullscreen when shell changed to mainWin!");
+  assert.equal(fsCtrl.hostFor(fsWinObj), null, "fullscreen host must be released");
+  browserView.applyBounds();
+  assert.equal(aux3Bw.contentView.children.includes(liveViewB), false, "liveViewB must NOT remain orphaned in aux3Bw");
+  assert.equal(mainWin.contentView.children.includes(liveViewB), true, "liveViewB must be mounted on mainWin");
+
+  // Destroy aux3Bw later and prove liveViewB survived with 0 reloads!
+  mgr.destroyAll();
+  assert.equal(liveViewB.webContents.isDestroyed(), false);
+  assert.equal(liveViewB.webContents.id, origWcIdB);
+  const tokB = await liveViewB.webContents.executeJavaScript("window.__RUNTIME_TOKEN");
+  const loadsB = await liveViewB.webContents.executeJavaScript("window.__LOAD_COUNT");
+  assert.equal(tokB, "TOKEN_B_99");
+  assert.equal(loadsB, 1, "liveViewB must have 0 reloads after fullscreen exit + partial reclaim + aux3Bw destroy");
+  console.error("[PASS] Scenario 4 (H1a/H1b/H4): pendingDialog block, fullscreen shell-switch exit on partial reclaim (0 reload), cross-aux forbidden");
+
+  clearTimeout(hardTimeout);
+  for (const w of createdMains) {
+    try { if (!w.isDestroyed()) w.destroy(); } catch (_e) {}
+  }
+  server.close();
+  console.log("AUX_RECLAIM_WINDOW_ELECTRON_E2E_OK");
+  app.exit(0);
+}
+
+run().catch((err) => {
+  console.error("AUX_RECLAIM_WINDOW_ELECTRON_E2E_FAILED:", err);
+  app.exit(1);
+});

@@ -110,7 +110,15 @@ function createFullscreenController({ main, hostForWindow, presented, casting, m
       if (!casting(win) || presented(win)) exit(win, { relayout: false });
       return false;
     }
-    if (!presented(win) || r.host.isDestroyed() || !r.shell || r.shell.isDestroyed() || (r.borrowed && !r.shell.isFullScreen())) {
+    const expectedShell = resolveShell(win);
+    if (
+      !presented(win) ||
+      r.host.isDestroyed() ||
+      !r.shell ||
+      r.shell.isDestroyed() ||
+      (expectedShell && r.shell !== expectedShell) ||
+      (r.borrowed && !r.shell.isFullScreen())
+    ) {
       exit(win, { relayout: false }); return false;
     }
     if (typeof main === 'function' && r.shell === main()) hideChrome();

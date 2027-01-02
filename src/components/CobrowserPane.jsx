@@ -363,22 +363,17 @@ function OrdinaryCobrowserPane({
       });
       setAuxGlobalStateReady(true);
       if (st.activateInMain && Array.isArray(st.reclaimedItems) && st.reclaimedItems.length > 0) {
+        const mineInConv = st.reclaimedItems.filter(
+          (item) => item && item.ownerConversationId === myGroupKey && item.itemId,
+        );
         const prefKey = String(st.preferredActiveItemByConv?.[myGroupKey] || st.preferredActiveItemKey || "").trim();
-        const hit =
-          (prefKey &&
-            st.reclaimedItems.find(
-              (item) =>
-                item &&
-                item.kind === "cobrowser" &&
-                item.ownerConversationId === myGroupKey &&
-                item.itemKey === prefKey &&
-                item.itemId,
-            )) ||
-          st.reclaimedItems.find(
-            (item) => item && item.kind === "cobrowser" && item.ownerConversationId === myGroupKey && item.itemId,
-          );
-        if (hit) {
-          auxReclaimActivateRef.current?.(hit.itemId);
+        const preferredInConv = prefKey ? mineInConv.find((item) => item.itemKey === prefKey) : null;
+        // H2 & M1: Only activate cobrowser when it IS the preferred active modality for this
+        // conversation (or the single deterministic fallback winner `mineInConv[0]` when the
+        // original active tab was blocked in aux). Never clobber FlowDoc/CoCoder/FlowTask!
+        const activationWinner = preferredInConv || mineInConv[0] || null;
+        if (activationWinner && activationWinner.kind === "cobrowser") {
+          auxReclaimActivateRef.current?.(activationWinner.itemId);
         }
       }
     });

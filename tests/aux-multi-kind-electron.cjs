@@ -83,14 +83,25 @@ app.on("window-all-closed", () => {});
 
 const APP_ROOT = path.resolve(__dirname, "..");
 
+const AUX_ONLY_MODE = process.env.FLOPS_E2E_AUX_ONLY === "1";
+
 function buildIsolatedAppBundles(outDir) {
   return new Promise((resolve, reject) => {
     const baseCfg = require(path.join(APP_ROOT, "config", "webpack.config.js"));
-    const entries = { ...(baseCfg.entry || {}) };
+    const entries = AUX_ONLY_MODE
+      ? { "aux-workspace": baseCfg.entry["aux-workspace"] }
+      : { ...(baseCfg.entry || {}) };
     delete entries["cobrowser-chrome"];
+    const plugins = AUX_ONLY_MODE
+      ? (baseCfg.plugins || []).filter((p) => {
+          if (!p || !p.constructor || p.constructor.name !== "HtmlWebpackPlugin") return true;
+          return String(p.userOptions?.filename || "") === "aux-workspace.html";
+        })
+      : baseCfg.plugins;
     const cfg = {
       ...baseCfg,
       entry: entries,
+      plugins,
       mode: "development",
       devtool: false,
       output: {
@@ -665,9 +676,21 @@ async function run() {
   const mainReclaimEvents = [];
   const origMainSend = mainWin.webContents.send.bind(mainWin.webContents);
   mainWin.webContents.send = (ch, data) => {
-    if (ch === "aux:global-state") {
+    const mainEv = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
+    if (ch === "aux:reclaim-handoff-stage" && data?.deliveryId) {
+      queueMicrotask(() => {
+        const ackFn = registeredHandlers.get("aux:ack-reclaim-delivery");
+        if (ackFn) void ackFn(mainEv, { deliveryId: data.deliveryId, stage: "staged" });
+      });
+    } else if (ch === "aux:global-state") {
       if (data?.reclaimHandoffByKey || (Array.isArray(data?.reclaimedItems) && data.reclaimedItems.length > 0)) {
         mainReclaimEvents.push(data);
+      }
+      if (data?.reclaimDeliveryId) {
+        queueMicrotask(() => {
+          const ackFn = registeredHandlers.get("aux:ack-reclaim-delivery");
+          if (ackFn) void ackFn(mainEv, { deliveryId: data.reclaimDeliveryId, stage: "committed" });
+        });
       }
     }
     return origMainSend(ch, data);
@@ -728,35 +751,37 @@ async function run() {
   // ═══════════════════════════════════════════════════════════════════════
   // TEST 0: Real `<App />` first-screen boot regression (verifies src/index.js zero ReferenceError/white-screen!)
   // ═══════════════════════════════════════════════════════════════════════
-  const appBootErrors = [];
-  const appBootWin = new BrowserWindow({
-    x: 20,
-    y: 20,
-    width: 720,
-    height: 520,
-    show: false,
-    webPreferences: { contextIsolation: true, nodeIntegration: false },
-  });
-  appBootWin.webContents.on("console-message", (_ev, lvl, msg) => {
-    if (lvl >= 3) appBootErrors.push(String(msg || ""));
-  });
-  appBootWin.webContents.on("page-error", (_ev, err) => {
-    appBootErrors.push(String(err || ""));
-  });
-  await appBootWin.loadURL(`${appOrigin}/`);
-  await waitUntil(async () => {
-    return appBootWin.webContents.executeJavaScript(`(() => {
-      const root = document.getElementById('root');
-      return Boolean(root && root.childElementCount > 0);
-    })()`);
-  }, 12000);
-  assert.deepEqual(
-    appBootErrors.filter((m) => /ReferenceError|projectMenuItems|TypeError/i.test(m)),
-    [],
-    `Real <App /> boot threw fatal JS error: ${JSON.stringify(appBootErrors)}`,
-  );
-  appBootWin.destroy();
-  console.log("[E2E] 0. Real <App /> first-screen boot verified (zero ReferenceError, zero white-screen).");
+  if (!AUX_ONLY_MODE) {
+    const appBootErrors = [];
+    const appBootWin = new BrowserWindow({
+      x: 20,
+      y: 20,
+      width: 720,
+      height: 520,
+      show: false,
+      webPreferences: { contextIsolation: true, nodeIntegration: false },
+    });
+    appBootWin.webContents.on("console-message", (_ev, lvl, msg) => {
+      if (lvl >= 3) appBootErrors.push(String(msg || ""));
+    });
+    appBootWin.webContents.on("page-error", (_ev, err) => {
+      appBootErrors.push(String(err || ""));
+    });
+    await appBootWin.loadURL(`${appOrigin}/`);
+    await waitUntil(async () => {
+      return appBootWin.webContents.executeJavaScript(`(() => {
+        const root = document.getElementById('root');
+        return Boolean(root && root.childElementCount > 0);
+      })()`);
+    }, 12000);
+    assert.deepEqual(
+      appBootErrors.filter((m) => /ReferenceError|projectMenuItems|TypeError/i.test(m)),
+      [],
+      `Real <App /> boot threw fatal JS error: ${JSON.stringify(appBootErrors)}`,
+    );
+    appBootWin.destroy();
+    console.log("[E2E] 0. Real <App /> first-screen boot verified (zero ReferenceError, zero white-screen).");
+  }
 
   const mgr = createAuxWorkspaceManager();
   mgr.configure({
@@ -1694,6 +1719,10 @@ async function run() {
     fetchFn: fetch,
   });
   mgr3.registerIpcHandlers(makeSafeIpcMain());
+  await registeredHandlers.get("aux:main-ready")(
+    { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame },
+    { supportsReclaimAck: true },
+  );
   hostBridge3.onIdentityReady({
     serverBaseUrl,
     userId: "user-1",

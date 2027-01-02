@@ -2657,6 +2657,7 @@ function App() {
     const auxApi = coreApi?.auxWorkspace;
     if (!auxApi) return undefined;
     let alive = true;
+    const stagedReclaimDeliveries = new Map(); // deliveryId -> reclaimHandoffByKey
     const syncAuxFlowtaskPlacements = (placements) => {
       if (!placements || typeof placements !== "object") return;
       const next = {};
@@ -2667,21 +2668,7 @@ function App() {
       }
       setAuxHostedFlowtaskByProjectId(next);
     };
-    if (typeof auxApi.getState === "function") {
-      void Promise.resolve(auxApi.getState())
-        .then((res) => {
-          if (!alive) return;
-          if (res?.ok && res.state) {
-            if (Object.prototype.hasOwnProperty.call(res.state, "persistenceWarning")) {
-              setAuxPersistenceWarning(res.state.persistenceWarning || null);
-            }
-            syncAuxFlowtaskPlacements(res.state.placements);
-          }
-        })
-        .catch(() => {});
-    }
-    if (typeof auxApi.onGlobalState !== "function") return undefined;
-    const unsub = auxApi.onGlobalState((snap) => {
+    const processGlobalReclaimSnap = (snap) => {
       if (!alive || !snap || typeof snap !== "object") return;
       if (Object.prototype.hasOwnProperty.call(snap, "persistenceWarning")) {
         setAuxPersistenceWarning(snap.persistenceWarning || null);
@@ -2689,8 +2676,18 @@ function App() {
       if (snap.placements && typeof snap.placements === "object") {
         syncAuxFlowtaskPlacements(snap.placements);
       }
-      if (snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object") {
-        for (const [k, handoff] of Object.entries(snap.reclaimHandoffByKey)) {
+      const deliveryId = String(snap.reclaimDeliveryId || "").trim();
+      const stagedForDelivery = deliveryId ? stagedReclaimDeliveries.get(deliveryId) : null;
+      if (deliveryId) stagedReclaimDeliveries.delete(deliveryId);
+      const mergedHandoffs =
+        stagedForDelivery || snap.reclaimHandoffByKey
+          ? {
+              ...(stagedForDelivery && typeof stagedForDelivery === "object" ? stagedForDelivery : {}),
+              ...(snap.reclaimHandoffByKey && typeof snap.reclaimHandoffByKey === "object" ? snap.reclaimHandoffByKey : {}),
+            }
+          : null;
+      if (mergedHandoffs) {
+        for (const [k, handoff] of Object.entries(mergedHandoffs)) {
           stashMainReclaimHandoff(k, handoff);
           // Eagerly seed FlowDoc Yjs pool even if the owning conversation panel is currently unmounted!
           // `cowriterDocSession` keeps entries with pending queues alive until mounted & synced.
@@ -2703,18 +2700,31 @@ function App() {
         }
       }
       if (Array.isArray(snap.reclaimedItems) && snap.reclaimedItems.length > 0) {
+        const prefGlobalKey = String(snap.preferredActiveItemKey || "").trim();
+        const isMultiItemWholeWindow =
+          snap.reclaimReason === "user-reclaim-window" ||
+          new Set(snap.reclaimedItems.map((x) => String(x?.ownerConversationId || ""))).size > 1;
+
+        // H3: Standalone FlowTask (`__flowtask__`) MUST NOT hijack main window focus when
+        // another conversation/modality was the preferred active item in a whole-window reclaim!
         const ftReclaimed = snap.reclaimedItems.filter(
           (it) => it && it.kind === "coplanner" && it.ownerConversationId === "__flowtask__",
         );
+        const allReclaimedAreFlowtask =
+          ftReclaimed.length > 0 && ftReclaimed.length === snap.reclaimedItems.length;
         for (const it of ftReclaimed) {
           const pid = String(it.itemId || "").trim();
           if (!pid) continue;
-          const handoff = consumeMainReclaimHandoff(it.itemKey);
-          if (handoff?.activeSubTab === "chat" || handoff?.activeSubTab === "graph" || handoff?.activeSubTab === "info") {
-            setProjectSubTab(handoff.activeSubTab);
-            lsSet(LS_KEYS.projectSubtab, handoff.activeSubTab);
-          }
-          if (snap.activateInMain !== false) {
+          const shouldActivateFt =
+            snap.activateInMain !== false &&
+            (!isMultiItemWholeWindow ||
+              (prefGlobalKey ? prefGlobalKey === it.itemKey : allReclaimedAreFlowtask && it === ftReclaimed[0]));
+          const handoff = shouldActivateFt ? consumeMainReclaimHandoff(it.itemKey) : null;
+          if (shouldActivateFt) {
+            if (handoff?.activeSubTab === "chat" || handoff?.activeSubTab === "graph" || handoff?.activeSubTab === "info") {
+              setProjectSubTab(handoff.activeSubTab);
+              lsSet(LS_KEYS.projectSubtab, handoff.activeSubTab);
+            }
             const cached =
               detachedFlowtaskProjectsRef.current[pid] ||
               (Array.isArray(projectMenuListRef.current)
@@ -2752,6 +2762,24 @@ function App() {
             }
           }
         }
+
+        // H3: Reclaiming standalone CoBrowser (`__global__`) opens the standalone browser
+        // when it was the preferred active item (or the only reclaimed group), instead of vanishing!
+        const globalReclaimed = snap.reclaimedItems.filter(
+          (it) => it && it.kind === "cobrowser" && it.ownerConversationId === "__global__",
+        );
+        const allReclaimedAreGlobal =
+          globalReclaimed.length > 0 && globalReclaimed.length === snap.reclaimedItems.length;
+        const shouldActivateGlobal =
+          snap.activateInMain !== false &&
+          globalReclaimed.length > 0 &&
+          (!isMultiItemWholeWindow ||
+            (prefGlobalKey ? globalReclaimed.some((it) => it.itemKey === prefGlobalKey) : allReclaimedAreGlobal));
+        if (shouldActivateGlobal) {
+          setDocsOpen(false);
+          setSelectedProject(null);
+          setStandaloneBrowserOpen(true);
+        }
       }
       if (Array.isArray(snap.closedAuxItems) && snap.closedAuxItems.length > 0) {
         const ftClosed = snap.closedAuxItems.filter(
@@ -2786,9 +2814,64 @@ function App() {
           }
         }
       }
-    });
+      const ackIds = [];
+      if (deliveryId) ackIds.push(deliveryId);
+      if (Array.isArray(snap.pendingReclaimDeliveryIds)) {
+        for (const pid of snap.pendingReclaimDeliveryIds) {
+          const clean = String(pid || "").trim();
+          if (clean && !ackIds.includes(clean)) ackIds.push(clean);
+        }
+      }
+      if (ackIds.length > 0 && typeof auxApi.ackReclaimDelivery === "function") {
+        void Promise.resolve(auxApi.ackReclaimDelivery({ deliveryIds: ackIds, stage: "committed" })).catch(() => {});
+      }
+    };
+
+    // Subscribe to stage/abort/global-state BEFORE signaling `aux:main-ready` so no message is missed (C1).
+    const unsubStage =
+      typeof auxApi.onReclaimHandoffStage === "function"
+        ? auxApi.onReclaimHandoffStage((payload) => {
+            if (!alive || !payload || typeof payload !== "object") return;
+            const id = String(payload.deliveryId || "").trim();
+            if (!id) return;
+            if (payload.reclaimHandoffByKey && typeof payload.reclaimHandoffByKey === "object") {
+              stagedReclaimDeliveries.set(id, { ...payload.reclaimHandoffByKey });
+            } else {
+              stagedReclaimDeliveries.set(id, {});
+            }
+            if (typeof auxApi.ackReclaimDelivery === "function") {
+              void Promise.resolve(auxApi.ackReclaimDelivery({ deliveryId: id, stage: "staged" })).catch(() => {});
+            }
+          })
+        : null;
+    const unsubAbort =
+      typeof auxApi.onReclaimHandoffAbort === "function"
+        ? auxApi.onReclaimHandoffAbort((payload) => {
+            const id = String(payload?.deliveryId || "").trim();
+            if (id) stagedReclaimDeliveries.delete(id);
+          })
+        : null;
+    const unsub = typeof auxApi.onGlobalState === "function" ? auxApi.onGlobalState(processGlobalReclaimSnap) : null;
+
+    const initialHandshake =
+      typeof auxApi.mainReady === "function"
+        ? auxApi.mainReady({ supportsReclaimAck: true })
+        : (typeof auxApi.getState === "function" ? auxApi.getState() : null);
+    if (initialHandshake) {
+      void Promise.resolve(initialHandshake)
+        .then((res) => {
+          if (!alive) return;
+          if (res?.ok && res.state) {
+            processGlobalReclaimSnap(res.state);
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
+      stagedReclaimDeliveries.clear();
+      unsubStage?.();
+      unsubAbort?.();
       unsub?.();
     };
   }, [coreApi]);

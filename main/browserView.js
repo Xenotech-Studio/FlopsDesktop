@@ -2066,6 +2066,23 @@ function returnFromCastHost(win) {
   return true;
 }
 
+/**
+ * H1b: Detach a view that is no longer hosted by any aux window from any still-alive
+ * aux BrowserWindow (e.g. partial reclaim while navigationOverlay / htmlFullscreen /
+ * privatePresented / close-pending causes `applyBounds` to skip `returnFromCastHost`).
+ */
+function detachFromNonMainHosts(win, reason) {
+  if (!win || !win.view) return;
+  const mw = getMainWindow();
+  const fsHost = htmlFullscreen.hostFor(win);
+  for (const host of BrowserWindow.getAllWindows()) {
+    if (!host || host.isDestroyed() || host === mw || host === castHostWin || host === fsHost) continue;
+    if (viewAttached(host, win.view)) {
+      detachPage(host, win, reason);
+    }
+  }
+}
+
 const GLOBAL_GROUP = "__global__";
 // 客观归属：本机 executor id（由渲染层 env.identify 注入；未知时为 null）。
 let selfExecutorId = null;
@@ -5836,6 +5853,7 @@ function applyBounds() {
     }
     if (navigationOverlay(win.navigation?.snapshot())) {
       htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
+      detachFromNonMainHosts(win, "aux-reclaim-nav-overlay");
       pageFirstPaint.cancel(win);
       newtabHandoff.cancel(win);
       win.view.setVisible(false);
@@ -5846,6 +5864,7 @@ function applyBounds() {
       continue; // No cast-host, native cover or recovery callback may obscure error UI.
     }
     if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
+    detachFromNonMainHosts(win, "aux-reclaim-reconcile");
     const conv = privatePresented ? null : presentingConvForWindow(wid) || newtabHandoff.coverFor(win);
     const onscreen = !!conv && hasArea(conv.bounds);
     // A rendering lease is not a tab selection: agent reads must not start media.
@@ -5875,6 +5894,7 @@ function applyBounds() {
     if (privatePresented) {
       win.view.setVisible(false);
       applyDevToolsBounds(win, null);
+      detachFromNonMainHosts(win, 'aux-reclaim-private-presentation');
       detachPage(getMainWindow(), win, 'private-presentation');
       win._shown = false;
       continue;
@@ -5884,6 +5904,7 @@ function applyBounds() {
     if (!onscreen && [...convs.values()].some(c => c._closingIds?.has(wid))) {
       win.view.setVisible(false);
       applyDevToolsBounds(win, null);
+      detachFromNonMainHosts(win, 'aux-reclaim-close-pending');
       detachPage(getMainWindow(), win, 'close-pending');
       win._shown = false;
       continue;

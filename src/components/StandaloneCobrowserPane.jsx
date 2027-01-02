@@ -85,13 +85,30 @@ export default function StandaloneCobrowserPane({
       if (alive && res?.ok && res.state?.placements) setAuxPlacements(res.state.placements);
     }).catch(() => {});
     const off = auxWorkspace.onGlobalState?.((st) => {
-      if (alive && st?.placements) setAuxPlacements(st.placements);
+      if (!alive || !st) return;
+      if (st.placements) setAuxPlacements(st.placements);
+      // H3: Activate reclaimed standalone (`__global__`) CoBrowser tab in main standalone pane.
+      if (st.activateInMain && Array.isArray(st.reclaimedItems) && st.reclaimedItems.length > 0) {
+        const mineGlobal = st.reclaimedItems.filter(
+          (it) => it && it.kind === "cobrowser" && it.ownerConversationId === GLOBAL_CONVERSATION_ID && it.itemId,
+        );
+        if (mineGlobal.length > 0) {
+          const prefKey = String(
+            st.preferredActiveItemByConv?.[GLOBAL_CONVERSATION_ID] || st.preferredActiveItemKey || "",
+          ).trim();
+          const hit = (prefKey && mineGlobal.find((it) => it.itemKey === prefKey)) || mineGlobal[0];
+          if (hit?.itemId) {
+            setActiveId(hit.itemId);
+            void browser?.command?.("tab.activate", { id: hit.itemId }, GLOBAL_CONVERSATION_ID).catch(() => {});
+          }
+        }
+      }
     });
     return () => {
       alive = false;
       off?.();
     };
-  }, [auxWorkspace]);
+  }, [auxWorkspace, browser]);
 
   // If the currently active standalone tab moved into an aux window, switch locally to another visible standalone tab.
   useEffect(() => {
