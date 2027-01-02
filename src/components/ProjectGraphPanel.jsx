@@ -28,6 +28,7 @@ import {
     getDeviceInstanceId,
     getNewTask,
     getCoreDeps,
+    inspectFlowtaskWriteState,
     setFlowtaskInteractionActive,
     runFlowtaskMultiStepTransaction,
 } from '../flowtask-core';
@@ -275,7 +276,16 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
 
     const requestReloadAfterRemoteSignalRef = useRef(() => {});
     requestReloadAfterRemoteSignalRef.current = () => {
-        if (flowChartInteractionLockRef.current > 0) {
+        // M1b: Never trigger background reload when user has unconfirmed local write failures,
+        // in-flight writes, or pending commits — prevents WS project_changed from overwriting local edits.
+        const wsState = inspectFlowtaskWriteState(projectIdForLockRef.current);
+        if (
+            flowChartInteractionLockRef.current > 0 ||
+            wsState.unconfirmedFailureCount > 0 ||
+            wsState.inFlightCount > 0 ||
+            wsState.pendingGraphCommitCount > 0 ||
+            wsState.pendingBatchDeleteCount > 0
+        ) {
             pendingRemoteRefreshWhileLockedRef.current = true;
             return;
         }
@@ -325,7 +335,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         ...taskApi,
         fetchTasks(options, onResult) {
             taskApi.fetchTasks(options, (tasks, error) => {
-                onResult(tasks);
+                onResult(tasks, error);
                 setGraphBootstrap(status => !error || status === 'ready' ? 'ready' : 'error');
             });
         },

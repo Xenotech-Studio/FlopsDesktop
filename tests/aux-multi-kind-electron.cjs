@@ -2235,14 +2235,33 @@ async function run() {
   assert.equal(aux6dBw.isDestroyed(), false, "Option A FlowBase: in-flight PATCH MUST block reclaim");
 
   // 6d-2: Server returns HTTP 500 -> even after in-flight drops to 0, reclaim MUST STILL block
-  // AND the inline FlowBase recovery banner must appear (and first discard click must only arm confirmation, never clear)!
+  // M1a: Passive navigation GETs (switching to Dashboard & back to Table) MUST NEVER wipe the 500 failure!
+  // M1c: Both "刷新以服务端为准" and "放弃未确认改动" MUST require explicit two-step confirmation!
   releaseFbPatch();
   await sleep(250);
   await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-unconfirmed-failure-banner="flowbase"]'))`), 5000);
+  // M1a check: navigate to Dashboard (GET /dashboards/dash-1) and back to Table (GET /tables/tbl-1/rows)
   await aux6dBw.webContents.executeJavaScript(`(() => {
-    const btn = Array.from(document.querySelectorAll('[data-aux-unconfirmed-failure-banner="flowbase"] button')).find((b) => b.textContent.includes('放弃未确认改动'));
+    const el = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter *')).find((n) => n.children.length === 0 && n.textContent.trim() === '仪表盘 1');
+    el?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.body.innerText.includes('添加第一个组件') || document.body.innerText.includes('编辑')`), 6000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const el = Array.from(document.querySelectorAll('.aux-kind-slot--cowriter *')).find((n) => n.children.length === 0 && n.textContent.trim() === '数据表 1');
+    el?.click();
+  })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.body.innerText.includes('Alpha Row')`), 6000);
+  const bannerStillAfterPassiveGets = await aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-unconfirmed-failure-banner="flowbase"]'))`);
+  assert.equal(bannerStillAfterPassiveGets, true, "M1a: passive Dashboard/Table GETs MUST NOT auto-clear HTTP 500 failure");
+  // M1c check: clicking "刷新以服务端为准" once only arms explicit confirmation (never remounts/clears immediately)
+  await aux6dBw.webContents.executeJavaScript(`document.querySelector('[data-aux-arm-server-refresh="flowbase"]')?.click()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-confirm-server-refresh="flowbase"]'))`), 4000);
+  await aux6dBw.webContents.executeJavaScript(`(() => {
+    const btn = Array.from(document.querySelectorAll('[data-aux-unconfirmed-failure-banner="flowbase"] button')).find((b) => b.textContent.trim() === '取消');
     btn?.click();
   })()`);
+  await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`Boolean(document.querySelector('[data-aux-arm-discard="flowbase"]'))`), 4000);
+  await aux6dBw.webContents.executeJavaScript(`document.querySelector('[data-aux-arm-discard="flowbase"]')?.click()`);
   await waitUntil(async () => aux6dBw.webContents.executeJavaScript(`document.querySelector('[data-aux-unconfirmed-failure-banner="flowbase"]')?.textContent?.includes('再次点击确认放弃') || false`), 4000);
   // Still blocked until user confirms second click or refreshes/retries!
   await aux6dBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);

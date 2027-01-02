@@ -33,6 +33,7 @@ import {
   requestUserInfo,
   setFlowtaskSession,
   setFlowtaskTimeZone,
+  taskApi,
 } from "../flowtaskCoreInit.js";
 import { EditProjectModal } from "../flowtask-core";
 import { acquireEscClaim } from "../lib/escClaimRegistry.js";
@@ -58,8 +59,11 @@ import {
   extractCowriterDocHandoff,
   extractFlowtaskHandoff,
   findCocoderViewScopeForFile,
+  flowBaseApiFetch,
   formatFlowdocBlockerMessage,
   formatFlowtaskBlockerMessage,
+  getFlowBaseFailureSeq,
+  getFlowtaskFailureSeq,
   inspectCowriterBlockingState,
   inspectCocoderDomState,
   inspectFlowBaseWriteState,
@@ -763,25 +767,166 @@ export function AuxFlowDocItemHost({
   }, []);
   const docId = String(item?.itemId || "").trim();
   const convId = String(item?.ownerConversationId || "").trim();
+  const isFlowBaseDoc = String(item?.meta?.docKind || "").trim().toLowerCase() === "flowbase";
   const [fbRefreshNonce, setFbRefreshNonce] = useState(0);
-  const [fbConfirmDiscardArmed, setFbConfirmDiscardArmed] = useState(false);
-  const [fbFailureInfo, setFbFailureInfo] = useState(() => {
+  const [fbConfirmAction, setFbConfirmAction] = useState(null); // null | { mode: 'refresh'|'discard', snapshotSeq, summary }
+  const [fbRefreshing, setFbRefreshing] = useState(false);
+  const readFbFailureSnapshot = useCallback(() => {
     const st = inspectFlowBaseWriteState({ docId });
-    return { count: st.unconfirmedFailureCount, error: st.lastFailureMessage };
-  });
+    const visibleFailures = isFlowBaseDoc || st.hasRegisteredHost
+      ? (st.unconfirmedFailures || [])
+      : (st.unconfirmedFailures || []).filter((f) => !f.isGlobal);
+    const failedOps = visibleFailures
+      .slice(0, 3)
+      .map((f) => `${f.isGlobal ? "[全局]" : ""}${f.op || f.targetKey}`)
+      .join("、");
+    const globalCount = visibleFailures.filter((f) => f.isGlobal).length;
+    return {
+      count: visibleFailures.length,
+      globalCount,
+      error: visibleFailures.length > 0 ? st.lastFailureMessage : "",
+      failedOps,
+    };
+  }, [docId, isFlowBaseDoc]);
+  const [fbFailureInfo, setFbFailureInfo] = useState(() => readFbFailureSnapshot());
   useEffect(() => {
     const update = () => {
-      const st = inspectFlowBaseWriteState({ docId });
+      const next = readFbFailureSnapshot();
       setFbFailureInfo((prev) =>
-        prev.count === st.unconfirmedFailureCount && prev.error === st.lastFailureMessage
+        prev.count === next.count &&
+        prev.globalCount === next.globalCount &&
+        prev.error === next.error &&
+        prev.failedOps === next.failedOps
           ? prev
-          : { count: st.unconfirmedFailureCount, error: st.lastFailureMessage },
+          : next,
       );
-      if (st.unconfirmedFailureCount === 0) setFbConfirmDiscardArmed(false);
+      if (next.count === 0) setFbConfirmAction(null);
     };
     update();
     return subscribeFlowBaseWriteState(update);
-  }, [docId]);
+  }, [readFbFailureSnapshot]);
+
+  const handleArmFbRefresh = useCallback(() => {
+    const live = inspectFlowBaseWriteState({ docId });
+    if (live.inFlightCount > 0) {
+      onNotify?.("多维表仍有在途远端写入正在提交中，请等待在途请求完成后再以服务端为准刷新。");
+      return;
+    }
+    const items = [];
+    if (live.unconfirmedFailureCount > 0) {
+      const ops = (live.unconfirmedFailures || [])
+        .slice(0, 3)
+        .map((f) => `${f.isGlobal ? "[全局未归属]" : ""}${f.op || f.targetKey}`)
+        .join("、");
+      items.push(`${live.unconfirmedFailureCount} 项未确认远端写入${ops ? `（${ops}）` : ""}`);
+    }
+    if (live.dirtyLabels?.length > 0) {
+      items.push(`当前未保存草稿/编辑（${live.dirtyLabels.join("、")}）`);
+    }
+    if (live.opaqueSurface === "app_view") {
+      items.push("当前打开的自定义应用页面状态");
+    } else if (live.opaqueSurface === "subdoc") {
+      items.push("当前打开的内嵌子文档视图");
+    }
+    const domBlocker = inspectCowriterBlockingState(containerRef.current, {
+      docId,
+      conversationId: convId,
+      docKind: item?.meta?.docKind || "",
+      isActiveDoc: active,
+    });
+    if (domBlocker.blocked && domBlocker.blockerLabel && !items.some((x) => x.includes(domBlocker.blockerLabel))) {
+      items.push(`未关闭的编辑态（${domBlocker.blockerLabel}）`);
+    }
+    setFbConfirmAction({
+      mode: "refresh",
+      snapshotSeq: getFlowBaseFailureSeq(),
+      summary: items.length ? items.join("；") : "本地未确认修改",
+    });
+  }, [docId, convId, item?.meta?.docKind, active, onNotify]);
+
+  const handleConfirmFbRefresh = useCallback(async () => {
+    const action = fbConfirmAction;
+    if (!action || action.mode !== "refresh" || fbRefreshing) return;
+    const live = inspectFlowBaseWriteState({ docId });
+    if (live.inFlightCount > 0) {
+      onNotify?.("检测到新的在途写入正在提交中，已中止覆盖刷新以防丢数据，请等待在途请求完成。");
+      return;
+    }
+    const targetBaseId = String(live.baseId || "").trim();
+    if (!targetBaseId) {
+      setFbConfirmAction(null);
+      onNotify?.("无法定位当前多维表远端 ID，无法核对服务端快照；如需解除阻断请使用「放弃未确认改动」。");
+      return;
+    }
+    setFbRefreshing(true);
+    try {
+      await flowBaseApiFetch(
+        `/bases/${encodeURIComponent(targetBaseId)}`,
+        { method: "GET" },
+        {
+          docId,
+          baseId: targetBaseId,
+          reconcileFailures: true,
+          reconcileSnapshotSeq: action.snapshotSeq,
+          includeGlobal: true,
+        },
+      );
+      setFbConfirmAction(null);
+      setFbRefreshNonce((n) => n + 1);
+      const after = inspectFlowBaseWriteState({ docId });
+      if (after.unconfirmedFailureCount > 0) {
+        onNotify?.("已以服务端为准刷新，但刷新期间产生的新写入失败仍保留受保护。");
+      } else {
+        onNotify?.("已从服务器拉取最新多维表状态并清理确认前的失败记录。");
+      }
+    } catch (err) {
+      onNotify?.(
+        `从服务器刷新失败（${err?.message || err}），已保留当前视图与未确认修改记录，未清空本地内容。`,
+      );
+    } finally {
+      setFbRefreshing(false);
+    }
+  }, [fbConfirmAction, fbRefreshing, docId, onNotify]);
+
+  const handleArmFbDiscard = useCallback(() => {
+    const live = inspectFlowBaseWriteState({ docId });
+    if (live.inFlightCount > 0) {
+      onNotify?.("多维表仍有在途远端写入正在提交中，请等待在途请求完成后再放弃。");
+      return;
+    }
+    const ops = (live.unconfirmedFailures || [])
+      .slice(0, 3)
+      .map((f) => `${f.isGlobal ? "[全局未归属]" : ""}${f.op || f.targetKey}`)
+      .join("、");
+    setFbConfirmAction({
+      mode: "discard",
+      snapshotSeq: getFlowBaseFailureSeq(),
+      summary: `${live.unconfirmedFailureCount} 项未确认写入${ops ? `（${ops}）` : ""}`,
+    });
+  }, [docId, onNotify]);
+
+  const handleConfirmFbDiscard = useCallback(() => {
+    const action = fbConfirmAction;
+    if (!action || action.mode !== "discard") return;
+    const live = inspectFlowBaseWriteState({ docId });
+    if (live.inFlightCount > 0) {
+      onNotify?.("检测到在途写入正在提交中，已取消放弃操作，请等待完成后再试。");
+      return;
+    }
+    clearFlowBaseUnconfirmedFailures({
+      docId,
+      baseId: live.baseId,
+      beforeSeq: action.snapshotSeq,
+      includeGlobal: true,
+    });
+    setFbConfirmAction(null);
+    const after = inspectFlowBaseWriteState({ docId });
+    if (after.unconfirmedFailureCount > 0) {
+      onNotify?.("已放弃确认前的失败记录，但确认期间新增的写入失败仍保留受保护。");
+    } else {
+      onNotify?.("已显式放弃未确认的本地失败记录（不会同步到服务器），现在可收回或关闭该标签页。");
+    }
+  }, [fbConfirmAction, docId, onNotify]);
 
   const serverBaseUrl = String(session?.server_base_url || "").trim().replace(/\/$/, "");
   // Crucial: set remote base synchronously + in effect so uploadFileToURL (images/attachments/PDF)
@@ -1130,50 +1275,71 @@ export function AuxFlowDocItemHost({
           <div className="aux-draft-recovery-banner__msg">
             <AlertTriangle size={14} strokeWidth={2} aria-hidden />
             <span>
-              多维表存在未确认保存成功的远端修改{fbFailureInfo.error ? `（${fbFailureInfo.error}）` : ""}，在确认保存、刷新同步或显式放弃前已阻止收回与关闭。
+              {fbConfirmAction?.mode === "refresh"
+                ? `确认以服务端为准刷新？将覆盖并丢弃：${fbConfirmAction.summary}。`
+                : fbConfirmAction?.mode === "discard"
+                  ? `确认放弃 ${fbConfirmAction.summary}？放弃后这些本地修改不会同步到服务器。`
+                  : `多维表存在 ${fbFailureInfo.count} 项未确认保存成功的远端修改${fbFailureInfo.failedOps ? `（${fbFailureInfo.failedOps}）` : ""}${fbFailureInfo.error ? `：${fbFailureInfo.error}` : ""}，在确认保存、明确刷新同步或显式放弃前已阻止收回与关闭。`}
             </span>
           </div>
           <div className="aux-draft-recovery-banner__actions">
-            <button
-              type="button"
-              className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
-              onClick={() => {
-                setFbConfirmDiscardArmed(false);
-                setFbRefreshNonce((n) => n + 1);
-                onNotify?.("正在从服务器刷新多维表数据以核对已落盘状态…");
-              }}
-            >
-              <RefreshCw size={12} aria-hidden /> 刷新以服务端为准
-            </button>
-            {fbConfirmDiscardArmed ? (
+            {fbConfirmAction?.mode === "refresh" ? (
               <>
                 <button
                   type="button"
                   className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
-                  onClick={() => {
-                    clearFlowBaseUnconfirmedFailures({ docId });
-                    setFbConfirmDiscardArmed(false);
-                    onNotify?.("已显式放弃未确认的本地失败记录（未同步到服务器），现在可收回或关闭该标签页。");
-                  }}
+                  disabled={fbRefreshing}
+                  data-aux-confirm-server-refresh="flowbase"
+                  onClick={() => void handleConfirmFbRefresh()}
+                >
+                  <RefreshCw size={12} aria-hidden /> {fbRefreshing ? "正在拉取服务端…" : "确认覆盖本地并刷新"}
+                </button>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn"
+                  disabled={fbRefreshing}
+                  onClick={() => setFbConfirmAction(null)}
+                >
+                  取消
+                </button>
+              </>
+            ) : fbConfirmAction?.mode === "discard" ? (
+              <>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                  data-aux-confirm-discard="flowbase"
+                  onClick={handleConfirmFbDiscard}
                 >
                   再次点击确认放弃（不会同步到服务器）
                 </button>
                 <button
                   type="button"
                   className="aux-draft-recovery-banner__btn"
-                  onClick={() => setFbConfirmDiscardArmed(false)}
+                  onClick={() => setFbConfirmAction(null)}
                 >
                   取消
                 </button>
               </>
             ) : (
-              <button
-                type="button"
-                className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
-                onClick={() => setFbConfirmDiscardArmed(true)}
-              >
-                放弃未确认改动
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
+                  data-aux-arm-server-refresh="flowbase"
+                  onClick={handleArmFbRefresh}
+                >
+                  <RefreshCw size={12} aria-hidden /> 刷新以服务端为准
+                </button>
+                <button
+                  type="button"
+                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                  data-aux-arm-discard="flowbase"
+                  onClick={handleArmFbDiscard}
+                >
+                  放弃未确认改动
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -1255,24 +1421,151 @@ export function AuxFlowTaskItemHost({
   const projectId = String(item?.itemId || "").trim();
   const userId = session?.user_id ? String(session.user_id) : "";
   const [taskRefreshNonce, setTaskRefreshNonce] = useState(0);
-  const [ftConfirmDiscardArmed, setFtConfirmDiscardArmed] = useState(false);
-  const [ftFailureInfo, setFtFailureInfo] = useState(() => {
+  const [ftConfirmAction, setFtConfirmAction] = useState(null); // null | { mode: 'refresh'|'discard', snapshotSeq, summary }
+  const [ftRefreshing, setFtRefreshing] = useState(false);
+  const readFtFailureSnapshot = useCallback(() => {
     const st = inspectFlowtaskWriteState(projectId);
-    return { count: st.unconfirmedFailureCount, error: st.lastFailureMessage };
-  });
+    const failedOps = (st.unconfirmedFailures || [])
+      .slice(0, 3)
+      .map((f) => `${f.isGlobal ? "[全局]" : ""}${f.op || f.targetKey}`)
+      .join("、");
+    return {
+      count: st.unconfirmedFailureCount,
+      globalCount: st.globalFailureCount,
+      error: st.lastFailureMessage,
+      failedOps,
+    };
+  }, [projectId]);
+  const [ftFailureInfo, setFtFailureInfo] = useState(() => readFtFailureSnapshot());
   useEffect(() => {
     const update = () => {
-      const st = inspectFlowtaskWriteState(projectId);
+      const next = readFtFailureSnapshot();
       setFtFailureInfo((prev) =>
-        prev.count === st.unconfirmedFailureCount && prev.error === st.lastFailureMessage
+        prev.count === next.count &&
+        prev.globalCount === next.globalCount &&
+        prev.error === next.error &&
+        prev.failedOps === next.failedOps
           ? prev
-          : { count: st.unconfirmedFailureCount, error: st.lastFailureMessage },
+          : next,
       );
-      if (st.unconfirmedFailureCount === 0) setFtConfirmDiscardArmed(false);
+      if (next.count === 0) setFtConfirmAction(null);
     };
     update();
     return subscribeFlowtaskWriteState(update);
-  }, [projectId]);
+  }, [readFtFailureSnapshot]);
+
+  const ownerConvIdForBanner = String(item?.ownerConversationId || "").trim();
+  const handleArmFtRefresh = useCallback(() => {
+    const live = inspectFlowtaskWriteState(projectId);
+    if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
+      onNotify?.("当前 FlowTask 项目仍有在途写入或未完成提交，请等待完成后再以服务端为准刷新。");
+      return;
+    }
+    const items = [];
+    if (live.unconfirmedFailureCount > 0) {
+      const ops = (live.unconfirmedFailures || [])
+        .slice(0, 3)
+        .map((f) => `${f.isGlobal ? "[全局未归属]" : ""}${f.op || f.targetKey}`)
+        .join("、");
+      items.push(`${live.unconfirmedFailureCount} 项未确认远端写入${ops ? `（${ops}）` : ""}`);
+    }
+    if (editingProject) {
+      items.push("尚未关闭的「项目设置」弹窗草稿");
+    }
+    const domEdit = inspectFlowtaskEditingState(containerRef.current, {
+      conversationId: ownerConvIdForBanner,
+      projectId,
+      isActiveProject: active,
+    });
+    if (domEdit.editing && domEdit.blockerLabel) {
+      items.push(`当前本地未提交编辑（${domEdit.blockerLabel}）`);
+    } else if (live.activeInteractionCount > 0) {
+      items.push("当前进行中的本地编辑/交互草稿");
+    }
+    setFtConfirmAction({
+      mode: "refresh",
+      snapshotSeq: getFlowtaskFailureSeq(),
+      summary: items.length ? items.join("；") : "本地未确认修改",
+    });
+  }, [projectId, editingProject, ownerConvIdForBanner, active, onNotify]);
+
+  const handleConfirmFtRefresh = useCallback(() => {
+    const action = ftConfirmAction;
+    if (!action || action.mode !== "refresh" || ftRefreshing) return;
+    const live = inspectFlowtaskWriteState(projectId);
+    if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
+      onNotify?.("检测到新的在途写入正在提交中，已中止覆盖刷新以防丢数据，请等待在途请求完成。");
+      return;
+    }
+    if (session) {
+      setFlowtaskSession(session);
+      if (session.time_zone) setFlowtaskTimeZone(session.time_zone);
+    }
+    setFtRefreshing(true);
+    taskApi.fetchTasks(
+      {
+        projectId,
+        reconcileFailures: true,
+        reconcileSnapshotSeq: action.snapshotSeq,
+        includeGlobal: true,
+      },
+      (_list, err) => {
+        setFtRefreshing(false);
+        if (err) {
+          onNotify?.(
+            `从服务器刷新项目失败（${err?.message || err}），已保留当前视图与未确认修改记录，未清空本地内容。`,
+          );
+          return;
+        }
+        setFtConfirmAction(null);
+        setTaskRefreshNonce((n) => n + 1);
+        const after = inspectFlowtaskWriteState(projectId);
+        if (after.unconfirmedFailureCount > 0) {
+          onNotify?.("已以服务端为准刷新，但刷新期间产生的新写入失败仍保留受保护。");
+        } else {
+          onNotify?.("已从服务器拉取最新任务状态并清理确认前的失败记录。");
+        }
+      },
+    );
+  }, [ftConfirmAction, ftRefreshing, projectId, session, onNotify]);
+
+  const handleArmFtDiscard = useCallback(() => {
+    const live = inspectFlowtaskWriteState(projectId);
+    if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
+      onNotify?.("当前 FlowTask 项目仍有在途写入或未完成提交，请等待完成后再放弃。");
+      return;
+    }
+    const ops = (live.unconfirmedFailures || [])
+      .slice(0, 3)
+      .map((f) => `${f.isGlobal ? "[全局未归属]" : ""}${f.op || f.targetKey}`)
+      .join("、");
+    setFtConfirmAction({
+      mode: "discard",
+      snapshotSeq: getFlowtaskFailureSeq(),
+      summary: `${live.unconfirmedFailureCount} 项未确认写入${ops ? `（${ops}）` : ""}`,
+    });
+  }, [projectId, onNotify]);
+
+  const handleConfirmFtDiscard = useCallback(() => {
+    const action = ftConfirmAction;
+    if (!action || action.mode !== "discard") return;
+    const live = inspectFlowtaskWriteState(projectId);
+    if (live.inFlightCount > 0 || live.pendingGraphCommitCount > 0 || live.pendingBatchDeleteCount > 0) {
+      onNotify?.("检测到在途写入正在提交中，已取消放弃操作，请等待完成后再试。");
+      return;
+    }
+    clearFlowtaskUnconfirmedFailures(projectId, {
+      beforeSeq: action.snapshotSeq,
+      includeGlobal: true,
+    });
+    setFtConfirmAction(null);
+    const after = inspectFlowtaskWriteState(projectId);
+    if (after.unconfirmedFailureCount > 0) {
+      onNotify?.("已放弃确认前的失败记录，但确认期间新增的写入失败仍保留受保护。");
+    } else {
+      onNotify?.("已显式放弃未确认的本地失败记录（不会同步到服务器），现在可收回或关闭该标签页。");
+    }
+  }, [ftConfirmAction, projectId, onNotify]);
 
   useEffect(() => {
     if (active) {
@@ -1698,50 +1991,71 @@ export function AuxFlowTaskItemHost({
             <div className="aux-draft-recovery-banner__msg">
               <AlertTriangle size={14} strokeWidth={2} aria-hidden />
               <span>
-                当前 FlowTask 项目存在未确认保存成功的远端修改{ftFailureInfo.error ? `（${ftFailureInfo.error}）` : ""}，在重试保存、刷新同步或显式放弃前已阻止收回与关闭。
+                {ftConfirmAction?.mode === "refresh"
+                  ? `确认以服务端为准刷新？将覆盖并丢弃：${ftConfirmAction.summary}。`
+                  : ftConfirmAction?.mode === "discard"
+                    ? `确认放弃 ${ftConfirmAction.summary}？放弃后这些本地修改不会同步到服务器。`
+                    : `当前 FlowTask 项目存在 ${ftFailureInfo.count} 项未确认保存成功的远端修改${ftFailureInfo.failedOps ? `（${ftFailureInfo.failedOps}）` : ""}${ftFailureInfo.error ? `：${ftFailureInfo.error}` : ""}，在重试保存、明确刷新同步或显式放弃前已阻止收回与关闭。`}
               </span>
             </div>
             <div className="aux-draft-recovery-banner__actions">
-              <button
-                type="button"
-                className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
-                onClick={() => {
-                  setFtConfirmDiscardArmed(false);
-                  setTaskRefreshNonce((n) => n + 1);
-                  onNotify?.("正在从服务器刷新项目任务以核对已落盘状态…");
-                }}
-              >
-                <RefreshCw size={12} aria-hidden /> 刷新以服务端为准
-              </button>
-              {ftConfirmDiscardArmed ? (
+              {ftConfirmAction?.mode === "refresh" ? (
                 <>
                   <button
                     type="button"
                     className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
-                    onClick={() => {
-                      clearFlowtaskUnconfirmedFailures(projectId);
-                      setFtConfirmDiscardArmed(false);
-                      onNotify?.("已显式放弃未确认的本地失败记录（未同步到服务器），现在可收回或关闭该标签页。");
-                    }}
+                    disabled={ftRefreshing}
+                    data-aux-confirm-server-refresh="coplanner"
+                    onClick={handleConfirmFtRefresh}
+                  >
+                    <RefreshCw size={12} aria-hidden /> {ftRefreshing ? "正在拉取服务端…" : "确认覆盖本地并刷新"}
+                  </button>
+                  <button
+                    type="button"
+                    className="aux-draft-recovery-banner__btn"
+                    disabled={ftRefreshing}
+                    onClick={() => setFtConfirmAction(null)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : ftConfirmAction?.mode === "discard" ? (
+                <>
+                  <button
+                    type="button"
+                    className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                    data-aux-confirm-discard="coplanner"
+                    onClick={handleConfirmFtDiscard}
                   >
                     再次点击确认放弃（不会同步到服务器）
                   </button>
                   <button
                     type="button"
                     className="aux-draft-recovery-banner__btn"
-                    onClick={() => setFtConfirmDiscardArmed(false)}
+                    onClick={() => setFtConfirmAction(null)}
                   >
                     取消
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
-                  onClick={() => setFtConfirmDiscardArmed(true)}
-                >
-                  放弃未确认改动
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--primary"
+                    data-aux-arm-server-refresh="coplanner"
+                    onClick={handleArmFtRefresh}
+                  >
+                    <RefreshCw size={12} aria-hidden /> 刷新以服务端为准
+                  </button>
+                  <button
+                    type="button"
+                    className="aux-draft-recovery-banner__btn aux-draft-recovery-banner__btn--danger"
+                    data-aux-arm-discard="coplanner"
+                    onClick={handleArmFtDiscard}
+                  >
+                    放弃未确认改动
+                  </button>
+                </>
               )}
             </div>
           </div>

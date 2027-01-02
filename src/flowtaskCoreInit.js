@@ -18,6 +18,7 @@ import {
     FLOWTASK_CREATE_PROJECT_BUCKET,
     configureFlowTaskCore,
     getClientInstanceId,
+    getFlowtaskFailureSeq,
     registerFlowtaskTaskProject,
     registerFlowtaskTasksForProject,
     lookupFlowtaskProjectByTaskId,
@@ -90,11 +91,23 @@ const buildQuery = (paramsObj = {}) => {
     return parts.length ? `?${parts.join('&')}` : '';
 };
 
-const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) => {
+const fetchTasks = (
+    {
+        projectId,
+        onlyMine = false,
+        reconcileFailures = false,
+        reconcileSnapshotSeq,
+        includeGlobal = false,
+    } = {},
+    onResult = () => {},
+) => {
     // Desktop 网关仅支持按 project_id 拉取；onlyMine 视图未启用
     const query = {};
     if (projectId) query.project_id = projectId;
-    const fetchStartTs = Date.now();
+    // M2: Capture causal failure sequence BEFORE issuing GET (never Date.now()).
+    const snapSeq = Number.isFinite(reconcileSnapshotSeq)
+        ? Number(reconcileSnapshotSeq)
+        : getFlowtaskFailureSeq();
 
     fetch(url('/tasks') + buildQuery(query), { headers: buildAuthHeaders() })
         .then((r) => {
@@ -106,10 +119,14 @@ const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) =
             const list = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
             registerFlowtaskTasksForProject(list, projectId);
             onResult(list);
-            // K2c: Authoritative server snapshot loaded cleanly -> reconcile failures recorded before fetchStartTs
-            // (never clears in-flight writes or failures that occurred after fetchStartTs!).
-            if (projectId) {
-                clearFlowtaskUnconfirmedFailures(projectId, { beforeTs: fetchStartTs });
+            // M1b + M2 + M3: Passive/background GET MUST NEVER auto-clear unconfirmed failures!
+            // ONLY clear when caller explicitly passes `reconcileFailures: true` (after user
+            // confirmation), bounded causally by `snapSeq` so concurrent failures survive.
+            if (reconcileFailures === true && projectId) {
+                clearFlowtaskUnconfirmedFailures(projectId, {
+                    beforeSeq: snapSeq,
+                    includeGlobal: Boolean(includeGlobal),
+                });
             }
         })
         .catch((err) => {
