@@ -1537,7 +1537,19 @@ async function run() {
   };
   fs.writeFileSync(restoreStatePath, JSON.stringify(parsedDisk), "utf8");
 
-  // Now click REAL system red-X `auxBw.close()` while idle -> MUST export fresh live handoffs & close cleanly!
+  // N2 Honest Safety Boundary: REAL system red-X `auxBw.close()` while mounted FlowTask is open
+  // MUST fail-closed (`coplanner_commit_lock_unsupported`) and preserve auxBw cleanly with notice!
+  auxBw.close();
+  await waitUntil(async () => {
+    const msg = await auxBw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("暂不支持无损写锁校验") && msg.includes("保留在当前窗口");
+  }, 6000);
+  assert.equal(auxBw.isDestroyed(), false, "N2: system bw.close() MUST stay fail-closed while mounted FlowTask has no hard commit lock");
+
+  // Once the user explicitly closes the clean FlowTask tab, system red-X `auxBw.close()` cleanly
+  // exports fresh live handoffs for hard-locked CoCoder + FlowDoc & closes auxBw!
+  const closeFt3f = await mgr.closeItemInAux({ auxWindowId: auxId, itemKey: ftItemKey });
+  assert.equal(closeFt3f.ok, true, "explicit close on clean FlowTask tab must succeed");
   auxBw.close();
   try {
     await waitUntil(() => auxBw.isDestroyed(), 6000);
@@ -1553,8 +1565,7 @@ async function run() {
   const lastReclaim = mainReclaimEvents[mainReclaimEvents.length - 1];
   assert.ok(lastReclaim?.reclaimHandoffByKey?.[codeItemKey]?.content?.includes("FRESH_AUX_UNSAVED_EDIT"), "system close must reclaim fresh CoCoder unsaved buffer");
   assert.ok(lastReclaim?.reclaimHandoffByKey?.[docItemKey]?.yjsUpdateBase64, "system close must reclaim fresh FlowDoc Yjs handoff");
-  assert.equal(lastReclaim?.reclaimHandoffByKey?.[ftItemKey]?.activeSubTab, "graph", "system close must reclaim current FlowTask sub-tab");
-  console.log("[E2E] 3f. REAL system bw.close() cleanly exported fresh live handoffs for CoCoder + FlowDoc + FlowTask & closed!");
+  console.log("[E2E] 3f. N2 fail-closed verified for mounted FlowTask on bw.close(); after explicit tab close, bw.close() cleanly exported fresh CoCoder + FlowDoc handoffs!");
 
   // ═══════════════════════════════════════════════════════════════════════
   // TEST 4: REAL Restart Restore (restores live CoCoder + FlowDoc + FlowTask, does NOT resurrect conv-closed-all!)
@@ -1888,7 +1899,9 @@ async function run() {
   assert.equal(stillEditing6a, true, "FlowTask inline edit textarea must remain intact after partial reclaim");
   console.log("[E2E] 6a. Real #btn-reclaim-active partial reclaim verified (live WebContentsView 0-reload + CoCoder/FlowDoc handoffs + blocked FlowTask preserved!).");
 
-  // 6b: Exit FlowTask editing via Enter, then click REAL `#btn-reclaim-active` again (consecutive reclaim) -> aux closes cleanly!
+  // 6b: Exit FlowTask editing via Enter, then click REAL `#btn-reclaim-active` again:
+  // Because mounted FlowTask has no hard business data-owner commit lock (private React state + async REST),
+  // it MUST still fail-closed safely with clear notice and stay preserved in aux6Bw (NEVER risk silent async write loss)!
   await aux6Bw.webContents.executeJavaScript(`(() => {
     const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
     if (ta) {
@@ -1899,9 +1912,18 @@ async function run() {
     return aux6Bw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--coplanner .editable-node textarea')`);
   }, 6000);
   await aux6Bw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(async () => {
+    const msg = await aux6Bw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("暂不支持无损写锁校验") && msg.includes("保留在当前窗口");
+  }, 6000);
+  assert.equal(aux6Bw.isDestroyed(), false, "N2: mounted FlowTask MUST remain safely preserved fail-closed in aux6Bw");
+  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 1);
+  // Explicit single-tab close (X button) still cleanly closes the clean FlowTask tab & destroys empty aux6Bw:
+  const closeFtRes = await mgr3.closeItemInAux({ auxWindowId: aux6Id, itemKey: d6Ft.itemKey });
+  assert.equal(closeFtRes.ok, true, "explicit single-tab close on clean FlowTask must still succeed");
   await waitUntil(() => aux6Bw.isDestroyed(), 8000);
-  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 0, "all placements must be reclaimed after consecutive click");
-  console.log("[E2E] 6b. Consecutive #btn-reclaim-active cleanly reclaimed remaining FlowTask & destroyed empty aux window!");
+  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 0);
+  console.log("[E2E] 6b. Mounted FlowTask fail-closed safely on reclaim (clear notice, aux preserved) while explicit clean close succeeds!");
 
   // 6c: Detach a fresh multi-conv batch (2 live WebContentsViews across conv-A & __global__ + CoCoder) and verify single-click full reclaim!
   const d6cWebA = mgr3.detachOrMoveItem({
@@ -1956,6 +1978,8 @@ async function run() {
   try { liveWebG.webContents.destroy(); } catch (_e) {}
   if (!mainWin.isDestroyed()) mainWin.destroy();
   try { wss.close(); } catch (_e) {}
+  try { server.closeAllConnections?.(); } catch (_e) {}
+  try { staticServer.closeAllConnections?.(); } catch (_e) {}
   await new Promise((r) => server.close(r));
   await new Promise((r) => staticServer.close(r));
   console.log("AUX_MULTI_KIND_ELECTRON_E2E_OK");

@@ -1014,6 +1014,7 @@ export function AuxFlowDocItemHost({
           docKind: item.meta?.docKind || "",
           title: item.title || "",
           isActiveDoc: active,
+          action: "reclaim",
         }),
       setReclaimCommitLock: (locked, opts = {}) => {
         const ctrl = docDomCommitLockRef.current;
@@ -1352,13 +1353,31 @@ export function AuxFlowTaskItemHost({
             userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
           };
         }
-        return extractFlowtaskHandoff(containerRef.current, {
+        const st = inspectFlowtaskEditingState(containerRef.current, {
           conversationId: ownerConvId,
           projectId,
-          title: projectMeta?.name || item.title || projectId,
-          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
           isActiveProject: active,
         });
+        if (st.editing) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "coplanner_editing_in_progress",
+            blockerKind: st.blockerKind,
+            blockerLabel: st.blockerLabel,
+            userMessage: formatFlowtaskBlockerMessage(st, "reclaim"),
+          };
+        }
+        // N2 Honest Safety Boundary: Mounted FlowTask views own private React state + REST/WS
+        // async mutation pipelines inside `flowtask-core` without a hard commit write lock.
+        // Never assume DOM silence implies zero pending async writes — fail closed and keep in aux!
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_commit_lock_unsupported",
+          userMessage:
+            "FlowTask 项目视图在辅助窗口内暂不支持无损写锁校验，为防丢失可能未落盘的异步写入，已安全保留在当前窗口。",
+        };
       },
       exportHandoff: async () => {
         if (deletedProjectRef.current) {
@@ -1369,16 +1388,31 @@ export function AuxFlowTaskItemHost({
             ok: false,
             blocked: true,
             reason: "coplanner_editing_in_progress",
-            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
+            userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再收回主窗口。",
           };
         }
-        return extractFlowtaskHandoff(containerRef.current, {
+        const st = inspectFlowtaskEditingState(containerRef.current, {
           conversationId: ownerConvId,
           projectId,
-          title: projectMeta?.name || item.title || projectId,
-          activeSubTab: isStandaloneProject ? standaloneSubTabRef.current : "",
           isActiveProject: active,
         });
+        if (st.editing) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: "coplanner_editing_in_progress",
+            blockerKind: st.blockerKind,
+            blockerLabel: st.blockerLabel,
+            userMessage: formatFlowtaskBlockerMessage(st, "reclaim"),
+          };
+        }
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_commit_lock_unsupported",
+          userMessage:
+            "FlowTask 项目视图在辅助窗口内暂不支持无损写锁校验，为防丢失可能未落盘的异步写入，已安全保留在当前窗口。",
+        };
       },
       setReclaimCommitLock: (locked, opts = {}) => {
         const ctrl = taskDomCommitLockRef.current;

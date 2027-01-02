@@ -2872,15 +2872,70 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
       );
       assert.equal(liveState.doc.toString(), "REMOTE_APPLIED");
       ctrl.destroy();
+
+      // N1: Multi-spec dispatch(spec1, spec2) (with & without sequential:true), non-sequential multi-spec,
+      // AND prior op + chained [tr1, tr2] array with cursor selection!
+      const { EditorSelection } = await import("@codemirror/state");
+      // N1-A1: multi-spec where spec2 addresses post-spec1 offset without explicit sequential:true
+      liveState = EditorState.create({ doc: "BASE" });
+      const ctrlN1a = createCocoderCommitLockController();
+      ctrlN1a.lock(fakeContainer, {});
+      fakeCmView.dispatch(
+        { changes: { from: 4, insert: "_12345" } },
+        { changes: { from: 10, insert: "_END" } },
+      );
+      assert.equal(liveState.doc.toString(), "BASE");
+      assert.equal(ctrlN1a.unlock(), true);
+      assert.deepEqual(ctrlN1a.getReplayErrors(), []);
+      assert.equal(liveState.doc.toString(), "BASE_12345_END");
+      ctrlN1a.destroy();
+
+      // N1-A2: multi-spec with explicit sequential:true AND non-sequential multi-spec
+      liveState = EditorState.create({ doc: "BASE" });
+      const ctrlN1a2 = createCocoderCommitLockController();
+      ctrlN1a2.lock(fakeContainer, {});
+      fakeCmView.dispatch(
+        { changes: { from: 0, insert: "[" } },
+        { changes: { from: 4, insert: "]" } },
+      );
+      fakeCmView.dispatch(
+        { changes: { from: 4, insert: "_S1" } },
+        { changes: { from: 7, insert: "_S2" }, sequential: true },
+      );
+      assert.equal(ctrlN1a2.unlock(), true);
+      assert.deepEqual(ctrlN1a2.getReplayErrors(), []);
+      assert.equal(liveState.doc.toString(), "[BASE]_S1_S2");
+      ctrlN1a2.destroy();
+
+      // N1-B: prior op0 + chained [tr1, tr2] where tr2.startState === tr1.state (with selection!)
+      liveState = EditorState.create({ doc: "BASE" });
+      const ctrlN1b = createCocoderCommitLockController();
+      ctrlN1b.lock(fakeContainer, {});
+      fakeCmView.dispatch({ changes: { from: 0, insert: "PRE_" } });
+      const cTr1 = fakeCmView.state.update({ changes: { from: 4, insert: "_A" } });
+      const cTr2 = cTr1.state.update({ changes: { from: 6, insert: "_B" }, selection: EditorSelection.cursor(8) });
+      fakeCmView.dispatch([cTr1, cTr2]);
+      assert.equal(liveState.doc.toString(), "BASE");
+      assert.equal(ctrlN1b.unlock(), true);
+      assert.deepEqual(ctrlN1b.getReplayErrors(), []);
+      assert.equal(liveState.doc.toString(), "PRE_BASE_A_B");
+      assert.equal(liveState.selection.main.head, 12);
+      ctrlN1b.destroy();
     } finally {
       EditorView.findFromDOM = origFind;
     }
   }
 
-  // 2b. H5: Embedded subdoc (unpooled subdocYdoc/subdocProvider) MUST fail-closed in inspectCowriterBlockingState!
+  // 2b. H5 + N2: Embedded subdoc & mounted non-Yjs FlowBase MUST fail-closed on reclaim with reclaim wording,
+  //     AND createDomMutationCommitLockController MUST synchronously drain takeRecords() on same tick!
   {
-    const { inspectCowriterBlockingState, extractCowriterDocHandoff } = await import("../src/lib/auxWorkspaceHandoff.js");
+    const {
+      inspectCowriterBlockingState,
+      extractCowriterDocHandoff,
+      createDomMutationCommitLockController,
+    } = await import("../src/lib/auxWorkspaceHandoff.js");
     await withDom(async ({ doc }) => {
+      // Embedded subdoc fail-closed + reclaim wording ("收回主窗口", NOT "移到独立窗口")
       const slot = doc.createElement("div");
       slot.className = "aux-kind-slot";
       slot.innerHTML = `<div class="cowriter-doc-session-layer" data-aux-owner-conv="conv-1" data-aux-owner-doc="doc-anchor" data-aux-subdoc-active="true"><div class="cowriter-doc-pane-body cowriter-doc-pane-body--subdoc">Subdoc Editor</div></div>`;
@@ -2888,10 +2943,35 @@ test("G1a/G1b/G2/G3a/G3b: genuine Y.Doc + WS provider + CodeMirror write locks, 
       const blocker = inspectCowriterBlockingState(slot, { docId: "doc-anchor", conversationId: "conv-1", docKind: "rich", isActiveDoc: true });
       assert.equal(blocker.blocked, true, "H5: active embedded subdoc MUST block transfer/reclaim");
       assert.equal(blocker.kind, "embedded_subdoc");
-      const exp = extractCowriterDocHandoff("doc-anchor", "conv-1", slot, { docKind: "rich", isActiveDoc: true });
+      const exp = extractCowriterDocHandoff("doc-anchor", "conv-1", slot, { docKind: "rich", isActiveDoc: true, action: "reclaim" });
       assert.equal(exp.ok, false);
       assert.equal(exp.blocked, true);
       assert.equal(exp.blockerKind, "embedded_subdoc");
+      assert.ok(exp.userMessage.includes("收回主窗口"), `N2: reclaim wording must say 收回主窗口, got: ${exp.userMessage}`);
+
+      // Mounted non-Yjs FlowBase MUST fail-closed on reclaim even when DOM looks clean!
+      const fbSlot = doc.createElement("div");
+      fbSlot.className = "aux-kind-slot";
+      fbSlot.innerHTML = `<div class="flowbase-view">Clean-looking FlowBase</div>`;
+      doc.body.appendChild(fbSlot);
+      const fbReclaim = extractCowriterDocHandoff("doc-fb-1", "conv-1", fbSlot, { docKind: "flowbase", isActiveDoc: true, action: "reclaim" });
+      assert.equal(fbReclaim.ok, false, "N2: mounted non-Yjs FlowBase MUST fail-closed on reclaim");
+      assert.equal(fbReclaim.blocked, true);
+      assert.equal(fbReclaim.reason, "flowbase_commit_lock_unsupported");
+      assert.ok(fbReclaim.userMessage.includes("多维表"));
+
+      // N2: createDomMutationCommitLockController MUST detect synchronous same-tick DOM mutation via takeRecords()!
+      const box = doc.createElement("div");
+      const span = doc.createElement("span");
+      span.textContent = "V1";
+      box.appendChild(span);
+      doc.body.appendChild(box);
+      const domCtrl = createDomMutationCommitLockController();
+      domCtrl.lock(box, { terminal: false });
+      span.textContent = "V2_SYNC";
+      box.setAttribute("data-aux-flowbase-dirty", "true");
+      assert.equal(domCtrl.wasMutatedWhileLocked(), true, "N2: synchronous same-tick DOM mutation MUST be detected via takeRecords()");
+      domCtrl.destroy();
     });
   }
 

@@ -571,17 +571,38 @@ export function createCocoderCommitLockController() {
           baseStateInit &&
             baseStateInit.doc &&
             typeof baseStateInit.doc.length === "number" &&
-            typeof baseStateInit.changes === "function",
+            typeof baseStateInit.changes === "function" &&
+            typeof baseStateInit.update === "function",
         );
         let curBaseState = hasRealState ? baseStateInit : null;
         let accChanges = hasRealState ? ChangeSet.empty(baseStateInit.doc.length) : null;
+
+        const replayMappedFromBase = (changesFromBase, { selection = null, effects = null, scrollIntoView = false } = {}) => {
+          const mappedChanges = changesFromBase.map(accChanges, false);
+          const spec = { changes: mappedChanges };
+          if (selection && typeof selection.map === "function") {
+            const mirrorMap = accChanges.map(changesFromBase, true);
+            spec.selection = selection.map(mirrorMap);
+          }
+          if (Array.isArray(effects) && effects.length > 0) {
+            spec.effects = effects;
+          }
+          if (scrollIntoView) spec.scrollIntoView = true;
+          orig.dispatch(spec);
+          accChanges = accChanges.compose(mappedChanges);
+        };
 
         for (const op of pending) {
           try {
             if (op.kind === "setState") {
               if (orig.setState) {
                 orig.setState(op.state);
-                if (view.state?.doc && typeof view.state.doc.length === "number" && typeof view.state.changes === "function") {
+                if (
+                  view.state?.doc &&
+                  typeof view.state.doc.length === "number" &&
+                  typeof view.state.changes === "function" &&
+                  typeof view.state.update === "function"
+                ) {
                   curBaseState = view.state;
                   accChanges = ChangeSet.empty(view.state.doc.length);
                 }
@@ -589,52 +610,114 @@ export function createCocoderCommitLockController() {
               continue;
             }
 
-            const items = op.kind === "update" ? flattenCodeMirrorArgs([op.transactions]) : flattenCodeMirrorArgs(op.args);
             if (!hasRealState || !curBaseState || !accChanges) {
               if (op.kind === "update" && orig.update) orig.update(op.transactions);
               else orig.dispatch(...(op.args || []));
               continue;
             }
 
-            for (const item of items) {
-              if (isRealCm6Transaction(item)) {
-                if (item.startState === view.state) {
-                  if (op.kind === "update" && orig.update) orig.update([item]);
-                  else orig.dispatch(item);
-                  accChanges = accChanges.compose(item.changes);
+            const rawArgs = op.kind === "update" ? [op.transactions] : (op.args || []);
+            const isTxArray = rawArgs.length === 1 && Array.isArray(rawArgs[0]);
+            const isSingleTx = rawArgs.length === 1 && isRealCm6Transaction(rawArgs[0]);
+
+            // N1 Form A: view.dispatch(spec1, spec2, ...) — compose all specs into one Transaction
+            // against curBaseState first (falling back to sequential:true on spec[1..] if caller
+            // addressed post-spec1 offsets without setting sequential:true), then map onto live view.state!
+            if (op.kind === "dispatch" && !isTxArray && !isSingleTx) {
+              let compositeTr = null;
+              try {
+                compositeTr = curBaseState.update(...rawArgs);
+              } catch (err) {
+                if (rawArgs.length > 1) {
+                  const seqSpecs = rawArgs.map((s, idx) =>
+                    idx > 0 && s && typeof s === "object" && !isRealCm6Transaction(s)
+                      ? { ...s, sequential: true }
+                      : s,
+                  );
+                  compositeTr = curBaseState.update(...seqSpecs);
                 } else {
-                  // Remap pre-built Transaction built against locked startState onto current live view.state!
-                  const mappedChanges = item.changes.map(accChanges, false);
-                  const spec = { changes: mappedChanges };
-                  if (item.selection && typeof item.selection.map === "function") {
-                    spec.selection = item.selection.map(accChanges);
-                  }
-                  if (Array.isArray(item.effects) && item.effects.length > 0) {
-                    spec.effects = item.effects;
-                  }
-                  if (item.scrollIntoView) spec.scrollIntoView = true;
-                  orig.dispatch(spec);
-                  accChanges = accChanges.compose(mappedChanges);
+                  throw err;
                 }
-              } else if (item && typeof item === "object" && item.changes !== undefined && item.changes !== null) {
-                const rawCs = curBaseState.changes(item.changes);
-                const mappedChanges = rawCs.map(accChanges, false);
-                const spec = { ...item, changes: mappedChanges };
-                if (item.selection && typeof item.selection === "object") {
-                  if (typeof item.selection.map === "function") {
-                    spec.selection = item.selection.map(accChanges);
-                  } else if (Number.isFinite(item.selection.anchor)) {
-                    const anchor = accChanges.mapPos(item.selection.anchor, 1);
-                    const head = Number.isFinite(item.selection.head)
-                      ? accChanges.mapPos(item.selection.head, 1)
-                      : anchor;
-                    spec.selection = { anchor, head };
-                  }
+              }
+              if (compositeTr) {
+                if (compositeTr.startState === view.state) {
+                  orig.dispatch(compositeTr);
+                  accChanges = accChanges.compose(compositeTr.changes);
+                } else {
+                  replayMappedFromBase(compositeTr.changes, {
+                    selection: compositeTr.selection,
+                    effects: compositeTr.effects,
+                    scrollIntoView: compositeTr.scrollIntoView,
+                  });
                 }
-                orig.dispatch(spec);
-                accChanges = accChanges.compose(mappedChanges);
+              }
+              continue;
+            }
+
+            // N1 Form B: Single Transaction or Array of Transactions (including chained [tr1, tr2]
+            // where tr[i].startState === tr[i-1].state) -> compose maximal chains starting from
+            // curBaseState and map cleanly across accChanges via ChangeSet.map!
+            const txList = isTxArray ? flattenCodeMirrorArgs([rawArgs[0]]) : rawArgs;
+            let idx = 0;
+            while (idx < txList.length) {
+              const first = txList[idx];
+              if (!isRealCm6Transaction(first)) {
+                if (first && typeof first === "object" && first.changes !== undefined && first.changes !== null) {
+                  const tr = curBaseState.update(first);
+                  if (tr.startState === view.state) {
+                    orig.dispatch(tr);
+                    accChanges = accChanges.compose(tr.changes);
+                  } else {
+                    replayMappedFromBase(tr.changes, {
+                      selection: tr.selection,
+                      effects: tr.effects,
+                      scrollIntoView: tr.scrollIntoView,
+                    });
+                  }
+                } else {
+                  orig.dispatch(first);
+                }
+                idx += 1;
+                continue;
+              }
+
+              const chain = [first];
+              let prevState = first.state;
+              idx += 1;
+              while (idx < txList.length && isRealCm6Transaction(txList[idx]) && txList[idx].startState === prevState) {
+                chain.push(txList[idx]);
+                prevState = txList[idx].state;
+                idx += 1;
+              }
+
+              let chainChanges = chain[0].changes;
+              let chainEffects = Array.isArray(chain[0].effects) ? chain[0].effects.slice() : [];
+              let chainSelection = chain[0].selection || null;
+              let chainScroll = Boolean(chain[0].scrollIntoView);
+              for (let c = 1; c < chain.length; c += 1) {
+                const t = chain[c];
+                chainChanges = chainChanges.compose(t.changes);
+                if (t.selection) {
+                  chainSelection = t.selection;
+                } else if (chainSelection && typeof chainSelection.map === "function") {
+                  chainSelection = chainSelection.map(t.changes);
+                }
+                if (Array.isArray(t.effects) && t.effects.length > 0) {
+                  chainEffects = chainEffects.concat(t.effects);
+                }
+                if (t.scrollIntoView) chainScroll = true;
+              }
+
+              if (chain[0].startState === view.state) {
+                if (op.kind === "update" && orig.update) orig.update(chain);
+                else orig.dispatch(chain.length === 1 ? chain[0] : chain);
+                accChanges = accChanges.compose(chainChanges);
               } else {
-                orig.dispatch(item);
+                replayMappedFromBase(chainChanges, {
+                  selection: chainSelection,
+                  effects: chainEffects,
+                  scrollIntoView: chainScroll,
+                });
               }
             }
           } catch (err) {
@@ -738,6 +821,18 @@ export function createDomMutationCommitLockController() {
       return true;
     },
     wasMutatedWhileLocked() {
+      // N2: Synchronously drain MutationObserver queues (`takeRecords()`) so same-tick DOM
+      // mutations occurring right before the synchronous pre-sendSync sweep are NEVER missed!
+      if (locked) {
+        try {
+          const r1 = observer?.takeRecords?.();
+          if (Array.isArray(r1) && r1.length > 0) mutatedWhileLocked = true;
+        } catch (_e) {}
+        try {
+          const r2 = bodyObserver?.takeRecords?.();
+          if (Array.isArray(r2) && r2.length > 0) mutatedWhileLocked = true;
+        } catch (_e) {}
+      }
       return Boolean(mutatedWhileLocked);
     },
     isLocked() {
@@ -1913,15 +2008,19 @@ export function extractCowriterDocHandoff(
   docId,
   conversationId,
   containerEl,
-  { docKind = "", title = "", isActiveDoc = true } = {},
+  { docKind = "", title = "", isActiveDoc = true, action = "move" } = {},
 ) {
   const cleanKind = String(docKind || "").trim().toLowerCase();
+  const cleanAction = action === "reclaim" || action === "transfer" || action === "close" ? action : "move";
   if (cleanKind === "webpage") {
     return {
       ok: false,
       blocked: true,
       reason: "cowriter_webpage_iframe_not_supported",
-      userMessage: "内嵌网页类型 FlowDoc 文档暂不支持移到独立窗口（无法保留网页实时状态），已取消操作。",
+      userMessage:
+        cleanAction === "reclaim"
+          ? "内嵌网页类型 FlowDoc 文档暂不支持无损收回主窗口（无法保留网页实时状态），已安全保留在当前窗口。"
+          : "内嵌网页类型 FlowDoc 文档暂不支持移到独立窗口（无法保留网页实时状态），已取消操作。",
     };
   }
   const blocker = inspectCowriterBlockingState(containerEl, {
@@ -1938,7 +2037,24 @@ export function extractCowriterDocHandoff(
       blockerKind: blocker.kind,
       blockerLabel: blocker.label,
       uncertainOwner: Boolean(blocker.uncertainOwner),
-      userMessage: formatFlowdocBlockerMessage(blocker, "move"),
+      userMessage: formatFlowdocBlockerMessage(blocker, cleanAction),
+    };
+  }
+  // N2 Honest Safety Boundary: Non-Yjs FlowBase views keep private React state + optimistic
+  // async REST PATCH/POST writes inside `flowdoc-editor-core/flowbase` without a lockable CRDT
+  // data owner. Never rely on DOM silence to prove zero pending async writes — fail closed on
+  // aux reclaim and preserve the aux window cleanly!
+  const hasMountedFlowbase =
+    cleanKind === "flowbase" ||
+    Boolean(containerEl?.classList?.contains?.("flowbase-view")) ||
+    Boolean(containerEl?.querySelector?.(".flowbase-view, .flowbase-scroll"));
+  if (cleanAction === "reclaim" && hasMountedFlowbase) {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "flowbase_commit_lock_unsupported",
+      userMessage:
+        "多维表（FlowBase）在辅助窗口内暂不支持无损写锁校验，为防丢失可能未落盘的异步写入，已安全保留在当前窗口。",
     };
   }
   const yjsExport = exportDocSessionUpdate(docId, conversationId);
@@ -1947,7 +2063,7 @@ export function extractCowriterDocHandoff(
       ok: false,
       blocked: true,
       reason: "cowriter_ws_buffer_draining",
-      userMessage: "文档仍有正在同步的内容，请稍等片刻后再移到独立窗口。",
+      userMessage: `文档仍有正在同步的内容，请稍等片刻后再${actionVerbFor(cleanAction)}。`,
     };
   }
   const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-view, .flowbase-scroll");
