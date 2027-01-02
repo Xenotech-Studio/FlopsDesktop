@@ -2936,6 +2936,10 @@ function createAuxWorkspaceManager() {
     // or fails real-time export) instead of relying on stale periodic snapshots!
     bw.on("close", (event) => {
       if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) return;
+      if (rec.closeCheckInFlight || rec.reclaimInFlight) {
+        if (typeof event?.preventDefault === "function") event.preventDefault();
+        return;
+      }
       const fullLayout = state.getAuxWindowFullLayout(auxId);
       const nonBrowserItems = [];
       if (fullLayout) {
@@ -2947,30 +2951,25 @@ function createAuxWorkspaceManager() {
       }
       if (nonBrowserItems.length > 0 && rec.supportsMultiKindHosts && rec.ready && typeof event?.preventDefault === "function") {
         event.preventDefault();
-        if (rec.closeCheckInFlight) return;
         rec.closeCheckInFlight = true;
         void (async () => {
           try {
-            const freshHandoffByKey = {};
-            for (const it of nonBrowserItems) {
-              const exported = await prepareLiveHandoffFromAux(auxId, it, 3500);
-              if (!exported.ok) {
-                rec.closeCheckInFlight = false;
-                try {
-                  state.setActiveConversation({ conversationId: it.ownerConversationId, sourceWindowId: auxId, userInitiated: true });
-                  state.selectInnerTabInAux(auxId, it.itemKey);
-                  sendAuxSnapshot(auxId);
-                } catch (_e) {}
-                notifyAuxWindow(auxId, exported.userMessage);
-                return;
-              }
-              if (exported.handoff) freshHandoffByKey[it.itemKey] = exported.handoff;
+            const collected = await collectLiveHandoffsForAuxItems(auxId, nonBrowserItems, {
+              stopOnFirstBlock: true,
+              timeoutMs: 3500,
+            });
+            if (collected.blockedEntries.length > 0) {
+              rec.closeCheckInFlight = false;
+              const first = collected.blockedEntries[0];
+              focusAuxOnBlockedItem(auxId, first.item);
+              notifyAuxWindow(auxId, first.userMessage);
+              return;
             }
             rec.closeCheckInFlight = false;
             if (rec.closing || shuttingDown || sessionCtrl?.isAppQuitting?.() || deps?.isAppQuitting?.()) return;
             rec.closing = true;
             rec.visible = false;
-            reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey });
+            reclaimWholeAuxSafely(auxId, "aux-window-closed", { freshHandoffByKey: collected.freshHandoffByKey });
             if (!bw.isDestroyed()) {
               try { bw.destroy(); } catch (_e) {}
             }
@@ -3228,7 +3227,8 @@ function createAuxWorkspaceManager() {
           blocked: true,
           reason: "cowriter_active_modal_blocked",
           userMessage:
-            "当前 FlowDoc 文档有未关闭的编辑弹窗，请先确认或关闭后再跨窗迁移。",
+            String(safeMeta.blockedMessage || "").trim() ||
+            "当前 FlowDoc 文档可能有未关闭的弹窗，请先确认或关闭后再移到独立窗口。",
         };
       }
       return {
@@ -3258,7 +3258,8 @@ function createAuxWorkspaceManager() {
           blocked: true,
           reason: "coplanner_editing_in_progress",
           userMessage:
-            "当前 FlowTask 项目有正在编辑的任务内容或未关闭弹窗，请先确认或取消后再跨窗迁移。",
+            String(liveSt?.blockedMessage || safeMeta.blockedMessage || "").trim() ||
+            "当前 FlowTask 项目可能有正在编辑的内容或未关闭的弹窗，请先确认、取消或关闭后再移到独立窗口。",
         };
       }
       return {
@@ -3576,7 +3577,7 @@ function createAuxWorkspaceManager() {
     };
   }
 
-  function validateReclaim(rec, { forceForAccountChange = false } = {}) {
+  function validateReclaim(rec, { forceForAccountChange = false, liveVerified = false } = {}) {
     if (!rec) {
       return { ok: false, blocked: true, reason: "item_not_in_aux", userMessage: "未找到待收回的标签页。" };
     }
@@ -3588,7 +3589,7 @@ function createAuxWorkspaceManager() {
         userMessage: `暂不支持将 ${rec.kind} 类型标签无损收回，已安全保留以防丢失未保存内容。`,
       };
     }
-    if (!forceForAccountChange && NON_COBROWSER_KINDS.has(rec.kind)) {
+    if (!forceForAccountChange && !liveVerified && NON_COBROWSER_KINDS.has(rec.kind)) {
       const liveSt = liveItemStatus.get(rec.itemKey);
       if (liveSt?.blockedReason) {
         return {
@@ -3603,11 +3604,122 @@ function createAuxWorkspaceManager() {
           ok: false,
           blocked: true,
           reason: "coplanner_editing_in_progress",
-          userMessage: "当前 FlowTask 项目有正在编辑的任务或未关闭弹窗，请先确认或取消后再收回主窗口。",
+          userMessage:
+            String(liveSt?.blockedMessage || "").trim() ||
+            "当前 FlowTask 项目可能有正在编辑的内容或未关闭的弹窗，请先确认、取消或关闭后再收回主窗口。",
         };
       }
     }
     return { ok: true };
+  }
+
+  function focusAuxOnBlockedItem(auxId, item) {
+    if (!auxId || !item || !item.itemKey) return;
+    try {
+      if (item.ownerConversationId) {
+        state.setActiveConversation({
+          conversationId: item.ownerConversationId,
+          sourceWindowId: auxId,
+          userInitiated: true,
+        });
+      }
+      state.selectInnerTabInAux(auxId, item.itemKey);
+      sendAuxSnapshot(auxId);
+    } catch (_e) {}
+  }
+
+  function formatBlockedReclaimSummary({ reclaimedCount = 0, blockedItems = [] } = {}) {
+    if (!Array.isArray(blockedItems) || blockedItems.length === 0) return "";
+    const first = blockedItems[0];
+    const label = String(first?.title || first?.itemId || "").trim();
+    const detail = String(first?.userMessage || "暂不支持无损收回，已安全保留在当前窗口。").trim();
+    const labeledDetail = label && !detail.includes(label) ? `「${label}」：${detail}` : detail;
+    if (reclaimedCount > 0) {
+      return `已将 ${reclaimedCount} 个标签页收回主窗口；${blockedItems.length} 个暂不能安全收回，已保留在当前窗口（${labeledDetail}）`;
+    }
+    if (blockedItems.length > 1) {
+      return `共 ${blockedItems.length} 个标签页暂不能安全收回，已保留在当前窗口（${labeledDetail}）`;
+    }
+    return labeledDetail;
+  }
+
+  /**
+   * Shared live-handoff export & safety gate used by window close, conversation
+   * reclaim, and whole-window reclaim so every path enforces the exact same
+   * draft/modal/conflict/timeout protections.
+   */
+  async function collectLiveHandoffsForAuxItems(auxId, itemsList, { stopOnFirstBlock = false, timeoutMs = 3500 } = {}) {
+    const freshHandoffByKey = {};
+    const blockedByKey = new Map();
+    const blockedEntries = [];
+    const verifiedKeys = new Set();
+    const srcRec = hostWindows.get(String(auxId || "").trim());
+    const canLiveQuery = Boolean(srcRec && srcRec.supportsMultiKindHosts && srcRec.ready);
+
+    for (const it of itemsList || []) {
+      if (!it || !it.itemKey) continue;
+      if (!SUPPORTED_COLLAB_KINDS.has(it.kind)) {
+        const chk = validateReclaim(it);
+        const entry = {
+          item: it,
+          ok: false,
+          blocked: true,
+          reason: chk.reason || "lossless_reclaim_unavailable",
+          userMessage: chk.userMessage || "该标签页暂不支持无损收回，已安全保留在当前窗口。",
+        };
+        blockedByKey.set(it.itemKey, entry);
+        blockedEntries.push(entry);
+        if (stopOnFirstBlock) break;
+        continue;
+      }
+      if (!NON_COBROWSER_KINDS.has(it.kind)) {
+        verifiedKeys.add(it.itemKey);
+        continue;
+      }
+      if (canLiveQuery) {
+        const exported = await prepareLiveHandoffFromAux(auxId, it, timeoutMs);
+        if (!exported.ok) {
+          const entry = {
+            item: it,
+            ok: false,
+            blocked: true,
+            reason: exported.reason || "export_handoff_failed",
+            userMessage:
+              exported.userMessage ||
+              "未能安全导出当前页面的实时编辑状态，已阻止收回以保护内容。",
+          };
+          blockedByKey.set(it.itemKey, entry);
+          blockedEntries.push(entry);
+          if (stopOnFirstBlock) break;
+          continue;
+        }
+        verifiedKeys.add(it.itemKey);
+        if (exported.handoff) {
+          freshHandoffByKey[it.itemKey] = exported.handoff;
+        }
+      } else {
+        const chk = validateReclaim(it);
+        if (!chk.ok) {
+          const entry = {
+            item: it,
+            ok: false,
+            blocked: true,
+            reason: chk.reason || "reclaim_blocked",
+            userMessage: chk.userMessage || "当前页面暂不能无损收回，已安全保留在当前窗口。",
+          };
+          blockedByKey.set(it.itemKey, entry);
+          blockedEntries.push(entry);
+          if (stopOnFirstBlock) break;
+        }
+      }
+    }
+
+    return {
+      freshHandoffByKey,
+      blockedByKey,
+      blockedEntries,
+      verifiedKeys,
+    };
   }
 
   function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey, activateInMain = true, handoffOverride = null, forceForAccountChange = false } = {}) {
@@ -3690,6 +3802,19 @@ function createAuxWorkspaceManager() {
         return exported;
       }
       handoffOverride = exported.handoff;
+      const srcRec = hostWindows.get(existing.hostWindowId);
+      if (srcRec && srcRec.supportsMultiKindHosts && srcRec.ready) {
+        const prev = liveItemStatus.get(existing.itemKey);
+        if (prev) {
+          liveItemStatus.set(existing.itemKey, {
+            ...prev,
+            blockedReason: "",
+            blockedMessage: "",
+            editing: false,
+            ...(handoffOverride ? { handoffSnapshot: handoffOverride } : {}),
+          });
+        }
+      }
     }
     return reclaimItemToMain({
       itemKey: existing.itemKey,
@@ -3706,50 +3831,71 @@ function createAuxWorkspaceManager() {
     }
     const fullLayout = state.getAuxWindowFullLayout(auxId);
     const itemsInConv = fullLayout?.itemsByConv?.[convId] || [];
-    const freshHandoffByKey = {};
-    const blockedKeys = new Map();
-    for (const it of itemsInConv) {
-      if (!it || !NON_COBROWSER_KINDS.has(it.kind)) continue;
-      const exported = await prepareLiveHandoffFromAux(auxId, it, 3500);
-      if (!exported.ok) {
-        blockedKeys.set(it.itemKey, exported);
-      } else if (exported.handoff) {
-        freshHandoffByKey[it.itemKey] = exported.handoff;
-      }
-    }
-    if (blockedKeys.size > 0 && blockedKeys.size === itemsInConv.length) {
-      const first = blockedKeys.values().next().value;
-      notifyAuxWindow(auxId, first.userMessage);
+    const collected = await collectLiveHandoffsForAuxItems(auxId, itemsInConv, {
+      stopOnFirstBlock: false,
+      timeoutMs: 3500,
+    });
+    const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys } = collected;
+    if (blockedByKey.size > 0 && blockedByKey.size === itemsInConv.length) {
+      const first = blockedEntries[0];
+      const msg = formatBlockedReclaimSummary({
+        reclaimedCount: 0,
+        blockedItems: blockedEntries.map((e) => ({
+          itemKey: e.item.itemKey,
+          itemId: e.item.itemId,
+          title: e.item.title,
+          reason: e.reason,
+          userMessage: e.userMessage,
+        })),
+      });
+      focusAuxOnBlockedItem(auxId, first.item);
+      notifyAuxWindow(auxId, msg);
       return {
         ok: false,
         blocked: true,
+        partial: false,
         reason: first.reason,
-        userMessage: first.userMessage,
+        userMessage: msg,
         reclaimed: [],
-        blockedItems: Array.from(blockedKeys.entries()).map(([itemKey, r]) => ({ itemKey, reason: r.reason, userMessage: r.userMessage })),
+        blockedItems: blockedEntries.map((e) => ({
+          itemKey: e.item.itemKey,
+          kind: e.item.kind,
+          itemId: e.item.itemId,
+          ownerConversationId: e.item.ownerConversationId,
+          title: e.item.title,
+          reason: e.reason,
+          userMessage: e.userMessage,
+        })),
       };
     }
     for (const [k, h] of Object.entries(freshHandoffByKey)) {
       const prev = liveItemStatus.get(k) || {};
-      liveItemStatus.set(k, { ...prev, handoffSnapshot: h });
+      liveItemStatus.set(k, { ...prev, blockedReason: "", blockedMessage: "", editing: false, handoffSnapshot: h });
     }
     const res = reclaimConversationToMain({
       auxWindowId: auxId,
       conversationId: convId,
       activateInMain,
+      verifiedKeys,
       extraCanReclaim: (rec) => {
-        if (blockedKeys.has(rec.itemKey)) return blockedKeys.get(rec.itemKey);
+        if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
         return { ok: true };
       },
     });
-    if (blockedKeys.size > 0) {
-      const first = blockedKeys.values().next().value;
-      notifyAuxWindow(auxId, first.userMessage);
+    if (res?.blocked) {
+      const msg = formatBlockedReclaimSummary({
+        reclaimedCount: (res.reclaimed || []).length,
+        blockedItems: res.blockedItems || [],
+      });
+      if (msg) res.userMessage = msg;
+      const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
+      if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
+      notifyAuxWindow(auxId, res.userMessage);
     }
     return res;
   }
 
-  function reclaimConversationToMain({ auxWindowId, conversationId, activateInMain = true, extraCanReclaim = null } = {}) {
+  function reclaimConversationToMain({ auxWindowId, conversationId, activateInMain = true, extraCanReclaim = null, verifiedKeys = null } = {}) {
     const auxId = String(auxWindowId || "").trim();
     const convId = String(conversationId || "").trim();
     if (!auxId || !convId) {
@@ -3770,7 +3916,7 @@ function createAuxWorkspaceManager() {
           const ex = extraCanReclaim(rec);
           if (ex && !ex.ok) return ex;
         }
-        return validateReclaim(rec);
+        return validateReclaim(rec, { liveVerified: Boolean(verifiedKeys?.has?.(rec.itemKey)) });
       },
     });
     if (!res.reclaimed?.length && res.blocked) {
@@ -3787,7 +3933,11 @@ function createAuxWorkspaceManager() {
     }
 
     for (const emptyId of res.emptiedAuxWindowIds || []) {
+      const closedSlotId = hostWindows.get(emptyId)?.slotId || emptyId;
       destroyAuxBrowserWindow(emptyId);
+      if (!sessionCtrl?.isWriteFrozen?.()) {
+        sessionCtrl?.cancelPendingSlot?.(closedSlotId, "reclaim-conversation");
+      }
     }
 
     const reclaimed = res.reclaimed || [];
@@ -3817,6 +3967,7 @@ function createAuxWorkspaceManager() {
         reclaimedItems: reclaimed,
         ...(Object.keys(reclaimHandoffByKey).length > 0 ? { reclaimHandoffByKey } : {}),
         activateInMain: Boolean(activateInMain),
+        preferredActiveItemKey: res.previousActiveItemKey || "",
         reclaimReason: "user-reclaim-conversation",
       });
       if (!sessionCtrl?.isWriteFrozen?.()) {
@@ -3824,6 +3975,234 @@ function createAuxWorkspaceManager() {
         if (reclaimedIds.length > 0) sessionCtrl?.markItemsExplicitlyClosed?.(reclaimedIds);
       }
       sessionCtrl?.persistNow?.("reclaim-conversation");
+    }
+
+    return res;
+  }
+
+  /**
+   * Reclaim ALL eligible tabs (across every conversation and every modality)
+   * hosted by a single auxiliary window back to `main` under each item's
+   * original `ownerConversationId`.
+   * - Preserves live `WebContentsView` for all CoBrowser tabs (zero reload).
+   * - Performs real-time live handoff export for CoCoder / FlowDoc / FlowTask.
+   * - Any item that cannot safely migrate is preserved inside the aux window
+   *   (never closed or destroyed) with a clear user-facing summary; the aux
+   *   window closes automatically ONLY when all items are reclaimed.
+   */
+  async function reclaimWindowToMainAsync({ auxWindowId, activateInMain = true } = {}) {
+    const auxId = String(auxWindowId || "").trim();
+    if (!auxId) {
+      return { ok: false, blocked: false, partial: false, reason: "invalid_args", reclaimed: [], blockedItems: [] };
+    }
+    const hostRec = hostWindows.get(auxId);
+    if (hostRec?.closing || shuttingDown) {
+      return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
+    }
+    if (hostRec && (hostRec.reclaimInFlight || hostRec.closeCheckInFlight)) {
+      return {
+        ok: false,
+        blocked: true,
+        partial: false,
+        reason: "reclaim_in_progress",
+        userMessage: "正在校验并收回标签页，请稍候。",
+        reclaimed: [],
+        blockedItems: [],
+      };
+    }
+
+    const fullLayout = state.getAuxWindowFullLayout(auxId);
+    if (!fullLayout) {
+      return { ok: false, blocked: false, partial: false, reason: "aux_not_found", reclaimed: [], blockedItems: [] };
+    }
+
+    const allItems = [];
+    for (const cid of fullLayout.convOrder || []) {
+      for (const it of fullLayout.itemsByConv?.[cid] || []) {
+        if (it && it.itemKey) allItems.push(it);
+      }
+    }
+    if (allItems.length === 0) {
+      return { ok: true, blocked: false, partial: false, auxWindowId: auxId, reclaimed: [], blockedItems: [], emptiedAuxWindowIds: [] };
+    }
+
+    try { deps?.browserView?.hideAuxChromeIfHosted?.(auxId, "aux-reclaim-window"); } catch (_e) {}
+    if (hostRec) hostRec.reclaimInFlight = true;
+    try {
+      const inspectedKeys = new Set(allItems.map((it) => it.itemKey));
+      const collected = await collectLiveHandoffsForAuxItems(auxId, allItems, {
+        stopOnFirstBlock: false,
+        timeoutMs: 3500,
+      });
+      if (hostRec?.closing || shuttingDown) {
+        return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
+      }
+
+      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys } = collected;
+      for (const [k, h] of Object.entries(freshHandoffByKey)) {
+        const prev = liveItemStatus.get(k) || {};
+        liveItemStatus.set(k, { ...prev, blockedReason: "", blockedMessage: "", editing: false, handoffSnapshot: h });
+      }
+
+      const res = reclaimWindowToMain({
+        auxWindowId: auxId,
+        activateInMain,
+        freshHandoffByKey,
+        verifiedKeys,
+        extraCanReclaim: (rec) => {
+          if (blockedByKey.has(rec.itemKey)) return blockedByKey.get(rec.itemKey);
+          if (NON_COBROWSER_KINDS.has(rec.kind) && !inspectedKeys.has(rec.itemKey)) {
+            return {
+              ok: false,
+              blocked: true,
+              reason: "item_added_during_reclaim",
+              userMessage: "收回期间新移入的页面尚未完成状态校验，已安全保留在当前窗口，请再次点击收回。",
+            };
+          }
+          return { ok: true };
+        },
+      });
+
+      if (res?.blocked) {
+        const msg = formatBlockedReclaimSummary({
+          reclaimedCount: (res.reclaimed || []).length,
+          blockedItems: res.blockedItems || [],
+        });
+        if (msg) res.userMessage = msg;
+        const firstBlocked = blockedEntries[0]?.item || res.blockedItems?.[0];
+        if (firstBlocked) focusAuxOnBlockedItem(auxId, firstBlocked);
+        notifyAuxWindow(auxId, res.userMessage);
+      }
+      return res;
+    } catch (_err) {
+      const msg = "收回窗口前校验页面状态失败，已安全保留当前窗口内所有标签页。";
+      notifyAuxWindow(auxId, msg);
+      return {
+        ok: false,
+        blocked: true,
+        partial: false,
+        reason: "reclaim_window_error",
+        userMessage: msg,
+        reclaimed: [],
+        blockedItems: [],
+      };
+    } finally {
+      if (hostRec) hostRec.reclaimInFlight = false;
+    }
+  }
+
+  function reclaimWindowToMain({
+    auxWindowId,
+    activateInMain = true,
+    freshHandoffByKey = null,
+    extraCanReclaim = null,
+    verifiedKeys = null,
+  } = {}) {
+    const auxId = String(auxWindowId || "").trim();
+    if (!auxId) {
+      return { ok: false, blocked: false, partial: false, reason: "invalid_args", reclaimed: [], blockedItems: [] };
+    }
+    const auxSnapBefore = state.getAuxWindowSnapshot(auxId);
+    if (!auxSnapBefore) {
+      return { ok: false, blocked: false, partial: false, reason: "aux_not_found", reclaimed: [], blockedItems: [] };
+    }
+
+    if (!getMainWindow()) {
+      ensureMainWindowAvailable();
+    }
+
+    const res = state.reclaimAuxWindow(auxId, {
+      canReclaimItem: (rec) => {
+        if (typeof extraCanReclaim === "function") {
+          const ex = extraCanReclaim(rec);
+          if (ex && !ex.ok) return ex;
+        }
+        return validateReclaim(rec, { liveVerified: Boolean(verifiedKeys?.has?.(rec.itemKey)) });
+      },
+    });
+    if (!res.reclaimed?.length && res.blocked) {
+      const msg = formatBlockedReclaimSummary({
+        reclaimedCount: 0,
+        blockedItems: res.blockedItems || [],
+      });
+      if (msg) res.userMessage = msg;
+      return res;
+    }
+
+    const reclaimHandoffByKey = {};
+    for (const item of res.reclaimed || []) {
+      if (!NON_COBROWSER_KINDS.has(item.kind)) continue;
+      const liveSnap =
+        (freshHandoffByKey && Object.prototype.hasOwnProperty.call(freshHandoffByKey, item.itemKey)
+          ? freshHandoffByKey[item.itemKey]
+          : null) ||
+        liveItemStatus.get(item.itemKey)?.handoffSnapshot ||
+        consumeHandoffSnapshot(item.itemKey);
+      if (liveSnap) reclaimHandoffByKey[item.itemKey] = liveSnap;
+      liveItemStatus.delete(item.itemKey);
+      handoffSnapshots.delete(item.itemKey);
+    }
+
+    for (const emptyId of res.emptiedAuxWindowIds || []) {
+      const closedSlotId = hostWindows.get(emptyId)?.slotId || emptyId;
+      destroyAuxBrowserWindow(emptyId);
+      if (!sessionCtrl?.isWriteFrozen?.()) {
+        sessionCtrl?.cancelPendingSlot?.(closedSlotId, "reclaim-window");
+      }
+    }
+
+    const reclaimed = res.reclaimed || [];
+    if (reclaimed.length > 0) {
+      if (activateInMain && deps?.browserView?.execCommand) {
+        const reclaimedBrowserByConv = new Map();
+        for (const r of reclaimed) {
+          if (r.kind !== "cobrowser") continue;
+          const cid = r.ownerConversationId;
+          if (!reclaimedBrowserByConv.has(cid)) reclaimedBrowserByConv.set(cid, []);
+          reclaimedBrowserByConv.get(cid).push(r);
+        }
+        for (const [cid, list] of reclaimedBrowserByConv.entries()) {
+          const prevKeyForConv = res.previousActiveItemByConv?.[cid] || "";
+          const preferred = list.find((r) => r.itemKey === prevKeyForConv) || list[0];
+          if (preferred) {
+            void deps.browserView
+              .execCommand(
+                "tab.activate",
+                { id: preferred.itemId },
+                { origin: "user", conversationId: cid },
+              )
+              .catch(() => {});
+          }
+        }
+      }
+      for (const item of reclaimed) {
+        if (item.kind === "cobrowser") {
+          try { deps?.browserView?.syncWindowZoom?.(item.itemId); } catch (_e) {}
+        }
+      }
+      deps?.browserView?.applyBounds?.();
+      broadcastAllAuxSnapshots();
+      broadcastGlobalStateToMain({
+        reclaimedItems: reclaimed,
+        ...(Object.keys(reclaimHandoffByKey).length > 0 ? { reclaimHandoffByKey } : {}),
+        activateInMain: Boolean(activateInMain),
+        preferredActiveItemKey: res.previousActiveItemKey || "",
+        ...(res.previousActiveItemByConv ? { preferredActiveItemByConv: res.previousActiveItemByConv } : {}),
+        reclaimReason: "user-reclaim-window",
+      });
+      if (!sessionCtrl?.isWriteFrozen?.()) {
+        const reclaimedIds = reclaimed.map((it) => it?.itemId).filter(Boolean);
+        if (reclaimedIds.length > 0) sessionCtrl?.markItemsExplicitlyClosed?.(reclaimedIds);
+      }
+      sessionCtrl?.persistNow?.("reclaim-window");
+    }
+
+    if (res.blocked) {
+      const msg = formatBlockedReclaimSummary({
+        reclaimedCount: reclaimed.length,
+        blockedItems: res.blockedItems || [],
+      });
+      if (msg) res.userMessage = msg;
     }
 
     return res;
@@ -5321,6 +5700,24 @@ function createAuxWorkspaceManager() {
       });
     });
 
+    // Aux window can reclaim ALL items (across all conversations & modalities) in THIS aux window back to main.
+    ipcMain.handle("aux:reclaim-window", async (event, payload) => {
+      const auxId = getAuxCallerId(event);
+      if (auxId) {
+        return reclaimWindowToMainAsync({
+          auxWindowId: auxId,
+          activateInMain: payload?.activateInMain !== false,
+        });
+      }
+      if (!isMainCaller(event)) return { ok: false, error: "forbidden" };
+      const targetAuxId = String(payload?.auxWindowId || "").trim();
+      if (!targetAuxId) return { ok: false, error: "invalid_aux_window_id" };
+      return reclaimWindowToMainAsync({
+        auxWindowId: targetAuxId,
+        activateInMain: payload?.activateInMain !== false,
+      });
+    });
+
     // Aux window ONLY: genuinely close a webpage tab (or all tabs of one conversation in THIS aux window),
     // honoring beforeunload/unsaved-content protection and never touching other conversations or main window.
     ipcMain.handle("aux:close-item", async (event, payload) => {
@@ -6122,6 +6519,8 @@ function createAuxWorkspaceManager() {
     detachOrMoveItem,
     reclaimItemToMain,
     reclaimConversationToMain,
+    reclaimWindowToMain,
+    reclaimWindowToMainAsync,
     closeItemInAux,
     closeConversationInAux,
     syncActiveConversation,

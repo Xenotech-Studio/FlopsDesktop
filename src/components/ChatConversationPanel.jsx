@@ -5864,11 +5864,14 @@ function ChatConversationPanel({
     if (!cid || disableLeftPane || !auxApi || typeof auxApi.onGlobalState !== "function") return undefined;
     return auxApi.onGlobalState((st) => {
       if (!st || !Array.isArray(st.reclaimedItems) || st.reclaimedItems.length === 0) return;
-      const hit = st.reclaimedItems.some(
-        (item) => item && item.kind === "cobrowser" && item.ownerConversationId === cid,
-      );
+      const mine = st.reclaimedItems.filter((item) => item && String(item.ownerConversationId) === cid);
+      const hit = mine.some((item) => item.kind === "cobrowser");
       if (hit) {
-        localRestoreCobrowserFromAux({ activateInMain: Boolean(st.activateInMain) });
+        const prefKey = String(st.preferredActiveItemByConv?.[cid] || st.preferredActiveItemKey || "").trim();
+        const preferredInConv = prefKey ? mine.find((item) => item.itemKey === prefKey) : null;
+        const shouldActivateBrowser =
+          Boolean(st.activateInMain) && (!preferredInConv || preferredInConv.kind === "cobrowser");
+        localRestoreCobrowserFromAux({ activateInMain: shouldActivateBrowser });
       }
     });
   }, [panelId, disableLeftPane, localRestoreCobrowserFromAux]);
@@ -12828,6 +12831,13 @@ function ChatConversationPanel({
   const coplannerPaneShellRef = useRef(null);
   const auxHtml5DragRef = useRef({ dragId: "", promise: null, kind: "", itemId: "" });
 
+  const clearAuxCollabNotice = useCallback(() => {
+    if (auxCollabNoticeTimerRef.current) {
+      clearTimeout(auxCollabNoticeTimerRef.current);
+      auxCollabNoticeTimerRef.current = null;
+    }
+    setAuxCollabNotice("");
+  }, []);
   const showAuxCollabNotice = useCallback((msg) => {
     const text = String(msg || "").trim();
     if (!text) return;
@@ -12842,12 +12852,8 @@ function ChatConversationPanel({
     if (auxCollabNoticeTimerRef.current) clearTimeout(auxCollabNoticeTimerRef.current);
   }, []);
   useEffect(() => {
-    if (auxCollabNoticeTimerRef.current) {
-      clearTimeout(auxCollabNoticeTimerRef.current);
-      auxCollabNoticeTimerRef.current = null;
-    }
-    setAuxCollabNotice("");
-  }, [chatLayoutMode, panelId]);
+    clearAuxCollabNotice();
+  }, [chatLayoutMode, panelId, clearAuxCollabNotice]);
 
   const closeCocoderFileRef = useRef(closeCocoderFile);
   closeCocoderFileRef.current = closeCocoderFile;
@@ -12867,10 +12873,29 @@ function ChatConversationPanel({
     if (!auxApi) return undefined;
     let alive = true;
     const cid = String(panelId || "").trim();
+    let prevOwnedPlacementKeys = null;
     const applySnap = (snap) => {
       if (!alive || !snap || typeof snap !== "object") return;
       if (snap.placements && typeof snap.placements === "object") {
         setAuxPlacements(snap.placements);
+        if (cid) {
+          const nextOwned = new Set(
+            Object.entries(snap.placements)
+              .filter(([, p]) => p && String(p.ownerConversationId || "") === cid)
+              .map(([k]) => k),
+          );
+          if (prevOwnedPlacementKeys !== null) {
+            let addedDetach = false;
+            for (const k of nextOwned) {
+              if (!prevOwnedPlacementKeys.has(k)) {
+                addedDetach = true;
+                break;
+              }
+            }
+            if (addedDetach) clearAuxCollabNotice();
+          }
+          prevOwnedPlacementKeys = nextOwned;
+        }
       }
       if (Array.isArray(snap.auxWindows)) {
         setAuxWindowList(snap.auxWindows);
@@ -12885,19 +12910,26 @@ function ChatConversationPanel({
       }
       if (cid && Array.isArray(snap.reclaimedItems) && snap.reclaimedItems.length > 0) {
         const mine = snap.reclaimedItems.filter((it) => it && String(it.ownerConversationId) === cid);
+        const prefKey = String(snap.preferredActiveItemByConv?.[cid] || snap.preferredActiveItemKey || "").trim();
+        const preferredInConv = prefKey ? mine.find((it) => it.itemKey === prefKey) : null;
+        const shouldActivateItem = (it) => {
+          if (snap.activateInMain === false) return false;
+          if (!preferredInConv) return true;
+          return preferredInConv.itemKey === it.itemKey;
+        };
         for (const it of mine) {
           if (it.kind === "cocoder") {
             auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, cocoder: false };
             setAuxCollabLocallyCollapsed((prev) => (prev.cocoder ? { ...prev, cocoder: false } : prev));
             setCocoderHandoffNonce((n) => n + 1);
-            if (snap.activateInMain !== false) {
+            if (shouldActivateItem(it)) {
               setChatLayoutMode("cocoder");
               selectCocoderFileRef.current?.(it.itemId);
             }
           } else if (it.kind === "cowriter") {
             auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, cowriter: false };
             setAuxCollabLocallyCollapsed((prev) => (prev.cowriter ? { ...prev, cowriter: false } : prev));
-            if (snap.activateInMain !== false) {
+            if (shouldActivateItem(it)) {
               setChatLayoutMode("cowriter");
               onSelectCowriterDocTabRef.current?.(it.itemId);
             }
@@ -12905,7 +12937,7 @@ function ChatConversationPanel({
             auxCollabLocallyCollapsedRef.current = { ...auxCollabLocallyCollapsedRef.current, coplanner: false };
             setAuxCollabLocallyCollapsed((prev) => (prev.coplanner ? { ...prev, coplanner: false } : prev));
             const h = consumeMainReclaimHandoff(it.itemKey);
-            if (snap.activateInMain !== false) {
+            if (shouldActivateItem(it)) {
               setChatLayoutMode("coplanner");
               openCoplannerProjectRef.current?.(it.itemId);
               if (h?.selectedTaskId) {
@@ -12966,11 +12998,27 @@ function ChatConversationPanel({
         .catch(() => {});
     }
     const offGlobal = typeof auxApi.onGlobalState === "function" ? auxApi.onGlobalState(applySnap) : null;
+    const offDrag =
+      typeof auxApi.onDragState === "function"
+        ? auxApi.onDragState((payload) => {
+            if (!alive || !payload?.active || !payload?.drag) return;
+            const d = payload.drag;
+            if (
+              cid &&
+              String(d.ownerConversationId || "") === cid &&
+              d.sourceWindowId === "main" &&
+              d.canLosslessTransfer !== false
+            ) {
+              clearAuxCollabNotice();
+            }
+          })
+        : null;
     return () => {
       alive = false;
       offGlobal?.();
+      offDrag?.();
     };
-  }, [coreApi, panelId]);
+  }, [coreApi, panelId, clearAuxCollabNotice]);
 
   const visibleCowriterOpenDocIds = useMemo(
     () =>
@@ -13188,9 +13236,11 @@ function ChatConversationPanel({
       });
       if (res && !res.ok) {
         showAuxCollabNotice(res.userMessage || "移出文档到独立窗口失败");
+      } else if (res?.ok) {
+        clearAuxCollabNotice();
       }
     },
-    [coreApi, panelId, showAuxCollabNotice],
+    [coreApi, panelId, showAuxCollabNotice, clearAuxCollabNotice],
   );
 
   const buildCowriterAuxDragPayload = useCallback(
@@ -13208,6 +13258,7 @@ function ChatConversationPanel({
             title: info.title || "",
             isActiveDoc: info.isActiveDoc !== false,
           });
+      if (extracted.ok) clearAuxCollabNotice();
       return {
         kind: "cowriter",
         itemId: String(docId),
@@ -13220,7 +13271,7 @@ function ChatConversationPanel({
         blockedReason: extracted.ok ? "" : (extracted.userMessage || ""),
       };
     },
-    [panelId],
+    [panelId, clearAuxCollabNotice],
   );
 
   const handleCowriterAuxDragStart = useCallback(
@@ -13314,9 +13365,11 @@ function ChatConversationPanel({
       });
       if (res && !res.ok) {
         showAuxCollabNotice(res.userMessage || "移出项目到辅助窗口失败");
+      } else if (res?.ok) {
+        clearAuxCollabNotice();
       }
     },
-    [coreApi, panelId, showAuxCollabNotice],
+    [coreApi, panelId, showAuxCollabNotice, clearAuxCollabNotice],
   );
 
   const detachCocoderFileToAux = useCallback(
@@ -13388,6 +13441,8 @@ function ChatConversationPanel({
       });
       if (res && !res.ok) {
         showAuxCollabNotice(res.userMessage || "移出代码文件到辅助窗口失败");
+      } else if (res?.ok) {
+        clearAuxCollabNotice();
       }
     },
     [
@@ -13399,6 +13454,7 @@ function ChatConversationPanel({
       cocoderDeviceLabels,
       cocoderDeviceWorkspaceRoots,
       showAuxCollabNotice,
+      clearAuxCollabNotice,
     ],
   );
 
@@ -13511,6 +13567,7 @@ function ChatConversationPanel({
           userMessage: "文件有尚未落盘的自动保存改动，请等待约 1 秒保存完成或开启保护模式后再拖出，以避免双窗并发写盘冲突。",
         };
       }
+      if (extracted.ok) clearAuxCollabNotice();
       const refDescriptor =
         isOrdinaryFile && composerCanEdit && String(file?.path || "").trim()
           ? {
@@ -13555,6 +13612,7 @@ function ChatConversationPanel({
       cocoderDeviceLabels,
       cocoderDeviceWorkspaceRoots,
       composerCanEdit,
+      clearAuxCollabNotice,
     ],
   );
 

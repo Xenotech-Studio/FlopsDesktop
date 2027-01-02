@@ -593,31 +593,92 @@ function createAuxWorkspaceState() {
   }
 
   /**
-   * Safe temporary default: closing an auxiliary window reclaims ALL items back
-   * to `main` under their original `ownerConversationId` — zero destruction.
+   * Reclaim all eligible items in an auxiliary window back to `main` under their
+   * original `ownerConversationId` — zero destruction, zero ownership mutation.
+   * When `canReclaimItem` is provided, any item rejected by it is safely preserved
+   * in place inside the aux window and reported in `blockedItems` (`partial: true`
+   * when other items succeeded). Without `canReclaimItem`, behaves identically to
+   * full unconditional reclaim and prunes the aux window.
    */
-  function reclaimAuxWindow(auxWindowId) {
+  function reclaimAuxWindow(auxWindowId, { canReclaimItem = null } = {}) {
     const auxId = cleanId(auxWindowId);
     const aux = auxWindows.get(auxId);
-    if (!aux) return { ok: false, reason: "aux_not_found", reclaimed: [] };
+    if (!aux) {
+      return {
+        ok: false,
+        blocked: false,
+        partial: false,
+        reason: "aux_not_found",
+        reclaimed: [],
+        blockedItems: [],
+        emptiedAuxWindowIds: [],
+      };
+    }
+    const prevDisplayedConvId =
+      aux.lastVisibleConvId && aux.itemsByConv.has(aux.lastVisibleConvId)
+        ? aux.lastVisibleConvId
+        : (aux.convOrder[0] || "");
+    const prevActiveItemKey = prevDisplayedConvId
+      ? (aux.activeItemByConv.get(prevDisplayedConvId) || (aux.itemsByConv.get(prevDisplayedConvId) || [])[0] || "")
+      : "";
+    const prevActiveItemByConv = {};
+    for (const cid of aux.convOrder) {
+      const keys = aux.itemsByConv.get(cid) || [];
+      prevActiveItemByConv[cid] = aux.activeItemByConv.get(cid) || keys[0] || "";
+    }
+
     const reclaimed = [];
-    for (const convId of aux.convOrder) {
-      const list = aux.itemsByConv.get(convId) || [];
+    const blockedItems = [];
+    for (const convId of aux.convOrder.slice()) {
+      const list = (aux.itemsByConv.get(convId) || []).slice();
       for (const itemKey of list) {
         const rec = items.get(itemKey);
-        if (rec) {
-          reclaimed.push({
-            itemKey: rec.itemKey,
-            kind: rec.kind,
-            itemId: rec.itemId,
-            ownerConversationId: rec.ownerConversationId,
-          });
-          items.delete(itemKey);
+        if (!rec) continue;
+        if (typeof canReclaimItem === "function") {
+          const check = canReclaimItem({ ...rec, meta: { ...rec.meta } });
+          if (check && check.ok === false) {
+            blockedItems.push({
+              itemKey: rec.itemKey,
+              kind: rec.kind,
+              itemId: rec.itemId,
+              ownerConversationId: rec.ownerConversationId,
+              title: rec.title,
+              reason: check.reason || "lossless_reclaim_unavailable",
+              userMessage:
+                check.userMessage ||
+                "该标签页暂不支持无损收回，已安全保留以防丢失状态。",
+            });
+            continue;
+          }
         }
+        removeItemFromAuxRecord(aux, itemKey, rec.ownerConversationId);
+        items.delete(itemKey);
+        reclaimed.push({
+          itemKey: rec.itemKey,
+          kind: rec.kind,
+          itemId: rec.itemId,
+          ownerConversationId: rec.ownerConversationId,
+          title: rec.title,
+        });
       }
     }
-    auxWindows.delete(auxId);
-    return { ok: true, auxWindowId: auxId, reclaimed };
+    const emptiedAuxWindowIds = pruneEmptyAuxWindows();
+    const blocked = blockedItems.length > 0;
+    return {
+      ok: !blocked,
+      blocked,
+      partial: reclaimed.length > 0 && blocked,
+      auxWindowId: auxId,
+      previousDisplayedConversationId: prevDisplayedConvId,
+      previousActiveItemKey: prevActiveItemKey,
+      previousActiveItemByConv: prevActiveItemByConv,
+      reclaimed,
+      blockedItems,
+      emptiedAuxWindowIds,
+      userMessage: blocked
+        ? blockedItems[0]?.userMessage || "部分标签页暂不支持无损收回，已安全保留在辅助窗口中。"
+        : "",
+    };
   }
 
   /**

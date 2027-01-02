@@ -48,18 +48,22 @@
  */
 "use strict";
 
-const { app, BrowserWindow, ipcMain, screen, nativeTheme, powerMonitor, safeStorage } = require("electron");
+const { app, BrowserWindow, WebContentsView, ipcMain, screen, nativeTheme, powerMonitor, safeStorage } = require("electron");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const webpack = require("webpack");
 const { WebSocketServer } = require("ws");
 const Y = require("yjs");
 const { slateNodesToInsertDelta } = require("@slate-yjs/core");
 const { createAuxWorkspaceManager } = require("../main/auxWorkspaceManager");
 const { AUX_WORKSPACE_STATE_FILENAME } = require("../main/auxWorkspaceStateStore");
+
+// Ensure isolated localhost/127.0.0.1 HTTP & WS traffic never hits any host/system proxy.
+app.commandLine.appendSwitch("no-proxy-server");
 
 const profile = app.commandLine.getSwitchValue("user-data-dir");
 if (
@@ -79,6 +83,89 @@ app.on("window-all-closed", () => {});
 
 const APP_ROOT = path.resolve(__dirname, "..");
 
+function buildIsolatedAppBundles(outDir) {
+  return new Promise((resolve, reject) => {
+    const baseCfg = require(path.join(APP_ROOT, "config", "webpack.config.js"));
+    const entries = { ...(baseCfg.entry || {}) };
+    delete entries["cobrowser-chrome"];
+    const cfg = {
+      ...baseCfg,
+      entry: entries,
+      mode: "development",
+      devtool: false,
+      output: {
+        ...(baseCfg.output || {}),
+        path: outDir,
+        filename: "[name].js",
+      },
+    };
+    delete cfg.devServer;
+    const compiler = webpack(cfg);
+    compiler.run((err, stats) => {
+      const closeErr = () => compiler.close(() => {});
+      if (err) {
+        closeErr();
+        reject(err);
+        return;
+      }
+      if (stats?.hasErrors?.()) {
+        const info = stats.toJson({ all: false, errors: true });
+        closeErr();
+        reject(new Error(`webpack compile failed: ${JSON.stringify(info.errors?.slice(0, 3))}`));
+        return;
+      }
+      compiler.close(() => resolve());
+    });
+  });
+}
+
+function startStaticDistServer(rootDir) {
+  const mime = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".wasm": "application/wasm",
+  };
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    let rel = decodeURIComponent(u.pathname || "/");
+    if (rel === "/") rel = "/index.html";
+    const abs = path.resolve(rootDir, "." + rel);
+    if (!abs.startsWith(path.resolve(rootDir) + path.sep) && abs !== path.resolve(rootDir)) {
+      res.writeHead(403);
+      res.end("forbidden");
+      return;
+    }
+    fs.readFile(abs, (err, buf) => {
+      if (err) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      const ext = path.extname(abs).toLowerCase();
+      res.writeHead(200, { "Content-Type": mime[ext] || "application/octet-stream" });
+      res.end(buf);
+    });
+  });
+  return new Promise((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      resolve({ server: srv, origin: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -87,13 +174,19 @@ async function waitUntil(fn, timeoutMs = 10000, intervalMs = 60) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = null;
   while (Date.now() < deadline) {
+    const remaining = Math.max(1, deadline - Date.now());
     try {
-      const val = await fn();
+      const val = await Promise.race([
+        Promise.resolve().then(() => fn()),
+        sleep(remaining).then(() => {
+          throw new Error(`waitUntil iteration timed out after ${timeoutMs}ms`);
+        }),
+      ]);
       if (val) return val;
     } catch (err) {
       lastErr = err;
     }
-    await sleep(intervalMs);
+    await sleep(Math.min(intervalMs, Math.max(1, deadline - Date.now())));
   }
   if (lastErr) throw lastErr;
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
@@ -264,6 +357,13 @@ function createRealIsolatedFlopsServer() {
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    if (u.pathname === "/e2e-live-page" && req.method === "GET") {
+      const tag = String(u.searchParams.get("tag") || "LIVE");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Live ${tag}</title></head><body><h1 id="live-tag">${tag}</h1><script>window.__LOAD_COUNT=(window.__LOAD_COUNT||0)+1;</script></body></html>`);
       return;
     }
 
@@ -500,8 +600,10 @@ function registerStubAuxDepsIpc(serverState) {
   };
   try { ipcMain.removeAllListeners("localSettings:hydrate"); } catch (_e) {}
   try { ipcMain.removeAllListeners("localSettings:set"); } catch (_e) {}
+  try { ipcMain.removeAllListeners("core:settings:getMotionPreferenceSync"); } catch (_e) {}
   ipcMain.on("localSettings:hydrate", (ev) => { ev.returnValue = {}; });
   ipcMain.on("localSettings:set", () => {});
+  ipcMain.on("core:settings:getMotionPreferenceSync", (ev) => { ev.returnValue = { motionPreference: "all" }; });
   safeHandle("core:viewportState:get", () => null);
   safeHandle("core:viewportState:set", () => ({ ok: true }));
   safeHandle("core:user:get", (_e, uid) => ({ ok: true, user: { id: String(uid || "user-1"), nickname: "CollabUser" } }));
@@ -532,6 +634,17 @@ function registerStubAuxDepsIpc(serverState) {
 }
 
 async function run() {
+  const prebuiltDir = String(process.env.FLOPS_E2E_PREBUILT_DIST || "").trim();
+  const e2eDistDir = prebuiltDir && fs.existsSync(path.join(prebuiltDir, "aux-workspace.html"))
+    ? prebuiltDir
+    : path.join(profile, "e2e-dist");
+  if (e2eDistDir !== prebuiltDir) {
+    fs.mkdirSync(e2eDistDir, { recursive: true });
+    await buildIsolatedAppBundles(e2eDistDir);
+  }
+  const { server: staticServer, origin: appOrigin } = await startStaticDistServer(e2eDistDir);
+  console.log(`[E2E] Isolated webpack bundle ready at ${appOrigin} (NEVER touches port 4000 or dist/).`);
+
   const { server, wss, state, getOrCreateServerYDoc } = createRealIsolatedFlopsServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
@@ -553,10 +666,40 @@ async function run() {
   const origMainSend = mainWin.webContents.send.bind(mainWin.webContents);
   mainWin.webContents.send = (ch, data) => {
     if (ch === "aux:global-state") {
-      if (data?.reclaimHandoffByKey) mainReclaimEvents.push(data);
+      if (data?.reclaimHandoffByKey || (Array.isArray(data?.reclaimedItems) && data.reclaimedItems.length > 0)) {
+        mainReclaimEvents.push(data);
+      }
     }
     return origMainSend(ch, data);
   };
+
+  function findActiveAuxWindow(manager, bridge, targetAuxId = "") {
+    if (targetAuxId && bridge && typeof bridge.getHostWindow === "function") {
+      const direct = bridge.getHostWindow(targetAuxId);
+      if (direct && !direct.isDestroyed()) return direct;
+    }
+    return BrowserWindow.getAllWindows().find(
+      (w) =>
+        w !== mainWin &&
+        !w.isDestroyed() &&
+        manager.isAuxWindow(w) &&
+        !manager.isSpareWindow(w) &&
+        !manager.isPreviewWindow(w),
+    );
+  }
+
+  async function waitForAuxWindowLoaded(bw, timeoutMs = 12000) {
+    await waitUntil(async () => {
+      if (!bw || bw.isDestroyed()) throw new Error("aux window destroyed while loading");
+      const u = String(bw.webContents.getURL() || "");
+      if (!u.startsWith(appOrigin)) return false;
+      const rs = await Promise.race([
+        bw.webContents.executeJavaScript(`document.readyState`).catch(() => ""),
+        sleep(1000).then(() => ""),
+      ]);
+      return rs === "interactive" || rs === "complete";
+    }, timeoutMs);
+  }
 
   let hostBridge = null;
   const browserViewStub = {
@@ -600,7 +743,7 @@ async function run() {
   appBootWin.webContents.on("page-error", (_ev, err) => {
     appBootErrors.push(String(err || ""));
   });
-  await appBootWin.loadURL("http://localhost:4000/");
+  await appBootWin.loadURL(`${appOrigin}/`);
   await waitUntil(async () => {
     return appBootWin.webContents.executeJavaScript(`(() => {
       const root = document.getElementById('root');
@@ -627,7 +770,7 @@ async function run() {
     getMainWindow: () => mainWin,
     browserView: browserViewStub,
     appRoot: APP_ROOT,
-    devServerOrigin: "http://localhost:4000",
+    devServerOrigin: appOrigin,
     stateFilePath,
     fetchFn: fetch,
   });
@@ -683,13 +826,21 @@ async function run() {
   });
   assert.equal(dCode.ok, true, "detach CoCoder must succeed");
   const auxId = dCode.auxWindowId;
-  const auxBw = BrowserWindow.getAllWindows().find((w) => w !== mainWin);
+  const auxBw = findActiveAuxWindow(mgr, hostBridge, auxId);
   assert.ok(auxBw, "real aux BrowserWindow must exist");
-  auxBw.webContents.on("console-message", (_ev, lvl, msg) => {
-    if (lvl >= 2) console.error("[AUX CONSOLE]", lvl, msg);
+  const auxLogs = [];
+  auxBw.webContents.on("console-message", (ev, lvl, msg) => {
+    const level = typeof lvl === "number" ? lvl : ev?.level;
+    const text = typeof msg === "string" ? msg : ev?.message;
+    auxLogs.push(`${level}:${text}`);
+    if (level >= 2) console.error("[AUX CONSOLE]", level, text);
+  });
+  auxBw.webContents.on("did-fail-load", (_ev, code, desc, url) => {
+    console.error("[AUX DID-FAIL-LOAD]", code, desc, url);
   });
 
   // Wait for real CodeMirror 6 in aux window to load & apply exact unsaved buffer (baseline matches!)
+  await waitForAuxWindowLoaded(auxBw, 10000);
   try {
     await waitUntil(async () => {
       const text = await auxBw.webContents.executeJavaScript(`(() => {
@@ -697,15 +848,19 @@ async function run() {
         return ed ? ed.innerText : '';
       })()`);
       return text.includes("UNSAVED_FROM_MAIN_E2E");
-    }, 6000);
+    }, 10000);
   } catch (err) {
-    const diag = await auxBw.webContents.executeJavaScript(`(() => ({
-      viewportHtml: document.querySelector('.aux-viewport')?.innerHTML?.slice(0, 1800) || '',
+    const diag = await auxBw.webContents.executeJavaScript(`(async () => ({
+      href: location.href,
+      tabs: Array.from(document.querySelectorAll('.browser-tab')).map(t => t.textContent),
+      resources: performance.getEntriesByType('resource').map(r => r.name),
+      scripts: Array.from(document.querySelectorAll('script')).map(s => s.src),
+      viewportHtml: document.querySelector('.aux-viewport')?.innerHTML?.slice(0, 600) || '',
       banner: document.querySelector('.aux-draft-recovery-banner')?.innerText || '',
       cmText: document.querySelector('.cm-content')?.innerText || '',
       errText: document.querySelector('.cocoder-view-error')?.innerText || '',
     }))()`);
-    console.error("[E2E DIAG]", { streamSeq: state.streamSeq, ...diag });
+    console.error("[E2E DIAG]", { streamSeq: state.streamSeq, auxLogs, ...diag });
     throw err;
   }
   console.log("[E2E] 1a. Real CodeMirror 6 mounted and received unsaved buffer cleanly.");
@@ -1393,7 +1548,7 @@ async function run() {
     getMainWindow: () => mainWin,
     browserView: browserViewStub,
     appRoot: APP_ROOT,
-    devServerOrigin: "http://localhost:4000",
+    devServerOrigin: appOrigin,
     stateFilePath: restoreStatePath,
     fetchFn: fetch,
   });
@@ -1421,11 +1576,37 @@ async function run() {
   // ═══════════════════════════════════════════════════════════════════════
   // TEST 5 (EXP5): Logout / Account Switch wipes renderer singletons even if aux window stays alive!
   // ═══════════════════════════════════════════════════════════════════════
-  const restoredAuxBw = BrowserWindow.getAllWindows().find((w) => w !== mainWin);
+  const restoredAuxBw = findActiveAuxWindow(mgr2, hostBridge);
   assert.ok(restoredAuxBw, "restored aux window must exist");
-  await waitUntil(async () => {
-    return restoredAuxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot'))`);
-  }, 8000);
+  assert.equal(mgr2.isSpareWindow(restoredAuxBw), false, "must select active aux window, never prewarmed spare");
+  const restoredLogs = [];
+  restoredAuxBw.webContents.on("console-message", (ev, lvl, msg) => {
+    const level = typeof lvl === "number" ? lvl : ev?.level;
+    const text = typeof msg === "string" ? msg : ev?.message;
+    restoredLogs.push(`${level}:${text}`);
+    if (level >= 2) console.error("[RESTORED AUX CONSOLE]", level, text);
+  });
+  restoredAuxBw.webContents.on("render-process-gone", (_ev, details) => {
+    console.error("[RESTORED AUX GONE]", details);
+  });
+  await waitForAuxWindowLoaded(restoredAuxBw, 12000);
+  try {
+    await waitUntil(async () => {
+      return restoredAuxBw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot'))`);
+    }, 10000);
+  } catch (err) {
+    const rDiag = await Promise.race([
+      restoredAuxBw.webContents.executeJavaScript(`(() => ({
+        href: location.href,
+        readyState: document.readyState,
+        tabs: Array.from(document.querySelectorAll('.browser-tab')).map(t => t.textContent),
+        rootHtml: document.getElementById('root')?.innerHTML?.slice(0, 600) || '',
+      }))()`),
+      sleep(2000).then(() => ({ timedOutExec: true, url: restoredAuxBw.webContents.getURL(), loading: restoredAuxBw.webContents.isLoading() })),
+    ]);
+    console.error("[TEST5 DIAG]", { restoredLogs, rDiag });
+    throw err;
+  }
   // Simulate logout (`aux:session-context` = null) while keeping BrowserWindow alive -> all collab hosts unmount & singletons wipe!
   restoredAuxBw.webContents.send("aux:session-context", null);
   await waitUntil(async () => {
@@ -1440,9 +1621,314 @@ async function run() {
   console.log("[E2E] 5 (EXP5). Logout / session-null cleanly unmounted editors & triggered singleton wipe in alive aux window!");
 
   mgr2.destroyAll();
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // TEST 6: REAL Whole-Window Reclaim (#btn-reclaim-active) across multiple conversations,
+  //         all 4 modalities, REAL live WebContentsView reparenting (zero reload),
+  //         partial failure preservation, and consecutive reclaim operations!
+  // ═══════════════════════════════════════════════════════════════════════
+  const liveWebA = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false } });
+  const liveWebG = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false } });
+  mainWin.contentView.addChildView(liveWebA);
+  mainWin.contentView.addChildView(liveWebG);
+  await liveWebA.webContents.loadURL(`${serverBaseUrl}/e2e-live-page?tag=ALPHA`);
+  await liveWebG.webContents.loadURL(`${serverBaseUrl}/e2e-live-page?tag=GLOBAL`);
+  await liveWebA.webContents.executeJavaScript(`window.__LIVE_TOKEN = "LIVE_A_INTACT"; true`);
+  await liveWebG.webContents.executeJavaScript(`window.__LIVE_TOKEN = "LIVE_G_INTACT"; true`);
+
+  const liveBrowserMap = new Map([
+    ["web-live-a", { id: "web-live-a", view: liveWebA, ownerConversationId: "conv-A", title: "Live Alpha", url: `${serverBaseUrl}/e2e-live-page?tag=ALPHA`, live: true }],
+    ["web-live-g", { id: "web-live-g", view: liveWebG, ownerConversationId: "__global__", title: "Live Global", url: `${serverBaseUrl}/e2e-live-page?tag=GLOBAL`, live: true }],
+  ]);
+  let hostBridge3 = null;
+  const zoomSynced3 = [];
+  const browserViewReal3 = {
+    isWindowAuxEligible: (wid) => {
+      const entry = liveBrowserMap.get(wid);
+      return entry ? { ok: true, summary: { id: entry.id, ownerConversationId: entry.ownerConversationId, title: entry.title, url: entry.url, live: true } } : { ok: false, blockedReason: "not_live" };
+    },
+    getAuxWindowSummary: (wid) => {
+      const entry = liveBrowserMap.get(wid);
+      return entry ? { id: entry.id, ownerConversationId: entry.ownerConversationId, title: entry.title, url: entry.url, live: true } : null;
+    },
+    getAllLiveItemKeys: () => new Set(["item_id:web-live-a", "item_id:web-live-g"]),
+    applyBounds() {
+      for (const [wid, entry] of liveBrowserMap.entries()) {
+        if (entry.view.webContents.isDestroyed()) continue;
+        const hosted = Boolean(hostBridge3?.isHosted?.(wid));
+        const destBw = hosted ? hostBridge3.getHostWindow(hostBridge3.getHostAuxId(wid)) : mainWin;
+        if (!destBw || destBw.isDestroyed()) continue;
+        for (const w of BrowserWindow.getAllWindows()) {
+          if (w !== destBw && !w.isDestroyed()) {
+            try {
+              if (w.contentView.children.includes(entry.view)) w.contentView.removeChildView(entry.view);
+            } catch (_e) {}
+          }
+        }
+        try {
+          if (!destBw.contentView.children.includes(entry.view)) destBw.contentView.addChildView(entry.view);
+        } catch (_e) {}
+        entry.view.setBounds(hosted ? { x: 0, y: 80, width: 400, height: 300 } : { x: 0, y: 0, width: 320, height: 240 });
+      }
+    },
+    syncWindowZoom(wid) { zoomSynced3.push(wid); },
+    hideAuxChromeIfHosted() {},
+    execCommand: async () => ({ ok: true }),
+    setAuxHostBridge(b) { hostBridge3 = b; },
+  };
+
+  const mgr3 = createAuxWorkspaceManager();
+  mgr3.configure({
+    app,
+    BrowserWindow,
+    screen,
+    ipcMain,
+    nativeTheme,
+    powerMonitor,
+    safeStorage,
+    getMainWindow: () => mainWin,
+    browserView: browserViewReal3,
+    appRoot: APP_ROOT,
+    devServerOrigin: appOrigin,
+    stateFilePath: path.join(profile, "reclaim-window-e2e-state.json"),
+    fetchFn: fetch,
+  });
+  mgr3.registerIpcHandlers(makeSafeIpcMain());
+  hostBridge3.onIdentityReady({
+    serverBaseUrl,
+    userId: "user-1",
+    deviceId: "dev-1",
+    accessToken: "tok-e2e-real",
+  });
+  mgr3.__state.setConversationTitles({
+    "conv-A": "对话 A",
+    __global__: "独立浏览",
+    __flowtask__: "FlowTask 项目",
+  });
+  mgr3.setMainConversationOrder(["conv-A", "__global__", "__flowtask__"]);
+
+  const origDemo3 = state.files["dev-1:/repo/demo.js"];
+  const draftDemo3 = origDemo3 + "// WHOLE_RECLAIM_DRAFT_EDIT\n";
+  const d6WebA = mgr3.detachOrMoveItem({
+    kind: "cobrowser",
+    itemId: "web-live-a",
+    ownerConversationId: "conv-A",
+    title: "Live Alpha",
+    url: `${serverBaseUrl}/e2e-live-page?tag=ALPHA`,
+    activateWindow: false,
+  });
+  assert.equal(d6WebA.ok, true);
+  const aux6Id = d6WebA.auxWindowId;
+  const d6WebG = mgr3.detachOrMoveItem({
+    kind: "cobrowser",
+    itemId: "web-live-g",
+    ownerConversationId: "__global__",
+    title: "Live Global",
+    url: `${serverBaseUrl}/e2e-live-page?tag=GLOBAL`,
+    targetAuxWindowId: aux6Id,
+    activateWindow: false,
+  });
+  const d6Code = mgr3.detachOrMoveItem({
+    kind: "cocoder",
+    itemId: "dev-1:/repo/demo.js",
+    ownerConversationId: "conv-A",
+    title: "demo.js",
+    meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/demo.js", name: "demo.js", safeMode: true, dirty: true },
+    handoffState: {
+      kind: "cocoder",
+      deviceId: "dev-1",
+      path: "/repo/demo.js",
+      key: "dev-1:/repo/demo.js",
+      safeMode: true,
+      dirty: true,
+      baseContentKnown: true,
+      baseContentHash: computeTextDigest(origDemo3),
+      content: draftDemo3,
+      selection: { anchor: draftDemo3.length, head: draftDemo3.length },
+      scrollTop: 0,
+    },
+    targetAuxWindowId: aux6Id,
+    activateWindow: false,
+  });
+  const d6Doc = mgr3.detachOrMoveItem({
+    kind: "cowriter",
+    itemId: "doc-rich-1",
+    ownerConversationId: "conv-A",
+    title: "Rich Doc",
+    meta: { docKind: "rich" },
+    targetAuxWindowId: aux6Id,
+    activateWindow: false,
+  });
+  const d6Ft = mgr3.detachOrMoveItem({
+    kind: "coplanner",
+    itemId: "proj-standalone",
+    ownerConversationId: "__flowtask__",
+    title: "Real FlowTask Project",
+    meta: { activeSubTab: "graph" },
+    targetAuxWindowId: aux6Id,
+    activateWindow: false,
+  });
+  assert.equal(d6WebG.ok && d6Code.ok && d6Doc.ok && d6Ft.ok, true, "all 5 items across 3 conversations & 4 modalities must detach into one aux window");
+
+  const aux6Bw = findActiveAuxWindow(mgr3, hostBridge3, aux6Id);
+  assert.ok(aux6Bw && !mgr3.isSpareWindow(aux6Bw), "active aux window for TEST 6 must exist and not be spare");
+  await waitForAuxWindowLoaded(aux6Bw, 10000);
+
+  // Activate CoCoder briefly so real CodeMirror 6 mounts and applies WHOLE_RECLAIM_DRAFT_EDIT, then switch to FlowDoc and FlowTask.
+  await registeredHandlers.get("aux:sync-conversation")(
+    { sender: aux6Bw.webContents, senderFrame: aux6Bw.webContents.mainFrame },
+    { conversationId: "conv-A", userInitiated: true },
+  );
+  await registeredHandlers.get("aux:select-inner-tab")(
+    { sender: aux6Bw.webContents, senderFrame: aux6Bw.webContents.mainFrame },
+    { itemKey: d6Code.itemKey },
+  );
+  await waitUntil(async () => {
+    const t = await aux6Bw.webContents.executeJavaScript(`document.querySelector('.aux-kind-slot--cocoder .cm-content')?.innerText || ''`);
+    return t.includes("WHOLE_RECLAIM_DRAFT_EDIT");
+  }, 8000);
+
+  await registeredHandlers.get("aux:select-inner-tab")(
+    { sender: aux6Bw.webContents, senderFrame: aux6Bw.webContents.mainFrame },
+    { itemKey: d6Doc.itemKey },
+  );
+  await waitUntil(async () => {
+    return aux6Bw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--cowriter [data-slate-editor="true"]'))`);
+  }, 8000);
+
+  await registeredHandlers.get("aux:sync-conversation")(
+    { sender: aux6Bw.webContents, senderFrame: aux6Bw.webContents.mainFrame },
+    { conversationId: "__flowtask__", userInitiated: true },
+  );
+  await waitUntil(async () => {
+    return aux6Bw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node'))`);
+  }, 8000);
+
+  // 6a: Enter REAL EditableNode inline editing in FlowTask, then click REAL top-right `#btn-reclaim-active`!
+  await aux6Bw.webContents.executeJavaScript(`(() => {
+    const target = document.querySelector('.aux-kind-slot--coplanner .editable-node .display') ||
+                   document.querySelector('.aux-kind-slot--coplanner .editable-node');
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 1 }));
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...opts, detail: 2 }));
+    target.dispatchEvent(new MouseEvent('dblclick', { ...opts, detail: 2 }));
+  })()`);
+  await waitUntil(async () => {
+    return aux6Bw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node textarea'))`);
+  }, 6000);
+
+  const beforePartialCount = mainReclaimEvents.length;
+  await aux6Bw.webContents.executeJavaScript(`(() => {
+    const btn = document.getElementById('btn-reclaim-active');
+    if (!btn) throw new Error('missing #btn-reclaim-active');
+    btn.click();
+  })()`);
+
+  // Wait for partial reclaim event + notice banner in aux6Bw
+  await waitUntil(() => mainReclaimEvents.length > beforePartialCount, 8000);
+  await waitUntil(async () => {
+    const msg = await aux6Bw.webContents.executeJavaScript(`document.getElementById('nav-notice')?.textContent || ''`);
+    return msg.includes("收回主窗口") && msg.includes("保留在当前窗口");
+  }, 6000);
+
+  const partialEvt = mainReclaimEvents[mainReclaimEvents.length - 1];
+  assert.equal(partialEvt.reclaimReason, "user-reclaim-window");
+  assert.equal(partialEvt.reclaimedItems.length, 4, "4 safe items across conv-A & __global__ must reclaim");
+  assert.ok(partialEvt.reclaimHandoffByKey?.[d6Code.itemKey]?.content?.includes("WHOLE_RECLAIM_DRAFT_EDIT"), "CoCoder unsaved buffer preserved in partial whole-window reclaim");
+  assert.ok(partialEvt.reclaimHandoffByKey?.[d6Doc.itemKey]?.yjsUpdateBase64, "FlowDoc Yjs handoff preserved in partial whole-window reclaim");
+  // Verify BOTH live WebContentsViews are back on mainWin with ZERO reload and live JS token intact!
+  assert.equal(liveWebA.webContents.isDestroyed(), false);
+  assert.equal(liveWebG.webContents.isDestroyed(), false);
+  assert.equal(mainWin.contentView.children.includes(liveWebA), true, "liveWebA must reparent back to mainWin");
+  assert.equal(mainWin.contentView.children.includes(liveWebG), true, "liveWebG must reparent back to mainWin");
+  assert.equal(await liveWebA.webContents.executeJavaScript(`window.__LIVE_TOKEN`), "LIVE_A_INTACT");
+  assert.equal(await liveWebG.webContents.executeJavaScript(`window.__LIVE_TOKEN`), "LIVE_G_INTACT");
+  assert.equal(await liveWebA.webContents.executeJavaScript(`window.__LOAD_COUNT`), 1, "liveWebA must NEVER reload");
+  assert.equal(await liveWebG.webContents.executeJavaScript(`window.__LOAD_COUNT`), 1, "liveWebG must NEVER reload");
+  // Verify blocked FlowTask stays alive & editing in aux6Bw (NOT closed!)
+  assert.equal(aux6Bw.isDestroyed(), false, "aux window must stay open for blocked FlowTask item");
+  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 1);
+  assert.ok(mgr3.getGlobalSnapshot().placements[d6Ft.itemKey], "blocked FlowTask must remain in aux6Bw");
+  const stillEditing6a = await aux6Bw.webContents.executeJavaScript(`Boolean(document.querySelector('.aux-kind-slot--coplanner .editable-node textarea'))`);
+  assert.equal(stillEditing6a, true, "FlowTask inline edit textarea must remain intact after partial reclaim");
+  console.log("[E2E] 6a. Real #btn-reclaim-active partial reclaim verified (live WebContentsView 0-reload + CoCoder/FlowDoc handoffs + blocked FlowTask preserved!).");
+
+  // 6b: Exit FlowTask editing via Enter, then click REAL `#btn-reclaim-active` again (consecutive reclaim) -> aux closes cleanly!
+  await aux6Bw.webContents.executeJavaScript(`(() => {
+    const ta = document.querySelector('.aux-kind-slot--coplanner .editable-node textarea');
+    if (ta) {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+    }
+  })()`);
+  await waitUntil(async () => {
+    return aux6Bw.webContents.executeJavaScript(`!document.querySelector('.aux-kind-slot--coplanner .editable-node textarea')`);
+  }, 6000);
+  await aux6Bw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active')?.click()`);
+  await waitUntil(() => aux6Bw.isDestroyed(), 8000);
+  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 0, "all placements must be reclaimed after consecutive click");
+  console.log("[E2E] 6b. Consecutive #btn-reclaim-active cleanly reclaimed remaining FlowTask & destroyed empty aux window!");
+
+  // 6c: Detach a fresh multi-conv batch (2 live WebContentsViews across conv-A & __global__ + CoCoder) and verify single-click full reclaim!
+  const d6cWebA = mgr3.detachOrMoveItem({
+    kind: "cobrowser",
+    itemId: "web-live-a",
+    ownerConversationId: "conv-A",
+    title: "Live Alpha",
+    url: `${serverBaseUrl}/e2e-live-page?tag=ALPHA`,
+    activateWindow: false,
+  });
+  const aux6cId = d6cWebA.auxWindowId;
+  mgr3.detachOrMoveItem({
+    kind: "cobrowser",
+    itemId: "web-live-g",
+    ownerConversationId: "__global__",
+    title: "Live Global",
+    url: `${serverBaseUrl}/e2e-live-page?tag=GLOBAL`,
+    targetAuxWindowId: aux6cId,
+    activateWindow: false,
+  });
+  mgr3.detachOrMoveItem({
+    kind: "cocoder",
+    itemId: "dev-1:/repo/demo.js",
+    ownerConversationId: "conv-A",
+    title: "demo.js",
+    meta: { fileKind: "file", deviceId: "dev-1", path: "/repo/demo.js", name: "demo.js", safeMode: false, dirty: false },
+    targetAuxWindowId: aux6cId,
+    activateWindow: false,
+  });
+  const aux6cBw = findActiveAuxWindow(mgr3, hostBridge3, aux6cId);
+  assert.ok(aux6cBw && !mgr3.isSpareWindow(aux6cBw), "second aux window must be found accurately even with prewarmed spare");
+  await waitForAuxWindowLoaded(aux6cBw, 10000);
+  await waitUntil(async () => {
+    return aux6cBw.webContents.executeJavaScript(`Boolean(document.getElementById('btn-reclaim-active'))`);
+  }, 8000);
+  await aux6cBw.webContents.executeJavaScript(`document.getElementById('btn-reclaim-active').click()`);
+  await waitUntil(() => aux6cBw.isDestroyed(), 8000);
+  assert.equal(Object.keys(mgr3.getGlobalSnapshot().placements).length, 0);
+  assert.equal(mainWin.contentView.children.includes(liveWebA), true);
+  assert.equal(mainWin.contentView.children.includes(liveWebG), true);
+  assert.equal(await liveWebA.webContents.executeJavaScript(`window.__LIVE_TOKEN`), "LIVE_A_INTACT");
+  assert.equal(await liveWebG.webContents.executeJavaScript(`window.__LIVE_TOKEN`), "LIVE_G_INTACT");
+  assert.equal(await liveWebA.webContents.executeJavaScript(`window.__LOAD_COUNT`), 1);
+  assert.equal(await liveWebG.webContents.executeJavaScript(`window.__LOAD_COUNT`), 1);
+  assert.ok(zoomSynced3.includes("web-live-a") && zoomSynced3.includes("web-live-g"));
+  console.log("[E2E] 6c. Single-click full multi-conv/multi-kind reclaim preserved live WebContentsViews (0 reload) & closed aux window!");
+
+  mgr3.destroyAll();
+  try { mainWin.contentView.removeChildView(liveWebA); } catch (_e) {}
+  try { mainWin.contentView.removeChildView(liveWebG); } catch (_e) {}
+  try { liveWebA.webContents.destroy(); } catch (_e) {}
+  try { liveWebG.webContents.destroy(); } catch (_e) {}
   if (!mainWin.isDestroyed()) mainWin.destroy();
   try { wss.close(); } catch (_e) {}
   await new Promise((r) => server.close(r));
+  await new Promise((r) => staticServer.close(r));
   console.log("AUX_MULTI_KIND_ELECTRON_E2E_OK");
 }
 

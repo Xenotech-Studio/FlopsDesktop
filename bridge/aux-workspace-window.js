@@ -668,7 +668,12 @@
     }
     syncTabStripSurface();
 
-    btnReclaimActive.classList.toggle("is-hidden", !activeItem);
+    const hasAnyHosted = Boolean(
+      activeItem ||
+      (Array.isArray(state?.items) && state.items.length > 0) ||
+      (Array.isArray(state?.allHostedItemKeys) && state.allHostedItemKeys.length > 0),
+    );
+    btnReclaimActive.classList.toggle("is-hidden", !hasAnyHosted);
 
     if (state.displayMode === "empty-for-active-conversation") {
       browserToolbarEl.classList.add("is-hidden");
@@ -769,6 +774,16 @@
   }
 
   btnReclaimActive.addEventListener("click", () => {
+    if (typeof aux.reclaimWindow === "function") {
+      void Promise.resolve(aux.reclaimWindow(true))
+        .then((res) => {
+          if (res?.blocked && res?.userMessage) showNavNotice(res.userMessage);
+        })
+        .catch(() => {
+          showNavNotice("收回全部页面失败");
+        });
+      return;
+    }
     const activeItem = getActiveItem(currentState);
     if (activeItem) void aux.reclaimItem(activeItem.itemKey, true);
   });

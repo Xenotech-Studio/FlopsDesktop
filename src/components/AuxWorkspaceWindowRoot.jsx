@@ -82,6 +82,228 @@ function formatAddressUrl(raw) {
   return s;
 }
 
+function isAuxDomVisible(el) {
+  if (!el || typeof el !== "object") return false;
+  if (el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (cur.hidden || cur.getAttribute?.("aria-hidden") === "true") return false;
+    if (cur.style?.display === "none" || cur.style?.visibility === "hidden") return false;
+    cur = cur.parentElement;
+  }
+  try {
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const cs = window.getComputedStyle(el);
+      if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+    }
+  } catch (_e) {}
+  return true;
+}
+
+function escapeAttrVal(raw) {
+  return String(raw || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+/**
+ * Lightweight synchronous pre-blur DOM/ownership fallback guard for aux tab drags.
+ * Primary guard is the real registered host's `exportHandoff()` invoked synchronously
+ * on `pointerdown` BEFORE focus shifts; this fallback protects synthetic same-tick
+ * gestures before microtasks flush without pulling heavy editor deps into the light chunk.
+ */
+function capturePreBlurAuxNonBrowserGuard(viewportEl, item) {
+  if (!item || !item.itemKey || item.kind === "cobrowser") return { ok: true };
+  const kind = String(item.kind || "").toLowerCase();
+  const ownerConv = String(item.ownerConversationId || "").trim();
+  const itemId = String(item.itemId || "").trim();
+  const slotSel = `.aux-kind-slot[data-aux-item-key="${escapeAttrVal(item.itemKey)}"]`;
+  const slotEl = viewportEl?.querySelector?.(slotSel) || null;
+  const doc = slotEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const slotVisible = Boolean(slotEl && isAuxDomVisible(slotEl));
+  const activeEl = doc?.activeElement || null;
+  const focusedEditableInSlot = Boolean(
+    slotVisible &&
+      activeEl &&
+      slotEl.contains(activeEl) &&
+      isAuxDomVisible(activeEl) &&
+      !activeEl.readOnly &&
+      !activeEl.disabled &&
+      (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable) &&
+      activeEl.getAttribute?.("type") !== "search",
+  );
+
+  if (kind === "coplanner") {
+    if (slotEl) {
+      const editProjectRoot = slotEl.querySelector?.(".ftc-root .edit-project-modal, .ftc-root [aria-modal='true'], .ftc-root .ftc-modal");
+      if (editProjectRoot && isAuxDomVisible(editProjectRoot)) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "「项目设置」弹窗尚未关闭，请先保存或关闭后再移出或收回。",
+        };
+      }
+    }
+    if (slotVisible) {
+      if (slotEl.querySelector?.(".editable-node textarea")) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "正在画布中编辑任务标题，请先按 Enter 提交或按 Esc 取消后再移出或收回。",
+        };
+      }
+      if (slotEl.querySelector?.("textarea.et-edit")) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "正在编辑任务详情内容，请先点空白处保存或按 Esc 取消后再移出或收回。",
+        };
+      }
+      if (slotEl.getAttribute?.("data-aux-ime-composing") === "true" || focusedEditableInSlot) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "当前项目中有正在输入的内容尚未提交，请先完成输入或点空白处失焦后再移出或收回。",
+        };
+      }
+      const modals = Array.from(slotEl.querySelectorAll?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog') || []);
+      if (modals.some((m) => isAuxDomVisible(m) && !m.hasAttribute?.("data-aux-nav-drawer"))) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "当前项目有尚未关闭的弹窗，请先关闭后再移出或收回。",
+        };
+      }
+    }
+    if (doc && ownerConv && itemId) {
+      const ownedPortals = Array.from(
+        doc.querySelectorAll(
+          `[data-aux-owner-conv="${escapeAttrVal(ownerConv)}"][data-aux-owner-project="${escapeAttrVal(itemId)}"]`,
+        ),
+      );
+      const modalHit = ownedPortals.some(
+        (el) =>
+          !slotEl?.contains(el) &&
+          isAuxDomVisible(el) &&
+          (el.matches?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog, .edit-project-modal, .delete-project-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .node-json-modal') ||
+            Boolean(el.querySelector?.('[aria-modal="true"], [role="dialog"], .ftc-modal, .ftc-dialog'))),
+      );
+      if (modalHit) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "coplanner_editing_in_progress",
+          userMessage: "当前项目有尚未关闭的弹窗，请先关闭后再移出或收回。",
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  if (kind === "cowriter") {
+    if (String(item.meta?.docKind || "").toLowerCase() === "webpage") {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cowriter_webpage_iframe_not_supported",
+        userMessage: "内嵌网页类型 FlowDoc 文档暂不支持跨窗迁移（无法保留 iframe 实时状态），已阻止拖出。",
+      };
+    }
+    if (slotVisible) {
+      const titleBusy = slotEl.querySelector?.(
+        '[data-editable-title-editing="true"], [data-editable-title-dirty="true"], [data-editable-title-saving="true"]',
+      );
+      if (titleBusy && isAuxDomVisible(titleBusy)) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "cowriter_active_modal_blocked",
+          userMessage: "文档标题正在编辑或保存中，请先按 Enter 确认或按 Esc 取消后再移出或收回。",
+        };
+      }
+      if (slotEl.getAttribute?.("data-aux-ime-composing") === "true" || slotEl.querySelector?.('[data-aux-ime-composing="true"]')) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "cowriter_active_modal_blocked",
+          userMessage: "当前文档正在使用输入法输入尚未上屏，请先完成输入后再移出或收回。",
+        };
+      }
+      const modals = Array.from(slotEl.querySelectorAll?.('[aria-modal="true"], [role="dialog"]') || []);
+      if (modals.some((m) => isAuxDomVisible(m) && !m.hasAttribute?.("data-aux-nav-drawer") && m.id !== "cowriter-flowdoc-tree-panel")) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "cowriter_active_modal_blocked",
+          userMessage: "当前 FlowDoc 文档有尚未关闭的编辑弹窗，请先确认或关闭后再移出或收回。",
+        };
+      }
+    }
+    if (doc && ownerConv && itemId) {
+      const ownedPortals = Array.from(
+        doc.querySelectorAll(
+          `[data-aux-owner-conv="${escapeAttrVal(ownerConv)}"][data-aux-owner-doc="${escapeAttrVal(itemId)}"]`,
+        ),
+      );
+      const modalHit = ownedPortals.some(
+        (el) =>
+          !slotEl?.contains(el) &&
+          isAuxDomVisible(el) &&
+          (el.matches?.('[aria-modal="true"], [role="dialog"]') ||
+            Boolean(el.querySelector?.('[aria-modal="true"], [role="dialog"]'))),
+      );
+      if (modalHit) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: "cowriter_active_modal_blocked",
+          userMessage: "当前 FlowDoc 文档有尚未关闭的编辑弹窗，请先确认或关闭后再移出或收回。",
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  if (kind === "cocoder" && slotEl) {
+    if (slotEl.querySelector?.(".aux-draft-recovery-banner")) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "unapplied_draft_conflict",
+        userMessage: "该文件存在未处理的跨窗草稿或并发冲突，请先处理后再移出或收回。",
+      };
+    }
+    if (slotEl.querySelector?.(".cocoder-ext-banner, .cocoder-view-extbanner")) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cocoder_external_conflict_blocked",
+        userMessage: "该文件存在未解决的外部修改冲突，请先处理冲突后再跨窗迁移。",
+      };
+    }
+    if (slotEl.querySelector?.(".cocoder-save-indi--saving")) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cocoder_saving_in_progress",
+        userMessage: "该文件正在保存中，请等待保存完成后再跨窗迁移。",
+      };
+    }
+    if (slotEl.querySelector?.(".cocoder-save-indi--error")) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "cocoder_save_error_blocked",
+        userMessage: "该文件上次保存失败且有未落盘改动，请先重试保存后再跨窗迁移。",
+      };
+    }
+  }
+  return { ok: true };
+}
+
 /**
  * Real React root for Auxiliary Workspace Windows (`#/aux-workspace`).
  *
@@ -134,6 +356,8 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   const [draggingItemKey, setDraggingItemKey] = useState("");
   const [handoffSettling, setHandoffSettling] = useState(false);
   const [creatingTab, setCreatingTab] = useState(false);
+  const [reclaimingWindow, setReclaimingWindow] = useState(false);
+  const reclaimingWindowRef = useRef(false);
   const [bookmarks, setBookmarks] = useState([]);
   const [proxyState, setProxyState] = useState({ mode: "direct", buttonEnabled: false });
   const [chromeMenuOpen, setChromeMenuOpen] = useState(false);
@@ -685,24 +909,28 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
   useEffect(() => {
     if (!hasMountedCocoderItems) setAuxCocoderDeviceStatus(null);
   }, [hasMountedCocoderItems]);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     if ((!hasMountedCollabItems && !preloadMultiKindRequested) || multiKindModule || multiKindLoadStartedRef.current) return undefined;
     if (typeof loadMultiKindHosts !== "function") return undefined;
     multiKindLoadStartedRef.current = true;
     setMultiKindLoadFailed(false);
-    let alive = true;
     void Promise.resolve(loadMultiKindHosts())
       .then((mod) => {
-        if (alive && mod) setMultiKindModule(mod);
+        if (isMountedRef.current && mod) setMultiKindModule(mod);
       })
       .catch((err) => {
         multiKindLoadStartedRef.current = false;
-        if (alive) setMultiKindLoadFailed(true);
+        if (isMountedRef.current) setMultiKindLoadFailed(true);
         console.error("[aux] failed to load multi-kind hosts:", err);
       });
-    return () => {
-      alive = false;
-    };
+    return undefined;
   }, [hasMountedCollabItems, preloadMultiKindRequested, multiKindModule, loadMultiKindHosts]);
 
   const activeNavError = activeItem?.kind === "cobrowser" ? (activeItem?.meta?.navigationError || null) : null;
@@ -1808,6 +2036,50 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                         onPointerDown={
                           usePointerTabDrag
                             ? (e, clickSuppressor) => {
+                                let preBlurExport = null;
+                                let preBlurFallback = null;
+                                if (!isBrowser) {
+                                  const handlers = hostHandlersRef.current.get(item.itemKey);
+                                  if (typeof handlers?.exportHandoffSync === "function") {
+                                    try {
+                                      const syncRes = handlers.exportHandoffSync();
+                                      if (syncRes && typeof syncRes === "object") preBlurExport = syncRes;
+                                    } catch (_err) {
+                                      preBlurExport = {
+                                        ok: false,
+                                        blocked: true,
+                                        reason: "export_handoff_error",
+                                        userMessage: "导出当前页面实时状态时出现异常，已阻止移出以防丢失改动。",
+                                      };
+                                    }
+                                  } else if (typeof handlers?.exportHandoff === "function") {
+                                    // Invoke the host's real exportHandoff synchronously on pointerdown BEFORE blur.
+                                    // All multi-kind hosts perform DOM/owner inspection synchronously before returning
+                                    // the Promise, so preBlurExport settles in the next microtask before 5px pointermove.
+                                    try {
+                                      void Promise.resolve(handlers.exportHandoff())
+                                        .then((res) => {
+                                          if (res && typeof res === "object") preBlurExport = res;
+                                        })
+                                        .catch(() => {
+                                          preBlurExport = {
+                                            ok: false,
+                                            blocked: true,
+                                            reason: "export_handoff_error",
+                                            userMessage: "导出当前页面实时状态时出现异常，已阻止移出以防丢失改动。",
+                                          };
+                                        });
+                                    } catch (_err) {
+                                      preBlurExport = {
+                                        ok: false,
+                                        blocked: true,
+                                        reason: "export_handoff_error",
+                                        userMessage: "导出当前页面实时状态时出现异常，已阻止移出以防丢失改动。",
+                                      };
+                                    }
+                                  }
+                                  preBlurFallback = capturePreBlurAuxNonBrowserGuard(viewportRef.current, item);
+                                }
                                 pointerDragRef.current?.begin(e, {
                                   getSourceTabStripRect: () => serializeClientRect(tabBarRef.current || innerTabsTrackRef.current),
                                   getSourceContainerRect: () =>
@@ -1826,17 +2098,75 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                                           height: Math.round(window.innerHeight || 660),
                                         };
                                   },
-                                  buildStartPayload: () => ({
-                                    kind: item.kind,
-                                    itemId: item.itemId,
-                                    ownerConversationId: item.ownerConversationId,
-                                    title: item.title,
-                                    url: item.url,
-                                    meta: item.meta || {},
-                                    canLosslessTransfer: isBrowser
-                                      ? item.url !== "flops://newtab"
-                                      : !item.meta?.editing,
-                                  }),
+                                  buildStartPayload: () => {
+                                    if (isBrowser) {
+                                      return {
+                                        kind: item.kind,
+                                        itemId: item.itemId,
+                                        ownerConversationId: item.ownerConversationId,
+                                        title: item.title,
+                                        url: item.url,
+                                        meta: item.meta || {},
+                                        canLosslessTransfer: item.url !== "flops://newtab",
+                                      };
+                                    }
+                                    const liveCheck =
+                                      preBlurExport && typeof preBlurExport === "object"
+                                        ? preBlurExport
+                                        : preBlurFallback && preBlurFallback.ok === false
+                                          ? preBlurFallback
+                                          : null;
+                                    if (liveCheck && liveCheck.ok === false) {
+                                      return {
+                                        kind: item.kind,
+                                        itemId: item.itemId,
+                                        ownerConversationId: item.ownerConversationId,
+                                        title: item.title,
+                                        url: item.url,
+                                        meta: item.meta || {},
+                                        handoffState: null,
+                                        canLosslessTransfer: false,
+                                        blockedCode: String(liveCheck.reason || "").trim(),
+                                        blockedReason:
+                                          String(liveCheck.userMessage || "").trim() ||
+                                          "当前页面有正在编辑的内容或未关闭弹窗，已阻止移出以保护未保存内容。",
+                                      };
+                                    }
+                                    if (liveCheck && liveCheck.ok === true) {
+                                      setNavNotice("");
+                                      return {
+                                        kind: item.kind,
+                                        itemId: item.itemId,
+                                        ownerConversationId: item.ownerConversationId,
+                                        title: item.title,
+                                        url: item.url,
+                                        meta: { ...(item.meta || {}), editing: false },
+                                        handoffState:
+                                          liveCheck.handoff && typeof liveCheck.handoff === "object"
+                                            ? liveCheck.handoff
+                                            : null,
+                                        canLosslessTransfer: true,
+                                        blockedCode: "",
+                                        blockedReason: "",
+                                      };
+                                    }
+                                    // Unmounted non-browser tab (never activated in this aux window): no local edits exist.
+                                    const fallbackBlocked = Boolean(item.meta?.editing);
+                                    if (!fallbackBlocked) setNavNotice("");
+                                    return {
+                                      kind: item.kind,
+                                      itemId: item.itemId,
+                                      ownerConversationId: item.ownerConversationId,
+                                      title: item.title,
+                                      url: item.url,
+                                      meta: item.meta || {},
+                                      canLosslessTransfer: !fallbackBlocked,
+                                      blockedCode: fallbackBlocked ? "editing_in_progress" : "",
+                                      blockedReason: fallbackBlocked
+                                        ? "当前页面有正在编辑的内容或未关闭弹窗，请先确认或关闭后再移出。"
+                                        : "",
+                                    };
+                                  },
                                   computeReorderSlot: (clientX) => {
                                     const track = innerTabsTrackRef.current;
                                     if (!track) return null;
@@ -1884,6 +2214,9 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                                   e.dataTransfer.setData("application/x-flops-aux-tab", item.itemKey);
                                   e.dataTransfer.effectAllowed = "move";
                                 } catch (_err) {}
+                                const html5Fallback = !isBrowser
+                                  ? capturePreBlurAuxNonBrowserGuard(viewportRef.current, item)
+                                  : { ok: true };
                                 activeDragStartPromiseRef.current = aux
                                   ?.dragStart?.({
                                     kind: item.kind,
@@ -1891,6 +2224,8 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
                                     ownerConversationId: item.ownerConversationId,
                                     title: item.title,
                                     url: item.url,
+                                    canLosslessTransfer: html5Fallback.ok !== false,
+                                    blockedReason: html5Fallback.ok === false ? (html5Fallback.userMessage || "") : "",
                                   })
                                   .then((res) => {
                                     if (token === activeDragTokenRef.current && res?.ok && res.dragSession) {
@@ -1995,30 +2330,50 @@ export default function AuxWorkspaceWindowRoot({ loadMultiKindHosts = null } = {
             </div>
           </div>
           <div className="cowriter-doc-close-slot cobrowser-actions aux-bar-actions">
-            {activeItem ? (
+            {(activeItem || items.length > 0 || (Array.isArray(auxState?.allHostedItemKeys) && auxState.allHostedItemKeys.length > 0)) ? (
               <button
                 id="btn-reclaim-active"
                 type="button"
                 className="cobrowser-control-btn aux-reclaim-btn"
-                title="将当前页面无损收回主窗口（不关闭页面、不改变对话归属）"
-                onClick={() =>
+                disabled={reclaimingWindow}
+                title="将当前窗口内全部标签页无损收回主窗口（不关闭页面、不改变对话归属）"
+                aria-label="将当前窗口内全部标签页收回主窗口"
+                onMouseDown={(e) => {
+                  // Prevent stealing focus / blurring active inline editors (FlowTask/FlowDoc)
+                  // before `aux:reclaim-window` inspects live editing state!
+                  e.preventDefault();
+                }}
+                onClick={() => {
+                  if (reclaimingWindowRef.current) return;
+                  if (typeof aux?.reclaimWindow !== "function") {
+                    showNavNotice("当前运行的主进程版本较旧，重启应用后即可一键收回全部页面");
+                    return;
+                  }
+                  reclaimingWindowRef.current = true;
+                  setReclaimingWindow(true);
                   void Promise.resolve()
-                    .then(() => aux?.reclaimItem?.(activeItem.itemKey, true))
+                    .then(() => aux.reclaimWindow(true))
                     .then((res) => {
                       if (res?.blocked) {
-                        showNavNotice(res.userMessage || "未能收回该页面");
+                        showNavNotice(res.userMessage || "部分标签页暂不能安全收回，已保留在当前窗口");
                       } else if (res && res.ok === false) {
-                        console.error("[aux] reclaimItem failed:", res);
-                        showNavNotice(res.userMessage || (res.error ? `收回失败：${res.error}` : "未能收回该页面"));
+                        console.error("[aux] reclaimWindow failed:", res);
+                        showNavNotice(res.userMessage || (res.error ? `收回失败：${res.error}` : "未能收回窗口内全部页面"));
+                      } else {
+                        setNavNotice("");
                       }
                     })
                     .catch((err) => {
-                      reportAuxIpcError("reclaimItem", err, {
-                        fallbackMessage: "收回页面失败",
-                        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可收回页面",
+                      reportAuxIpcError("reclaimWindow", err, {
+                        fallbackMessage: "收回全部页面失败",
+                        oldMainMessage: "当前运行的主进程版本较旧，重启应用后即可一键收回全部页面",
                       });
                     })
-                }
+                    .finally(() => {
+                      reclaimingWindowRef.current = false;
+                      setReclaimingWindow(false);
+                    });
+                }}
               >
                 <ArrowDownToLine size={13} strokeWidth={2.2} aria-hidden />
                 <span>收回主窗</span>

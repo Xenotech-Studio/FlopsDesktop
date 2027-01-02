@@ -363,9 +363,20 @@ function OrdinaryCobrowserPane({
       });
       setAuxGlobalStateReady(true);
       if (st.activateInMain && Array.isArray(st.reclaimedItems) && st.reclaimedItems.length > 0) {
-        const hit = st.reclaimedItems.find(
-          (item) => item && item.kind === "cobrowser" && item.ownerConversationId === myGroupKey && item.itemId,
-        );
+        const prefKey = String(st.preferredActiveItemByConv?.[myGroupKey] || st.preferredActiveItemKey || "").trim();
+        const hit =
+          (prefKey &&
+            st.reclaimedItems.find(
+              (item) =>
+                item &&
+                item.kind === "cobrowser" &&
+                item.ownerConversationId === myGroupKey &&
+                item.itemKey === prefKey &&
+                item.itemId,
+            )) ||
+          st.reclaimedItems.find(
+            (item) => item && item.kind === "cobrowser" && item.ownerConversationId === myGroupKey && item.itemId,
+          );
         if (hit) {
           auxReclaimActivateRef.current?.(hit.itemId);
         }

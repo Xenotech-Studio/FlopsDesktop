@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld("flopsAuxWindow", {
     ipcRenderer.invoke("aux:reclaim-item", { itemKey, activateInMain }),
   reclaimConversation: (conversationId, activateInMain = true) =>
     ipcRenderer.invoke("aux:reclaim-conversation", { conversationId, activateInMain }),
+  reclaimWindow: (activateInMain = true) =>
+    ipcRenderer.invoke("aux:reclaim-window", { activateInMain }),
   closeItem: (itemKey, opts = {}) =>
     ipcRenderer.invoke("aux:close-item", { itemKey, ...(opts && typeof opts === "object" ? opts : {}) }),
   closeConversation: (conversationId) =>
