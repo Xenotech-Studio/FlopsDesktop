@@ -721,8 +721,145 @@ async function run() {
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(aux5bBw.isDestroyed(), false, "B3: native bw.close() MUST fail-closed while aux5bBw is reloading (!rec.ready)");
   assert.ok(mgr.getGlobalSnapshot().placements[d5b.itemKey], "B3: item placement must remain preserved");
-  mgr.destroyAll();
+  if (!aux5bBw.isDestroyed()) aux5bBw.destroy();
   console.error("[PASS] Scenario 5 (B1/B3/B4): real <iframe> in aux & main keeps reclaim working, HTML5 drop honors pre-blur block, native close fails closed during reload");
+
+  // =========================================================================
+  // SCENARIO 6 (Windows 6a/6b Race): Benign duplicate / lagged clean live-state
+  //   reports during export & stage-ACK MUST NOT falsely trigger stale_during_reclaim,
+  //   while genuine post-export re-edits & draft mutations MUST STILL fail-closed!
+  // =========================================================================
+  const d6Code = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "cocoder",
+    itemId: "dev1:/race6a.js",
+    ownerConversationId: "conv-A",
+    title: "race6a.js",
+    activateWindow: false,
+  });
+  const aux6Id = d6Code.auxWindowId;
+  const aux6Bw = mgr.getHostBrowserWindow(aux6Id);
+  aux6Bw.hide();
+  const d6Ft = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "proj-race6b",
+    ownerConversationId: "__flowtask__",
+    title: "Race 6b Project",
+    targetAuxWindowId: aux6Id,
+    activateWindow: false,
+  });
+  await waitUntil(() => !aux6Bw.isDestroyed() && !aux6Bw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux6Bw), { supportsMultiKindHosts: true });
+
+  // Seed stale 6a editing state on FlowTask!
+  await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux6Bw), {
+    itemKey: d6Ft.itemKey,
+    editing: true,
+    blockedReason: "coplanner_editing_in_progress",
+    blockedMessage: "正在编辑节点",
+  });
+
+  const codeHandoff6 = { kind: "cocoder", dirty: true, safeMode: true, content: "RACE_6A_DRAFT" };
+  const ftHandoff6 = { kind: "coplanner", projectId: "proj-race6b", title: "Race 6b Project" };
+
+  // 6a/6b part 1: Inject benign delayed matching snapshot + lagged clean `{ editing: false }` during export -> MUST SUCCEED!
+  const origAux6Send = aux6Bw.webContents.send.bind(aux6Bw.webContents);
+  aux6Bw.webContents.send = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      queueMicrotask(() => {
+        if (data.itemKey === d6Code.itemKey) {
+          void capturedHandlers.get("aux:report-item-live-state")(auxEv(aux6Bw), {
+            itemKey: d6Code.itemKey,
+            dirty: true,
+            blockedReason: "",
+            handoffSnapshot: { ...codeHandoff6 },
+          });
+          capturedOn.get("aux:export-item-handoff-result")(auxEv(aux6Bw), {
+            reqId: data.reqId,
+            result: { ok: true, handoff: codeHandoff6 },
+          });
+        } else {
+          void capturedHandlers.get("aux:report-item-live-state")(auxEv(aux6Bw), {
+            itemKey: d6Ft.itemKey,
+            editing: false,
+            blockedReason: "",
+            blockedMessage: "",
+          });
+          capturedOn.get("aux:export-item-handoff-result")(auxEv(aux6Bw), {
+            reqId: data.reqId,
+            result: { ok: true, handoff: ftHandoff6 },
+          });
+        }
+      });
+    }
+    return origAux6Send(ch, data);
+  };
+  const r6Benign = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux6Bw), { activateInMain: true });
+  assert.equal(r6Benign.ok, true, `Scenario 6 benign race must reclaim cleanly: ${JSON.stringify(r6Benign)}`);
+  assert.equal(r6Benign.reclaimed.length, 2);
+  assert.equal(aux6Bw.isDestroyed(), true);
+
+  // 6a/6b part 2: Real post-export re-edit & uncommitted draft mutation during stage-ACK MUST BLOCK (`stale_during_reclaim`)!
+  const d6Real = await capturedHandlers.get("aux:detach-item")(mainEv(), {
+    kind: "coplanner",
+    itemId: "proj-reedit-real",
+    ownerConversationId: "__flowtask__",
+    title: "Real ReEdit Project",
+    activateWindow: false,
+  });
+  const aux6bBw = mgr.getHostBrowserWindow(d6Real.auxWindowId);
+  aux6bBw.hide();
+  await waitUntil(() => !aux6bBw.isDestroyed() && !aux6bBw.webContents.isLoading(), 5000);
+  await capturedHandlers.get("aux:ready")(auxEv(aux6bBw), { supportsMultiKindHosts: true });
+  // Seed stale `editing: true` before export to verify post-export re-edit still taints!
+  await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux6bBw), {
+    itemKey: d6Real.itemKey,
+    editing: true,
+    blockedReason: "coplanner_editing_in_progress",
+    blockedMessage: "旧编辑状态",
+  });
+  const origAux6bSend = aux6bBw.webContents.send.bind(aux6bBw.webContents);
+  aux6bBw.webContents.send = (ch, data) => {
+    if (ch === "aux:export-item-handoff") {
+      queueMicrotask(() => {
+        capturedOn.get("aux:export-item-handoff-result")(auxEv(aux6bBw), {
+          reqId: data.reqId,
+          result: { ok: true, handoff: { kind: "coplanner", projectId: "proj-reedit-real" } },
+        });
+      });
+    }
+    return origAux6bSend(ch, data);
+  };
+  // Intercept mainWin stage send to fire real post-export re-edit BEFORE staged ACK!
+  const origMainSend6b = mainWin.webContents.send;
+  mainAutoAck = false;
+  mainWin.webContents.send = (ch, data) => {
+    const out = origMainSend6b(ch, data);
+    if (ch === "aux:reclaim-handoff-stage" && data?.deliveryId) {
+      queueMicrotask(async () => {
+        await capturedHandlers.get("aux:report-item-live-state")(auxEv(aux6bBw), {
+          itemKey: d6Real.itemKey,
+          editing: true,
+          blockedReason: "coplanner_editing_in_progress",
+          blockedMessage: "收回期间重新进入编辑",
+        });
+        await capturedHandlers.get("aux:ack-reclaim-delivery")(mainEv(), {
+          deliveryId: data.deliveryId,
+          stage: "staged",
+        });
+      });
+    }
+    return out;
+  };
+  const r6Real = await capturedHandlers.get("aux:reclaim-window")(auxEv(aux6bBw), { activateInMain: true });
+  mainWin.webContents.send = origMainSend6b;
+  mainAutoAck = true;
+  assert.equal(r6Real.ok, false);
+  assert.equal(r6Real.blocked, true);
+  assert.equal(r6Real.reason, "stale_during_reclaim");
+  assert.equal(aux6bBw.isDestroyed(), false, "real post-export re-edit MUST keep aux window alive");
+  assert.ok(mgr.getGlobalSnapshot().placements[d6Real.itemKey]);
+  mgr.destroyAll();
+  console.error("[PASS] Scenario 6 (Windows 6a/6b race): benign duplicate/lagged live-state reports reclaim cleanly while real post-export re-edit still fails closed");
 
   clearTimeout(hardTimeout);
   for (const w of createdMains) {

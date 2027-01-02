@@ -193,8 +193,9 @@ function createAuxWorkspaceManager() {
   let accountEpoch = 0;
   let liveStatusEpochSeq = 0;
   const handoffSnapshots = new Map(); // itemKey -> { kind, itemId, ownerConversationId, data, createdAt }
-  const liveItemStatus = new Map(); // itemKey -> { dirty, editing, blockedReason, handoffSnapshot, statusEpoch, updatedAt }
-  const liveItemStatusEpoch = new Map(); // itemKey -> monotonic epoch bumped on every status/dialog mutation
+  const liveItemStatus = new Map(); // itemKey -> { dirty, editing, offline, offlineDirty, extChanged, blockedReason, blockedMessage, handoffSnapshot, statusEpoch, updatedAt }
+  const liveItemStatusEpoch = new Map(); // itemKey -> monotonic epoch bumped on semantic status/dialog mutations
+  const activeReclaimTrackers = new Map(); // itemKey -> Set<ReclaimTracker>
 
   // Main-window renderer handshake & durable reclaim-handoff ACK store (C1).
   let mainRendererReadyWcId = null;
@@ -210,6 +211,161 @@ function createAuxWorkspaceManager() {
     const next = ++liveStatusEpochSeq;
     if (k) liveItemStatusEpoch.set(k, next);
     return next;
+  }
+
+  function arePlainValuesEqual(a, b, depth = 0) {
+    if (a === b) return true;
+    if (a == null || b == null) return a === b;
+    if (typeof a !== typeof b) return false;
+    if (typeof a !== "object") return Number.isNaN(a) && Number.isNaN(b);
+    if (depth > 8) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!arePlainValuesEqual(a[i], b[i], depth + 1)) return false;
+      }
+      return true;
+    }
+    const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+    const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!arePlainValuesEqual(a[k], b[k], depth + 1)) return false;
+    }
+    return true;
+  }
+
+  function areLiveStatusesEqual(prev, next) {
+    if (!prev || !next) return false;
+    return (
+      Boolean(prev.dirty) === Boolean(next.dirty) &&
+      Boolean(prev.editing) === Boolean(next.editing) &&
+      Boolean(prev.offline) === Boolean(next.offline) &&
+      Boolean(prev.offlineDirty) === Boolean(next.offlineDirty) &&
+      Boolean(prev.extChanged) === Boolean(next.extChanged) &&
+      String(prev.blockedReason || "") === String(next.blockedReason || "") &&
+      String(prev.blockedMessage || "") === String(next.blockedMessage || "") &&
+      String(prev.title || "") === String(next.title || "") &&
+      String(prev.docKind || "") === String(next.docKind || "") &&
+      arePlainValuesEqual(prev.handoffSnapshot || null, next.handoffSnapshot || null)
+    );
+  }
+
+  function inferDirtyFromExportedHandoff(_kind, handoff, fallbackDirty = false) {
+    if (handoff && typeof handoff === "object") {
+      if (typeof handoff.dirty === "boolean") return handoff.dirty;
+      if (typeof handoff.pendingQueueCount === "number") return handoff.pendingQueueCount > 0;
+      if (Array.isArray(handoff.pendingQueueBase64)) return handoff.pendingQueueBase64.length > 0;
+    }
+    return Boolean(fallbackDirty);
+  }
+
+  function registerReclaimTracker(itemKey, kind) {
+    const k = String(itemKey || "").trim();
+    const tracker = {
+      itemKey: k,
+      kind: String(kind || "").trim().toLowerCase(),
+      phase: "exporting", // "exporting" -> "exported"
+      exportedHandoff: null,
+      dirtyAtExport: false,
+      tainted: false,
+      taintReason: "",
+      reportsDuringExport: [],
+    };
+    if (!activeReclaimTrackers.has(k)) activeReclaimTrackers.set(k, new Set());
+    activeReclaimTrackers.get(k).add(tracker);
+    return tracker;
+  }
+
+  function unregisterReclaimTrackers(trackers) {
+    for (const tracker of trackers || []) {
+      if (!tracker) continue;
+      const set = activeReclaimTrackers.get(tracker.itemKey);
+      if (set) {
+        set.delete(tracker);
+        if (set.size === 0) activeReclaimTrackers.delete(tracker.itemKey);
+      }
+    }
+  }
+
+  function taintReclaimTrackers(itemKey, reason = "stale_during_reclaim") {
+    const set = activeReclaimTrackers.get(String(itemKey || "").trim());
+    if (!set) return;
+    for (const tracker of set) {
+      tracker.tainted = true;
+      if (!tracker.taintReason) tracker.taintReason = reason;
+    }
+  }
+
+  function isReportHazardousAgainstExport(tracker, payload, next, { checkMergedNext = true } = {}) {
+    if (!payload || typeof payload !== "object") return false;
+    const merged = checkMergedNext ? next : null;
+    if (payload.editing === true || merged?.editing === true) return true;
+    if (String(payload.blockedReason || "").trim() || String(merged?.blockedReason || "").trim()) return true;
+    if (payload.extChanged === true || merged?.extChanged === true) return true;
+    if (payload.offlineDirty === true || merged?.offlineDirty === true) return true;
+    if (
+      (payload.offline === true || merged?.offline === true) &&
+      (payload.dirty === true || merged?.dirty === true || tracker.dirtyAtExport)
+    ) {
+      return true;
+    }
+    if (payload.docKind && String(payload.docKind).trim().toLowerCase() === "webpage") return true;
+    if (payload.dirty !== undefined && Boolean(payload.dirty) !== Boolean(tracker.dirtyAtExport)) {
+      return true;
+    }
+    if (payload.handoffSnapshot && typeof payload.handoffSnapshot === "object") {
+      if (!tracker.exportedHandoff || !arePlainValuesEqual(tracker.exportedHandoff, payload.handoffSnapshot)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function syncLiveStatusFromAuthoritativeExport(itemKey, kind, handoff) {
+    const prev = liveItemStatus.get(itemKey) || {};
+    const dirtyAtExport = inferDirtyFromExportedHandoff(kind, handoff, Boolean(prev.dirty));
+    const next = {
+      ...prev,
+      dirty: dirtyAtExport,
+      editing: false,
+      extChanged: false,
+      offlineDirty: false,
+      blockedReason: "",
+      blockedMessage: "",
+      ...(handoff && typeof handoff === "object" ? { handoffSnapshot: handoff } : {}),
+      statusEpoch: liveItemStatusEpoch.get(itemKey) || prev.statusEpoch || 0,
+      updatedAt: Date.now(),
+    };
+    liveItemStatus.set(itemKey, next);
+    return dirtyAtExport;
+  }
+
+  function finalizeTrackerAfterExport(tracker, exportedHandoff) {
+    if (!tracker) return false;
+    const prevDirty = Boolean(liveItemStatus.get(tracker.itemKey)?.dirty);
+    const dirtyAtExport = inferDirtyFromExportedHandoff(tracker.kind, exportedHandoff, prevDirty);
+    tracker.exportedHandoff = exportedHandoff && typeof exportedHandoff === "object" ? exportedHandoff : null;
+    tracker.dirtyAtExport = dirtyAtExport;
+    if (!tracker.tainted) {
+      for (const rep of tracker.reportsDuringExport) {
+        if (
+          !rep.isSameAsPrev &&
+          isReportHazardousAgainstExport(tracker, rep.payload, rep.next, { checkMergedNext: false })
+        ) {
+          tracker.tainted = true;
+          tracker.taintReason = "stale_during_reclaim";
+          break;
+        }
+      }
+    }
+    tracker.reportsDuringExport.length = 0;
+    tracker.phase = "exported";
+    if (!tracker.tainted) {
+      syncLiveStatusFromAuthoritativeExport(tracker.itemKey, tracker.kind, tracker.exportedHandoff);
+    }
+    return !tracker.tainted;
   }
 
   function isAuxWindowMutating(auxId) {
@@ -728,6 +884,12 @@ function createAuxWorkspaceManager() {
     handoffSnapshots.clear();
     liveItemStatus.clear();
     liveItemStatusEpoch.clear();
+    for (const set of activeReclaimTrackers.values()) {
+      for (const tracker of set) {
+        tracker.tainted = true;
+        if (!tracker.taintReason) tracker.taintReason = "account_changed_during_reclaim";
+      }
+    }
     ++liveStatusEpochSeq;
     // B5: Collect all staged deliveryIds before clearing so main renderer wipes its stagedReclaimDeliveries map!
     const abortedIds = new Set();
@@ -3364,8 +3526,9 @@ function createAuxWorkspaceManager() {
         rec.closeCheckInFlight = true;
         const closeStartAccountEpoch = accountEpoch;
         void (async () => {
+          let collected = null;
           try {
-            const collected = await collectLiveHandoffsForAuxItems(auxId, nonBrowserItems, {
+            collected = await collectLiveHandoffsForAuxItems(auxId, nonBrowserItems, {
               stopOnFirstBlock: true,
               timeoutMs: 3500,
               startAccountEpoch: closeStartAccountEpoch,
@@ -3392,6 +3555,8 @@ function createAuxWorkspaceManager() {
           } catch (_err) {
             rec.closeCheckInFlight = false;
             notifyAuxWindow(auxId, "关闭窗口前校验编辑状态失败，已安全保留窗口。");
+          } finally {
+            collected?.releaseTrackers?.();
           }
         })();
         return;
@@ -3739,6 +3904,7 @@ function createAuxWorkspaceManager() {
     }
     const itemKey = state.makeItemKey(kind, itemId, validated.ownerConversationId);
     bumpLiveStatusEpoch(itemKey);
+    taintReclaimTrackers(itemKey, "item_moved_during_reclaim");
     const carryHandoff =
       handoffState && typeof handoffState === "object"
         ? handoffState
@@ -4149,6 +4315,14 @@ function createAuxWorkspaceManager() {
     const blockedEntries = [];
     const verifiedKeys = new Set();
     const exportedEpochByKey = new Map();
+    const trackersByKey = new Map();
+    const registeredTrackers = [];
+    let released = false;
+    const releaseTrackers = () => {
+      if (released) return;
+      released = true;
+      unregisterReclaimTrackers(registeredTrackers);
+    };
     let abortedForAccountChange = false;
     const srcRec = hostWindows.get(String(auxId || "").trim());
     const canLiveQuery = Boolean(
@@ -4160,35 +4334,99 @@ function createAuxWorkspaceManager() {
       !srcRec.bw.isDestroyed(),
     );
 
-    for (const it of itemsList || []) {
-      if (accountEpoch !== startAccountEpoch) {
-        abortedForAccountChange = true;
-        break;
-      }
-      if (!it || !it.itemKey) continue;
-      if (!SUPPORTED_COLLAB_KINDS.has(it.kind)) {
-        const chk = validateReclaim(it);
-        const entry = {
-          item: it,
-          ok: false,
-          blocked: true,
-          reason: chk.reason || "lossless_reclaim_unavailable",
-          userMessage: chk.userMessage || "该标签页暂不支持无损收回，已安全保留在当前窗口。",
-        };
-        blockedByKey.set(it.itemKey, entry);
-        blockedEntries.push(entry);
-        if (stopOnFirstBlock) break;
-        continue;
-      }
-      if (!NON_COBROWSER_KINDS.has(it.kind)) {
-        const cbCheck = validateCobrowserForReclaim(it);
-        if (!cbCheck.ok) {
+    try {
+      for (const it of itemsList || []) {
+        if (accountEpoch !== startAccountEpoch) {
+          abortedForAccountChange = true;
+          break;
+        }
+        if (!it || !it.itemKey) continue;
+        if (!SUPPORTED_COLLAB_KINDS.has(it.kind)) {
+          const chk = validateReclaim(it);
           const entry = {
             item: it,
             ok: false,
             blocked: true,
-            reason: cbCheck.reason || "cobrowser_unavailable",
-            userMessage: cbCheck.userMessage || "该网页标签当前不可用，已阻止收回。",
+            reason: chk.reason || "lossless_reclaim_unavailable",
+            userMessage: chk.userMessage || "该标签页暂不支持无损收回，已安全保留在当前窗口。",
+          };
+          blockedByKey.set(it.itemKey, entry);
+          blockedEntries.push(entry);
+          if (stopOnFirstBlock) break;
+          continue;
+        }
+        if (!NON_COBROWSER_KINDS.has(it.kind)) {
+          const cbCheck = validateCobrowserForReclaim(it);
+          if (!cbCheck.ok) {
+            const entry = {
+              item: it,
+              ok: false,
+              blocked: true,
+              reason: cbCheck.reason || "cobrowser_unavailable",
+              userMessage: cbCheck.userMessage || "该网页标签当前不可用，已阻止收回。",
+            };
+            blockedByKey.set(it.itemKey, entry);
+            blockedEntries.push(entry);
+            if (stopOnFirstBlock) break;
+            continue;
+          }
+          const cbTracker = registerReclaimTracker(it.itemKey, it.kind);
+          cbTracker.phase = "exported";
+          registeredTrackers.push(cbTracker);
+          trackersByKey.set(it.itemKey, cbTracker);
+          exportedEpochByKey.set(it.itemKey, liveItemStatusEpoch.get(it.itemKey) || 0);
+          verifiedKeys.add(it.itemKey);
+          continue;
+        }
+        // C3 Fail-Closed: NEVER fall back to stale/empty liveItemStatus when aux renderer cannot
+        // answer real-time export queries (unready, reloading, or static fallback shell).
+        if (!canLiveQuery) {
+          const isNotReady = Boolean(srcRec && !srcRec.ready && !srcRec.closing);
+          const entry = {
+            item: it,
+            ok: false,
+            blocked: true,
+            reason: isNotReady ? "aux_window_not_ready" : "aux_live_export_unavailable",
+            userMessage: isNotReady
+              ? "辅助窗口尚未加载完成，暂无法校验未保存编辑状态，已安全保留标签页，请稍后重试。"
+              : "当前窗口不支持实时校验该类型页面的编辑状态，已安全保留标签页以防丢失改动。",
+          };
+          blockedByKey.set(it.itemKey, entry);
+          blockedEntries.push(entry);
+          if (stopOnFirstBlock) break;
+          continue;
+        }
+
+        const tracker = registerReclaimTracker(it.itemKey, it.kind);
+        registeredTrackers.push(tracker);
+        trackersByKey.set(it.itemKey, tracker);
+        const exported = await prepareLiveHandoffFromAux(auxId, it, timeoutMs, { failClosedWhenUnready: true });
+        if (accountEpoch !== startAccountEpoch) {
+          abortedForAccountChange = true;
+          break;
+        }
+        if (!exported.ok) {
+          const entry = {
+            item: it,
+            ok: false,
+            blocked: true,
+            reason: exported.reason || "export_handoff_failed",
+            userMessage:
+              exported.userMessage ||
+              "未能安全导出当前页面的实时编辑状态，已阻止收回以保护内容。",
+          };
+          blockedByKey.set(it.itemKey, entry);
+          blockedEntries.push(entry);
+          if (stopOnFirstBlock) break;
+          continue;
+        }
+        if (!finalizeTrackerAfterExport(tracker, exported.handoff)) {
+          const entry = {
+            item: it,
+            ok: false,
+            blocked: true,
+            reason: "stale_during_reclaim",
+            userMessage: "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
           };
           blockedByKey.set(it.itemKey, entry);
           blockedEntries.push(entry);
@@ -4197,118 +4435,66 @@ function createAuxWorkspaceManager() {
         }
         exportedEpochByKey.set(it.itemKey, liveItemStatusEpoch.get(it.itemKey) || 0);
         verifiedKeys.add(it.itemKey);
-        continue;
-      }
-      // C3 Fail-Closed: NEVER fall back to stale/empty liveItemStatus when aux renderer cannot
-      // answer real-time export queries (unready, reloading, or static fallback shell).
-      if (!canLiveQuery) {
-        const isNotReady = Boolean(srcRec && !srcRec.ready && !srcRec.closing);
-        const entry = {
-          item: it,
-          ok: false,
-          blocked: true,
-          reason: isNotReady ? "aux_window_not_ready" : "aux_live_export_unavailable",
-          userMessage: isNotReady
-            ? "辅助窗口尚未加载完成，暂无法校验未保存编辑状态，已安全保留标签页，请稍后重试。"
-            : "当前窗口不支持实时校验该类型页面的编辑状态，已安全保留标签页以防丢失改动。",
-        };
-        blockedByKey.set(it.itemKey, entry);
-        blockedEntries.push(entry);
-        if (stopOnFirstBlock) break;
-        continue;
+        if (exported.handoff) {
+          freshHandoffByKey[it.itemKey] = exported.handoff;
+        }
       }
 
-      const preExportEpoch = liveItemStatusEpoch.get(it.itemKey) || 0;
-      const exported = await prepareLiveHandoffFromAux(auxId, it, timeoutMs, { failClosedWhenUnready: true });
-      if (accountEpoch !== startAccountEpoch) {
-        abortedForAccountChange = true;
-        break;
-      }
-      if (!exported.ok) {
-        const entry = {
-          item: it,
-          ok: false,
-          blocked: true,
-          reason: exported.reason || "export_handoff_failed",
-          userMessage:
-            exported.userMessage ||
-            "未能安全导出当前页面的实时编辑状态，已阻止收回以保护内容。",
-        };
-        blockedByKey.set(it.itemKey, entry);
-        blockedEntries.push(entry);
-        if (stopOnFirstBlock) break;
-        continue;
-      }
-      const postExportEpoch = liveItemStatusEpoch.get(it.itemKey) || 0;
-      if (postExportEpoch !== preExportEpoch) {
-        const entry = {
-          item: it,
-          ok: false,
-          blocked: true,
-          reason: "stale_during_reclaim",
-          userMessage: "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。",
-        };
-        blockedByKey.set(it.itemKey, entry);
-        blockedEntries.push(entry);
-        if (stopOnFirstBlock) break;
-        continue;
-      }
-      exportedEpochByKey.set(it.itemKey, preExportEpoch);
-      verifiedKeys.add(it.itemKey);
-      if (exported.handoff) {
-        freshHandoffByKey[it.itemKey] = exported.handoff;
-      }
-    }
-
-    // C2a post-collection sweep: if an earlier item changed while a later item was awaiting export,
-    // invalidate its stale export and safely block it instead of clobbering newer edits/modals!
-    if (!abortedForAccountChange && accountEpoch === startAccountEpoch) {
-      const itemsByKey = new Map();
-      for (const it of itemsList || []) {
-        if (it?.itemKey) itemsByKey.set(it.itemKey, it);
-      }
-      for (const key of [...verifiedKeys]) {
-        const expEpoch = exportedEpochByKey.get(key) || 0;
-        const nowEpoch = liveItemStatusEpoch.get(key) || 0;
-        const item = itemsByKey.get(key);
-        let staleReason = "";
-        let staleMessage = "";
-        if (nowEpoch !== expEpoch) {
-          staleReason = "stale_during_reclaim";
-          staleMessage = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
-        } else if (item && item.kind === "cobrowser") {
-          const cbNow = validateCobrowserForReclaim(item);
-          if (!cbNow.ok) {
-            staleReason = cbNow.reason || "cobrowser_unavailable";
-            staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
+      // C2a post-collection sweep: if an earlier item genuinely mutated/opened a modal/changed
+      // uncommitted content while a later item was awaiting export, invalidate its stale export
+      // and safely block it instead of clobbering newer edits/modals!
+      if (!abortedForAccountChange && accountEpoch === startAccountEpoch) {
+        const itemsByKey = new Map();
+        for (const it of itemsList || []) {
+          if (it?.itemKey) itemsByKey.set(it.itemKey, it);
+        }
+        for (const key of [...verifiedKeys]) {
+          const tracker = trackersByKey.get(key);
+          const item = itemsByKey.get(key);
+          let staleReason = "";
+          let staleMessage = "";
+          if (tracker?.tainted) {
+            staleReason = "stale_during_reclaim";
+            staleMessage = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
+          } else if (item && item.kind === "cobrowser") {
+            const cbNow = validateCobrowserForReclaim(item);
+            if (!cbNow.ok) {
+              staleReason = cbNow.reason || "cobrowser_unavailable";
+              staleMessage = cbNow.userMessage || "收回期间网页状态发生变化，已安全保留在当前窗口。";
+            }
+          }
+          if (staleReason) {
+            verifiedKeys.delete(key);
+            delete freshHandoffByKey[key];
+            const entry = {
+              item: item || { itemKey: key },
+              ok: false,
+              blocked: true,
+              reason: staleReason,
+              userMessage: staleMessage,
+            };
+            blockedByKey.set(key, entry);
+            blockedEntries.push(entry);
           }
         }
-        if (staleReason) {
-          verifiedKeys.delete(key);
-          delete freshHandoffByKey[key];
-          const entry = {
-            item: item || { itemKey: key },
-            ok: false,
-            blocked: true,
-            reason: staleReason,
-            userMessage: staleMessage,
-          };
-          blockedByKey.set(key, entry);
-          blockedEntries.push(entry);
-        }
+      } else {
+        abortedForAccountChange = true;
       }
-    } else {
-      abortedForAccountChange = true;
-    }
 
-    return {
-      freshHandoffByKey,
-      blockedByKey,
-      blockedEntries,
-      verifiedKeys,
-      exportedEpochByKey,
-      abortedForAccountChange,
-    };
+      return {
+        freshHandoffByKey,
+        blockedByKey,
+        blockedEntries,
+        verifiedKeys,
+        exportedEpochByKey,
+        trackersByKey,
+        releaseTrackers,
+        abortedForAccountChange,
+      };
+    } catch (err) {
+      releaseTrackers();
+      throw err;
+    }
   }
 
   function reclaimItemToMain({ kind, itemId, ownerConversationId = "", itemKey, activateInMain = true, handoffOverride = null, forceForAccountChange = false, bypassMutationLock = false, deliveryIdOverride = "" } = {}) {
@@ -4419,9 +4605,9 @@ function createAuxWorkspaceManager() {
     }
 
     const startAccountEpoch = accountEpoch;
-    const preEpoch = liveItemStatusEpoch.get(existing.itemKey) || 0;
     let handoffOverride = null;
     let deliveryId = "";
+    const tracker = NON_COBROWSER_KINDS.has(existing.kind) ? registerReclaimTracker(existing.itemKey, existing.kind) : null;
     if (hostRec) hostRec.reclaimInFlight = true;
     try {
       if (NON_COBROWSER_KINDS.has(existing.kind)) {
@@ -4433,7 +4619,7 @@ function createAuxWorkspaceManager() {
           notifyAuxWindow(existing.hostWindowId, exported.userMessage);
           return exported;
         }
-        if ((liveItemStatusEpoch.get(existing.itemKey) || 0) !== preEpoch) {
+        if (!finalizeTrackerAfterExport(tracker, exported.handoff)) {
           const msg = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
           notifyAuxWindow(existing.hostWindowId, msg);
           return { ok: false, blocked: true, reason: "stale_during_reclaim", userMessage: msg };
@@ -4479,7 +4665,7 @@ function createAuxWorkspaceManager() {
             notifyAuxWindow(existing.hostWindowId, msg);
             return { ok: false, blocked: true, reason: ackRes.reason || "main_window_ack_timeout", userMessage: msg };
           }
-          if ((liveItemStatusEpoch.get(existing.itemKey) || 0) !== preEpoch) {
+          if (tracker?.tainted) {
             abortStagedReclaimDelivery(mw, ackRes.deliveryId);
             const msg = "收回期间页面编辑状态发生变化，已安全保留在当前窗口，请确认后重试。";
             notifyAuxWindow(existing.hostWindowId, msg);
@@ -4510,6 +4696,7 @@ function createAuxWorkspaceManager() {
         deliveryIdOverride: deliveryId,
       });
     } finally {
+      if (tracker) unregisterReclaimTrackers([tracker]);
       if (hostRec) hostRec.reclaimInFlight = false;
     }
   }
@@ -4537,8 +4724,9 @@ function createAuxWorkspaceManager() {
     const inspectedKeys = new Set(itemsInConv.map((it) => it?.itemKey).filter(Boolean));
     const startAccountEpoch = accountEpoch;
     if (hostRec) hostRec.reclaimInFlight = true;
+    let collected = null;
     try {
-      const collected = await collectLiveHandoffsForAuxItems(auxId, itemsInConv, {
+      collected = await collectLiveHandoffsForAuxItems(auxId, itemsInConv, {
         stopOnFirstBlock: false,
         timeoutMs: 3500,
         startAccountEpoch,
@@ -4554,7 +4742,7 @@ function createAuxWorkspaceManager() {
           blockedItems: [],
         };
       }
-      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys, exportedEpochByKey } = collected;
+      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys, trackersByKey } = collected;
       if (blockedByKey.size > 0 && blockedByKey.size === itemsInConv.length) {
         const first = blockedEntries[0];
         const msg = formatBlockedReclaimSummary({
@@ -4640,7 +4828,8 @@ function createAuxWorkspaceManager() {
         deliveryId = ackRes.deliveryId;
         const droppedStagedKeys = [];
         for (const key of [...verifiedKeys]) {
-          if ((liveItemStatusEpoch.get(key) || 0) !== (exportedEpochByKey.get(key) || 0)) {
+          const tracker = trackersByKey.get(key);
+          if (tracker?.tainted) {
             verifiedKeys.delete(key);
             delete freshHandoffByKey[key];
             droppedStagedKeys.push(key);
@@ -4739,6 +4928,7 @@ function createAuxWorkspaceManager() {
       }
       return res;
     } finally {
+      collected?.releaseTrackers?.();
       if (hostRec) hostRec.reclaimInFlight = false;
     }
   }
@@ -4914,9 +5104,10 @@ function createAuxWorkspaceManager() {
     if (hostRec) hostRec.reclaimInFlight = true;
     let stagedDeliveryId = "";
     let stagedMw = null;
+    let collected = null;
     try {
       const inspectedKeys = new Set(allItems.map((it) => it.itemKey));
-      const collected = await collectLiveHandoffsForAuxItems(auxId, allItems, {
+      collected = await collectLiveHandoffsForAuxItems(auxId, allItems, {
         stopOnFirstBlock: false,
         timeoutMs: 3500,
         startAccountEpoch,
@@ -4938,7 +5129,7 @@ function createAuxWorkspaceManager() {
         return { ok: false, blocked: false, partial: false, reason: "aux_closing", reclaimed: [], blockedItems: [] };
       }
 
-      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys, exportedEpochByKey } = collected;
+      const { freshHandoffByKey, blockedByKey, blockedEntries, verifiedKeys, trackersByKey } = collected;
       const eligibleItems = allItems.filter((it) => verifiedKeys.has(it.itemKey) && !blockedByKey.has(it.itemKey));
 
       if (eligibleItems.length === 0) {
@@ -5100,15 +5291,14 @@ function createAuxWorkspaceManager() {
         stagedDeliveryId = ackRes.deliveryId;
       }
 
-      // Final C2a post-ACK epoch & CoBrowser re-check right before committing!
+      // Final C2a post-ACK mutation & CoBrowser re-check right before committing!
       const droppedAfterAckKeys = [];
       for (const key of [...verifiedKeys]) {
-        const expEpoch = exportedEpochByKey.get(key) || 0;
-        const nowEpoch = liveItemStatusEpoch.get(key) || 0;
+        const tracker = trackersByKey.get(key);
         const item = allItems.find((x) => x.itemKey === key);
         let staleReason = "";
         let staleMessage = "";
-        if (nowEpoch !== expEpoch) {
+        if (tracker?.tainted) {
           staleReason = "stale_during_reclaim";
           staleMessage = "收回校验期间页面编辑状态发生变化，已安全保留在当前窗口以防丢失改动，请确认后重试。";
         } else if (item && item.kind === "cobrowser") {
@@ -5225,6 +5415,7 @@ function createAuxWorkspaceManager() {
         blockedItems: [],
       };
     } finally {
+      collected?.releaseTrackers?.();
       if (hostRec) hostRec.reclaimInFlight = false;
     }
   }
@@ -6047,11 +6238,15 @@ function createAuxWorkspaceManager() {
     onDialogChanged(wid, pendingDialog) {
       const p = state.getItemPlacement("cobrowser", wid);
       if (!p) return;
+      const prevDialog = p.meta?.pendingDialog || null;
+      const nextDialog = pendingDialog || null;
+      if (arePlainValuesEqual(prevDialog, nextDialog)) return;
       bumpLiveStatusEpoch(p.itemKey);
+      taintReclaimTrackers(p.itemKey, "cobrowser_pending_dialog_blocked");
       state.updateItemMetadata({
         kind: "cobrowser",
         itemId: wid,
-        patch: { meta: { pendingDialog: pendingDialog || null } },
+        patch: { meta: { pendingDialog: nextDialog } },
       });
       sendAuxSnapshot(p.hostWindowId);
     },
@@ -6562,13 +6757,14 @@ function createAuxWorkspaceManager() {
       if (!rec || rec.hostWindowId !== auxId || !NON_COBROWSER_KINDS.has(rec.kind)) {
         return { ok: false, error: "forbidden" };
       }
-      const nextEpoch = bumpLiveStatusEpoch(itemKey);
+      const hasPrev = liveItemStatus.has(itemKey);
       const prev = liveItemStatus.get(itemKey) || {};
       const next = {
         ...prev,
         ...(payload?.dirty !== undefined ? { dirty: Boolean(payload.dirty) } : {}),
         ...(payload?.editing !== undefined ? { editing: Boolean(payload.editing) } : {}),
         ...(payload?.offline !== undefined ? { offline: Boolean(payload.offline) } : {}),
+        ...(payload?.offlineDirty !== undefined ? { offlineDirty: Boolean(payload.offlineDirty) } : {}),
         ...(payload?.extChanged !== undefined ? { extChanged: Boolean(payload.extChanged) } : {}),
         ...(payload?.blockedReason !== undefined ? { blockedReason: String(payload.blockedReason || "") } : {}),
         ...(payload?.blockedMessage !== undefined ? { blockedMessage: String(payload.blockedMessage || "") } : {}),
@@ -6577,10 +6773,32 @@ function createAuxWorkspaceManager() {
         ...(payload?.handoffSnapshot && typeof payload.handoffSnapshot === "object"
           ? { handoffSnapshot: payload.handoffSnapshot }
           : {}),
-        statusEpoch: nextEpoch,
         updatedAt: Date.now(),
       };
+      const isSameAsPrev = hasPrev && areLiveStatusesEqual(prev, next);
+      const nextEpoch = isSameAsPrev
+        ? (liveItemStatusEpoch.get(itemKey) || prev.statusEpoch || 0)
+        : bumpLiveStatusEpoch(itemKey);
+      next.statusEpoch = nextEpoch;
       liveItemStatus.set(itemKey, next);
+
+      // Notify any in-flight reclaim trackers watching this item:
+      // - During export: buffer incoming reports for comparison against authoritative export.
+      // - After export: latch taint ONLY on genuinely hazardous/changed reports (new edits,
+      //   modals, conflicts, dirty flips, or changed handoff snapshots), NEVER on benign
+      //   duplicate heartbeats or lagged clean confirmations matching the exported state!
+      const trackers = activeReclaimTrackers.get(itemKey);
+      if (trackers && trackers.size > 0) {
+        for (const tracker of trackers) {
+          if (tracker.phase === "exporting") {
+            tracker.reportsDuringExport.push({ payload, next, prev, isSameAsPrev });
+          } else if (!tracker.tainted && isReportHazardousAgainstExport(tracker, payload, next)) {
+            tracker.tainted = true;
+            tracker.taintReason = "stale_during_reclaim";
+          }
+        }
+      }
+
       let metaChanged = false;
       if (payload?.title && payload.title !== rec.title) {
         metaChanged = state.updateItemMetadata({ itemKey, patch: { title: String(payload.title) } }) || metaChanged;

@@ -1817,4 +1817,289 @@ test("B1 + B2 + B3 + B4 + B5 adversarial regression: iframe readiness, post-ACK 
   assert.match(indexSrc, /if \(payload\?\.clearAll\)/);
 });
 
+test("Windows 6a/6b race regression: benign duplicate/lagged live-state reports do NOT trigger stale_during_reclaim while genuine edits/modals/re-edits/dirty-flips STILL fail-closed", async () => {
+  // 1) Benign 6a + 6b race:
+  //    - CoCoder has delayed 180ms debounce sending identical handoffSnapshot during export & stage-ACK
+  //    - FlowDoc has tab-switch cleanup `{ blockedReason: "", blockedMessage: "" }` and 600ms identical poll during stage-ACK
+  //    - FlowTask had STALE `{ editing: true, blockedReason: "coplanner_editing_in_progress" }` from 6a,
+  //      receives stale pre-Enter duplicate `{ editing: true }` BEFORE export reply, an async `{ title }`,
+  //      AND delayed rAF/350ms `{ editing: false, blockedReason: "", blockedMessage: "" }` DURING export & stage-ACK
+  //    => ALL 3 MUST reclaim cleanly & destroy aux window!
+  {
+    const h = makeManagerHarness({ autoAckMain: false, mainReclaimAckTimeoutMs: 500 });
+    const pCode = h.mgr.detachOrMoveItem({
+      kind: "cocoder",
+      itemId: "dev-1:/repo/demo.js",
+      ownerConversationId: "conv-A",
+      title: "demo.js",
+    });
+    const auxId = pCode.auxWindowId;
+    const pDoc = h.mgr.detachOrMoveItem({
+      kind: "cowriter",
+      itemId: "doc-rich-1",
+      ownerConversationId: "conv-A",
+      title: "Rich Doc",
+      targetAuxWindowId: auxId,
+    });
+    const pFt = h.mgr.detachOrMoveItem({
+      kind: "coplanner",
+      itemId: "proj-standalone",
+      ownerConversationId: "__flowtask__",
+      title: "FlowTask",
+      targetAuxWindowId: auxId,
+    });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    // Seed stale 6a state on FlowTask (`editing: true`)!
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+      itemKey: pFt.itemKey,
+      editing: true,
+      blockedReason: "coplanner_editing_in_progress",
+      blockedMessage: "正在编辑节点",
+    });
+
+    const codeHandoff = {
+      kind: "cocoder",
+      safeMode: true,
+      dirty: true,
+      content: "WHOLE_RECLAIM_DRAFT_EDIT",
+      selection: { anchor: 24, head: 24 },
+      scrollTop: 0,
+    };
+    const docHandoff = {
+      kind: "cowriter",
+      docId: "doc-rich-1",
+      yjsUpdateBase64: "WUpTX1Yx",
+      pendingQueueBase64: [],
+      pendingQueueCount: 0,
+      updateCount: 2,
+    };
+    const ftHandoff = {
+      kind: "coplanner",
+      projectId: "proj-standalone",
+      title: "Real FlowTask Project",
+      activeSubTab: "graph",
+    };
+
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      if (data.itemKey === pCode.itemKey) {
+        // Delayed 180ms CoCoder debounce arriving during export with identical snapshot!
+        queueMicrotask(() => {
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pCode.itemKey,
+            dirty: true,
+            extChanged: false,
+            offline: false,
+            offlineDirty: false,
+            blockedReason: "",
+            blockedMessage: "",
+            handoffSnapshot: { ...codeHandoff, selection: { ...codeHandoff.selection } },
+          });
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: codeHandoff },
+          });
+        });
+      } else if (data.itemKey === pDoc.itemKey) {
+        // FlowDoc tab-switch cleanup arriving right before export reply!
+        queueMicrotask(() => {
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pDoc.itemKey,
+            blockedReason: "",
+            blockedMessage: "",
+          });
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: docHandoff },
+          });
+        });
+      } else if (data.itemKey === pFt.itemKey) {
+        // Exact 6b race: stale pre-Enter duplicate `{ editing: true }` + async `{ title }` + lagged rAF `{ editing: false }`!
+        queueMicrotask(() => {
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pFt.itemKey,
+            editing: true,
+            blockedReason: "coplanner_editing_in_progress",
+            blockedMessage: "正在编辑节点",
+          });
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pFt.itemKey,
+            title: "Real FlowTask Project",
+          });
+          void h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pFt.itemKey,
+            editing: false,
+            blockedReason: "",
+            blockedMessage: "",
+          });
+          h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+            reqId: data.reqId,
+            result: { ok: true, handoff: ftHandoff },
+          });
+        });
+      }
+    };
+
+    // During stage-ACK, fire ANOTHER round of periodic identical heartbeats for ALL 3 modalities!
+    const origOnMainSend = h.mainWin.webContents.send;
+    h.mainWin.webContents.send = (ch, data) => {
+      origOnMainSend(ch, data);
+      if (ch === "aux:reclaim-handoff-stage" && data?.deliveryId) {
+        queueMicrotask(async () => {
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pCode.itemKey,
+            dirty: true,
+            blockedReason: "",
+            blockedMessage: "",
+            handoffSnapshot: { ...codeHandoff, selection: { ...codeHandoff.selection } },
+          });
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pDoc.itemKey,
+            dirty: false,
+            blockedReason: "",
+            blockedMessage: "",
+            handoffSnapshot: { ...docHandoff, pendingQueueBase64: [] },
+          });
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pFt.itemKey,
+            editing: false,
+            blockedReason: "",
+            blockedMessage: "",
+          });
+          await h.ipcHandlers.get("aux:ack-reclaim-delivery")(h.makeMainEvent(), {
+            deliveryId: data.deliveryId,
+            stage: "staged",
+          });
+        });
+      }
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.ok, true, `benign duplicate/lagged reports must NOT fail reclaim: ${JSON.stringify(res)}`);
+    assert.equal(res.reclaimed.length, 3);
+    assert.equal(res.blockedItems.length, 0);
+    assert.equal(bw.isDestroyed(), true, "empty aux window must close after benign race");
+    h.mgr.destroyAll();
+  }
+
+  // 2) Adversarial REAL mutations during stage-ACK MUST ALWAYS fail-closed (`stale_during_reclaim`):
+  //    - Tab A (FlowTask): had stale 6a `editing: true`, passed 6b export, then genuinely RE-ENTERS editing during stage-ACK!
+  //    - Tab B (CoCoder): exported `V1`, then user types 1 char (`V1_PLUS_X`) during stage-ACK!
+  //    - Tab C (FlowDoc): user opens modal (`editing: true`) AND closes modal (`editing: false`) before ACK (S7 latch test)!
+  //    - Tab D (CoCoder clean): user types without handoffSnapshot (`dirty: false -> true`) during stage-ACK!
+  //    - Tab E (FlowDoc clean): NO real mutation (only benign identical heartbeat) -> ONLY Tab E commits, B2 aborts old staged delivery!
+  {
+    const h = makeManagerHarness({ autoAckMain: false, mainReclaimAckTimeoutMs: 500 });
+    const pFt = h.mgr.detachOrMoveItem({ kind: "coplanner", itemId: "proj-reedit", ownerConversationId: "__flowtask__", title: "Proj ReEdit" });
+    const auxId = pFt.auxWindowId;
+    const pCodeEdit = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev-1:/v1.js", ownerConversationId: "conv-A", title: "v1.js", targetAuxWindowId: auxId });
+    const pDocLatch = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-latch", ownerConversationId: "conv-A", title: "Doc Latch", targetAuxWindowId: auxId });
+    const pCodeDirtyFlip = h.mgr.detachOrMoveItem({ kind: "cocoder", itemId: "dev-1:/clean.js", ownerConversationId: "conv-A", title: "clean.js", targetAuxWindowId: auxId });
+    const pDocClean = h.mgr.detachOrMoveItem({ kind: "cowriter", itemId: "doc-safe", ownerConversationId: "conv-A", title: "Doc Safe", targetAuxWindowId: auxId });
+    const bw = h.auxWins[0];
+    const auxEv = h.makeAuxEvent(bw);
+    await h.ipcHandlers.get("aux:ready")(auxEv, { supportsMultiKindHosts: true });
+
+    // Seed stale 6a `editing: true` on pFt BEFORE reclaim to prove post-export re-edit is NOT treated as duplicate!
+    await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+      itemKey: pFt.itemKey,
+      editing: true,
+      blockedReason: "coplanner_editing_in_progress",
+      blockedMessage: "旧编辑状态",
+    });
+
+    const safeDocHandoff = { kind: "cowriter", docId: "doc-safe", yjsUpdateBase64: "U0FGRQ==", pendingQueueCount: 0 };
+    bw.webContents._onSend = (ch, data) => {
+      if (ch !== "aux:export-item-handoff") return;
+      const map = {
+        [pFt.itemKey]: { kind: "coplanner", projectId: "proj-reedit" },
+        [pCodeEdit.itemKey]: { kind: "cocoder", dirty: true, content: "V1" },
+        [pDocLatch.itemKey]: { kind: "cowriter", docId: "doc-latch", yjsUpdateBase64: "TDF=", pendingQueueCount: 0 },
+        [pCodeDirtyFlip.itemKey]: { kind: "cocoder", dirty: false },
+        [pDocClean.itemKey]: safeDocHandoff,
+      };
+      queueMicrotask(() => {
+        h.ipcOnHandlers.get("aux:export-item-handoff-result")(auxEv, {
+          reqId: data.reqId,
+          result: { ok: true, handoff: map[data.itemKey] },
+        });
+      });
+    };
+
+    const origOnMainSend = h.mainWin.webContents.send;
+    let stagedId = "";
+    h.mainWin.webContents.send = (ch, data) => {
+      origOnMainSend(ch, data);
+      if (ch === "aux:reclaim-handoff-stage" && data?.deliveryId) {
+        stagedId = data.deliveryId;
+        queueMicrotask(async () => {
+          // Real post-export re-edit on FlowTask (even though pre-export liveItemStatus ALSO had editing:true!)
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pFt.itemKey,
+            editing: true,
+            blockedReason: "coplanner_editing_in_progress",
+            blockedMessage: "重新进入节点编辑",
+          });
+          // Real uncommitted content change on CoCoder (`V1` -> `V1_PLUS_X`)
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pCodeEdit.itemKey,
+            dirty: true,
+            blockedReason: "",
+            handoffSnapshot: { kind: "cocoder", dirty: true, content: "V1_PLUS_X" },
+          });
+          // S7 latch attack: open modal AND close modal before ACK
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pDocLatch.itemKey,
+            blockedReason: "cowriter_active_modal_blocked",
+            blockedMessage: "弹窗打开",
+          });
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pDocLatch.itemKey,
+            blockedReason: "",
+            blockedMessage: "",
+          });
+          // Real dirty flip without handoffSnapshot (`dirty: false -> true`)
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pCodeDirtyFlip.itemKey,
+            dirty: true,
+          });
+          // Benign heartbeat on safe doc
+          await h.ipcHandlers.get("aux:report-item-live-state")(auxEv, {
+            itemKey: pDocClean.itemKey,
+            dirty: false,
+            blockedReason: "",
+            handoffSnapshot: { ...safeDocHandoff },
+          });
+          await h.ipcHandlers.get("aux:ack-reclaim-delivery")(h.makeMainEvent(), {
+            deliveryId: data.deliveryId,
+            stage: "staged",
+          });
+        });
+      }
+    };
+
+    const res = await h.ipcHandlers.get("aux:reclaim-window")(auxEv, { activateInMain: true });
+    assert.equal(res.partial, true);
+    assert.deepEqual(res.reclaimed.map((r) => r.itemKey), [pDocClean.itemKey], "ONLY untouched safe doc may reclaim");
+    const blockedKeys = new Set(res.blockedItems.map((b) => b.itemKey));
+    assert.equal(blockedKeys.size, 4, "ALL 4 mutated items MUST be blocked as stale_during_reclaim");
+    for (const k of [pFt.itemKey, pCodeEdit.itemKey, pDocLatch.itemKey, pCodeDirtyFlip.itemKey]) {
+      assert.equal(blockedKeys.has(k), true, `${k} must be blocked`);
+      assert.equal(res.blockedItems.find((b) => b.itemKey === k)?.reason, "stale_during_reclaim");
+      assert.ok(h.mgr.getGlobalSnapshot().placements[k], `${k} must stay in aux`);
+    }
+    assert.equal(bw.isDestroyed(), false);
+    assert.equal(h.mainStagedDeliveries.has(stagedId), false, "B2: old multi-key staged delivery MUST be aborted");
+    const commitEvt = h.mainSent.find((m) => m.ch === "aux:global-state" && m.data?.reclaimReason === "user-reclaim-window");
+    assert.ok(commitEvt);
+    assert.notEqual(commitEvt.data.reclaimDeliveryId, stagedId);
+    assert.deepEqual(Object.keys(commitEvt.data.reclaimHandoffByKey || {}), [pDocClean.itemKey]);
+    h.mgr.destroyAll();
+  }
+});
+
+
 
