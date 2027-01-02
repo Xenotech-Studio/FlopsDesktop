@@ -42,10 +42,12 @@ function requireIsolatedUserDataDir() {
 const userDataDir = requireIsolatedUserDataDir();
 app.setPath("userData", userDataDir);
 
-function buildHarnessBundle(outDir) {
+const buildMode = process.argv.includes("--mode=production") ? "production" : "development";
+
+function buildHarnessBundle(outDir, mode = buildMode) {
   return new Promise((resolve, reject) => {
     const compiler = webpack({
-      mode: "development",
+      mode,
       devtool: false,
       context: ROOT,
       entry: path.join(ROOT, "tests/fixtures/aux-false-modal-guard-harness.jsx"),
@@ -170,8 +172,8 @@ async function run() {
     "utf8",
   );
 
-  console.log("[E2E] Bundling real React + real Portal harness via webpack into temp dir...");
-  const bundlePath = await buildHarnessBundle(outDir);
+  console.log(`[E2E:${buildMode}] Bundling real React + real Portal harness via webpack into temp dir...`);
+  const bundlePath = await buildHarnessBundle(outDir, buildMode);
   const { server, origin } = await startStaticServer(bundlePath);
 
   let mainWin = null;
@@ -183,7 +185,7 @@ async function run() {
       y: 40,
       width: 960,
       height: 760,
-      show: true,
+      show: false,
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -233,6 +235,7 @@ async function run() {
     };
 
     await mainWin.loadURL(origin);
+    mainWin.webContents.focus();
     await waitUntil(() => mainWin.webContents.executeJavaScript("Boolean(window.__E2E_HARNESS__)"), 8000);
     console.log("[E2E] Real React harness mounted inside Electron BrowserWindow.");
 
@@ -341,8 +344,60 @@ async function run() {
     console.log("[E2E] 2. REAL EquationPopover Chromium mousedown commit timing PASSED.");
 
     // -------------------------------------------------------------------------
-    // 3. REAL EditableTitle pre-blur protection + TreeDeleteDialog / FeishuSyncModal / ImageCropOverlay / IME
+    // 3. REAL EditableTitle idle-focus vs dirty pre-blur + Rich .toolbar + Real .flowbase-view +
+    //    Orphan fail-closed + TreeDeleteDialog exact docIds + FeishuSyncModal + ImageCropOverlay + IME
     // -------------------------------------------------------------------------
+    // 3a. Rich-text floating .toolbar (position:fixed + <select>) MUST NOT over-block!
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBRichToolbarOpen(true)`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('#conv-B-layer .toolbar'))`));
+    const toolbarCheck = await mainWin.webContents.executeJavaScript(`({
+      preBlur: window.__E2E_HARNESS__.inspectDocPreBlur("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true }),
+      handoff: window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true }),
+    })`);
+    assert.equal(toolbarCheck.preBlur.blocked, false, "rich-text floating .toolbar MUST NOT trigger preBlur block");
+    assert.equal(toolbarCheck.handoff.ok, true, "rich-text floating .toolbar MUST NOT trigger FlowBase false block");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBRichToolbarOpen(false)`);
+
+    // 3b. Real .flowbase-view with docKind="" (empty metadata): catches cell edit, does NOT over-block filter <select>!
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBFlowbaseOpen(true)`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('#conv-B-layer .flowbase-view'))`));
+    const fbCheck = await mainWin.webContents.executeJavaScript(`(() => {
+      const cellBlocked = window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "", isActiveDoc: true });
+      document.getElementById('fb-cell-edit')?.remove();
+      const sel = document.getElementById('fb-filter-select');
+      sel?.focus();
+      const filterSelect = window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "flowbase", isActiveDoc: true });
+      sel?.blur();
+      return { cellBlocked, filterSelect };
+    })()`);
+    assert.equal(fbCheck.cellBlocked.ok, false, "real .flowbase-view cell edit must be caught even with docKind=''");
+    assert.equal(fbCheck.filterSelect.ok, true, "FlowBase filter <select> focus must NOT over-block");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBFlowbaseOpen(false)`);
+
+    // 3c. Unattributed separate-root orphan VisualEditPanel MUST fail-closed conservatively!
+    const orphanCheck = await mainWin.webContents.executeJavaScript(`(async () => {
+      const cleanup = window.__E2E_HARNESS__.mountOrphanVisualPortal();
+      await new Promise((r) => setTimeout(r, 60));
+      const res = window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true });
+      cleanup();
+      return res;
+    })()`);
+    assert.equal(orphanCheck.ok, false, "unattributed orphan VisualEditPanel must fail-closed (never silently lose edits)");
+    assert.equal(orphanCheck.uncertainOwner, true);
+    assert.match(orphanCheck.userMessage, /暂无法确认归属/);
+
+    // 3d. EditableTitle idle focus (not dirty) MUST NOT over-block; dirty drag MUST block!
+    const idleTitleFocus = await mainWin.webContents.executeJavaScript(`(() => {
+      const h1 = document.querySelector('#conv-B-layer .doc-title-display');
+      h1.focus();
+      const pb = window.__E2E_HARNESS__.inspectDocPreBlur("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true });
+      const hd = window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true });
+      h1.blur();
+      return { pb, hd };
+    })()`);
+    assert.equal(idleTitleFocus.pb.blocked, false, "idle EditableTitle focus without edits must NOT over-block");
+    assert.equal(idleTitleFocus.hd.ok, true, "idle EditableTitle focus without edits must allow handoff");
+
     await mainWin.webContents.executeJavaScript(`(() => {
       window.__E2E_HARNESS__.setTitleSaveDelayMs(250);
       window.__E2E_HARNESS__.clearNotices();
@@ -359,7 +414,8 @@ async function run() {
     assert.match(notices[0], /文档标题/);
     assert.equal(Boolean(getPlacements()["cowriter:conv-B::doc-B"]), false);
 
-    // Wait for async save to settle -> immediate retry drag MUST SUCCEED!
+    // Commit the title (blur triggers async onSave) -> wait for async save to settle -> immediate retry drag MUST SUCCEED!
+    await mainWin.webContents.executeJavaScript(`document.querySelector('#conv-B-layer .doc-title-display')?.blur()`);
     await waitUntil(() => mainWin.webContents.executeJavaScript(`
       !document.querySelector('#conv-B-layer [data-editable-title-saving="true"], #conv-B-layer [data-editable-title-dirty="true"]')
     `));
@@ -370,13 +426,24 @@ async function run() {
     assert.ok(getPlacements()["cowriter:conv-B::doc-B"]);
     clearAllAux();
 
+    // 3e. Real TreeDeleteDialog exact docIds matching (deleting doc-99 in conv-B MUST NOT block doc-B!)
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBTreeDeleteDocId("doc-99")`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.body.querySelector('[data-aux-tree-delete-dialog="true"]'))`));
+    const treeDelUnrelated = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { isActiveDoc: true })`);
+    assert.equal(treeDelUnrelated.ok, true, "TreeDeleteDialog deleting unrelated doc-99 must NOT block doc-B");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBTreeDeleteDocId("doc-B")`);
+    await waitUntil(() => mainWin.webContents.executeJavaScript(`document.body.querySelector('[data-aux-tree-delete-dialog="true"]')?.getAttribute('data-aux-owner-doc-ids') === 'doc-B'`));
+    const treeDelSelf = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { isActiveDoc: true })`);
+    assert.equal(treeDelSelf.ok, false, "TreeDeleteDialog deleting doc-B MUST block doc-B");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBTreeDeleteDocId("")`);
+
     // Real TreeDeleteDialog & FeishuSyncModal owned by conv-A MUST NOT block conv-B, MUST block conv-A!
     await mainWin.webContents.executeJavaScript(`(() => {
       window.__E2E_HARNESS__.setConvATreeDeleteOpen(true);
       window.__E2E_HARNESS__.setConvAFeishuOpen(true);
     })()`);
     await waitUntil(() => mainWin.webContents.executeJavaScript(`
-      Boolean(document.body.querySelector('.fdt-delete-dialog')) && Boolean(document.body.querySelector('.feishu-sync-modal'))
+      Boolean(document.body.querySelector('[data-aux-tree-delete-dialog="true"]')) && Boolean(document.body.querySelector('.feishu-sync-modal'))
     `));
     const convBWithConvAModals = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { isActiveDoc: true })`);
     assert.equal(convBWithConvAModals.ok, true, "conv-A TreeDeleteDialog/FeishuSyncModal must NOT block conv-B");
@@ -387,6 +454,19 @@ async function run() {
       window.__E2E_HARNESS__.setConvAFeishuOpen(false);
     })()`);
 
+    // 3f. Real IME compositionstart + blur (without compositionend) MUST NOT stay permanently stuck!
+    const imeCheck = await mainWin.webContents.executeJavaScript(`(() => {
+      const ed = document.querySelector('#conv-B-layer [contenteditable="true"]');
+      ed.focus();
+      ed.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'ni' }));
+      const duringComp = window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true });
+      ed.blur();
+      const afterBlur = window.__E2E_HARNESS__.inspectDoc("conv-B", "doc-B", { docKind: "rich", isActiveDoc: true });
+      return { duringComp, afterBlur };
+    })()`);
+    assert.equal(imeCheck.duringComp.ok, false, "active IME composition must block");
+    assert.equal(imeCheck.afterBlur.ok, true, "IME state must clear on blur without sticking");
+
     // Real ImageCropOverlay blocks & clears immediately
     await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBCropOpen(true)`);
     await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('#conv-B-layer .image-crop-overlay'))`));
@@ -395,7 +475,7 @@ async function run() {
     assert.match(cropRes.userMessage, /图片裁剪/);
     await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBCropOpen(false)`);
     await waitUntil(() => mainWin.webContents.executeJavaScript(`!document.querySelector('#conv-B-layer .image-crop-overlay')`));
-    console.log("[E2E] 3. REAL EditableTitle + TreeDeleteDialog + FeishuSyncModal + ImageCropOverlay PASSED.");
+    console.log(`[E2E:${buildMode}] 3. REAL Rich .toolbar + .flowbase-view + Orphan fail-closed + EditableTitle + TreeDeleteDialog + FeishuSyncModal + IME + ImageCropOverlay PASSED.`);
 
     // -------------------------------------------------------------------------
     // 4. REAL FlowTask Multi-Conv Portal Isolation + Multi-Project EditProjectModal +
@@ -482,9 +562,17 @@ async function run() {
       Array.from(document.body.children).some((c) => c.textContent?.includes('编辑完成时间'))
     `));
     const ctBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: true })`);
-    assert.equal(ctBlocked.ok, false, "real portaled EditCompletedTimeModal (zero ARIA/class) MUST block conv-B proj-1 via React Fiber ownership");
+    assert.equal(ctBlocked.ok, false, "real portaled EditCompletedTimeModal MUST block conv-B proj-1 via explicit DOM owner attributes");
     assert.equal(ctBlocked.blockerKind, "task_completed_time_modal");
     assert.match(ctBlocked.userMessage, /编辑完成时间/);
+    // Now HIDE the FlowTask host (background aux tab during Reclaim All / Close Window!) -> MUST STILL BLOCK!
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setAuxTaskHidden(true)`);
+    await sleep(50);
+    const ctHiddenBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: false })`);
+    assert.equal(ctHiddenBlocked.ok, false, "hidden background FlowTask tab MUST STILL catch its own portaled EditCompletedTimeModal!");
+    assert.equal(ctHiddenBlocked.blockerKind, "task_completed_time_modal");
+    await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setAuxTaskHidden(false)`);
+    await sleep(50);
     // Must NOT leak to conv-A!
     const convANotBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectTask("conv-A", "proj-A", { isActiveProject: true })`);
     assert.equal(convANotBlocked.ok, true, "conv-B EditCompletedTimeModal must NOT leak to conv-A");
@@ -498,20 +586,21 @@ async function run() {
     `));
     const ctCleared = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: true })`);
     assert.equal(ctCleared.ok, true, "after closing EditCompletedTimeModal, FlowTask must immediately unblock");
-    console.log("[E2E] 4b. REAL portaled EditCompletedTimeModal (zero ARIA/class) fiber-owned block + cross-conv isolation + cleanup PASSED.");
+    console.log(`[E2E:${buildMode}] 4b. REAL portaled EditCompletedTimeModal active + hidden aux tab + cross-conv isolation PASSED.`);
 
-    // 4c. REAL ProjectSelectModal (zero ARIA, .modal-overlay > .modal-content)
+    // 4c. REAL ProjectSelectModal -> exact blockerKind === "project_select_modal" even under production Terser!
     await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBProjSelectOpen(true)`);
     await waitUntil(() => mainWin.webContents.executeJavaScript(`Boolean(document.querySelector('#conv-B-layer .modal-overlay > .modal-content'))`));
     const psBlocked = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: true })`);
-    assert.equal(psBlocked.ok, false, "real ProjectSelectModal (zero ARIA) MUST block FlowTask tear-off");
+    assert.equal(psBlocked.ok, false, "real ProjectSelectModal MUST block FlowTask tear-off");
+    assert.equal(psBlocked.blockerKind, "project_select_modal", "must preserve exact project_select_modal kind even in production Terser build");
     await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.setConvBProjSelectOpen(false)`);
     await waitUntil(() => mainWin.webContents.executeJavaScript(`!document.querySelector('#conv-B-layer .modal-overlay > .modal-content')`));
     const psCleared = await mainWin.webContents.executeJavaScript(`window.__E2E_HARNESS__.inspectTask("conv-B", "proj-1", { isActiveProject: true })`);
     assert.equal(psCleared.ok, true, "after closing ProjectSelectModal, FlowTask must immediately unblock");
-    console.log("[E2E] 4c. REAL ProjectSelectModal + detail-slot EditableText + multi-project EditProjectModal PASSED.");
+    console.log(`[E2E:${buildMode}] 4c. REAL ProjectSelectModal (prod Terser-safe) + detail-slot EditableText + multi-project EditProjectModal PASSED.`);
 
-    console.log("PASS: REAL Electron 45 + React + createPortal + Chromium input E2E verified all FlowDoc/FlowTask modal guards!");
+    console.log(`PASS [${buildMode}]: REAL Electron 45 + React + createPortal + Chromium input E2E verified all FlowDoc/FlowTask modal guards!`);
   } finally {
     try { server.close(); } catch {}
     for (const bw of BrowserWindow.getAllWindows()) {

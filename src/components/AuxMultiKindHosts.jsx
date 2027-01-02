@@ -909,16 +909,20 @@ export function AuxFlowDocItemHost({
       });
     };
     const el = containerRef.current;
-    const onCompStart = () => {
+    const onCompStart = (ev) => {
+      const targetLayer = ev.target?.closest?.(".cowriter-doc-session-layer") || el;
+      targetLayer?.setAttribute?.("data-aux-ime-composing", "true");
       el?.setAttribute?.("data-aux-ime-composing", "true");
       scheduleSync();
     };
     const clearIme = () => {
       el?.removeAttribute?.("data-aux-ime-composing");
+      el?.querySelectorAll?.('[data-aux-ime-composing="true"]').forEach((n) => n.removeAttribute("data-aux-ime-composing"));
       scheduleSync();
     };
     el?.addEventListener?.("focusin", scheduleSync, true);
     el?.addEventListener?.("focusout", scheduleSync, true);
+    el?.addEventListener?.("blur", clearIme, true);
     el?.addEventListener?.("compositionstart", onCompStart, true);
     el?.addEventListener?.("compositionend", clearIme, true);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(scheduleSync) : null;
@@ -935,9 +939,11 @@ export function AuxFlowDocItemHost({
       mo?.disconnect();
       el?.removeEventListener?.("focusin", scheduleSync, true);
       el?.removeEventListener?.("focusout", scheduleSync, true);
+      el?.removeEventListener?.("blur", clearIme, true);
       el?.removeEventListener?.("compositionstart", onCompStart, true);
       el?.removeEventListener?.("compositionend", clearIme, true);
       el?.removeAttribute?.("data-aux-ime-composing");
+      el?.querySelectorAll?.('[data-aux-ime-composing="true"]').forEach((n) => n.removeAttribute("data-aux-ime-composing"));
       // Push latest clean/owned status without mis-attributing another tab's portal.
       const blocker = inspectCowriterBlockingState(containerRef.current, {
         docId,
@@ -1205,6 +1211,7 @@ export function AuxFlowTaskItemHost({
     };
     el?.addEventListener?.("focusin", scheduleSync, true);
     el?.addEventListener?.("focusout", scheduleSync, true);
+    el?.addEventListener?.("blur", clearIme, true);
     el?.addEventListener?.("compositionstart", onCompStart, true);
     el?.addEventListener?.("compositionend", clearIme, true);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(scheduleSync) : null;
@@ -1223,6 +1230,7 @@ export function AuxFlowTaskItemHost({
       mo?.disconnect();
       el?.removeEventListener?.("focusin", scheduleSync, true);
       el?.removeEventListener?.("focusout", scheduleSync, true);
+      el?.removeEventListener?.("blur", clearIme, true);
       el?.removeEventListener?.("compositionstart", onCompStart, true);
       el?.removeEventListener?.("compositionend", clearIme, true);
       el?.removeAttribute?.("data-aux-ime-composing");

@@ -767,69 +767,93 @@ const FLUSH_TIMEOUT_SENTINEL = Symbol("flowdoc_flush_timeout");
 
 const FLOWDOC_PORTALED_EDIT_OVERLAYS = [
   {
-    selector: ".flowdoc-visual-panel",
+    selector: '[data-aux-modal-kind="visual_edit"], .flowdoc-visual-panel',
     kind: "visual_edit",
     label: "可视化代码编辑面板",
   },
   {
-    selector: ".flowdoc-equation-popover",
+    selector: '[data-aux-modal-kind="equation_edit"], .flowdoc-equation-popover',
     kind: "equation_edit",
     label: "公式编辑框",
   },
   {
-    selector: ".cowriter-webpage-config-modal",
+    selector: '[data-aux-modal-kind="webpage_config"], .cowriter-webpage-config-modal',
     kind: "webpage_config",
     label: "配置网页",
   },
   {
-    selector: ".feishu-sync-modal",
+    selector: '[data-aux-modal-kind="feishu_sync"], .feishu-sync-modal',
     kind: "feishu_sync",
     label: "飞书同步",
   },
   {
-    selector: ".fdt-delete-dialog, [data-aux-tree-delete-dialog=\"true\"]",
+    selector: '[data-aux-tree-delete-dialog="true"], .confirm-dialog-modal.fdt-delete-dialog',
     kind: "tree_delete_dialog",
     label: "删除确认",
-    allowConvScopeMatch: true,
   },
 ];
 
 const FLOWDOC_IN_CONTAINER_DIALOG_SELECTOR =
-  '.paper-pdf-menu-dialog, .paper-html-translate-confirm-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
+  '[data-aux-modal-kind="paper_pdf_menu"], [data-aux-modal-kind="paper_retranslate_confirm"], .paper-pdf-menu-dialog, .paper-html-translate-confirm-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
 
 const FLOWTASK_IN_CONTAINER_MODAL_SELECTOR =
-  '.edit-project-modal, .delete-project-modal, .add-member-modal, .node-json-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .modal-overlay > .modal-content, .ftc-modal, .ftc-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
+  '[data-aux-modal-kind="edit_project_modal"], [data-aux-modal-kind="delete_project_modal"], [data-aux-modal-kind="add_member_modal"], [data-aux-modal-kind="project_select_modal"], [data-aux-modal-kind="node_json_modal"], [data-aux-modal-kind="periodic_drop_modal"], [data-aux-modal-kind="chore_calendar_modal"], .edit-project-modal, .delete-project-modal, .add-member-modal, .node-json-modal, .flow-chart-periodic-drop-dialog, .chore-region-calendar-modal, .modal-overlay > .modal-content, .ftc-modal, .ftc-dialog, [aria-modal="true"]:not([aria-hidden="true"]), [role="dialog"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])';
 
 const FLOWTASK_PORTALED_MODALS = [
   {
-    selector: ".edit-project-modal",
+    selector: '[data-aux-modal-kind="edit_project_modal"], .edit-project-modal',
     kind: "edit_project_modal",
     label: "项目设置",
   },
   {
-    selector: ".delete-project-modal",
+    selector: '[data-aux-modal-kind="delete_project_modal"], .delete-project-modal',
     kind: "delete_project_modal",
     label: "删除项目",
   },
   {
-    selector: ".add-member-modal",
+    selector: '[data-aux-modal-kind="add_member_modal"], .add-member-modal',
     kind: "add_member_modal",
     label: "添加项目成员",
   },
   {
-    selector: ".flow-chart-periodic-drop-dialog",
+    selector: '[data-aux-modal-kind="project_select_modal"]',
+    kind: "project_select_modal",
+    label: "选择项目",
+  },
+  {
+    selector: '[data-aux-modal-kind="periodic_drop_modal"], .flow-chart-periodic-drop-dialog',
     kind: "periodic_drop_modal",
     label: "确认周期槽位",
   },
   {
-    selector: ".chore-region-calendar-modal",
+    selector: '[data-aux-modal-kind="chore_calendar_modal"], .chore-region-calendar-modal',
     kind: "chore_calendar_modal",
     label: "周期日历",
   },
   {
-    selector: ".node-json-modal",
+    selector: '[data-aux-modal-kind="node_json_modal"], .node-json-modal',
     kind: "node_json_modal",
     label: "查看节点 JSON",
+  },
+  {
+    selector: '[data-aux-modal-kind="task_completed_time_modal"]',
+    kind: "task_completed_time_modal",
+    label: "编辑完成时间",
+  },
+  {
+    selector: '[data-aux-modal-kind="task_creator_modal"]',
+    kind: "task_creator_modal",
+    label: "编辑委托人",
+  },
+  {
+    selector: '[data-aux-modal-kind="task_delegated_modal"]',
+    kind: "task_delegated_modal",
+    label: "选择被委托人",
+  },
+  {
+    selector: '[data-aux-modal-kind="task_pick_modal"]',
+    kind: "task_pick_modal",
+    label: "关联任务选择",
   },
 ];
 
@@ -907,11 +931,12 @@ function isDomNodeVisible(el) {
   return true;
 }
 
-function isEditableFormControl(el) {
+function isEditableTextControl(el, { allowSelect = false } = {}) {
   if (!el || typeof el !== "object") return false;
   if (el.readOnly || el.disabled) return false;
   const tag = String(el.tagName || "").toUpperCase();
-  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "SELECT") return Boolean(allowSelect);
   if (tag === "INPUT") {
     const inputType = String(el.getAttribute?.("type") || el.type || "text").trim().toLowerCase();
     return !NON_TEXT_INPUT_TYPES.has(inputType);
@@ -934,20 +959,6 @@ function isFixedOverlayElement(el) {
   return false;
 }
 
-function getReactFiberForNode(el) {
-  if (!el || typeof el !== "object") return null;
-  try {
-    const keys = Object.keys(el);
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i];
-      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
-        return el[k] || null;
-      }
-    }
-  } catch (_e) {}
-  return null;
-}
-
 function readOwnerAttrsFromElement(node) {
   if (!node || typeof node.getAttribute !== "function") {
     return { convId: "", docId: "", docIds: [], projectId: "" };
@@ -960,6 +971,25 @@ function readOwnerAttrsFromElement(node) {
   return { convId, docId, docIds, projectId };
 }
 
+function inferConversationIdFromRoots(roots = []) {
+  for (const r of roots) {
+    if (!r || typeof r !== "object") continue;
+    const direct = typeof r.getAttribute === "function" ? String(r.getAttribute("data-aux-owner-conv") || "").trim() : "";
+    if (direct) return direct;
+    const ancestor = typeof r.closest === "function" ? r.closest("[data-aux-owner-conv]") : null;
+    const ancVal = ancestor ? String(ancestor.getAttribute("data-aux-owner-conv") || "").trim() : "";
+    if (ancVal) return ancVal;
+    const child = typeof r.querySelector === "function" ? r.querySelector("[data-aux-owner-conv]") : null;
+    const childVal = child ? String(child.getAttribute("data-aux-owner-conv") || "").trim() : "";
+    if (childVal) return childVal;
+  }
+  return "";
+}
+
+/**
+ * Pure explicit DOM ownership resolver (ZERO dependency on React private Fiber internals
+ * or Terser-mangled function names).
+ */
 function resolveElementOwner(el, roots = []) {
   const validRoots = Array.isArray(roots) ? roots.filter(Boolean) : [];
   let convId = "";
@@ -969,7 +999,6 @@ function resolveElementOwner(el, roots = []) {
   let hasExplicitDomOwner = false;
   let domInsideRoot = false;
 
-  // 1) Walk DOM ancestors for explicit data-aux-owner-* attributes and root containment.
   let cur = el;
   let domDepth = 0;
   while (cur && domDepth < 64) {
@@ -988,40 +1017,6 @@ function resolveElementOwner(el, roots = []) {
     cur = cur.parentElement || null;
   }
 
-  // 2) Walk React Fiber return chain (traces createPortal(..., document.body) straight back to its owning host!).
-  let hasFiber = false;
-  let fiberInsideRoot = false;
-  const componentNames = new Set();
-  let fiber = getReactFiberForNode(el);
-  if (fiber) {
-    hasFiber = true;
-    let fDepth = 0;
-    while (fiber && fDepth < 240) {
-      fDepth += 1;
-      const typeObj = fiber.type;
-      const compName =
-        typeof typeObj === "function"
-          ? typeObj.displayName || typeObj.name || ""
-          : typeof typeObj === "object" && typeObj
-            ? typeObj.displayName || typeObj.render?.displayName || typeObj.render?.name || ""
-            : "";
-      if (compName) componentNames.add(compName);
-
-      const sn = fiber.stateNode;
-      if (sn && typeof sn === "object" && sn.nodeType === 1) {
-        if (validRoots.some((r) => r === sn || (typeof r.contains === "function" && r.contains(sn)))) {
-          fiberInsideRoot = true;
-        }
-        const attrs = readOwnerAttrsFromElement(sn);
-        if (!convId && attrs.convId) convId = attrs.convId;
-        if (!docId && attrs.docId) docId = attrs.docId;
-        if (!docIds.length && attrs.docIds.length) docIds = attrs.docIds;
-        if (!projectId && attrs.projectId) projectId = attrs.projectId;
-      }
-      fiber = fiber.return || null;
-    }
-  }
-
   return {
     convId,
     docId,
@@ -1029,60 +1024,55 @@ function resolveElementOwner(el, roots = []) {
     projectId,
     hasExplicitDomOwner,
     domInsideRoot,
-    hasFiber,
-    fiberInsideRoot,
-    componentNames,
   };
 }
 
-function hasMultipleWorkspaceHostsInDoc(ownerDoc) {
-  if (!ownerDoc || typeof ownerDoc.querySelectorAll !== "function") return false;
-  try {
-    if (ownerDoc.querySelectorAll(".chat-panel-layer").length > 1) return true;
-    if (ownerDoc.querySelectorAll("[data-aux-item-key]").length > 1) return true;
-    const convSet = new Set();
-    for (const el of ownerDoc.querySelectorAll("[data-aux-owner-conv]")) {
-      const c = String(el.getAttribute("data-aux-owner-conv") || "").trim();
-      if (c) convSet.add(c);
-      if (convSet.size > 1) return true;
-    }
-  } catch (_e) {}
-  return false;
-}
-
-function doesElementBelongToTarget(
+/**
+ * Evaluates whether a modal/overlay belongs to `target` using ONLY stable explicit DOM
+ * identity attributes (`data-aux-owner-*`) + DOM containment, with conservative fail-closed
+ * protection for unattributed orphan editing portals on active visible hosts!
+ *
+ * Returns `{ matched, uncertainOwner, info }`:
+ *  - Explicit foreign owner mismatch -> `{ matched: false }` (never cross-contaminates!)
+ *  - Inside `roots` with no foreign mismatch -> `{ matched: true, uncertainOwner: false }`
+ *  - Outside `roots` (portal) with explicit matching owner -> `{ matched: true, uncertainOwner: false }`
+ *  - Outside `roots` (portal) with NO explicit owner attributes at all:
+ *      - If `failClosedOnUnknownOwner` is true (active visible host) -> `{ matched: true, uncertainOwner: true }`
+ *      - Else (inactive/hidden host) -> `{ matched: false, uncertainOwner: true }`
+ */
+function evaluateModalOwnership(
   el,
   target = {},
   roots = [],
-  { allowConvScopeMatch = false, allowUnattributedSingleHost = true } = {},
+  { failClosedOnUnknownOwner = false, knownInsideRoot = false } = {},
 ) {
   const info = resolveElementOwner(el, roots);
   const targetConv = String(target.conversationId || "").trim();
   const targetDoc = String(target.docId || "").trim();
   const targetProj = String(target.projectId || "").trim();
 
-  // Hard mismatch checks: explicit/fiber owner NEVER leaks across conversations, docs, or projects!
+  // 1) Hard mismatch checks: explicit foreign owner NEVER leaks across conversations, docs, or projects.
   if (targetConv && info.convId && info.convId !== targetConv) {
-    return { matched: false, info };
+    return { matched: false, uncertainOwner: false, info };
   }
   if (targetDoc) {
     if (info.docId && info.docId !== targetDoc) {
-      return { matched: false, info };
+      return { matched: false, uncertainOwner: false, info };
     }
-    if (!allowConvScopeMatch && info.docIds.length > 0 && !info.docIds.includes(targetDoc)) {
-      return { matched: false, info };
+    if (info.docIds.length > 0 && !info.docIds.includes(targetDoc)) {
+      return { matched: false, uncertainOwner: false, info };
     }
   }
   if (targetProj && info.projectId && info.projectId !== targetProj) {
-    return { matched: false, info };
+    return { matched: false, uncertainOwner: false, info };
   }
 
-  // Element lives directly inside one of our DOM containers and didn't mismatch explicit owner.
-  if (info.domInsideRoot) {
-    return { matched: true, info };
+  // 2) Element lives directly inside one of our DOM containers and didn't mismatch explicit owner.
+  if (knownInsideRoot || info.domInsideRoot) {
+    return { matched: true, uncertainOwner: false, info };
   }
 
-  // Element lives OUTSIDE roots (i.e., portaled to document.body).
+  // 3) Element lives OUTSIDE roots (portaled to document.body) WITH explicit DOM owner attributes.
   if (info.hasExplicitDomOwner) {
     const convMatched = Boolean(targetConv && info.convId && info.convId === targetConv);
     const docMatched = Boolean(
@@ -1091,32 +1081,31 @@ function doesElementBelongToTarget(
         (info.docIds.length > 0 && info.docIds.includes(targetDoc))),
     );
     const projMatched = Boolean(targetProj && info.projectId && info.projectId === targetProj);
-    if (docMatched || projMatched || (allowConvScopeMatch && convMatched)) {
-      return { matched: true, info };
+
+    if (docMatched || projMatched) {
+      return { matched: true, uncertainOwner: false, info };
     }
-    // If explicit owner only specified convId (no docId/projectId) and convId matches:
+    // If the portal only carries convId (no docId/docIds/projectId) and convId matches:
     if (convMatched && !info.docId && !info.projectId && !info.docIds.length) {
-      return { matched: true, info };
+      return { matched: true, uncertainOwner: false, info };
     }
-    return { matched: false, info };
+    // If target didn't supply docId/projectId/convId to disambiguate, fall back to failClosedOnUnknownOwner:
+    const targetMissingExpectedId =
+      (Boolean(info.docId || info.docIds.length) && !targetDoc) ||
+      (Boolean(info.projectId) && !targetProj) ||
+      (Boolean(info.convId) && !targetConv && !docMatched && !projMatched);
+    if (targetMissingExpectedId && failClosedOnUnknownOwner) {
+      return { matched: true, uncertainOwner: true, info };
+    }
+    return { matched: false, uncertainOwner: false, info };
   }
 
-  if (info.hasFiber) {
-    if (info.fiberInsideRoot) {
-      return { matched: true, info };
-    }
-    if (targetDoc && info.docId === targetDoc) return { matched: true, info };
-    if (targetProj && info.projectId === targetProj) return { matched: true, info };
-    if (allowConvScopeMatch && targetConv && info.convId === targetConv) return { matched: true, info };
-    return { matched: false, info };
+  // 4) Portaled editing modal with ZERO explicit owner attributes (orphan / separate root / unattributed):
+  // Conservative fail-closed when checking an active visible workspace so unsaved edits are NEVER silently dropped!
+  if (failClosedOnUnknownOwner) {
+    return { matched: true, uncertainOwner: true, info };
   }
-
-  // Pure synthetic non-React DOM node with NO data-aux-owner-* and NO React Fiber:
-  const ownerDoc = el?.ownerDocument || (typeof document !== "undefined" ? document : null);
-  if (hasMultipleWorkspaceHostsInDoc(ownerDoc)) {
-    return { matched: false, info };
-  }
-  return { matched: Boolean(allowUnattributedSingleHost), info };
+  return { matched: false, uncertainOwner: true, info };
 }
 
 function readDialogReadableLabel(el) {
@@ -1158,6 +1147,10 @@ function actionVerbFor(action) {
 export function formatFlowdocBlockerMessage(blocker, action = "move") {
   const verb = actionVerbFor(action);
   if (!blocker || !blocker.blocked) return "";
+  if (blocker.uncertainOwner) {
+    const name = blocker.label ? `「${blocker.label}」` : "";
+    return `检测到尚未关闭的${name}弹窗（暂无法确认归属），为防丢失编辑内容已暂停操作，请先关闭后再${verb}。`;
+  }
   switch (blocker.kind) {
     case "visual_edit":
       return `「可视化代码编辑面板」尚未关闭，请先点击保存或关闭后再${verb}。`;
@@ -1211,6 +1204,32 @@ function findTargetDocScope(containerEl, docId) {
 
 function findFlowbaseFixedDialogInside(scopeEl) {
   if (!scopeEl || typeof scopeEl.querySelectorAll !== "function") return null;
+
+  // 1) Explicit stable semantic markers from FlowBaseView / AppView
+  const explicit = queryAllMatching(
+    scopeEl,
+    '[data-aux-modal-kind="flowbase_field_dialog"], [data-aux-modal-kind="flowbase_field_panel"], [data-aux-modal-kind="flowbase_icon_picker"]',
+  );
+  for (const el of explicit) {
+    if (isNavigationTreeDrawer(el) || !isDomNodeVisible(el)) continue;
+    const mk = String(el.getAttribute?.("data-aux-modal-kind") || "");
+    const fallbackLabel =
+      mk === "flowbase_field_panel"
+        ? "字段配置"
+        : mk === "flowbase_icon_picker"
+          ? "选择图标"
+          : "字段编辑";
+    const textHead = String(el.textContent || "").slice(0, 40);
+    const matchedTitle = textHead.match(/(新增字段|编辑字段|字段配置|选择图标)/);
+    return {
+      blocked: true,
+      kind: "flowbase_dialog",
+      label: matchedTitle ? matchedTitle[1] : readDialogReadableLabel(el) || fallbackLabel,
+      element: el,
+    };
+  }
+
+  // 2) Fallback inside FlowBase ONLY (never runs on rich-text docs so .toolbar is NEVER matched!)
   const divs = queryAllMatching(scopeEl, "div");
   for (const div of divs) {
     if (isNavigationTreeDrawer(div)) continue;
@@ -1218,13 +1237,14 @@ function findFlowbaseFixedDialogInside(scopeEl) {
     if (!isFixedOverlayElement(div)) continue;
     if (
       div.classList?.contains?.("cowriter-doc-floating-bar") ||
-      div.classList?.contains?.("coplanner-focus-toast")
+      div.classList?.contains?.("coplanner-focus-toast") ||
+      div.classList?.contains?.("toolbar")
     ) {
       continue;
     }
     const hasForm = Boolean(
       div.querySelector?.(
-        'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select',
+        'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea',
       ),
     );
     const textHead = String(div.textContent || "").slice(0, 60);
@@ -1239,18 +1259,29 @@ function findFlowbaseFixedDialogInside(scopeEl) {
   return null;
 }
 
-function findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind = "" } = {}) {
+function hasImeComposingInScope(scopeEl, containerEl) {
+  const candidates = [scopeEl, containerEl].filter(Boolean);
+  for (const root of candidates) {
+    if (root.getAttribute?.("data-aux-ime-composing") === "true" && isDomNodeVisible(root)) {
+      return true;
+    }
+  }
+  if (scopeEl && queryAllMatching(scopeEl, '[data-aux-ime-composing="true"]').some((el) => isDomNodeVisible(el))) {
+    return true;
+  }
+  return false;
+}
+
+function findFlowdocInlineOrTitleBlocker(scopeEl, containerEl, ownerDoc, { docKind = "" } = {}) {
   if (!scopeEl || !isDomNodeVisible(scopeEl)) return null;
 
-  // 1) Active IME composition inside this doc scope
-  if (
-    scopeEl.getAttribute?.("data-aux-ime-composing") === "true" ||
-    queryAllMatching(scopeEl, '[data-aux-ime-composing="true"]').some((el) => isDomNodeVisible(el))
-  ) {
+  // 1) Active IME composition inside this doc scope (or AuxFlowDocItemHost wrapper)
+  if (hasImeComposingInScope(scopeEl, containerEl)) {
     return { blocked: true, kind: "ime_composing", label: "输入法组合输入", element: scopeEl };
   }
 
-  // 2) EditableTitle saving / dirty / focused (title does NOT sync via Yjs; blur triggers async HTTP save)
+  // 2) EditableTitle saving / dirty (title does NOT sync via Yjs; blur triggers async HTTP save).
+  // Idle focus with zero edits (data-editable-title-editing="true" without dirty="true") does NOT over-block!
   const savingTitles = queryAllMatching(scopeEl, '[data-editable-title-saving="true"]');
   for (const t of savingTitles) {
     if (isDomNodeVisible(t)) {
@@ -1269,48 +1300,65 @@ function findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind = "" } = {
     typeof scopeEl.contains === "function" &&
     scopeEl.contains(activeEl) &&
     !isNavigationTreeDrawer(activeEl) &&
-    isDomNodeVisible(activeEl)
+    isDomNodeVisible(activeEl) &&
+    activeEl.classList?.contains?.("doc-title-display")
   ) {
-    if (
-      activeEl.classList?.contains?.("doc-title-display") ||
-      activeEl.getAttribute?.("data-editable-title-editing") === "true"
-    ) {
+    // React EditableTitle sets data-editable-title-managed="true" (and data-editable-title-dirty="true" on edit).
+    // Only block uninstrumented legacy .doc-title-display without data-editable-title-managed/editing attribute.
+    const hasReactInstrument =
+      activeEl.getAttribute?.("data-editable-title-managed") === "true" ||
+      activeEl.getAttribute?.("data-editable-title-editing") === "true";
+    if (!hasReactInstrument) {
       return { blocked: true, kind: "title_editing", label: "文档标题", element: activeEl };
     }
   }
 
   // 3) ImageCropOverlay active local draftCrop
-  const crops = queryAllMatching(scopeEl, ".image-crop-overlay");
+  const crops = queryAllMatching(scopeEl, '[data-aux-modal-kind="image_crop"], .image-crop-overlay');
   for (const crop of crops) {
     if (isDomNodeVisible(crop)) {
       return { blocked: true, kind: "image_crop", label: "图片裁剪", element: crop };
     }
   }
 
-  // 4) FlowBase (non-Yjs) field/config dialog + inline cell/rename edits
-  const isFlowbase = String(docKind || "").trim().toLowerCase() === "flowbase" ||
-    Boolean(scopeEl.querySelector?.(".flowbase-scroll"));
-  const fixedDlg = findFlowbaseFixedDialogInside(scopeEl);
-  if (fixedDlg) return fixedDlg;
+  // 4) FlowBase (non-Yjs) field/config dialog + inline cell/rename edits.
+  // STRICTLY gated to FlowBase so rich-text .toolbar (position:fixed + <select>) is NEVER misclassified!
+  const isFlowbase =
+    String(docKind || "").trim().toLowerCase() === "flowbase" ||
+    Boolean(scopeEl.classList?.contains?.("flowbase-view")) ||
+    Boolean(scopeEl.querySelector?.(".flowbase-view, .flowbase-scroll"));
 
   if (isFlowbase) {
+    const fixedDlg = findFlowbaseFixedDialogInside(scopeEl);
+    if (fixedDlg) return fixedDlg;
+
+    const explicitInline = queryAllMatching(scopeEl, '[data-aux-flowbase-inline-edit="true"]');
+    for (const el of explicitInline) {
+      if (!isNavigationTreeDrawer(el) && isDomNodeVisible(el)) {
+        return { blocked: true, kind: "flowbase_inline_edit", label: "表格编辑", element: el };
+      }
+    }
+
     const inlineCells = queryAllMatching(
       scopeEl,
       'td [contenteditable="true"], td [contenteditable=""], td input, td textarea',
     );
     for (const el of inlineCells) {
       if (isNavigationTreeDrawer(el) || !isDomNodeVisible(el)) continue;
-      if (el.tagName === "INPUT" && !isEditableFormControl(el)) continue;
+      if (el.tagName === "INPUT" && !isEditableTextControl(el)) continue;
       return { blocked: true, kind: "flowbase_inline_edit", label: "表格编辑", element: el };
     }
+
+    // Focused text input / textarea inside FlowBase (deliberately excludes toolbar filter <select>!)
     if (
       activeEl &&
       typeof scopeEl.contains === "function" &&
       scopeEl.contains(activeEl) &&
       !isNavigationTreeDrawer(activeEl) &&
       isDomNodeVisible(activeEl) &&
-      isEditableFormControl(activeEl) &&
-      activeEl.getAttribute?.("data-slate-editor") !== "true"
+      isEditableTextControl(activeEl, { allowSelect: false }) &&
+      activeEl.getAttribute?.("data-slate-editor") !== "true" &&
+      !activeEl.classList?.contains?.("doc-title-display")
     ) {
       return { blocked: true, kind: "flowbase_inline_edit", label: "表格编辑", element: activeEl };
     }
@@ -1321,7 +1369,7 @@ function findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind = "" } = {
 
 /**
  * Synchronous pre-blur snapshot helper for FlowDoc tab pointerdown:
- * Captures loss-prone inline states (EditableTitle dirty/focused/saving, FlowBase inline edit,
+ * Captures loss-prone inline states (EditableTitle dirty/saving, FlowBase inline edit/dialog,
  * ImageCropOverlay, IME composing) BEFORE pointerdown shifts focus away.
  * Intentionally does NOT snapshot EquationPopover here because real EquationPopover commits
  * synchronously into Yjs on capture-phase mousedown right after pointerdown.
@@ -1335,7 +1383,7 @@ export function inspectCowriterPreBlurBlocker(
   }
   const ownerDoc = containerEl.ownerDocument || (typeof document !== "undefined" ? document : null);
   const scopeEl = findTargetDocScope(containerEl, docId);
-  const hit = findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind });
+  const hit = findFlowdocInlineOrTitleBlocker(scopeEl, containerEl, ownerDoc, { docKind });
   if (hit) return hit;
   return { blocked: false, kind: "", label: "", element: null };
 }
@@ -1345,12 +1393,13 @@ export function inspectCowriterBlockingState(
   { docId = "", conversationId = "", docKind = "", isActiveDoc = true } = {},
 ) {
   const ownerDoc = containerEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const scopeEl = findTargetDocScope(containerEl, docId);
+  const roots = [scopeEl, containerEl].filter(Boolean);
+  const resolvedConvId = String(conversationId || "").trim() || inferConversationIdFromRoots(roots);
   const target = {
-    conversationId: String(conversationId || "").trim(),
+    conversationId: resolvedConvId,
     docId: String(docId || "").trim(),
   };
-  const scopeEl = findTargetDocScope(containerEl, target.docId);
-  const roots = [scopeEl, containerEl].filter(Boolean);
   const containerVisible = containerEl ? isDomNodeVisible(containerEl) : false;
   const scopeVisible = scopeEl ? isDomNodeVisible(scopeEl) : false;
 
@@ -1360,43 +1409,45 @@ export function inspectCowriterBlockingState(
     for (const el of candidates) {
       if (isNavigationTreeDrawer(el)) continue;
       if (!isDomNodeVisible(el)) continue;
-      const { matched } = doesElementBelongToTarget(el, target, roots);
+      const { matched } = evaluateModalOwnership(el, target, roots, {
+        failClosedOnUnknownOwner: false,
+        knownInsideRoot: true,
+      });
       if (!matched) continue;
-      if (el.classList?.contains?.("paper-pdf-menu-dialog")) {
+      const mk = String(el.getAttribute?.("data-aux-modal-kind") || "");
+      if (mk === "paper_pdf_menu" || el.classList?.contains?.("paper-pdf-menu-dialog")) {
         return { blocked: true, kind: "paper_pdf_menu", label: "论文 PDF", element: el };
       }
-      if (el.classList?.contains?.("paper-html-translate-confirm-dialog")) {
+      if (mk === "paper_retranslate_confirm" || el.classList?.contains?.("paper-html-translate-confirm-dialog")) {
         return { blocked: true, kind: "paper_retranslate_confirm", label: "重新翻译", element: el };
       }
       const label = readDialogReadableLabel(el);
       return { blocked: true, kind: "dialog", label, element: el };
     }
 
-    // 2) Active title editing/saving, IME composition, image crop, and FlowBase dialogs/inline edits
-    const inlineBlocker = findFlowdocInlineOrTitleBlocker(scopeEl, ownerDoc, { docKind });
+    // 2) Active title dirty/saving, IME composition, image crop, and FlowBase dialogs/inline edits
+    const inlineBlocker = findFlowdocInlineOrTitleBlocker(scopeEl, containerEl, ownerDoc, { docKind });
     if (inlineBlocker) return inlineBlocker;
   }
 
   // 3) Known FlowDoc editing overlays rendered via createPortal(..., document.body).
-  // Strictly scoped by explicit data-aux-owner-* OR React Fiber ancestry!
-  // Checked even when containerEl is hidden (e.g., background aux tab during Reclaim All / Close Window)
-  // so an inactive tab's still-open portaled modal is NEVER bypassed, while never leaking to other tabs/convs.
+  // Strictly scoped by explicit DOM data-aux-owner-* attributes; conservative fail-closed on
+  // unattributed orphan editing portals when checking an active visible doc!
   if (ownerDoc) {
-    const canFallbackUnattributed = Boolean(isActiveDoc && (!containerEl || containerVisible));
+    const failClosed = Boolean(isActiveDoc && (!containerEl || containerVisible));
     for (const spec of FLOWDOC_PORTALED_EDIT_OVERLAYS) {
       const els = queryAllMatching(ownerDoc, spec.selector);
       for (const el of els) {
         if (!isDomNodeVisible(el)) continue;
-        const { matched, info } = doesElementBelongToTarget(el, target, roots, {
-          allowConvScopeMatch: Boolean(spec.allowConvScopeMatch),
-          allowUnattributedSingleHost: canFallbackUnattributed,
+        const { matched, uncertainOwner } = evaluateModalOwnership(el, target, roots, {
+          failClosedOnUnknownOwner: failClosed,
         });
         if (!matched) continue;
-        if (!canFallbackUnattributed && !info.hasExplicitDomOwner && !info.hasFiber) continue;
         return {
           blocked: true,
           kind: spec.kind,
           label: readDialogReadableLabel(el) || spec.label,
+          uncertainOwner: Boolean(uncertainOwner),
           element: el,
         };
       }
@@ -1434,6 +1485,7 @@ export function extractCowriterDocHandoff(
       reason: "cowriter_active_modal_blocked",
       blockerKind: blocker.kind,
       blockerLabel: blocker.label,
+      uncertainOwner: Boolean(blocker.uncertainOwner),
       userMessage: formatFlowdocBlockerMessage(blocker, "move"),
     };
   }
@@ -1446,7 +1498,7 @@ export function extractCowriterDocHandoff(
       userMessage: "文档仍有正在同步的内容，请稍等片刻后再移到独立窗口。",
     };
   }
-  const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-scroll");
+  const scroller = containerEl?.querySelector?.(".cowriter-rich-editor-wrap, .paper-editor-scroll, .flowbase-view, .flowbase-scroll");
   const scrollTop = scroller ? Math.round(scroller.scrollTop || 0) : 0;
   return {
     ok: true,
@@ -1492,6 +1544,7 @@ export async function checkCowriterCloseSafety(
       reason: "cowriter_active_modal_blocked",
       blockerKind: blocker.kind,
       blockerLabel: blocker.label,
+      uncertainOwner: Boolean(blocker.uncertainOwner),
       userMessage: formatFlowdocBlockerMessage(blocker, "close"),
     };
   }
@@ -1583,35 +1636,41 @@ export async function checkCowriterCloseSafety(
 
 /* ───────────────────────── FlowTask Real Editing Guard ───────────────────────── */
 
-function classifyFlowtaskModal(el, ownerInfo = null) {
+function classifyFlowtaskModal(el) {
   if (!el || typeof el !== "object") return { kind: "modal", label: "" };
-  const comps = ownerInfo?.componentNames;
-  if (el.classList?.contains?.("edit-project-modal") || comps?.has?.("EditProjectModal")) {
+  const mk = typeof el.getAttribute === "function" ? String(el.getAttribute("data-aux-modal-kind") || "").trim() : "";
+  if (mk === "edit_project_modal" || el.classList?.contains?.("edit-project-modal")) {
     return { kind: "edit_project_modal", label: "项目设置" };
   }
-  if (el.classList?.contains?.("delete-project-modal") || comps?.has?.("DeleteProjectModal")) {
+  if (mk === "delete_project_modal" || el.classList?.contains?.("delete-project-modal")) {
     return { kind: "delete_project_modal", label: "删除项目" };
   }
-  if (el.classList?.contains?.("add-member-modal") || comps?.has?.("AddProjectMemberModal")) {
+  if (mk === "add_member_modal" || el.classList?.contains?.("add-member-modal")) {
     return { kind: "add_member_modal", label: readDialogReadableLabel(el) || "添加项目成员" };
   }
-  if (el.classList?.contains?.("flow-chart-periodic-drop-dialog")) {
+  if (mk === "project_select_modal") {
+    return { kind: "project_select_modal", label: readDialogReadableLabel(el) || "选择项目" };
+  }
+  if (mk === "periodic_drop_modal" || el.classList?.contains?.("flow-chart-periodic-drop-dialog")) {
     return { kind: "periodic_drop_modal", label: "确认周期槽位" };
   }
-  if (el.classList?.contains?.("chore-region-calendar-modal") || comps?.has?.("ChoreRegionCalendarModal")) {
+  if (mk === "chore_calendar_modal" || el.classList?.contains?.("chore-region-calendar-modal")) {
     return { kind: "chore_calendar_modal", label: readDialogReadableLabel(el) || "周期日历" };
   }
-  if (el.classList?.contains?.("node-json-modal") || comps?.has?.("NodeJsonModal")) {
+  if (mk === "node_json_modal" || el.classList?.contains?.("node-json-modal")) {
     return { kind: "node_json_modal", label: "查看节点 JSON" };
   }
-  if (comps?.has?.("EditCompletedTimeModal")) {
+  if (mk === "task_completed_time_modal") {
     return { kind: "task_completed_time_modal", label: "编辑完成时间" };
   }
-  if (comps?.has?.("EditCreatorModal")) {
+  if (mk === "task_creator_modal") {
     return { kind: "task_creator_modal", label: "编辑委托人" };
   }
-  if (comps?.has?.("ProjectSelectModal")) {
-    return { kind: "project_select_modal", label: readDialogReadableLabel(el) || "选择项目" };
+  if (mk === "task_delegated_modal") {
+    return { kind: "task_delegated_modal", label: "选择被委托人" };
+  }
+  if (mk === "task_pick_modal") {
+    return { kind: "task_pick_modal", label: "关联任务选择" };
   }
   const heading = readDialogReadableLabel(el);
   if (heading === "编辑完成时间") return { kind: "task_completed_time_modal", label: heading };
@@ -1628,6 +1687,10 @@ function classifyFlowtaskModal(el, ownerInfo = null) {
 export function formatFlowtaskBlockerMessage(st, action = "move") {
   const verb = actionVerbFor(action);
   if (!st || !st.editing) return "";
+  if (st.uncertainOwner) {
+    const name = st.blockerLabel ? `「${st.blockerLabel}」` : "";
+    return `检测到尚未关闭的${name}弹窗（暂无法确认归属），为防丢失编辑内容已暂停操作，请先关闭后再${verb}。`;
+  }
   switch (st.blockerKind) {
     case "edit_project_modal":
       return `「项目设置」弹窗尚未关闭，请先保存或关闭后再${verb}。`;
@@ -1684,7 +1747,12 @@ function isHarmlessPortalChrome(el) {
   return false;
 }
 
-function findOwnedPortaledTaskInspectorOverlay(ownerDoc, visibleRoots, target) {
+/**
+ * Fallback scanner for legacy/uninstrumented fixed-overlay TaskInspector modals on document.body.
+ * Instrumented TaskInspector modals carry `data-aux-modal-kind="task_*"` + explicit owner attributes
+ * and are matched deterministically via FLOWTASK_PORTALED_MODALS above.
+ */
+function findLegacyUnattributedTaskInspectorOverlay(ownerDoc, visibleRoots, target, { failClosed = false } = {}) {
   if (!ownerDoc?.body?.children) return null;
   const bodyChildren = Array.from(ownerDoc.body.children);
   for (const child of bodyChildren) {
@@ -1693,36 +1761,37 @@ function findOwnedPortaledTaskInspectorOverlay(ownerDoc, visibleRoots, target) {
       continue;
     }
     if (isNavigationTreeDrawer(child) || isHarmlessPortalChrome(child)) continue;
-    if (!isDomNodeVisible(child)) continue;
-    if (!isFixedOverlayElement(child)) continue;
-
-    const { matched, info } = doesElementBelongToTarget(child, target, visibleRoots, {
-      allowUnattributedSingleHost: false,
+    if (!isDomNodeVisible(child) || !isFixedOverlayElement(child)) continue;
+    const heading = readDialogReadableLabel(child);
+    const isKnownTaskInspectorLegacy =
+      heading === "编辑完成时间" ||
+      heading === "编辑委托人" ||
+      Boolean(child.querySelector?.('input[placeholder*="搜索任务标题"], input[placeholder*="搜索用户"]'));
+    if (!isKnownTaskInspectorLegacy) continue;
+    const { matched, uncertainOwner } = evaluateModalOwnership(child, target, visibleRoots, {
+      failClosedOnUnknownOwner: failClosed,
     });
-    if (matched) {
-      // Confirm it is actually an interactive modal overlay (not a passive floating tip)
-      const isModalLike =
-        Boolean(child.querySelector?.("input, textarea, select, [role='dialog'], [aria-modal='true']")) ||
-        info.componentNames.has("EditCompletedTimeModal") ||
-        info.componentNames.has("EditCreatorModal") ||
-        info.componentNames.has("ChoreRegionCalendarModal") ||
-        info.componentNames.has("EditProjectModal") ||
-        info.componentNames.has("DeleteProjectModal") ||
-        info.componentNames.has("NodeJsonModal") ||
-        String(child.style?.zIndex || "") === "10000";
-      if (isModalLike) {
-        return classifyFlowtaskModal(child, info);
-      }
-    } else if (!info.hasFiber && !info.hasExplicitDomOwner && !hasMultipleWorkspaceHostsInDoc(ownerDoc)) {
-      // Non-React synthetic DOM fallback for known TaskInspector portaled modals (e.g. EditCompletedTimeModal)
-      const heading = readDialogReadableLabel(child);
-      if (
-        heading === "编辑完成时间" ||
-        heading === "编辑委托人" ||
-        child.querySelector?.('input[placeholder*="搜索任务标题"], input[placeholder*="搜索用户"]')
-      ) {
-        return classifyFlowtaskModal(child, info);
-      }
+    if (!matched) continue;
+    return { ...classifyFlowtaskModal(child), uncertainOwner: Boolean(uncertainOwner) };
+  }
+  return null;
+}
+
+function scanOwnedPortaledFlowtaskModals(ownerDoc, roots, target, { failClosedOnUnknownOwner = false } = {}) {
+  if (!ownerDoc) return null;
+  for (const spec of FLOWTASK_PORTALED_MODALS) {
+    const els = queryAllMatching(ownerDoc, spec.selector);
+    for (const el of els) {
+      if (!isDomNodeVisible(el)) continue;
+      const { matched, uncertainOwner } = evaluateModalOwnership(el, target, roots, {
+        failClosedOnUnknownOwner,
+      });
+      if (!matched) continue;
+      return {
+        kind: spec.kind,
+        label: readDialogReadableLabel(el) || spec.label,
+        uncertainOwner: Boolean(uncertainOwner),
+      };
     }
   }
   return null;
@@ -1753,48 +1822,17 @@ export function inspectFlowtaskEditingState(
   }
 
   const visibleRoots = roots.filter((r) => isDomNodeVisible(r));
+  const resolvedConvId = String(conversationId || "").trim() || inferConversationIdFromRoots(roots);
   const target = {
-    conversationId: String(conversationId || "").trim(),
+    conversationId: resolvedConvId,
     projectId: String(projectId || "").trim(),
   };
+  const ownerDoc = roots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
 
-  if (!visibleRoots.length) {
-    // Even if the FlowTask host container is hidden (e.g., background aux tab during Close Window / Reclaim All),
-    // check visible portaled modals in document.body that explicitly or via React Fiber belong to this host.
-    const ownerDoc = roots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
-    if (includePortals && ownerDoc && target.projectId) {
-      for (const spec of FLOWTASK_PORTALED_MODALS) {
-        for (const el of queryAllMatching(ownerDoc, spec.selector)) {
-          if (!isDomNodeVisible(el)) continue;
-          const { matched, info } = doesElementBelongToTarget(el, target, roots, {
-            allowUnattributedSingleHost: false,
-          });
-          if (matched && (info.hasExplicitDomOwner || info.hasFiber)) {
-            return {
-              editing: true,
-              hasModal: true,
-              inlineEditingDom: false,
-              focusedEditableInside: false,
-              blockerKind: spec.kind,
-              blockerLabel: readDialogReadableLabel(el) || spec.label,
-            };
-          }
-        }
-      }
-    }
-    return {
-      editing: false,
-      hasModal: false,
-      inlineEditingDom: false,
-      focusedEditableInside: false,
-      blockerKind: "",
-      blockerLabel: "",
-    };
-  }
-
-  // Even for an INACTIVE project tab (isActiveProject === false), ALWAYS check modals explicitly
-  // owned by this projectId (e.g. proj-2's open EditProjectModal while proj-1 is active!).
-  if (!isActiveProject) {
+  // Even when the host container is hidden (e.g., background aux FlowTask tab during Close Window / Reclaim All)
+  // OR when checking an inactive project tab (isActiveProject === false):
+  // ALWAYS check explicitly owned modals (both in-container and ALL portaled modals including TaskInspector!).
+  if (!visibleRoots.length || !isActiveProject) {
     if (target.projectId) {
       for (const root of visibleRoots) {
         const modalCandidates = queryAllMatching(root, FLOWTASK_IN_CONTAINER_MODAL_SELECTOR);
@@ -1805,7 +1843,7 @@ export function inspectFlowtaskEditingState(
             info.projectId === target.projectId &&
             (!target.conversationId || !info.convId || info.convId === target.conversationId)
           ) {
-            const cls = classifyFlowtaskModal(el, info);
+            const cls = classifyFlowtaskModal(el);
             return {
               editing: true,
               hasModal: true,
@@ -1817,28 +1855,19 @@ export function inspectFlowtaskEditingState(
           }
         }
       }
-      if (includePortals) {
-        const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
-        if (ownerDoc) {
-          for (const spec of FLOWTASK_PORTALED_MODALS) {
-            for (const el of queryAllMatching(ownerDoc, spec.selector)) {
-              if (!isDomNodeVisible(el)) continue;
-              const info = resolveElementOwner(el, visibleRoots);
-              if (
-                info.projectId === target.projectId &&
-                (!target.conversationId || !info.convId || info.convId === target.conversationId)
-              ) {
-                return {
-                  editing: true,
-                  hasModal: true,
-                  inlineEditingDom: false,
-                  focusedEditableInside: false,
-                  blockerKind: spec.kind,
-                  blockerLabel: readDialogReadableLabel(el) || spec.label,
-                };
-              }
-            }
-          }
+      if (includePortals && ownerDoc) {
+        const portaledHit = scanOwnedPortaledFlowtaskModals(ownerDoc, roots, target, {
+          failClosedOnUnknownOwner: false,
+        });
+        if (portaledHit) {
+          return {
+            editing: true,
+            hasModal: true,
+            inlineEditingDom: false,
+            focusedEditableInside: false,
+            blockerKind: portaledHit.kind,
+            blockerLabel: portaledHit.label,
+          };
         }
       }
     }
@@ -1858,36 +1887,27 @@ export function inspectFlowtaskEditingState(
     for (const el of modalCandidates) {
       if (isNavigationTreeDrawer(el)) continue;
       if (!isDomNodeVisible(el)) continue;
-      const { matched, info } = doesElementBelongToTarget(el, target, visibleRoots);
+      const { matched, uncertainOwner } = evaluateModalOwnership(el, target, visibleRoots, {
+        failClosedOnUnknownOwner: false,
+        knownInsideRoot: true,
+      });
       if (!matched) continue;
-      modalBlocker = classifyFlowtaskModal(el, info);
+      modalBlocker = { ...classifyFlowtaskModal(el), uncertainOwner: Boolean(uncertainOwner) };
       break;
     }
     if (modalBlocker) break;
   }
 
-  const ownerDoc = visibleRoots[0]?.ownerDocument || (typeof document !== "undefined" ? document : null);
   if (!modalBlocker && includePortals && ownerDoc) {
-    for (const spec of FLOWTASK_PORTALED_MODALS) {
-      const els = queryAllMatching(ownerDoc, spec.selector);
-      for (const el of els) {
-        if (!isDomNodeVisible(el)) continue;
-        const { matched, info } = doesElementBelongToTarget(el, target, visibleRoots, {
-          allowUnattributedSingleHost: true,
-        });
-        if (!matched) continue;
-        modalBlocker = {
-          kind: spec.kind,
-          label: readDialogReadableLabel(el) || spec.label,
-        };
-        break;
-      }
-      if (modalBlocker) break;
-    }
+    modalBlocker = scanOwnedPortaledFlowtaskModals(ownerDoc, visibleRoots, target, {
+      failClosedOnUnknownOwner: true,
+    });
   }
 
   if (!modalBlocker && includePortals && ownerDoc) {
-    modalBlocker = findOwnedPortaledTaskInspectorOverlay(ownerDoc, visibleRoots, target);
+    modalBlocker = findLegacyUnattributedTaskInspectorOverlay(ownerDoc, visibleRoots, target, {
+      failClosed: true,
+    });
   }
 
   // Real FlowTask inline editing components & IME:
@@ -1921,15 +1941,16 @@ export function inspectFlowtaskEditingState(
     activeEl &&
     !isNavigationTreeDrawer(activeEl) &&
     isDomNodeVisible(activeEl) &&
-    isEditableFormControl(activeEl)
+    isEditableTextControl(activeEl, { allowSelect: false })
   ) {
     if (visibleRoots.some((root) => typeof root.contains === "function" && root.contains(activeEl))) {
-      const { matched } = doesElementBelongToTarget(activeEl, target, visibleRoots);
+      const { matched } = evaluateModalOwnership(activeEl, target, visibleRoots, {
+        failClosedOnUnknownOwner: false,
+      });
       focusedEditableInside = matched;
     } else if (includePortals) {
-      // Focused editable control inside a portaled modal owned by this FlowTask host!
-      const { matched } = doesElementBelongToTarget(activeEl, target, visibleRoots, {
-        allowUnattributedSingleHost: false,
+      const { matched } = evaluateModalOwnership(activeEl, target, visibleRoots, {
+        failClosedOnUnknownOwner: false,
       });
       if (matched) {
         focusedEditableInside = true;
@@ -1940,9 +1961,11 @@ export function inspectFlowtaskEditingState(
   const activeModal = Boolean(modalBlocker);
   let blockerKind = "";
   let blockerLabel = "";
+  let uncertainOwner = false;
   if (activeModal) {
     blockerKind = modalBlocker.kind;
     blockerLabel = modalBlocker.label;
+    uncertainOwner = Boolean(modalBlocker.uncertainOwner);
   } else if (inlineEditingDom) {
     blockerKind = inlineKind;
   } else if (focusedEditableInside) {
@@ -1956,6 +1979,7 @@ export function inspectFlowtaskEditingState(
     focusedEditableInside,
     blockerKind,
     blockerLabel,
+    uncertainOwner,
   };
 }
 
@@ -1986,6 +2010,7 @@ export function extractFlowtaskHandoff(
       reason: "coplanner_editing_in_progress",
       blockerKind: st.blockerKind,
       blockerLabel: st.blockerLabel,
+      uncertainOwner: Boolean(st.uncertainOwner),
       userMessage: formatFlowtaskBlockerMessage(st, "move"),
     };
   }

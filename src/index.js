@@ -4787,6 +4787,7 @@ function App() {
                       if (!pid) return;
                       const hostEl = typeof document !== "undefined" ? document.querySelector(".chat-project-workspace") : null;
                       const extracted = extractFlowtaskHandoff(hostEl, {
+                        conversationId: "__flowtask__",
                         projectId: pid,
                         title: selectedProject?.name || pid,
                         activeSubTab: projectSubTab,

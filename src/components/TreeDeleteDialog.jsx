@@ -30,12 +30,39 @@ export default function TreeDeleteDialog({ request, flat, treeManager, onClose, 
     } catch (err) { setError(err?.message || "删除失败，请重试"); }
     finally { inFlight.current = false; setBusy(false); }
   }
+  const byId = new Map((Array.isArray(flat) ? flat : []).map((node) => [String(node.id), node]));
+  const rootIds = roots.map((r) => String(typeof r === "object" && r ? r.id : r)).filter(Boolean);
+  const mayHaveUnloadedChildren = rootIds.some((rid) => {
+    const n = byId.get(rid);
+    if (!n) return true;
+    const t = String(n.type || n.node_type || "").toLowerCase();
+    return t === "folder" || Boolean(n.isFolder || n.is_folder || n.hasChildren || n.has_children);
+  });
+  const affectedIds = new Set(rootIds);
+  for (const node of items) {
+    if (node?.id != null) affectedIds.add(String(node.id));
+  }
+  if (!mayHaveUnloadedChildren && affectedIds.size > 0 && Array.isArray(flat)) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const node of flat) {
+        const nid = node?.id != null ? String(node.id) : "";
+        const pid = node?.parentId != null ? String(node.parentId) : "";
+        if (nid && pid && affectedIds.has(pid) && !affectedIds.has(nid)) {
+          affectedIds.add(nid);
+          changed = true;
+        }
+      }
+    }
+  }
   return <ConfirmDialog isOpen title={`删除${items.length}项？`} className="fdt-delete-dialog"
     confirmText={busy ? "删除中…" : "删除"} cancelText="取消" busy={busy}
     portalAttrs={{
+      "data-aux-modal-kind": "tree_delete_dialog",
       "data-aux-tree-delete-dialog": "true",
       ...(ownerConversationId ? { "data-aux-owner-conv": String(ownerConversationId) } : {}),
-      ...(roots.length ? { "data-aux-owner-doc-ids": roots.map((r) => String(r.id)).join(",") } : {}),
+      ...(!mayHaveUnloadedChildren && affectedIds.size > 0 ? { "data-aux-owner-doc-ids": Array.from(affectedIds).join(",") } : {}),
     }}
     onConfirm={remove} onCancel={cancel}>
     <ul className="fdt-delete-names" tabIndex={0} aria-label="待删除项目">

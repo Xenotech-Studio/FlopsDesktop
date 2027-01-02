@@ -43,6 +43,9 @@ function HarnessApp() {
   const [convAFeishuOpen, setConvAFeishuOpen] = useState(false);
   const [convBEquationOpen, setConvBEquationOpen] = useState(false);
   const [convBCropOpen, setConvBCropOpen] = useState(false);
+  const [convBRichToolbarOpen, setConvBRichToolbarOpen] = useState(false);
+  const [convBFlowbaseOpen, setConvBFlowbaseOpen] = useState(false);
+  const [convBTreeDeleteDocId, setConvBTreeDeleteDocId] = useState("");
   const [convBTitle, setConvBTitle] = useState("初始文档标题");
   const [titleSaveDelayMs, setTitleSaveDelayMs] = useState(0);
   const [committedEquationTex, setCommittedEquationTex] = useState("x^2");
@@ -52,6 +55,7 @@ function HarnessApp() {
   const [convBEditProj2Open, setConvBEditProj2Open] = useState(false);
   const [convBProjSelectOpen, setConvBProjSelectOpen] = useState(false);
   const [convBInspectorOpen, setConvBInspectorOpen] = useState(false);
+  const [auxTaskHidden, setAuxTaskHidden] = useState(false);
   const [convBTask, setConvBTask] = useState({
     id: "task-1",
     title: "现有任务标题",
@@ -88,6 +92,7 @@ function HarnessApp() {
     ];
     return ed;
   }, []);
+  const [slateAValue, setSlateAValue] = useState(slateEditorA.children);
 
   const slateEditorB = useMemo(() => {
     const ed = withReact(createEditor());
@@ -239,11 +244,32 @@ function HarnessApp() {
       setConvAFeishuOpen,
       setConvBEquationOpen,
       setConvBCropOpen,
+      setConvBRichToolbarOpen,
+      setConvBFlowbaseOpen,
+      setConvBTreeDeleteDocId,
       setTitleSaveDelayMs,
       setConvAChoreCalOpen,
       setConvBEditProj2Open,
       setConvBProjSelectOpen,
       setConvBInspectorOpen,
+      setAuxTaskHidden,
+      mountOrphanVisualPortal: () => {
+        const host = document.createElement("div");
+        document.body.appendChild(host);
+        const r = createRoot(host);
+        const orphanEd = withReact(createEditor());
+        orphanEd.children = [{ type: "visual", mode: "svg", code: "<svg></svg>", title: "孤儿图", children: [{ text: "" }] }];
+        r.render(<VisualEditPanel editor={orphanEd} path={[0]} onClose={noop} />);
+        return () => {
+          r.unmount();
+          host.remove();
+        };
+      },
+      inspectDocPreBlur: (convId, docId, opts = {}) => {
+        const paneEl = convId === "conv-A" ? convACowriterRef.current : convBCowriterRef.current;
+        const r = inspectCowriterPreBlurBlocker(paneEl, { conversationId: convId, docId, ...opts });
+        return { blocked: r.blocked, kind: r.kind, label: r.label };
+      },
       clearNotices: () => {
         noticesRef.current = [];
         setBlockedNotices([]);
@@ -326,6 +352,9 @@ function HarnessApp() {
             </button>
           </div>
           <div className="cowriter-doc-session-layer" data-aux-owner-conv="conv-A" data-aux-owner-doc="doc-A">
+            <Slate editor={slateEditorA} initialValue={slateAValue} onChange={setSlateAValue}>
+              <Editable />
+            </Slate>
             {convAVisualOpen ? (
               <VisualEditPanel
                 editor={slateEditorA}
@@ -364,7 +393,9 @@ function HarnessApp() {
               open
               parentId="pg-1"
               regionTitle="周期日历 A"
-              tasks={[{ id: "pg-1", title: "周期日历 A", type: "periodic_group", childrenId: [] }]}
+              tasks={[{ id: "pg-1", title: "周期日历 A", type: "periodic_group", project_id: "proj-A", childrenId: [] }]}
+              ownerConversationId="conv-A"
+              ownerProjectId="proj-A"
               onClose={() => setConvAChoreCalOpen(false)}
             />
           ) : null}
@@ -448,10 +479,50 @@ function HarnessApp() {
                 onCancel={() => setConvBCropOpen(false)}
               />
             ) : null}
+            {convBRichToolbarOpen ? (
+              <div className="toolbar" style={{ position: "fixed", top: 60, left: 60 }}>
+                <select className="toolbar-select" defaultValue="p">
+                  <option value="p">正文</option>
+                  <option value="h1">标题 1</option>
+                </select>
+              </div>
+            ) : null}
+            {convBFlowbaseOpen ? (
+              <div className="flowbase-view">
+                <select id="fb-filter-select" defaultValue="status">
+                  <option value="status">按状态</option>
+                </select>
+                <table>
+                  <tbody>
+                    <tr>
+                      <td>
+                        <input id="fb-cb" type="checkbox" defaultChecked={false} />
+                      </td>
+                      <td id="fb-cell-td">
+                        <span id="fb-cell-edit" contentEditable suppressContentEditableWarning data-aux-flowbase-inline-edit="true">
+                          单元格草稿
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+            {convBTreeDeleteDocId ? (
+              <TreeDeleteDialog
+                key={convBTreeDeleteDocId}
+                request={{ single: true, ids: [convBTreeDeleteDocId] }}
+                flat={[{ id: convBTreeDeleteDocId, name: convBTreeDeleteDocId, parentId: null }]}
+                treeManager={{ deleteItem: async () => {} }}
+                ownerConversationId="conv-B"
+                onClose={() => setConvBTreeDeleteDocId("")}
+                onChanged={noop}
+              />
+            ) : null}
           </div>
         </div>
 
-        <div style={{ marginTop: 16 }}>
+        <div style={{ marginTop: 16, display: auxTaskHidden ? "none" : "block" }}>
           <aside ref={convBCoplannerRef} data-aux-owner-conv="conv-B" data-aux-active-project="proj-1">
             <CoplannerProjectTreeSidebar
               open={taskSidebarOpen}

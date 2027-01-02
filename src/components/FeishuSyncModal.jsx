@@ -677,6 +677,7 @@ export default function FeishuSyncModal({
           className="feishu-sync-modal"
           role="dialog"
           aria-modal="true"
+          data-aux-modal-kind="feishu_sync"
           data-aux-owner-conv={ownerConversationId || undefined}
           data-aux-owner-doc={docId || undefined}
         >
@@ -1165,7 +1166,14 @@ export default function FeishuSyncModal({
 
       {compressPrompt ? (
         <div className="feishu-sync-overlay feishu-sync-overlay--top">
-          <div className="feishu-sync-modal feishu-sync-compress" role="dialog" aria-modal="true">
+          <div
+            className="feishu-sync-modal feishu-sync-compress"
+            role="dialog"
+            aria-modal="true"
+            data-aux-modal-kind="feishu_sync"
+            data-aux-owner-conv={ownerConversationId || undefined}
+            data-aux-owner-doc={docId || undefined}
+          >
             <div className="feishu-sync-modal__header">
               <span className="feishu-sync-modal__title">压缩超大视频？</span>
             </div>
